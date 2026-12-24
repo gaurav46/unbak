@@ -571,6 +571,13 @@ fn execute_row_aligned_preview(
         })
         .collect();
 
+    let prepared_compiler = PreparedTableCompilerInput::new(ctx, table_rule, req.row_rule_index);
+    let full_table_compile_ok = if target_columns.len() > 1 {
+        prepared_compiler.try_compile_full_table(target_columns)
+    } else {
+        false
+    };
+
     let mut column_results = Vec::with_capacity(target_columns.len());
 
     for col_rule in target_columns {
@@ -653,16 +660,11 @@ fn execute_row_aligned_preview(
             )
         };
 
-        collect_compiler_warnings(
-            ctx,
-            table_rule,
-            col_rule,
-            &logical_type,
-            effective_classification,
-            &compiler_rule,
-            req.row_rule_index,
-            &mut warnings,
-        );
+        if full_table_compile_ok {
+            prepared_compiler.append_row_rule_warnings(&col_rule.column, &mut warnings);
+        } else {
+            prepared_compiler.collect_warnings_for_column(&col_rule.column, &mut warnings);
+        }
 
         if let ColumnRule::Fake {
             link_group: Some(ref group),
@@ -1174,16 +1176,8 @@ fn preview_single_column(
     };
 
     // Run PolicyCompiler::compile_preview to surface real compiler validation warnings.
-    collect_compiler_warnings(
-        ctx,
-        table_rule,
-        col_rule,
-        &logical_type,
-        effective_classification,
-        &compiler_rule,
-        row_rule_index,
-        &mut warnings,
-    );
+    let prepared_compiler = PreparedTableCompilerInput::new(ctx, table_rule, row_rule_index);
+    prepared_compiler.collect_warnings_for_column(&col_rule.column, &mut warnings);
 
     if let ColumnRule::Fake {
         link_group: Some(ref group),
@@ -1588,291 +1582,391 @@ fn to_policy_column_rule(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_compiler_warnings(
-    ctx: &PolicyPreviewContext,
-    table_rule: &PolicyTableRule,
-    col_rule: &PolicyColumnRule,
-    logical_type: &LogicalType,
-    effective_classification: Option<ClassificationLabel>,
-    compiler_rule: &ColumnRule,
-    row_rule_index: Option<usize>,
-    warnings: &mut Vec<String>,
-) {
-    let table_id = TableId::new(&table_rule.schema_name, &table_rule.table_name);
-    let mut seen_meta = BTreeSet::new();
-    let mut columns_meta = vec![ColumnMeta {
-        name: col_rule.column.clone(),
-        logical_type: logical_type.clone(),
-        native_type: unbak_types::NativeType::new(
+#[cfg(test)]
+thread_local! {
+    static PREVIEW_COMPILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn compile_preview_policy(
+    spec: &PolicySpec,
+    table_meta: &TableMeta,
+    classifications: &BTreeMap<String, ClassificationLabel>,
+) -> std::result::Result<unbak_policy::CompiledTablePlan, unbak_policy::PolicyError> {
+    #[cfg(test)]
+    PREVIEW_COMPILE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    PolicyCompiler::compile_preview(spec, table_meta, classifications)
+}
+
+struct PreparedRowRule {
+    is_selected_row: bool,
+    exclude_when_rule: Option<RowRule>,
+    exclude_when_warning: Option<String>,
+    when_warning: Option<String>,
+    override_columns: BTreeSet<String>,
+    conditional_rules: Vec<(String, RowRule)>,
+}
+
+struct PreparedTableCompilerInput {
+    policy_id: String,
+    environment: EnvironmentTag,
+    table_mode: unbak_policy::TableMode,
+    table_id: TableId,
+    table_meta: TableMeta,
+    entity_binding: Option<EntityBinding>,
+    classifications: BTreeMap<String, ClassificationLabel>,
+    policy_columns: Vec<ColumnPolicy>,
+    row_rules: Vec<PreparedRowRule>,
+}
+
+impl PreparedTableCompilerInput {
+    fn new(
+        ctx: &PolicyPreviewContext,
+        table_rule: &PolicyTableRule,
+        row_rule_index: Option<usize>,
+    ) -> Self {
+        let table_id = TableId::new(&table_rule.schema_name, &table_rule.table_name);
+        let mut seen_meta = BTreeSet::new();
+        let mut columns_meta = Vec::with_capacity(
             ctx.catalog_columns
-                .get(&col_rule.column)
-                .map(|c| c.native_type.as_str())
-                .unwrap_or("varchar"),
-        ),
-        nullable: ctx
-            .catalog_columns
-            .get(&col_rule.column)
-            .is_none_or(|c| c.nullable),
-        is_primary_key: ctx
-            .catalog_columns
-            .get(&col_rule.column)
-            .is_some_and(|c| c.is_primary_key),
-        ordinal: 0,
-    }];
-    seen_meta.insert(col_rule.column.clone());
+                .len()
+                .saturating_add(table_rule.columns.len())
+                .saturating_add(1),
+        );
 
-    for (cat_name, cat_col) in &ctx.catalog_columns {
-        if seen_meta.insert(cat_name.clone()) {
-            let (cat_type, _) = parse_logical_type(&cat_col.logical_type);
-            let ordinal = u32::try_from(columns_meta.len()).unwrap_or(u32::MAX);
-            columns_meta.push(ColumnMeta {
-                name: cat_name.clone(),
-                logical_type: cat_type,
-                native_type: unbak_types::NativeType::new(cat_col.native_type.as_str()),
-                nullable: cat_col.nullable,
-                is_primary_key: cat_col.is_primary_key,
-                ordinal,
-            });
-        }
-    }
-
-    for other_col in &table_rule.columns {
-        if seen_meta.insert(other_col.column.clone()) {
-            let ordinal = u32::try_from(columns_meta.len()).unwrap_or(u32::MAX);
-            columns_meta.push(ColumnMeta {
-                name: other_col.column.clone(),
-                logical_type: LogicalType::Utf8,
-                native_type: unbak_types::NativeType::new("varchar"),
-                nullable: true,
-                is_primary_key: false,
-                ordinal,
-            });
-        }
-    }
-
-    // Include entity_key_column in synthetic TableMeta when configured so PolicyCompiler can resolve it.
-    let entity_binding = match (
-        table_rule
-            .entity_type
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-        table_rule
-            .entity_key_column
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty()),
-    ) {
-        (Some(etype), Some(ekey)) => {
-            if seen_meta.insert(ekey.to_owned()) {
-                let (ekey_type, _) = ctx
-                    .catalog_columns
-                    .get(ekey)
-                    .map(|c| parse_logical_type(&c.logical_type))
-                    .unwrap_or((LogicalType::Utf8, None));
+        for (cat_name, cat_col) in &ctx.catalog_columns {
+            if seen_meta.insert(cat_name.clone()) {
+                let (cat_type, _) = parse_logical_type(&cat_col.logical_type);
                 let ordinal = u32::try_from(columns_meta.len()).unwrap_or(u32::MAX);
                 columns_meta.push(ColumnMeta {
-                    name: ekey.to_owned(),
-                    logical_type: ekey_type,
-                    native_type: unbak_types::NativeType::new(
-                        ctx.catalog_columns
-                            .get(ekey)
-                            .map(|c| c.native_type.as_str())
-                            .unwrap_or("bigint"),
-                    ),
-                    nullable: false,
-                    is_primary_key: true,
+                    name: cat_name.clone(),
+                    logical_type: cat_type,
+                    native_type: unbak_types::NativeType::new(cat_col.native_type.as_str()),
+                    nullable: cat_col.nullable,
+                    is_primary_key: cat_col.is_primary_key,
                     ordinal,
                 });
             }
-            EntityType::custom(etype)
-                .ok()
-                .map(|primary_entity| EntityBinding {
-                    table: table_id.clone(),
-                    primary_entity,
-                    key_column: ekey.to_owned(),
-                    link_entity: None,
-                })
         }
-        _ => None,
-    };
 
-    let table_meta = TableMeta {
-        id: table_id.clone(),
-        columns: columns_meta,
-        primary_key: Vec::new(),
-        foreign_keys: Vec::new(),
-        estimated_rows: None,
-        estimated_bytes: None,
-    };
+        for col_rule in &table_rule.columns {
+            if seen_meta.insert(col_rule.column.clone()) {
+                let ordinal = u32::try_from(columns_meta.len()).unwrap_or(u32::MAX);
+                columns_meta.push(ColumnMeta {
+                    name: col_rule.column.clone(),
+                    logical_type: LogicalType::Utf8,
+                    native_type: unbak_types::NativeType::new("varchar"),
+                    nullable: true,
+                    is_primary_key: false,
+                    ordinal,
+                });
+            }
+        }
 
-    let mut classifications = BTreeMap::new();
-    let mut policy_columns = Vec::new();
-    let mut included_policy_cols = BTreeSet::new();
+        // Include entity_key_column in synthetic TableMeta when configured so PolicyCompiler can resolve it.
+        let entity_binding = match (
+            table_rule
+                .entity_type
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+            table_rule
+                .entity_key_column
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty()),
+        ) {
+            (Some(etype), Some(ekey)) => {
+                if seen_meta.insert(ekey.to_owned()) {
+                    let (ekey_type, _) = ctx
+                        .catalog_columns
+                        .get(ekey)
+                        .map(|c| parse_logical_type(&c.logical_type))
+                        .unwrap_or((LogicalType::Utf8, None));
+                    let ordinal = u32::try_from(columns_meta.len()).unwrap_or(u32::MAX);
+                    columns_meta.push(ColumnMeta {
+                        name: ekey.to_owned(),
+                        logical_type: ekey_type,
+                        native_type: unbak_types::NativeType::new(
+                            ctx.catalog_columns
+                                .get(ekey)
+                                .map(|c| c.native_type.as_str())
+                                .unwrap_or("bigint"),
+                        ),
+                        nullable: false,
+                        is_primary_key: true,
+                        ordinal,
+                    });
+                }
+                EntityType::custom(etype)
+                    .ok()
+                    .map(|primary_entity| EntityBinding {
+                        table: table_id.clone(),
+                        primary_entity,
+                        key_column: ekey.to_owned(),
+                        link_entity: None,
+                    })
+            }
+            _ => None,
+        };
 
-    if let Some(label) = effective_classification {
-        classifications.insert(col_rule.column.clone(), label);
-    }
-    policy_columns.push(ColumnPolicy {
-        name: col_rule.column.clone(),
-        rule: compiler_rule.clone(),
-        entity_override: col_rule
+        let table_meta = TableMeta {
+            id: table_id.clone(),
+            columns: columns_meta,
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+
+        let mut classifications = BTreeMap::new();
+        let mut policy_columns = Vec::with_capacity(table_rule.columns.len());
+        let mut included_policy_cols = BTreeSet::new();
+        let mut col_rule_by_name: BTreeMap<&str, &PolicyColumnRule> = BTreeMap::new();
+
+        for col_rule in &table_rule.columns {
+            if !included_policy_cols.insert(col_rule.column.as_str()) {
+                continue;
+            }
+            col_rule_by_name.insert(col_rule.column.as_str(), col_rule);
+            let col_type = ctx
+                .catalog_columns
+                .get(&col_rule.column)
+                .map(|c| parse_logical_type(&c.logical_type).0)
+                .unwrap_or(LogicalType::Utf8);
+            let col_entity = resolve_entity_type(col_rule, table_rule);
+            let (col_key, _) = effective_key_name_for_action(col_rule);
+            let rule = to_policy_column_rule(col_rule, &col_type, &col_entity, col_key.as_deref());
+            let cat_label = ctx.catalog_classifications.get(&col_rule.column).copied();
+            let eff_label = if ctx.environment == PolicyEnvironment::LowerEnv {
+                cat_label.or(col_rule.classification)
+            } else {
+                col_rule.classification.or(cat_label)
+            };
+            if let Some(label) = eff_label {
+                classifications.insert(col_rule.column.clone(), label);
+            }
+            policy_columns.push(ColumnPolicy {
+                name: col_rule.column.clone(),
+                rule,
+                entity_override: col_rule
+                    .entity_type
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|s| EntityType::custom(s).ok()),
+            });
+        }
+
+        let table_default_entity = table_rule
             .entity_type
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .and_then(|s| EntityType::custom(s).ok()),
-    });
-    included_policy_cols.insert(col_rule.column.as_str());
+            .and_then(|raw| EntityType::custom(raw).ok())
+            .unwrap_or(EntityType::Patient);
 
-    for other_col in &table_rule.columns {
-        if !included_policy_cols.insert(other_col.column.as_str()) {
-            continue;
-        }
-        let other_type = ctx
-            .catalog_columns
-            .get(&other_col.column)
-            .map(|c| parse_logical_type(&c.logical_type).0)
-            .unwrap_or(LogicalType::Utf8);
-        let other_entity = resolve_entity_type(other_col, table_rule);
-        let (other_key, _) = effective_key_name_for_action(other_col);
-        let other_rule =
-            to_policy_column_rule(other_col, &other_type, &other_entity, other_key.as_deref());
-        let other_cat_label = ctx.catalog_classifications.get(&other_col.column).copied();
-        let other_eff_label = if ctx.environment == PolicyEnvironment::LowerEnv {
-            other_cat_label.or(other_col.classification)
-        } else {
-            other_col.classification.or(other_cat_label)
-        };
-        if let Some(label) = other_eff_label {
-            classifications.insert(other_col.column.clone(), label);
-        }
-        policy_columns.push(ColumnPolicy {
-            name: other_col.column.clone(),
-            rule: other_rule,
-            entity_override: other_col
-                .entity_type
+        let mut row_rules = Vec::with_capacity(table_rule.rows.len());
+        for (idx, rr) in table_rule.rows.iter().enumerate() {
+            let is_selected_row = row_rule_index == Some(idx);
+            let mut exclude_when_rule = None;
+            let mut exclude_when_warning = None;
+            if let Some(excl) = rr
+                .exclude_when
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .and_then(|s| EntityType::custom(s).ok()),
-        });
-    }
-
-    let mut compiled_row_rules = Vec::new();
-    for (idx, rr) in table_rule.rows.iter().enumerate() {
-        let is_selected_row = row_rule_index == Some(idx);
-        if let Some(excl) = rr
-            .exclude_when
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && (is_selected_row || !ctx.catalog_columns.is_empty())
-        {
-            match RowPredicate::parse(excl) {
-                Ok(pred) => compiled_row_rules.push(RowRule::ExcludeWhen(pred)),
-                Err(err) => warnings.push(format!(
-                    "Row rule #{} invalid `exclude_when` predicate: {err}",
-                    idx + 1
-                )),
+                && (is_selected_row || !ctx.catalog_columns.is_empty())
+            {
+                match RowPredicate::parse(excl) {
+                    Ok(pred) => exclude_when_rule = Some(RowRule::ExcludeWhen(pred)),
+                    Err(err) => {
+                        exclude_when_warning = Some(format!(
+                            "Row rule #{} invalid `exclude_when` predicate: {err}",
+                            idx + 1
+                        ));
+                    }
+                }
             }
-        }
 
-        let has_when = rr
-            .when
-            .as_deref()
-            .map(str::trim)
-            .is_some_and(|s| !s.is_empty());
-        let targets_current_col = rr.column_overrides.contains_key(&col_rule.column);
-        if (is_selected_row || targets_current_col) && (has_when || !rr.column_overrides.is_empty())
-        {
-            let Some(when_str) = rr.when.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
-                warnings.push(format!(
-                    "Row rule #{} conditional override is missing a `when` predicate",
-                    idx + 1
-                ));
-                continue;
-            };
-            let pred = match RowPredicate::parse(when_str) {
-                Ok(pred) => pred,
-                Err(err) => {
-                    warnings.push(format!(
-                        "Row rule #{} invalid `when` predicate: {err}",
+            let override_columns: BTreeSet<String> = rr.column_overrides.keys().cloned().collect();
+            let mut when_warning = None;
+            let mut conditional_rules = Vec::new();
+            let trimmed_when = rr.when.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let has_when = trimmed_when.is_some();
+            if (is_selected_row || !override_columns.is_empty())
+                && (has_when || !rr.column_overrides.is_empty())
+            {
+                if let Some(when_str) = trimmed_when {
+                    match RowPredicate::parse(when_str) {
+                        Ok(pred) => {
+                            conditional_rules.reserve(rr.column_overrides.len());
+                            for (ov_col, ov_spec) in &rr.column_overrides {
+                                let ov_type = ctx
+                                    .catalog_columns
+                                    .get(ov_col)
+                                    .map(|c| parse_logical_type(&c.logical_type).0)
+                                    .unwrap_or(LogicalType::Utf8);
+                                let ov_entity = col_rule_by_name
+                                    .get(ov_col.as_str())
+                                    .map(|c| resolve_entity_type(c, table_rule))
+                                    .unwrap_or_else(|| table_default_entity.clone());
+                                let (ov_key, _) = effective_key_name_for_parts(
+                                    ov_spec.action(),
+                                    ov_spec.key_name(),
+                                    ov_spec.transform_params(),
+                                );
+                                let ov_rule = to_policy_rule_from_parts(
+                                    ov_spec.action(),
+                                    ov_spec.transform_params(),
+                                    ov_col,
+                                    &ov_type,
+                                    &ov_entity,
+                                    ov_key.as_deref(),
+                                );
+                                conditional_rules.push((
+                                    ov_col.clone(),
+                                    RowRule::ConditionalColumn {
+                                        when: pred.clone(),
+                                        column: ov_col.clone(),
+                                        rule: ov_rule,
+                                    },
+                                ));
+                            }
+                        }
+                        Err(err) => {
+                            when_warning = Some(format!(
+                                "Row rule #{} invalid `when` predicate: {err}",
+                                idx + 1
+                            ));
+                        }
+                    }
+                } else {
+                    when_warning = Some(format!(
+                        "Row rule #{} conditional override is missing a `when` predicate",
                         idx + 1
                     ));
-                    continue;
                 }
-            };
-            for (ov_col, ov_spec) in &rr.column_overrides {
-                if !is_selected_row && ov_col != &col_rule.column {
-                    continue;
+            }
+
+            row_rules.push(PreparedRowRule {
+                is_selected_row,
+                exclude_when_rule,
+                exclude_when_warning,
+                when_warning,
+                override_columns,
+                conditional_rules,
+            });
+        }
+
+        let environment = match ctx.environment {
+            PolicyEnvironment::LowerEnv => EnvironmentTag::LowerEnv,
+            PolicyEnvironment::ProdAnalytics => EnvironmentTag::ProdAnalytics,
+        };
+        let table_mode = match table_rule.mode {
+            crate::models::TableMode::DeIdentify => unbak_policy::TableMode::DeIdentify,
+            crate::models::TableMode::Truncate => unbak_policy::TableMode::Truncate,
+            crate::models::TableMode::PreserveDestination => {
+                unbak_policy::TableMode::PreserveDestination
+            }
+        };
+
+        Self {
+            policy_id: ctx.policy_id.to_string(),
+            environment,
+            table_mode,
+            table_id,
+            table_meta,
+            entity_binding,
+            classifications,
+            policy_columns,
+            row_rules,
+        }
+    }
+
+    fn build_policy_spec(
+        &self,
+        columns: Vec<ColumnPolicy>,
+        compiled_row_rules: Vec<RowRule>,
+    ) -> PolicySpec {
+        PolicySpec {
+            subsetting: None,
+            id: self.policy_id.clone(),
+            version: 0,
+            state: PolicyState::Draft,
+            environment: self.environment,
+            tables: vec![TablePolicy {
+                mode: self.table_mode,
+                table: self.table_id.clone(),
+                entity_binding: self.entity_binding.clone(),
+                extra_entity_keys: BTreeMap::new(),
+                columns,
+                row_rules: compiled_row_rules,
+            }],
+        }
+    }
+
+    fn try_compile_full_table(&self, target_columns: &[&PolicyColumnRule]) -> bool {
+        let target_col_names: BTreeSet<&str> =
+            target_columns.iter().map(|c| c.column.as_str()).collect();
+        let mut compiled_row_rules = Vec::new();
+        for rr in &self.row_rules {
+            if let Some(ref excl) = rr.exclude_when_rule {
+                compiled_row_rules.push(excl.clone());
+            }
+            for (ov_col, cond_rule) in &rr.conditional_rules {
+                if rr.is_selected_row || target_col_names.contains(ov_col.as_str()) {
+                    compiled_row_rules.push(cond_rule.clone());
                 }
-                let target_col_rule = table_rule
-                    .columns
-                    .iter()
-                    .find(|c| c.column == *ov_col)
-                    .unwrap_or(col_rule);
-                let ov_type = if ov_col == &col_rule.column {
-                    logical_type.clone()
-                } else {
-                    ctx.catalog_columns
-                        .get(ov_col)
-                        .map(|c| parse_logical_type(&c.logical_type).0)
-                        .unwrap_or(LogicalType::Utf8)
-                };
-                let ov_entity = resolve_entity_type(target_col_rule, table_rule);
-                let (ov_key, _) = effective_key_name_for_parts(
-                    ov_spec.action(),
-                    ov_spec.key_name(),
-                    ov_spec.transform_params(),
-                );
-                let ov_rule = to_policy_rule_from_parts(
-                    ov_spec.action(),
-                    ov_spec.transform_params(),
-                    ov_col,
-                    &ov_type,
-                    &ov_entity,
-                    ov_key.as_deref(),
-                );
-                compiled_row_rules.push(RowRule::ConditionalColumn {
-                    when: pred.clone(),
-                    column: ov_col.clone(),
-                    rule: ov_rule,
-                });
+            }
+        }
+        let spec = self.build_policy_spec(self.policy_columns.clone(), compiled_row_rules);
+        compile_preview_policy(&spec, &self.table_meta, &self.classifications).is_ok()
+    }
+
+    fn append_row_rule_warnings(&self, col_name: &str, warnings: &mut Vec<String>) {
+        for rr in &self.row_rules {
+            if let Some(ref w) = rr.exclude_when_warning {
+                warnings.push(w.clone());
+            }
+            if (rr.is_selected_row || rr.override_columns.contains(col_name))
+                && let Some(ref w) = rr.when_warning
+            {
+                warnings.push(w.clone());
             }
         }
     }
 
-    let env = match ctx.environment {
-        PolicyEnvironment::LowerEnv => EnvironmentTag::LowerEnv,
-        PolicyEnvironment::ProdAnalytics => EnvironmentTag::ProdAnalytics,
-    };
+    fn collect_warnings_for_column(&self, col_name: &str, warnings: &mut Vec<String>) {
+        self.append_row_rule_warnings(col_name, warnings);
 
-    let spec = PolicySpec {
-        subsetting: None,
-        id: ctx.policy_id.to_string(),
-        version: 0,
-        state: PolicyState::Draft,
-        environment: env,
-        tables: vec![TablePolicy {
-            mode: match table_rule.mode {
-                crate::models::TableMode::DeIdentify => unbak_policy::TableMode::DeIdentify,
-                crate::models::TableMode::Truncate => unbak_policy::TableMode::Truncate,
-                crate::models::TableMode::PreserveDestination => {
-                    unbak_policy::TableMode::PreserveDestination
+        let mut ordered_columns = Vec::with_capacity(self.policy_columns.len());
+        if let Some(pos) = self.policy_columns.iter().position(|c| c.name == col_name) {
+            ordered_columns.push(self.policy_columns[pos].clone());
+            for (idx, col) in self.policy_columns.iter().enumerate() {
+                if idx != pos {
+                    ordered_columns.push(col.clone());
                 }
-            },
-            table: table_id,
-            entity_binding,
-            extra_entity_keys: BTreeMap::new(),
-            columns: policy_columns,
-            row_rules: compiled_row_rules,
-        }],
-    };
+            }
+        } else {
+            ordered_columns.clone_from(&self.policy_columns);
+        }
 
-    if let Err(err) = PolicyCompiler::compile_preview(&spec, &table_meta, &classifications) {
-        warnings.push(err.to_string());
+        let mut compiled_row_rules = Vec::new();
+        for rr in &self.row_rules {
+            if let Some(ref excl) = rr.exclude_when_rule {
+                compiled_row_rules.push(excl.clone());
+            }
+            for (ov_col, cond_rule) in &rr.conditional_rules {
+                if rr.is_selected_row || ov_col == col_name {
+                    compiled_row_rules.push(cond_rule.clone());
+                }
+            }
+        }
+
+        let spec = self.build_policy_spec(ordered_columns, compiled_row_rules);
+        if let Err(err) = compile_preview_policy(&spec, &self.table_meta, &self.classifications) {
+            warnings.push(err.to_string());
+        }
     }
 }
 
@@ -3977,6 +4071,536 @@ mod tests {
             let out = sample.output.as_deref().expect("regex_mask output");
             assert!(out.starts_with("ProductId:"), "got: {out}");
             assert!(out.ends_with("-BuyerId:***"), "got: {out}");
+        }
+    }
+
+    fn wide_table_preview_fixture() -> (PolicyPreviewRequest, PolicyPreviewContext) {
+        use crate::models::{PolicyRowRule, RowColumnOverride, RowColumnOverrideSpec};
+
+        let mut catalog_columns = BTreeMap::new();
+        let mut catalog_classifications = BTreeMap::new();
+        let mut columns = Vec::with_capacity(MAX_PREVIEW_COLUMNS);
+
+        for i in 0..MAX_PREVIEW_COLUMNS {
+            let name = format!("col_{i:02}");
+            let (native_type, logical_type, class_str, class_label, action, key_name) = match i % 4
+            {
+                0 => (
+                    "varchar(64)",
+                    "utf8",
+                    "phi.direct",
+                    ClassificationLabel::PhiDirect,
+                    ColumnAction::Tokenize,
+                    Some("wide-tok-key".to_owned()),
+                ),
+                1 => (
+                    "varchar(64)",
+                    "utf8",
+                    "phi.quasi",
+                    ClassificationLabel::PhiQuasi,
+                    ColumnAction::Redact,
+                    None,
+                ),
+                2 => (
+                    "bigint",
+                    "int64",
+                    "phi.quasi",
+                    ClassificationLabel::PhiQuasi,
+                    ColumnAction::Generalize,
+                    None,
+                ),
+                _ => (
+                    "varchar(64)",
+                    "utf8",
+                    "public",
+                    ClassificationLabel::Public,
+                    ColumnAction::Keep,
+                    None,
+                ),
+            };
+            catalog_columns.insert(
+                name.clone(),
+                CatalogColumnDto {
+                    id: Uuid::from_u128(0x1000 + i as u128),
+                    ordinal: u32::try_from(i).unwrap_or(0),
+                    name: name.clone(),
+                    native_type: native_type.to_owned(),
+                    logical_type: logical_type.to_owned(),
+                    nullable: i != 0,
+                    is_primary_key: i == 0,
+                    unsupported_reason: None,
+                    classification_label: Some(class_str.to_owned()),
+                    description: None,
+                },
+            );
+            catalog_classifications.insert(name.clone(), class_label);
+            columns.push(PolicyColumnRule {
+                column: name,
+                classification: Some(class_label),
+                action,
+                entity_type: None,
+                key_name,
+                transform_params: None,
+                preset_id: None,
+            });
+        }
+
+        let mut rows = Vec::with_capacity(8);
+        for r in 0..8 {
+            let filter_col = format!("col_{:02}", (r * 4) + 3);
+            let target_col = format!("col_{:02}", (r * 4) + 1);
+            if r % 2 == 0 {
+                rows.push(PolicyRowRule {
+                    exclude_when: Some(format!("{filter_col} = 'excluded_{r}'")),
+                    when: None,
+                    column_overrides: BTreeMap::new(),
+                });
+            } else {
+                rows.push(PolicyRowRule {
+                    exclude_when: None,
+                    when: Some(format!("{filter_col} = 'override_{r}'")),
+                    column_overrides: BTreeMap::from([(
+                        target_col,
+                        RowColumnOverride::from(RowColumnOverrideSpec {
+                            action: ColumnAction::Redact,
+                            key_name: None,
+                            transform_params: Some(TransformParams {
+                                mask_char: Some("*".to_owned()),
+                                keep_last: Some(0),
+                                ..Default::default()
+                            }),
+                            preset_id: None,
+                        }),
+                    )]),
+                });
+            }
+        }
+
+        let ctx = PolicyPreviewContext {
+            policy_id: Uuid::from_u128(0x2222_3333_4444_5555_6666_7777_8888_9999),
+            environment: PolicyEnvironment::LowerEnv,
+            snapshot_id: Some(Uuid::from_u128(0xbbbb_cccc_dddd_eeee_ffff_0000_1111_2222)),
+            catalog_columns,
+            catalog_classifications,
+            column_samples: BTreeMap::new(),
+            table_rows: None,
+            audit_entry_id: None,
+        };
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "WidePatients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("col_00".to_owned()),
+                columns,
+                rows,
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        (req, ctx)
+    }
+
+    fn reset_preview_compile_calls() {
+        PREVIEW_COMPILE_CALLS.with(|calls| calls.set(0));
+    }
+
+    fn preview_compile_calls() -> usize {
+        PREVIEW_COMPILE_CALLS.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn wide_table_valid_preview_compiles_policy_once() {
+        let (req, ctx) = wide_table_preview_fixture();
+        reset_preview_compile_calls();
+
+        let resp = execute_policy_preview(&req, &ctx).expect("wide preview succeeds");
+        assert_eq!(resp.columns.len(), MAX_PREVIEW_COLUMNS);
+        for col in &resp.columns {
+            assert!(
+                col.warnings.is_empty(),
+                "col {} warnings: {:?}",
+                col.column,
+                col.warnings
+            );
+        }
+        assert_eq!(
+            preview_compile_calls(),
+            1,
+            "valid 64-column preview must invoke PolicyCompiler::compile_preview exactly once"
+        );
+    }
+
+    #[test]
+    fn hoisted_compiler_preserves_per_column_error_attribution_for_invalid_drafts() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+
+        // Table with two invalid columns (`mrn` Keep on PhiDirect and `unclassified_col` missing
+        // a classification) plus one valid column (`zip_code`).
+        let req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "mrn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "unclassified_col".to_owned(),
+                        classification: None,
+                        action: ColumnAction::Redact,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "zip_code".to_owned(),
+                        classification: Some(ClassificationLabel::PhiQuasi),
+                        action: ColumnAction::Generalize,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("preview succeeds");
+        assert_eq!(resp.columns.len(), 3);
+
+        let mrn = &resp.columns[0];
+        assert!(
+            mrn.warnings
+                .iter()
+                .any(|w| w.contains("`mrn`") && w.contains("forbids")),
+            "expected mrn-specific lower-env warning, got: {:?}",
+            mrn.warnings
+        );
+
+        let unclassified = &resp.columns[1];
+        assert!(
+            unclassified
+                .warnings
+                .iter()
+                .any(|w| w.contains("`unclassified_col`")),
+            "expected unclassified_col-specific warning, got: {:?}",
+            unclassified.warnings
+        );
+    }
+
+    #[test]
+    fn hoisted_compiler_handles_invalid_row_predicates_and_empty_catalog_guard() {
+        use crate::models::{PolicyRowRule, RowColumnOverride, RowColumnOverrideSpec};
+
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let make_req = |row_rule_index: Option<usize>| PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "mrn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: None,
+                        key_name: Some("patient-mrn-key".to_owned()),
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "zip_code".to_owned(),
+                        classification: Some(ClassificationLabel::PhiQuasi),
+                        action: ColumnAction::Generalize,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                ],
+                rows: vec![
+                    PolicyRowRule {
+                        exclude_when: Some("invalid === syntax".to_owned()),
+                        when: None,
+                        column_overrides: BTreeMap::new(),
+                    },
+                    PolicyRowRule {
+                        exclude_when: None,
+                        when: None,
+                        column_overrides: BTreeMap::from([(
+                            "mrn".to_owned(),
+                            RowColumnOverride::from(RowColumnOverrideSpec {
+                                action: ColumnAction::Redact,
+                                key_name: None,
+                                transform_params: None,
+                                preset_id: None,
+                            }),
+                        )]),
+                    },
+                    PolicyRowRule {
+                        exclude_when: None,
+                        when: Some("bad_when === syntax".to_owned()),
+                        column_overrides: BTreeMap::from([(
+                            "zip_code".to_owned(),
+                            RowColumnOverride::from(RowColumnOverrideSpec {
+                                action: ColumnAction::Null,
+                                key_name: None,
+                                transform_params: None,
+                                preset_id: None,
+                            }),
+                        )]),
+                    },
+                ],
+            },
+            column: None,
+            row_rule_index,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        // Non-empty catalog: invalid exclude_when applies to all columns; missing/invalid `when`
+        // applies only to the overridden column when row_rule_index is None.
+        reset_preview_compile_calls();
+        let resp = execute_policy_preview(&make_req(None), &ctx).expect("preview succeeds");
+        assert_eq!(preview_compile_calls(), 1);
+        let mrn_warnings = &resp.columns[0].warnings;
+        let zip_warnings = &resp.columns[1].warnings;
+
+        assert!(
+            mrn_warnings
+                .iter()
+                .any(|w| w.starts_with("Row rule #1 invalid `exclude_when` predicate:"))
+        );
+        assert!(
+            mrn_warnings
+                .iter()
+                .any(|w| w == "Row rule #2 conditional override is missing a `when` predicate")
+        );
+        assert!(
+            !mrn_warnings
+                .iter()
+                .any(|w| w.contains("Row rule #3 invalid `when` predicate"))
+        );
+
+        assert!(
+            zip_warnings
+                .iter()
+                .any(|w| w.starts_with("Row rule #1 invalid `exclude_when` predicate:"))
+        );
+        assert!(
+            !zip_warnings
+                .iter()
+                .any(|w| w.contains("Row rule #2 conditional override is missing"))
+        );
+        assert!(
+            zip_warnings
+                .iter()
+                .any(|w| w.starts_with("Row rule #3 invalid `when` predicate:"))
+        );
+
+        // Selecting row_rule_index = Some(2) propagates Row rule #3's invalid `when` to all columns.
+        let resp_selected =
+            execute_policy_preview(&make_req(Some(2)), &ctx).expect("preview succeeds");
+        assert!(
+            resp_selected.columns[0]
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("Row rule #3 invalid `when` predicate:")),
+            "expected selected row rule warning on mrn, got: {:?}",
+            resp_selected.columns[0].warnings
+        );
+
+        // Empty catalog_columns skips `exclude_when` unless that row rule is selected.
+        let mut empty_cat_ctx = sample_context(PolicyEnvironment::LowerEnv);
+        empty_cat_ctx.catalog_columns.clear();
+        let resp_empty_cat =
+            execute_policy_preview(&make_req(None), &empty_cat_ctx).expect("preview succeeds");
+        assert!(
+            !resp_empty_cat.columns[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("exclude_when")),
+            "empty catalog should skip unselected exclude_when, got: {:?}",
+            resp_empty_cat.columns[0].warnings
+        );
+        let resp_empty_cat_selected =
+            execute_policy_preview(&make_req(Some(0)), &empty_cat_ctx).expect("preview succeeds");
+        assert!(
+            resp_empty_cat_selected.columns[0]
+                .warnings
+                .iter()
+                .any(|w| w.starts_with("Row rule #1 invalid `exclude_when` predicate:")),
+            "selected exclude_when should still warn on empty catalog, got: {:?}",
+            resp_empty_cat_selected.columns[0].warnings
+        );
+    }
+
+    #[test]
+    fn hoisted_compiler_isolates_conditional_override_errors_and_handles_all_drop() {
+        use crate::models::{PolicyRowRule, RowColumnOverride, RowColumnOverrideSpec};
+
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let table_rule = PolicyTableRule {
+            mode: crate::models::TableMode::DeIdentify,
+            schema_name: "dbo".to_owned(),
+            table_name: "Patients".to_owned(),
+            entity_type: Some("patient".to_owned()),
+            entity_key_column: Some("patient_id".to_owned()),
+            columns: vec![
+                PolicyColumnRule {
+                    column: "mrn".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Tokenize,
+                    entity_type: None,
+                    key_name: Some("patient-mrn-key".to_owned()),
+                    transform_params: None,
+                    preset_id: None,
+                },
+                PolicyColumnRule {
+                    column: "zip_code".to_owned(),
+                    classification: Some(ClassificationLabel::PhiQuasi),
+                    action: ColumnAction::Generalize,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                },
+            ],
+            rows: vec![PolicyRowRule {
+                exclude_when: None,
+                when: Some("zip_code = '94107'".to_owned()),
+                column_overrides: BTreeMap::from([(
+                    "zip_code".to_owned(),
+                    RowColumnOverride::from(RowColumnOverrideSpec {
+                        action: ColumnAction::Drop,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    }),
+                )]),
+            }],
+        };
+
+        // Full-table preview: fast-path fails on zip_code's Drop override, fallback attributes the
+        // error only to zip_code and leaves mrn warning-free.
+        let full_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: table_rule.clone(),
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        let full_resp = execute_policy_preview(&full_req, &ctx).expect("full preview succeeds");
+        assert!(
+            full_resp.columns[0].warnings.is_empty(),
+            "mrn should not receive zip_code override error: {:?}",
+            full_resp.columns[0].warnings
+        );
+        assert!(
+            full_resp.columns[1]
+                .warnings
+                .iter()
+                .any(|w| w.contains("cannot use `drop`")),
+            "zip_code should receive conditional drop error: {:?}",
+            full_resp.columns[1].warnings
+        );
+
+        // Single-column preview for `mrn` also stays warning-free and compiles only once.
+        let single_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule,
+            column: Some("mrn".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        reset_preview_compile_calls();
+        let single_resp =
+            execute_policy_preview(&single_req, &ctx).expect("single preview succeeds");
+        assert_eq!(preview_compile_calls(), 1);
+        assert!(
+            single_resp.columns[0].warnings.is_empty(),
+            "single-column mrn preview warnings: {:?}",
+            single_resp.columns[0].warnings
+        );
+
+        // All-Drop table emits EmptyOutput warning on every column.
+        let all_drop_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "mrn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Drop,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "zip_code".to_owned(),
+                        classification: Some(ClassificationLabel::PhiQuasi),
+                        action: ColumnAction::Drop,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        let all_drop_resp =
+            execute_policy_preview(&all_drop_req, &ctx).expect("all-drop preview succeeds");
+        for col in &all_drop_resp.columns {
+            assert!(
+                !col.warnings.is_empty(),
+                "expected EmptyOutput warning on all-drop column {}",
+                col.column
+            );
         }
     }
 }
