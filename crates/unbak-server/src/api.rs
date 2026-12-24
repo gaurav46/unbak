@@ -197,10 +197,11 @@ impl AppState {
         let login_concurrency_limit = default_login_concurrency_limit().max(1);
         let audit_export_concurrency_limit = DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT;
         let probe_concurrency_limit = DEFAULT_PROBE_MAX_CONCURRENCY;
+        let notification_filter = store.subscribe_notification_routing().filter();
         Self {
             store,
             allowed_origins: Vec::new(),
-            events: EventHub::new(),
+            events: EventHub::new().with_notification_filter(notification_filter),
             login_concurrency_limit,
             login_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
             pqc_challenge_concurrency_limit: DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT,

@@ -21,7 +21,7 @@ use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
-use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use unbak_core::{
     DestinationNamespaceMode, DestinationNamingConfig, DestinationSinkKind, PartitionId,
     PartitionSpec, Projection, SecretBytes, Selection, Sensitive, TableId, Zeroizing,
@@ -44,7 +44,10 @@ use crate::auth::{
 };
 use crate::cron::{CronSchedule, parse_timezone};
 use crate::error::{Result, ServerError};
-use crate::events::RealtimeEventRouteContext;
+use crate::events::{
+    AtomicNotificationSubscriptionMask, NotificationSubscriptionFilter,
+    NotificationSubscriptionMask, RealtimeEventRouteContext,
+};
 use crate::models::{
     AbortRunRequest, ActiveSessionSummary, ApiTokenStatus, ApiTokenSummary, ApprovalDecision,
     ApprovalDecisionRequest, ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse,
@@ -119,13 +122,14 @@ use crate::store::{
     MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES,
     MAX_RUN_LOG_BYTES_PER_RUN, MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MetadataStore, NewUser,
-    PasswordChangeRevocations, PipelineListParams, RunListParams, RunLogListParams,
-    SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SecretTargetBinding,
-    SessionClientMetadata, WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS,
-    WORKER_STALE_THRESHOLD_SECS, allowed_credential_secret_purposes_for_target,
-    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
-    connector_supports_ssh_tunnel, extract_secret_target_binding, extract_tls_client_secret_id,
-    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
+    NotificationRoutingSnapshot, NotificationRoutingSubscription, PasswordChangeRevocations,
+    PipelineListParams, RunListParams, RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS,
+    SchemaChangeListParams, SecretTargetBinding, SessionClientMetadata, WORKER_EVICTION_TTL_SECS,
+    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
+    allowed_credential_secret_purposes_for_target, builtin_classification_rule_packs,
+    builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
+    extract_secret_target_binding, extract_tls_client_secret_id, format_schema_drift_warning,
+    has_full_admin_permissions, hash_policy_definition,
     is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
     is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
     is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
@@ -5900,8 +5904,11 @@ pub struct InMemoryStore {
     pqc_verify_count: Arc<AtomicUsize>,
     token_auth_count: Arc<AtomicUsize>,
     token_last_used_write_count: Arc<AtomicUsize>,
+    inner_read_lock_count: Arc<AtomicUsize>,
     allowed_backup_dir: Option<PathBuf>,
     notification_deliveries: Arc<StdMutex<VecDeque<NotificationDelivery>>>,
+    notification_routing_tx: Arc<watch::Sender<Arc<NotificationRoutingSnapshot>>>,
+    notification_subscription_mask: Arc<AtomicNotificationSubscriptionMask>,
     worker_registry: Arc<RwLock<WorkerRegistry>>,
     #[cfg(test)]
     audit_verify_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
@@ -6013,6 +6020,8 @@ impl InMemoryStore {
         kek_provider: Arc<dyn KekProvider>,
     ) -> Self {
         let (audit_tx, audit_rx) = mpsc::channel(AUDIT_QUEUE_CAPACITY);
+        let initial_routing = Arc::new(NotificationRoutingSnapshot::empty());
+        let (notification_routing_tx, _initial_routing_rx) = watch::channel(initial_routing);
         let store = Self {
             inner: Arc::new(RwLock::new(StoreInner::new())),
             pqc: Arc::new(RwLock::new(PqcKeyState::initialize())),
@@ -6029,8 +6038,13 @@ impl InMemoryStore {
             pqc_verify_count: Arc::new(AtomicUsize::new(0)),
             token_auth_count: Arc::new(AtomicUsize::new(0)),
             token_last_used_write_count: Arc::new(AtomicUsize::new(0)),
+            inner_read_lock_count: Arc::new(AtomicUsize::new(0)),
             allowed_backup_dir: None,
             notification_deliveries: Arc::new(StdMutex::new(VecDeque::new())),
+            notification_routing_tx: Arc::new(notification_routing_tx),
+            notification_subscription_mask: Arc::new(AtomicNotificationSubscriptionMask::new(
+                NotificationSubscriptionMask::EMPTY,
+            )),
             worker_registry: Arc::new(RwLock::new(WorkerRegistry::default())),
             #[cfg(test)]
             audit_verify_blocking_gate: Arc::new(StdMutex::new(None)),
@@ -6707,9 +6721,34 @@ impl InMemoryStore {
     }
 
     fn read(&self) -> Result<RwLockReadGuard<'_, StoreInner>> {
+        self.inner_read_lock_count.fetch_add(1, Ordering::Relaxed);
         self.inner
             .read()
             .map_err(|_| ServerError::Internal("metadata store lock poisoned".to_owned()))
+    }
+
+    /// Number of times this store acquired the global `StoreInner` read lock.
+    ///
+    /// Exposed for tests and contention benchmarks verifying lock-free hot paths.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn inner_read_lock_count(&self) -> usize {
+        self.inner_read_lock_count.load(Ordering::Relaxed)
+    }
+
+    fn publish_notification_routing_snapshot(
+        &self,
+        channels: &BTreeMap<Uuid, NotificationChannel>,
+    ) {
+        let snapshot = Arc::new(NotificationRoutingSnapshot::from_channels(
+            channels.values(),
+        ));
+        let mask = snapshot.subscription_mask();
+        // Publish the immutable snapshot before updating the atomic mask so any publisher
+        // observing a newly subscribed bit is guaranteed to route against a snapshot that
+        // already includes the channel.
+        self.notification_routing_tx.send_replace(snapshot);
+        self.notification_subscription_mask.store(mask);
     }
 
     fn write(&self) -> Result<RwLockWriteGuard<'_, StoreInner>> {
@@ -16946,6 +16985,13 @@ impl MetadataStore for InMemoryStore {
         Ok(channels)
     }
 
+    fn subscribe_notification_routing(&self) -> NotificationRoutingSubscription {
+        NotificationRoutingSubscription::new(
+            self.notification_routing_tx.subscribe(),
+            NotificationSubscriptionFilter::new(Arc::clone(&self.notification_subscription_mask)),
+        )
+    }
+
     async fn get_notification_channel(&self, channel_id: Uuid) -> Result<NotificationChannel> {
         let guard = self.read()?;
         guard
@@ -17037,6 +17083,7 @@ impl MetadataStore for InMemoryStore {
             guard
                 .notification_channels
                 .insert(channel.id, channel.clone());
+            self.publish_notification_routing_snapshot(&guard.notification_channels);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -17191,6 +17238,7 @@ impl MetadataStore for InMemoryStore {
                 entry.updated_at = Timestamp::now();
                 entry.clone()
             };
+            self.publish_notification_routing_snapshot(&guard.notification_channels);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -17226,6 +17274,7 @@ impl MetadataStore for InMemoryStore {
                     resource: "notification_channel",
                     id: channel_id.to_string(),
                 })?;
+            self.publish_notification_routing_snapshot(&guard.notification_channels);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
