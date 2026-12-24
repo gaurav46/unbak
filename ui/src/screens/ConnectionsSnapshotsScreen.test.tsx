@@ -5012,8 +5012,10 @@ describe('ConnectionsSnapshotsScreen', () => {
       const reloadBtn = await within(onboarding).findByRole('button', {
         name: /reload sample dataset/i,
       });
-      expect(sourcesHeading).not.toHaveFocus();
-      expect(reloadBtn).toHaveFocus();
+      await waitFor(() => {
+        expect(sourcesHeading).not.toHaveFocus();
+        expect(reloadBtn).toHaveFocus();
+      });
     });
 
     it('lists dependent policies and pipelines in the confirmation modal, cancels cleanly, and invokes cascade deletion on confirmation', async () => {

@@ -257,7 +257,19 @@ export function ConnectionsSnapshotsScreen({
     returnFocusRef: sourcesHeadingRef,
   });
 
+  const restoreLoadSampleFocusRef = useRef(false);
+
+  useEffect(() => {
+    if (!isSampleBusy && restoreLoadSampleFocusRef.current) {
+      restoreLoadSampleFocusRef.current = false;
+      if (document.activeElement === document.body) {
+        loadSampleButtonRef.current?.focus();
+      }
+    }
+  }, [isSampleBusy]);
+
   const handleLoadSampleDataset = () => {
+    restoreLoadSampleFocusRef.current = document.activeElement === loadSampleButtonRef.current;
     setSampleActionError(null);
     seedSampleDataset.mutate(undefined, {
       onError: (err) => setSampleActionError(errorMessage(err)),
