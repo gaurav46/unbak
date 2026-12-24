@@ -1056,6 +1056,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
             StartRunRequest {
                 snapshot_id: None,
                 partition_count: Some(1),
+                selected_tables: None,
             },
         )
         .await

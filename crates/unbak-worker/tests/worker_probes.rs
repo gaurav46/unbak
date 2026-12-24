@@ -359,10 +359,20 @@ async fn postgres_scram_sha256_probe_passes_with_valid_secret_and_fails_with_wro
 
 #[tokio::test]
 async fn clickhouse_probe_verifies_auth_and_target_database_visibility() {
+    #[derive(Clone, Copy)]
+    enum WriteMode {
+        AllowAll,
+        FailCreate,
+        FailInsert,
+        FailDrop,
+    }
+
     #[derive(Clone)]
     struct ChMock {
         expected_key: String,
         databases: Vec<String>,
+        mode: WriteMode,
+        queries: Arc<tokio::sync::Mutex<Vec<String>>>,
     }
 
     async fn ch_handler(
@@ -377,28 +387,67 @@ async fn clickhouse_probe_verifies_auth_and_target_database_visibility() {
         if key != state.expected_key {
             return (StatusCode::UNAUTHORIZED, "Authentication failed".to_owned());
         }
+        state.queries.lock().await.push(body.clone());
         if body.starts_with("SELECT 1") {
             return (StatusCode::OK, "1\n".to_owned());
         }
-        for db in &state.databases {
-            if body.contains(&format!("'{db}'")) {
-                return (StatusCode::OK, format!("{db}\n"));
+        if body.contains("system.databases") {
+            for db in &state.databases {
+                if body.contains(&format!("'{db}'")) {
+                    return (StatusCode::OK, format!("{db}\n"));
+                }
             }
+            return (StatusCode::OK, String::new());
         }
-        (StatusCode::OK, String::new())
+        if body.starts_with("CREATE TABLE ") {
+            return match state.mode {
+                WriteMode::FailCreate => (
+                    StatusCode::FORBIDDEN,
+                    "Not enough privileges: CREATE TABLE".to_owned(),
+                ),
+                _ => (StatusCode::OK, String::new()),
+            };
+        }
+        if body.starts_with("INSERT INTO ") {
+            return match state.mode {
+                WriteMode::FailInsert => (
+                    StatusCode::FORBIDDEN,
+                    "Not enough privileges: INSERT".to_owned(),
+                ),
+                _ => (StatusCode::OK, String::new()),
+            };
+        }
+        if body.starts_with("DROP TABLE IF EXISTS ") {
+            return match state.mode {
+                WriteMode::FailDrop => (
+                    StatusCode::FORBIDDEN,
+                    "Not enough privileges: DROP TABLE".to_owned(),
+                ),
+                _ => (StatusCode::OK, String::new()),
+            };
+        }
+        (StatusCode::BAD_REQUEST, format!("unexpected query: {body}"))
     }
 
-    let app = Router::new()
-        .route("/", post(ch_handler))
-        .with_state(ChMock {
-            expected_key: "ch-secret-99".to_owned(),
-            databases: vec!["clinical".to_owned()],
+    async fn spawn_ch_mock(mode: WriteMode) -> (u16, Arc<tokio::sync::Mutex<Vec<String>>>) {
+        let queries = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/", post(ch_handler))
+            .with_state(ChMock {
+                expected_key: "ch-secret-99".to_owned(),
+                databases: vec!["clinical".to_owned()],
+                mode,
+                queries: Arc::clone(&queries),
+            });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
         });
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let port = listener.local_addr().expect("addr").port();
-    tokio::spawn(async move {
-        axum::serve(listener, app).await.expect("serve");
-    });
+        (port, queries)
+    }
+
+    let (port, queries) = spawn_ch_mock(WriteMode::AllowAll).await;
 
     let kek: Arc<dyn KekProvider> = Arc::new(MemoryKekProvider::new());
     let runtime = WorkerProbeRuntime::new(
@@ -408,7 +457,7 @@ async fn clickhouse_probe_verifies_auth_and_target_database_visibility() {
         4,
     );
 
-    // 1. Valid auth + existing database -> Pass
+    // 1. Valid auth + existing database + write privileges -> Pass
     let ok_secret = wrap_secret_json(
         &kek,
         json!({"username": "default", "password": "ch-secret-99"}),
@@ -425,23 +474,48 @@ async fn clickhouse_probe_verifies_auth_and_target_database_visibility() {
     let ok_resp = execute_probe_job("worker-ch-1", &ok_lease, &runtime).await;
     assert!(ok_resp.ok, "{ok_resp:?}");
     assert_eq!(ok_resp.status, ProbeStepStatus::Pass);
+    assert_eq!(ok_resp.steps[3].name, "Write Access");
+    assert_eq!(ok_resp.steps[3].status, ProbeStepStatus::Pass);
+    {
+        let recorded = queries.lock().await;
+        assert!(
+            recorded.iter().any(|q| {
+                q.starts_with("CREATE TABLE `clinical`.`_unbak_probe_")
+                    && q.contains("ENGINE = MergeTree ORDER BY tuple()")
+            }),
+            "expected CREATE TABLE probe query, got: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|q| q.starts_with("INSERT INTO `clinical`.`_unbak_probe_")),
+            "expected INSERT INTO probe query, got: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|q| q.starts_with("DROP TABLE IF EXISTS `clinical`.`_unbak_probe_")),
+            "expected DROP TABLE IF EXISTS probe query, got: {recorded:?}"
+        );
+    }
 
-    // 2. Valid auth + missing database -> Fatal on Target Database
+    // 2. Valid auth + missing database -> Fatal on Write Access
     let missing_db_lease = make_lease(
         ProbeJobTargetKind::Sink,
         "clickhouse",
         json!({"endpoint": format!("http://127.0.0.1:{port}"), "database": "nonexistent"}),
         None,
         Some(Uuid::new_v4()),
-        Some(ok_secret),
+        Some(ok_secret.clone()),
     );
     let missing_resp = execute_probe_job("worker-ch-1", &missing_db_lease, &runtime).await;
     assert!(!missing_resp.ok);
     assert_eq!(missing_resp.status, ProbeStepStatus::Fatal);
     assert_eq!(missing_resp.steps[2].status, ProbeStepStatus::Pass);
+    assert_eq!(missing_resp.steps[3].name, "Write Access");
     assert_eq!(missing_resp.steps[3].status, ProbeStepStatus::Fatal);
 
-    // 3. Invalid credentials -> 401 Fatal on TLS & Credentials, Target Database Skipped
+    // 3. Invalid credentials -> 401 Fatal on TLS & Credentials, Write Access Skipped
     let bad_secret =
         wrap_secret_json(&kek, json!({"username": "default", "password": "wrong"})).await;
     let bad_lease = make_lease(
@@ -455,7 +529,111 @@ async fn clickhouse_probe_verifies_auth_and_target_database_visibility() {
     let bad_resp = execute_probe_job("worker-ch-1", &bad_lease, &runtime).await;
     assert!(!bad_resp.ok);
     assert_eq!(bad_resp.steps[2].status, ProbeStepStatus::Fatal);
+    assert_eq!(bad_resp.steps[3].name, "Write Access");
     assert_eq!(bad_resp.steps[3].status, ProbeStepStatus::Skipped);
+
+    // 4. Read-only account failing CREATE TABLE -> Fatal with grant hint, no INSERT or DROP
+    let (create_fail_port, create_fail_queries) = spawn_ch_mock(WriteMode::FailCreate).await;
+    let create_fail_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "clickhouse",
+        json!({"endpoint": format!("http://127.0.0.1:{create_fail_port}"), "database": "clinical"}),
+        None,
+        Some(Uuid::new_v4()),
+        Some(ok_secret.clone()),
+    );
+    let create_fail_resp = execute_probe_job("worker-ch-1", &create_fail_lease, &runtime).await;
+    assert!(!create_fail_resp.ok);
+    assert_eq!(create_fail_resp.status, ProbeStepStatus::Fatal);
+    assert_eq!(create_fail_resp.steps[3].name, "Write Access");
+    assert_eq!(create_fail_resp.steps[3].status, ProbeStepStatus::Fatal);
+    assert!(
+        create_fail_resp.steps[3]
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("CREATE TABLE") && h.contains("INSERT")),
+        "expected grant hint on CREATE TABLE failure, got: {:?}",
+        create_fail_resp.steps[3]
+    );
+    {
+        let recorded = create_fail_queries.lock().await;
+        assert!(recorded.iter().any(|q| q.starts_with("CREATE TABLE ")));
+        assert!(!recorded.iter().any(|q| q.starts_with("INSERT INTO ")));
+        assert!(
+            !recorded
+                .iter()
+                .any(|q| q.starts_with("DROP TABLE IF EXISTS "))
+        );
+    }
+
+    // 5. Failure on INSERT INTO -> Fatal with grant hint AND DROP TABLE IF EXISTS cleanup executed
+    let (insert_fail_port, insert_fail_queries) = spawn_ch_mock(WriteMode::FailInsert).await;
+    let insert_fail_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "clickhouse",
+        json!({"endpoint": format!("http://127.0.0.1:{insert_fail_port}"), "database": "clinical"}),
+        None,
+        Some(Uuid::new_v4()),
+        Some(ok_secret.clone()),
+    );
+    let insert_fail_resp = execute_probe_job("worker-ch-1", &insert_fail_lease, &runtime).await;
+    assert!(!insert_fail_resp.ok);
+    assert_eq!(insert_fail_resp.status, ProbeStepStatus::Fatal);
+    assert_eq!(insert_fail_resp.steps[3].name, "Write Access");
+    assert_eq!(insert_fail_resp.steps[3].status, ProbeStepStatus::Fatal);
+    assert!(
+        insert_fail_resp.steps[3]
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("INSERT") && h.contains("DROP TABLE")),
+        "expected grant hint on INSERT failure, got: {:?}",
+        insert_fail_resp.steps[3]
+    );
+    {
+        let recorded = insert_fail_queries.lock().await;
+        assert!(recorded.iter().any(|q| q.starts_with("CREATE TABLE ")));
+        assert!(recorded.iter().any(|q| q.starts_with("INSERT INTO ")));
+        assert!(
+            recorded
+                .iter()
+                .any(|q| q.starts_with("DROP TABLE IF EXISTS `clinical`.`_unbak_probe_")),
+            "expected DROP TABLE cleanup after INSERT failure, got: {recorded:?}"
+        );
+    }
+
+    // 6. Failure on DROP TABLE IF EXISTS -> Fatal with DROP TABLE grant hint
+    let (drop_fail_port, drop_fail_queries) = spawn_ch_mock(WriteMode::FailDrop).await;
+    let drop_fail_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "clickhouse",
+        json!({"endpoint": format!("http://127.0.0.1:{drop_fail_port}"), "database": "clinical"}),
+        None,
+        Some(Uuid::new_v4()),
+        Some(ok_secret),
+    );
+    let drop_fail_resp = execute_probe_job("worker-ch-1", &drop_fail_lease, &runtime).await;
+    assert!(!drop_fail_resp.ok);
+    assert_eq!(drop_fail_resp.status, ProbeStepStatus::Fatal);
+    assert_eq!(drop_fail_resp.steps[3].name, "Write Access");
+    assert_eq!(drop_fail_resp.steps[3].status, ProbeStepStatus::Fatal);
+    assert!(
+        drop_fail_resp.steps[3]
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("DROP TABLE")),
+        "expected DROP TABLE grant hint on cleanup failure, got: {:?}",
+        drop_fail_resp.steps[3]
+    );
+    {
+        let recorded = drop_fail_queries.lock().await;
+        assert!(recorded.iter().any(|q| q.starts_with("CREATE TABLE ")));
+        assert!(recorded.iter().any(|q| q.starts_with("INSERT INTO ")));
+        assert!(
+            recorded
+                .iter()
+                .any(|q| q.starts_with("DROP TABLE IF EXISTS "))
+        );
+    }
 }
 
 #[tokio::test]

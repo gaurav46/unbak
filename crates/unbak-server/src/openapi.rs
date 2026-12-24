@@ -520,9 +520,17 @@ fn build_paths() -> Value {
             "delete": op(
                 "deleteSampleDataset",
                 "onboarding",
-                "Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage)",
+                "Remove synthetic sample dataset records while preserving user-created resources. Returns 409 Conflict if policies or pipelines still reference sample resources unless cascade=true (connections:manage; cascade=true also requires policies:author and pipelines:manage)",
                 true,
-                json!([]),
+                json!([
+                    {
+                        "name": "cascade",
+                        "in": "query",
+                        "required": false,
+                        "description": "When true, atomically delete sample-bound policies, policy versions, approvals, and pipelines along with sample snapshots, connections, and sinks (blocked with 409 Conflict if any dependent run is active).",
+                        "schema": { "type": "boolean", "default": false }
+                    }
+                ]),
                 None,
                 "200",
                 ref_schema("DeleteSampleDatasetResponse")
@@ -1176,6 +1184,30 @@ fn build_paths() -> Value {
     add(
         "/api/pipelines/{id}/dry-run",
         json!({ "post": op("dryRunPipeline", "pipelines", "Compute deterministic read plan and cost estimates (pipelines:dry_run)", true, json!([id_param.clone()]), None, "200", ref_schema("DryRunResponse")) }),
+    );
+    add(
+        "/api/pipelines/{id}/sync-summary",
+        json!({
+            "get": op(
+                "getPipelineSyncSummary",
+                "pipelines",
+                "Return chronological recent run trend points and deduplicated per-table freshness for a pipeline (catalog:read)",
+                true,
+                json!([
+                    id_param.clone(),
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of recent runs to include (default 8, maximum 30)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 30, "default": 8 }
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("PipelineSyncSummaryResponse"),
+            )
+        }),
     );
     add(
         "/api/pipelines/{id}/runs",
@@ -2598,12 +2630,23 @@ fn build_schemas() -> Value {
         "DeleteSampleDatasetResponse",
         json!({
             "type": "object",
-            "required": ["deleted", "connections_deleted", "sinks_deleted", "snapshots_deleted"],
+            "required": [
+                "deleted",
+                "connections_deleted",
+                "sinks_deleted",
+                "snapshots_deleted",
+                "suggestions_deleted",
+                "policies_deleted",
+                "pipelines_deleted"
+            ],
             "properties": {
                 "deleted": { "type": "boolean" },
                 "connections_deleted": { "type": "integer", "minimum": 0 },
                 "sinks_deleted": { "type": "integer", "minimum": 0 },
-                "snapshots_deleted": { "type": "integer", "minimum": 0 }
+                "snapshots_deleted": { "type": "integer", "minimum": 0 },
+                "suggestions_deleted": { "type": "integer", "minimum": 0 },
+                "policies_deleted": { "type": "integer", "minimum": 0 },
+                "pipelines_deleted": { "type": "integer", "minimum": 0 }
             }
         }),
     );
@@ -4024,6 +4067,49 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PrivacyStatus",
+        json!({
+            "type": "string",
+            "enum": ["at_risk", "protected", "not_sensitive"]
+        }),
+    );
+    add(
+        "ColumnPrivacyStatus",
+        json!({
+            "type": "object",
+            "required": [
+                "schema_name",
+                "table_name",
+                "table_ref",
+                "column_name",
+                "logical_type",
+                "table_included",
+                "status",
+                "label",
+                "label_source",
+                "current_action",
+                "recommended_action",
+                "detector",
+                "confidence_score"
+            ],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "table_ref": { "type": "string" },
+                "column_name": { "type": "string" },
+                "logical_type": { "type": "string" },
+                "table_included": { "type": "boolean" },
+                "status": ref_schema("PrivacyStatus"),
+                "label": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "label_source": { "type": "string", "enum": ["approved", "suggested", "policy", "none"] },
+                "current_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "recommended_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "detector": { "type": ["string", "null"] },
+                "confidence_score": { "type": ["number", "null"] }
+            }
+        }),
+    );
+    add(
         "PolicyPrivacySummaryResponse",
         json!({
             "type": "object",
@@ -4039,6 +4125,7 @@ fn build_schemas() -> Value {
                 "protected_pct",
                 "not_sensitive_pct",
                 "tables",
+                "columns",
                 "recommendation_groups",
                 "total_recommendations"
             ],
@@ -4054,6 +4141,7 @@ fn build_schemas() -> Value {
                 "protected_pct": { "type": "number" },
                 "not_sensitive_pct": { "type": "number" },
                 "tables": { "type": "array", "items": ref_schema("TablePrivacySummary") },
+                "columns": { "type": "array", "items": ref_schema("ColumnPrivacyStatus") },
                 "recommendation_groups": { "type": "array", "items": ref_schema("SensitivityRecommendationGroup") },
                 "total_recommendations": { "type": "integer", "minimum": 0 }
             }
@@ -4548,6 +4636,8 @@ fn build_schemas() -> Value {
                 "destination_namespace_format": { "type": ["string", "null"] },
                 "destination_table_prefix": { "type": ["string", "null"] },
                 "destination_targets": { "type": "array", "items": ref_schema("RunDestinationTarget") },
+                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" } },
+                "policy_tables_total": { "type": ["integer", "null"], "minimum": 0 },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),
@@ -4558,7 +4648,8 @@ fn build_schemas() -> Value {
             "type": "object",
             "properties": {
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
-                "partition_count": { "type": ["integer", "null"], "minimum": 1, "maximum": 1024 }
+                "partition_count": { "type": ["integer", "null"], "minimum": 1, "maximum": 1024 },
+                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" }, "minItems": 1 }
             }
         }),
     );
@@ -4919,6 +5010,87 @@ fn build_schemas() -> Value {
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "has_more": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "TableSyncStatus",
+        json!({
+            "type": "string",
+            "enum": ["committed", "failed", "running", "pending", "aborted"]
+        }),
+    );
+    add(
+        "PipelineSyncRunPoint",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "run_id",
+                "status",
+                "started_at",
+                "finished_at",
+                "duration_secs",
+                "rows_in",
+                "rows_out",
+                "bytes_written",
+                "tables_total",
+                "tables_synced",
+                "tables_failed"
+            ],
+            "properties": {
+                "run_id": { "type": "string", "format": "uuid" },
+                "status": ref_schema("RunStatus"),
+                "started_at": { "type": "string", "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "duration_secs": { "type": ["integer", "null"], "minimum": 0 },
+                "rows_in": { "type": "integer", "minimum": 0 },
+                "rows_out": { "type": "integer", "minimum": 0 },
+                "bytes_written": { "type": "integer", "minimum": 0 },
+                "tables_total": { "type": "integer", "minimum": 0 },
+                "tables_synced": { "type": "integer", "minimum": 0 },
+                "tables_failed": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "PipelineTableFreshness",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "table_schema",
+                "table_name",
+                "latest_status",
+                "last_committed_at",
+                "rows_out",
+                "bytes_written",
+                "error_kind",
+                "latest_run_id"
+            ],
+            "properties": {
+                "table_schema": { "type": "string" },
+                "table_name": { "type": "string" },
+                "latest_status": ref_schema("TableSyncStatus"),
+                "last_committed_at": { "type": ["string", "null"], "format": "date-time" },
+                "rows_out": { "type": "integer", "minimum": 0 },
+                "bytes_written": { "type": "integer", "minimum": 0 },
+                "error_kind": { "type": ["string", "null"] },
+                "latest_run_id": { "type": "string", "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "PipelineSyncSummaryResponse",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pipeline_id", "limit", "runs", "tables"],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
+                "runs": { "type": "array", "items": ref_schema("PipelineSyncRunPoint") },
+                "tables": { "type": "array", "items": ref_schema("PipelineTableFreshness") }
             }
         }),
     );
