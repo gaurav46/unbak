@@ -1607,4 +1607,412 @@ describe('SubsettingPanel', () => {
     expect(screen.getByTestId('policy-subsetting-panel')).toHaveTextContent('1 target · 2 waves');
     expect(preview).toHaveTextContent('Downstream FK');
   });
+
+  it('shows reserved LoadingStatus while initial subset estimate is pending', async () => {
+    const policyId = '00000000-0000-4000-8008-000000000101';
+    let resolveEstimate!: (res: Response) => void;
+    const estimatePromise = new Promise<Response>((resolve) => {
+      resolveEstimate = resolve;
+    });
+
+    server.use(
+      http.post(`${API_BASE}/policies/${policyId}/subset-estimate`, () => estimatePromise),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId="00000000-0000-4000-8003-000000000001"
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={{
+            targets: [
+              {
+                target_schema: 'dbo',
+                target_table: 'Patients',
+                sample_percent: 10,
+                root_predicate: null,
+              },
+            ],
+            seed_ref: 'lower-env-seed-v1',
+            lookup_mode: 'full',
+            cycle_break_edges: [],
+          }}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const loadingSlot = screen.getByTestId('subset-volume-loading');
+    const status = within(loadingSlot).getByRole('status');
+    expect(status).toHaveTextContent('Estimating subset volume…');
+    expect(screen.queryByTestId('subset-volume-summary')).not.toBeInTheDocument();
+
+    resolveEstimate(
+      HttpResponse.json<PolicySubsetEstimateResponse>({
+        policy_id: policyId,
+        snapshot_id: '00000000-0000-4000-8003-000000000001',
+        provenance: 'catalog_heuristic',
+        calibrated_run_id: null,
+        subsetting_enabled: true,
+        wave_count: 2,
+        tables_with_missing_stats: 0,
+        total_source_rows: 4000,
+        total_estimated_output_rows: 400,
+        total_source_bytes: 40000,
+        total_estimated_output_bytes: 4000,
+        row_reduction_pct: 90.0,
+        byte_reduction_pct: 90.0,
+        caveats: [],
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            table_ref: 'dbo.Patients',
+            wave_index: 0,
+            mode: 'de_identify',
+            role: 'root',
+            source_rows: 1000,
+            estimated_output_rows: 100,
+            source_bytes: 10000,
+            estimated_output_bytes: 1000,
+            row_retention_pct: 10.0,
+            calibrated: false,
+          },
+        ],
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('subset-volume-summary')).toHaveTextContent('4,000 rows');
+    });
+    expect(screen.queryByTestId('subset-volume-loading')).not.toBeInTheDocument();
+  });
+
+  it('shows QueryErrorBanner with Retry recovery and unavailable cell markers when estimation fails', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8008-000000000102';
+    let attempt = 0;
+
+    server.use(
+      http.post(`${API_BASE}/policies/${policyId}/subset-estimate`, () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'internal_error',
+                message: 'Estimation service timed out while scanning catalog statistics.',
+              },
+            },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json<PolicySubsetEstimateResponse>({
+          policy_id: policyId,
+          snapshot_id: '00000000-0000-4000-8003-000000000001',
+          provenance: 'catalog_heuristic',
+          calibrated_run_id: null,
+          subsetting_enabled: true,
+          wave_count: 2,
+          tables_with_missing_stats: 1,
+          total_source_rows: 4000,
+          total_estimated_output_rows: 400,
+          total_source_bytes: 40000,
+          total_estimated_output_bytes: 4000,
+          row_reduction_pct: 90.0,
+          byte_reduction_pct: 90.0,
+          caveats: [],
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              wave_index: 0,
+              mode: 'de_identify',
+              role: 'root',
+              source_rows: 1000,
+              estimated_output_rows: 100,
+              source_bytes: 10000,
+              estimated_output_bytes: 1000,
+              row_retention_pct: 10.0,
+              calibrated: false,
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'AuditLogs',
+              table_ref: 'dbo.AuditLogs',
+              wave_index: 0,
+              mode: 'truncate',
+              role: 'truncate',
+              source_rows: null,
+              estimated_output_rows: 0,
+              source_bytes: null,
+              estimated_output_bytes: 0,
+              row_retention_pct: 0.0,
+              calibrated: false,
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'Encounters',
+              table_ref: 'dbo.Encounters',
+              wave_index: 1,
+              mode: 'de_identify',
+              role: 'downstream',
+              source_rows: 3000,
+              estimated_output_rows: 300,
+              source_bytes: 30000,
+              estimated_output_bytes: 3000,
+              row_retention_pct: 10.0,
+              calibrated: false,
+            },
+          ],
+        });
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId="00000000-0000-4000-8003-000000000001"
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={{
+            targets: [
+              {
+                target_schema: 'dbo',
+                target_table: 'Patients',
+                sample_percent: 10,
+                root_predicate: null,
+              },
+            ],
+            seed_ref: 'lower-env-seed-v1',
+            lookup_mode: 'full',
+            cycle_break_edges: [],
+          }}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+
+    // Error banner renders with role="alert", while client-side FK wave topology stays visible.
+    const errorBanner = await screen.findByTestId('subset-estimate-error');
+    expect(errorBanner).toHaveAttribute('role', 'alert');
+    expect(errorBanner).toHaveTextContent('Unable to estimate subset volume.');
+    expect(errorBanner).toHaveTextContent(
+      'Estimation service timed out while scanning catalog statistics.',
+    );
+    expect(preview).toHaveTextContent('dbo.Patients');
+    expect(preview).toHaveTextContent('dbo.Encounters');
+
+    // Switch to Table view: failed estimation shows "-" + sr-only "Estimate unavailable" instead of "Unknown".
+    await user.click(within(preview).getByRole('button', { name: 'Table' }));
+    const table = within(preview).getByRole('table');
+    expect(table).not.toHaveTextContent('Unknown');
+    expect(within(table).getAllByText('Estimate unavailable').length).toBeGreaterThan(0);
+    expect(within(table).getAllByText('-').length).toBeGreaterThan(0);
+
+    // Click Retry -> recovers and populates summary + explicit server null as "Unknown".
+    const retryBtn = within(errorBanner).getByRole('button', { name: /retry/i });
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('subset-estimate-error')).not.toBeInTheDocument();
+      expect(screen.getByTestId('subset-volume-summary')).toHaveTextContent('4,000 rows');
+    });
+    expect(attempt).toBe(2);
+    expect(within(table).queryByText('Estimate unavailable')).not.toBeInTheDocument();
+    expect(within(table).getAllByText('Unknown').length).toBeGreaterThan(0);
+  });
+
+  it('marks cached placeholder estimate as stale while a new estimate request is in flight', async () => {
+    const policyId = '00000000-0000-4000-8008-000000000103';
+    let requestCount = 0;
+    let resolveSecond!: (res: Response) => void;
+    const secondPromise = new Promise<Response>((resolve) => {
+      resolveSecond = resolve;
+    });
+
+    const makeResponse = (outputRows: number): PolicySubsetEstimateResponse => ({
+      policy_id: policyId,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      provenance: 'catalog_heuristic',
+      calibrated_run_id: null,
+      subsetting_enabled: true,
+      wave_count: 2,
+      tables_with_missing_stats: 0,
+      total_source_rows: 4000,
+      total_estimated_output_rows: outputRows,
+      total_source_bytes: 40000,
+      total_estimated_output_bytes: outputRows * 10,
+      row_reduction_pct: ((4000 - outputRows) / 4000) * 100,
+      byte_reduction_pct: ((4000 - outputRows) / 4000) * 100,
+      caveats: [],
+      tables: [],
+    });
+
+    server.use(
+      http.post(`${API_BASE}/policies/${policyId}/subset-estimate`, () => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          return HttpResponse.json(makeResponse(400));
+        }
+        return secondPromise;
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const baseSubsetting: PolicySubsettingConfig = {
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
+      seed_ref: 'lower-env-seed-v1',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    };
+
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId="00000000-0000-4000-8003-000000000001"
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={baseSubsetting}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('subset-volume-summary')).toHaveTextContent('400 rows');
+    });
+
+    // Update sample_percent to trigger a new debounced query while previous estimate stays visible.
+    rerender(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId="00000000-0000-4000-8003-000000000001"
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={{
+            ...baseSubsetting,
+            targets: baseSubsetting.targets.map((t, idx) =>
+              idx === 0 ? { ...t, sample_percent: 25 } : t,
+            ),
+          }}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      const summary = screen.getByTestId('subset-volume-summary');
+      expect(summary).toHaveAttribute('data-stale', 'true');
+      expect(summary).toHaveTextContent('Updating (previous estimate)…');
+      expect(summary).toHaveTextContent('400 rows');
+    });
+
+    resolveSecond(HttpResponse.json(makeResponse(1000)));
+
+    await waitFor(() => {
+      const summary = screen.getByTestId('subset-volume-summary');
+      expect(summary).not.toHaveAttribute('data-stale');
+      expect(summary).not.toHaveTextContent('Updating (previous estimate)…');
+      expect(summary).toHaveTextContent('1,000 rows');
+    });
+  });
+
+  it('exposes scope="col" on all 8 headers and updates aria-sort on all 7 sortable columns', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'lower-env-seed-v1',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    await user.click(within(preview).getByRole('button', { name: 'Table' }));
+
+    const table = within(preview).getByRole('table');
+    const headers = within(table).getAllByRole('columnheader');
+    expect(headers).toHaveLength(8);
+    for (const th of headers) {
+      expect(th).toHaveAttribute('scope', 'col');
+    }
+
+    const headerByName = (name: RegExp) => within(table).getByRole('columnheader', { name });
+
+    // Role is non-sortable and omits aria-sort.
+    expect(headerByName(/^Role$/)).not.toHaveAttribute('aria-sort');
+
+    // Default sort is Source rows descending; all other 6 sortable columns expose aria-sort="none".
+    expect(headerByName(/source rows/i)).toHaveAttribute('aria-sort', 'descending');
+    expect(headerByName(/^Table$/i)).toHaveAttribute('aria-sort', 'none');
+    expect(headerByName(/^Wave$/i)).toHaveAttribute('aria-sort', 'none');
+    expect(headerByName(/est\. output rows/i)).toHaveAttribute('aria-sort', 'none');
+    expect(headerByName(/retention/i)).toHaveAttribute('aria-sort', 'none');
+    expect(headerByName(/source bytes/i)).toHaveAttribute('aria-sort', 'none');
+    expect(headerByName(/est\. output bytes/i)).toHaveAttribute('aria-sort', 'none');
+
+    // Clicking Est. output bytes sorts descending, then toggles to ascending on second click.
+    const estBytesBtn = within(table).getByRole('button', { name: /est\. output bytes/i });
+    await user.click(estBytesBtn);
+    expect(headerByName(/est\. output bytes/i)).toHaveAttribute('aria-sort', 'descending');
+    expect(headerByName(/source rows/i)).toHaveAttribute('aria-sort', 'none');
+
+    await user.click(estBytesBtn);
+    expect(headerByName(/est\. output bytes/i)).toHaveAttribute('aria-sort', 'ascending');
+
+    // Clicking Table sorts ascending first, then toggles to descending.
+    const tableSortBtn = within(table).getByRole('button', { name: /^Table$/i });
+    await user.click(tableSortBtn);
+    expect(headerByName(/^Table$/i)).toHaveAttribute('aria-sort', 'ascending');
+    expect(headerByName(/est\. output bytes/i)).toHaveAttribute('aria-sort', 'none');
+
+    await user.click(tableSortBtn);
+    expect(headerByName(/^Table$/i)).toHaveAttribute('aria-sort', 'descending');
+  });
 });

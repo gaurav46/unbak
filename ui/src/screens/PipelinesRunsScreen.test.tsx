@@ -7239,4 +7239,219 @@ describe('PipelinesRunsScreen', () => {
       await screen.findByTestId(`pipeline-freshness-meta-${PIPELINE_CLAIMS}`),
     ).toHaveTextContent(/Pre-run check: Off/i);
   });
+
+  it('omits minHeight on RunPartitionRow and shrinks row heights after viewport widening and retry clearing error_detail', async () => {
+    interface FakeResizeObserverRecord {
+      observer: ResizeObserver;
+      callback: ResizeObserverCallback;
+      observed: Set<Element>;
+    }
+
+    const observerRecords: FakeResizeObserverRecord[] = [];
+    class FakeResizeObserver implements ResizeObserver {
+      private readonly record: FakeResizeObserverRecord;
+
+      constructor(callback: ResizeObserverCallback) {
+        this.record = { observer: this, callback, observed: new Set() };
+        observerRecords.push(this.record);
+      }
+
+      observe(target: Element): void {
+        this.record.observed.add(target);
+      }
+
+      unobserve(target: Element): void {
+        this.record.observed.delete(target);
+      }
+
+      disconnect(): void {
+        this.record.observed.clear();
+      }
+    }
+    vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+
+    const triggerAllResizeObservers = () => {
+      for (const record of observerRecords) {
+        if (record.observed.size === 0) continue;
+        const entries = Array.from(record.observed).map(
+          (target) =>
+            ({
+              target,
+              contentRect: target.getBoundingClientRect(),
+              borderBoxSize: [],
+              contentBoxSize: [],
+              devicePixelContentBoxSize: [],
+            }) satisfies ResizeObserverEntry,
+        );
+        record.callback(entries, record.observer);
+      }
+    };
+
+    const makeDomRect = (width: number, height: number): DOMRect =>
+      ({
+        width,
+        height,
+        top: 0,
+        right: width,
+        bottom: height,
+        left: 0,
+        x: 0,
+        y: 0,
+        toJSON: () => ({}),
+      }) satisfies DOMRect;
+
+    let viewportWidth = 1000;
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        if (this.getAttribute('role') === 'row' && this.hasAttribute('data-index')) {
+          const text = this.textContent ?? '';
+          const hasLongError = text.includes('sink write timeout after 30s');
+          const naturalHeight = hasLongError ? (viewportWidth < 1300 ? 124 : 68) : 44;
+          const lockedMinHeight = Number.parseFloat(this.style.minHeight) || 0;
+          return makeDomRect(viewportWidth, Math.max(naturalHeight, lockedMinHeight));
+        }
+        return makeDomRect(viewportWidth, 360);
+      });
+
+    try {
+      const failedRunId = '9f4a21c8-0000-4000-800c-000000000991';
+      let currentRun: Run = {
+        id: failedRunId,
+        pipeline_id: PIPELINE_CLINICAL,
+        pipeline_name: 'clinical-lowerenv-to-clickhouse',
+        policy_version_id: '00000000-0000-4000-8009-000000000002',
+        snapshot_id: null,
+        status: 'failed',
+        read_mode: 'selective',
+        partitions_total: 2,
+        partitions_completed: 1,
+        data_committed: false,
+        destination_targets: [],
+        post_job_results: [],
+        partitions: [
+          {
+            id: '00000000-0000-4000-800d-000000000901',
+            run_id: failedRunId,
+            partition_id: 'dbo.Encounters#0',
+            table_schema: 'dbo',
+            table_name: 'Encounters',
+            spec: {},
+            status: 'failed',
+            lease_owner: 'worker-02',
+            lease_expires_at: null,
+            attempts: 3,
+            max_attempts: 3,
+            checkpoint: null,
+            error_kind: 'transient',
+            error_detail:
+              'sink write timeout after 30s on batch 412 while flushing ClickHouse Native block over TLS',
+            write_manifest: null,
+          },
+          {
+            id: '00000000-0000-4000-800d-000000000902',
+            run_id: failedRunId,
+            partition_id: 'dbo.Encounters#1',
+            table_schema: 'dbo',
+            table_name: 'Encounters',
+            spec: {},
+            status: 'completed',
+            lease_owner: 'worker-01',
+            lease_expires_at: null,
+            attempts: 1,
+            max_attempts: 3,
+            checkpoint: null,
+            error_kind: null,
+            error_detail: null,
+            write_manifest: {
+              partition_id: 'dbo.Encounters#1',
+              rows_in: 12000,
+              rows_out: 12000,
+              bytes_written: 1024000,
+              artifact_ids: ['stage_shrink_01'],
+            },
+          },
+        ],
+        rows_in: 12000,
+        rows_out: 12000,
+        bytes_written: 1024000,
+        key_versions: {},
+        triggered_by: '00000000-0000-4000-8001-000000000005',
+        started_at: '2026-12-13T14:02:00Z',
+        finished_at: '2026-12-13T14:05:00Z',
+        commit_id: null,
+        stage_id: 'stage_shrink_ui',
+      };
+
+      server.use(
+        http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
+        http.get(`${API_BASE}/runs/${failedRunId}`, () => HttpResponse.json(currentRun)),
+        http.post(`${API_BASE}/runs/${failedRunId}/retry-failed`, () => {
+          currentRun = {
+            ...currentRun,
+            status: 'running',
+            finished_at: null,
+            partitions: currentRun.partitions.map((p) =>
+              p.status === 'failed'
+                ? {
+                    ...p,
+                    status: 'pending',
+                    error_kind: null,
+                    error_detail: null,
+                    max_attempts: p.max_attempts + 3,
+                  }
+                : p,
+            ),
+          };
+          return HttpResponse.json(currentRun);
+        }),
+      );
+
+      const user = userEvent.setup();
+      renderAppAs('riley.operator', 'pipelines');
+
+      const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
+      await user.click(within(detail).getByRole('button', { name: /all partitions \(2\)/i }));
+      const table = within(detail).getByRole('table', { name: 'Run partitions' });
+      const rowGroups = within(table).getAllByRole('rowgroup');
+      const getRows = () => table.querySelectorAll<HTMLDivElement>('[role="row"][data-index]');
+
+      await waitFor(() => {
+        expect(getRows()).toHaveLength(2);
+      });
+      for (const row of getRows()) {
+        expect(row.style.minHeight).toBe('');
+      }
+      expect(getRows()[1]?.style.transform).toBe('translateY(124px)');
+      expect(rowGroups[1]?.style.height).toBe('168px');
+
+      // Widen the viewport so wrapped error_detail takes fewer lines.
+      viewportWidth = 1440;
+      act(() => {
+        triggerAllResizeObservers();
+      });
+      expect(getRows()[0]?.style.minHeight).toBe('');
+      expect(getRows()[1]?.style.transform).toBe('translateY(68px)');
+      expect(rowGroups[1]?.style.height).toBe('112px');
+
+      // Retry the failed partition so error_detail clears and the row collapses to single-line height.
+      const inlineRetry = within(detail).getByRole('button', {
+        name: /retry partition dbo\.Encounters#0/i,
+      });
+      await user.click(inlineRetry);
+
+      await waitFor(() => {
+        expect(within(detail).getByText('3/6')).toBeInTheDocument();
+      });
+      act(() => {
+        triggerAllResizeObservers();
+      });
+      expect(getRows()[0]?.style.minHeight).toBe('');
+      expect(getRows()[1]?.style.transform).toBe('translateY(44px)');
+      expect(rowGroups[1]?.style.height).toBe('88px');
+    } finally {
+      rectSpy.mockRestore();
+      vi.unstubAllGlobals();
+    }
+  });
 });

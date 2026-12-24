@@ -503,6 +503,11 @@ impl MssqlBakSource {
 
         tokio::task::spawn_blocking(move || {
             let res = (|| -> BakResult<()> {
+                let initial_batch_bytes = if target_batch_bytes == 0 {
+                    0
+                } else {
+                    compute_effective_batch_bytes(target_batch_bytes, &budget, 0, channel_cap)
+                };
                 let mut decode_ctx = DecodeContext {
                     target_aus,
                     cd_bit_mask,
@@ -516,7 +521,12 @@ impl MssqlBakSource {
                     cancel: cancel.clone(),
                     rt_handle: rt_handle.clone(),
                     tx: tx.clone(),
-                    builder: ProjectedBatchBuilder::new(projected_schema, &projected_cols)?,
+                    builder: ProjectedBatchBuilder::with_capacity_hint(
+                        projected_schema,
+                        &projected_cols,
+                        initial_batch_bytes,
+                        max_rows,
+                    )?,
                     cd_row_scratch: CdRecordScratch::new(),
                     cd_anchor_scratch: CdRecordScratch::new(),
                     emitted_rows: 0,
@@ -1613,7 +1623,15 @@ impl DecodeContext {
             self.emitted_rows += 1;
 
             if self.builder.estimated_bytes() >= effective_batch_bytes {
-                let batch = self.builder.finish_batch()?;
+                let remaining_rows = self
+                    .max_rows
+                    .map(|limit| limit.saturating_sub(self.emitted_rows));
+                let batch = if self.tx.is_closed() {
+                    self.builder.finish_batch()?
+                } else {
+                    self.builder
+                        .finish_batch_with_next_capacity(effective_batch_bytes, remaining_rows)?
+                };
                 let batch_bytes = batch.get_array_memory_size();
                 let next_slot = slot.saturating_add(1);
                 let page_done = next_slot >= hdr.slot_count;

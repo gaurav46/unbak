@@ -8,7 +8,7 @@ import { diffPolicyDefinitions } from '../lib/policyDiff';
 import { formatActorName } from '../lib/presentation';
 import { ActionButton, OutlinedButton } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
-import { ModalDialog } from './ModalDialog';
+import { SlideOverDrawer } from './SlideOverDrawer';
 import { PolicyDiffTable } from './PolicyDiffTable';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { PolicyStateBadge } from './StatusBadge';
@@ -153,13 +153,12 @@ function PolicyVersionHistoryDrawerContent({
     : `${policy.latest_version} ${policy.latest_version === 1 ? 'version' : 'versions'}`;
 
   return (
-    <ModalDialog
+    <SlideOverDrawer
       open
       onClose={onClose}
       labelledBy={titleId}
       initialFocusRef={closeBtnRef}
-      backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/25"
-      className="flex h-full w-full max-w-[540px] flex-col border-l border-slate-200 bg-white shadow-2xl"
+      widthClassName="max-w-[540px]"
       header={
         <>
           {/* Header */}
@@ -380,8 +379,10 @@ function PolicyVersionHistoryDrawerContent({
                   />
                 ) : (
                   <PolicyDiffTable
+                    key={`${policy.id}:${selectedVersion.id}:v${latestVersionNumber}`}
                     entries={diffEntries}
                     ariaLabel={`Diff v${selectedVersion.version} to v${latestVersionNumber}`}
+                    keyPrefix={`${policy.id}:${selectedVersion.id}:v${latestVersionNumber}`}
                     emptyMessage={`No rule differences between v${selectedVersion.version} and v${latestVersionNumber}.`}
                     compact
                     testId="version-history-diff-table"
@@ -397,6 +398,6 @@ function PolicyVersionHistoryDrawerContent({
           )}
         </>
       )}
-    </ModalDialog>
+    </SlideOverDrawer>
   );
 }
