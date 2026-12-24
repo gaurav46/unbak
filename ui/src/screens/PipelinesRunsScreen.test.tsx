@@ -8670,4 +8670,190 @@ describe('PipelinesRunsScreen', () => {
     await assertFreshnessSwitch(cloneDialog);
     await user.click(within(cloneDialog).getByRole('button', { name: /^cancel$/i }));
   });
+
+  it('loads sibling policy tables across different policies in Create, Edit, and Clone forms and recovers via Retry', async () => {
+    const user = userEvent.setup();
+    const siblingPolicyId = '00000000-0000-4000-8006-000000000099';
+    const siblingPipelineId = '00000000-0000-4000-8007-000000000099';
+    let failSiblingExport = true;
+
+    const existingPipelines: Pipeline[] = [
+      {
+        id: PIPELINE_CLINICAL,
+        name: 'clinical-lowerenv-to-clickhouse',
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        policy_id: POLICY_CLINICAL,
+        policy_version: 2,
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        target_mode: 'raw',
+        drift_policy: 'block_breaking',
+        destination_namespace_mode: 'destination_defined',
+        destination_namespace_format: null,
+        destination_table_prefix: 'stg_',
+        pre_run_freshness_check_enabled: true,
+        pre_run_freshness_limit_secs: 900,
+        pending_freshness_discovery_job_id: null,
+        pending_freshness_scheduled_for: null,
+        pending_freshness_snapshot_at: null,
+        schedule_cron: null,
+        schedule_timezone: null,
+        schedule_enabled: false,
+        next_run_at: null,
+        last_scheduled_at: null,
+        consecutive_failures: 0,
+        first_failure_at: null,
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
+        post_job_scripts: [],
+        retry_max_attempts: 5,
+        retry_initial_delay_secs: 10,
+        retry_max_delay_secs: 300,
+        retry_backoff_multiplier: 2,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-11-18T09:00:00Z',
+      },
+      {
+        id: siblingPipelineId,
+        name: 'sibling-patients-ch',
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        policy_id: siblingPolicyId,
+        policy_version: 1,
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        target_mode: 'raw',
+        drift_policy: 'block_breaking',
+        destination_namespace_mode: 'destination_defined',
+        destination_namespace_format: null,
+        destination_table_prefix: 'stg_',
+        pre_run_freshness_check_enabled: true,
+        pre_run_freshness_limit_secs: 900,
+        pending_freshness_discovery_job_id: null,
+        pending_freshness_scheduled_for: null,
+        pending_freshness_snapshot_at: null,
+        schedule_cron: null,
+        schedule_timezone: null,
+        schedule_enabled: false,
+        next_run_at: null,
+        last_scheduled_at: null,
+        consecutive_failures: 0,
+        first_failure_at: null,
+        failure_warning_sent_at: null,
+        auto_disabled_at: null,
+        auto_disable_reason: null,
+        failure_warning_count: 20,
+        failure_warning_window_hours: 96,
+        failure_auto_disable_count: 30,
+        failure_auto_disable_window_hours: 168,
+        post_job_scripts: [],
+        retry_max_attempts: 5,
+        retry_initial_delay_secs: 10,
+        retry_max_delay_secs: 300,
+        retry_backoff_multiplier: 2,
+        created_by: '00000000-0000-4000-8001-000000000002',
+        created_at: '2026-11-19T09:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(existingPipelines)),
+      http.get(`${API_BASE}/policies/${siblingPolicyId}/export`, () => {
+        if (failSiblingExport) {
+          return HttpResponse.json({ error: 'transient export error' }, { status: 500 });
+        }
+        return HttpResponse.json({
+          policy: {
+            id: siblingPolicyId,
+            name: 'Sibling Patients Policy',
+            description: 'Separate policy sharing clickhouse-lower-env',
+            environment: 'lower-env',
+            target_mode: 'raw',
+            connection_id: '00000000-0000-4000-8002-000000000001',
+            sink_id: '00000000-0000-4000-8003-000000000001',
+            latest_version: 1,
+            latest_version_state: 'approved',
+            latest_approved_version: 1,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-11-15T09:00:00Z',
+            archived_at: null,
+            archived_by: null,
+          },
+          version: {
+            id: '00000000-0000-4000-8008-000000000099',
+            policy_id: siblingPolicyId,
+            version: 1,
+            definition: {
+              tables: [
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Patients',
+                  columns: [],
+                },
+              ],
+            },
+            state: 'approved',
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-11-15T09:30:00Z',
+          },
+          approvals: [],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // 1. CreatePipelineForm: sibling export fails initially -> shows incomplete check + Retry (no green badge).
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+
+    const createPrefixInput = within(createForm).getByLabelText(/table prefix/i);
+    await user.click(createPrefixInput);
+    await user.paste('stg_');
+
+    expect(
+      await within(createForm).findByText('clinical_sandbox.stg_dbo_Patients'),
+    ).toBeInTheDocument();
+    expect(
+      await within(createForm).findByText(/Collision check incomplete on sink/i),
+    ).toBeInTheDocument();
+    expect(within(createForm).queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+
+    // Clicking Retry refetches the failed sibling policy and surfaces the cross-policy collision.
+    failSiblingExport = false;
+    await user.click(within(createForm).getByRole('button', { name: /^retry$/i }));
+    expect(
+      await within(createForm).findByText(/conflicts with pipeline sibling-patients-ch/i),
+    ).toBeInTheDocument();
+    expect(
+      within(createForm).getByText('Collision: clinical-lowerenv-to-clickhouse +1'),
+    ).toBeInTheDocument();
+
+    // 2. EditPipelineForm: excludes self (clinical-lowerenv-to-clickhouse) and detects sibling-patients-ch.
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(
+      await within(editForm).findByText(/conflicts with pipeline sibling-patients-ch/i),
+    ).toBeInTheDocument();
+    expect(within(editForm).getByText('Collision: sibling-patients-ch')).toBeInTheDocument();
+
+    // 3. ClonePipelineModal: detects collisions with both existing pipelines on the sink.
+    await user.click(
+      screen.getByRole('button', { name: /clone clinical-lowerenv-to-clickhouse/i }),
+    );
+    const cloneDialog = await screen.findByRole('dialog', {
+      name: /clone pipeline/i,
+    });
+    expect(
+      await within(cloneDialog).findByText(/conflicts with pipeline sibling-patients-ch/i),
+    ).toBeInTheDocument();
+  });
 });
