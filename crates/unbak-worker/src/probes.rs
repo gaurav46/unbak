@@ -4100,4 +4100,38 @@ mod tests {
         assert!(without_hint.step.latency_ms.is_some());
         assert!(without_hint.pg_session.is_none());
     }
+
+    #[tokio::test]
+    async fn unwrap_lease_credentials_rejects_tls_client_cert_and_ssh_tunnel_credential() {
+        let server_kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("dev-kek-01", 0x55));
+        let cipher = EnvelopeCipher::new(Arc::clone(&server_kek));
+        // Runtime with no KEK provider proves purpose rejection happens before unwrap_wrapped_secret.
+        let runtime = WorkerProbeRuntime::new(None, ProbePolicy::strict(), None, 2);
+
+        for forbidden_purpose in ["tls_client_cert", "ssh_tunnel_credential"] {
+            let wrapped = cipher
+                .wrap_secret(
+                    "key-cross-purpose",
+                    forbidden_purpose,
+                    b"-----BEGIN PRIVATE KEY-----\ntest\n-----END PRIVATE KEY-----\n",
+                )
+                .await
+                .expect("wrap test key");
+            let lease = make_secret_lease(wrapped);
+
+            let err_step = match unwrap_lease_credentials(&lease, &runtime).await {
+                Err(step) => step,
+                Ok(_) => panic!(
+                    "cross-purpose envelope `{forbidden_purpose}` must be rejected before KEK unwrapping"
+                ),
+            };
+            assert_eq!(err_step.name, "TLS & Credentials");
+            assert_eq!(err_step.status, ProbeStepStatus::Fatal);
+            assert!(
+                err_step.message.contains("not permitted"),
+                "expected purpose rejection message for {forbidden_purpose}, got: {}",
+                err_step.message
+            );
+        }
+    }
 }

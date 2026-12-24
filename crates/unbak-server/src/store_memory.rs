@@ -124,10 +124,10 @@ use crate::store::{
     builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
     connector_supports_ssh_tunnel, extract_secret_target_binding, extract_tls_client_secret_id,
     format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
-    is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
-    is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
-    is_allowed_tls_client_secret_purpose, is_allowed_webhook_secret_purpose,
-    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
+    is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
+    is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
+    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
+    is_selectable_connector_secret_purpose, is_server_generated_secret_purpose,
     parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
     render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
     sanitize_text_bounded_bytes, summarize_user_agent, target_endpoint_changed,
@@ -154,16 +154,17 @@ struct CredentialSecretRefCheck<'a> {
 enum SecretBindingRole {
     PrimaryCredential,
     SshTunnel,
+    TlsClientCert,
 }
 
 impl SecretBindingRole {
     fn connection_uses_secret(self, conn: &Connection, secret_id: Uuid) -> bool {
         match self {
-            Self::PrimaryCredential => {
-                conn.secret_id == Some(secret_id)
-                    || extract_tls_client_secret_id(&conn.config).ok().flatten() == Some(secret_id)
-            }
+            Self::PrimaryCredential => conn.secret_id == Some(secret_id),
             Self::SshTunnel => conn.ssh_tunnel_secret_id == Some(secret_id),
+            Self::TlsClientCert => {
+                extract_tls_client_secret_id(&conn.config).ok().flatten() == Some(secret_id)
+            }
         }
     }
 
@@ -171,6 +172,7 @@ impl SecretBindingRole {
         match self {
             Self::PrimaryCredential => sink.secret_id == Some(secret_id),
             Self::SshTunnel => sink.ssh_tunnel_secret_id == Some(secret_id),
+            Self::TlsClientCert => false,
         }
     }
 
@@ -181,6 +183,9 @@ impl SecretBindingRole {
             }
             Self::SshTunnel => {
                 "attaching an ssh_tunnel_secret_id requires a valid, unambiguous connector and bastion target unless holding `keys:manage` permission"
+            }
+            Self::TlsClientCert => {
+                "attaching a tls_client_secret_id requires a valid, unambiguous connector target unless holding `keys:manage` permission"
             }
         }
     }
@@ -193,6 +198,9 @@ impl SecretBindingRole {
             Self::SshTunnel => {
                 "changing a connection or sink target or SSH bastion host, port, or host key fingerprint while retaining an existing ssh_tunnel_secret_id requires `keys:manage` permission or a new secret reference"
             }
+            Self::TlsClientCert => {
+                "changing a connection target kind, scheme, host, port, URL, or TLS mode while retaining an existing tls_client_secret_id requires `keys:manage` permission or a new secret reference"
+            }
         }
     }
 
@@ -203,6 +211,9 @@ impl SecretBindingRole {
             }
             Self::SshTunnel => {
                 "attaching an ssh_tunnel_secret_id already bound to another bastion or connector target requires `keys:manage` permission"
+            }
+            Self::TlsClientCert => {
+                "attaching a tls_client_secret_id already bound to another connection target (kind, scheme, host, port, and TLS mode must match) requires `keys:manage` permission"
             }
         }
     }
@@ -556,11 +567,13 @@ fn validate_and_record_tls_client_secret_binding(
         target.object_store_url,
         target.config,
     );
-    validate_credential_secret_reference(
+    validate_secret_target_binding(
         guard,
         actor,
+        SecretBindingRole::TlsClientCert,
         tls_secret_id,
-        CredentialSecretRefCheck {
+        stored,
+        &CredentialSecretRefCheck {
             target_kind: target.target_kind,
             connector_kind: target.connector_kind,
             target_binding: target_binding.as_ref(),
@@ -8244,7 +8257,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn list_credential_secrets(&self) -> Result<Vec<SecretRef>> {
-        self.list_secrets_matching(|meta| is_allowed_credential_secret_purpose(&meta.purpose))
+        self.list_secrets_matching(|meta| is_selectable_connector_secret_purpose(&meta.purpose))
     }
 
     async fn get_secret_metadata(&self, secret_id: Uuid) -> Result<Option<SecretRef>> {
@@ -29427,14 +29440,14 @@ mod tests {
         // Unused credential secret has empty used_by.
         assert!(by_id[&unused_cred_secret.id].used_by.is_empty());
 
-        // list_credential_secrets matches list_secrets filtered by is_allowed_credential_secret_purpose.
+        // list_credential_secrets matches list_secrets filtered by is_selectable_connector_secret_purpose.
         let cred_secrets = store
             .list_credential_secrets()
             .await
             .expect("list_credential_secrets");
         let expected_cred_secrets: Vec<SecretRef> = all_secrets
             .iter()
-            .filter(|s| is_allowed_credential_secret_purpose(&s.purpose))
+            .filter(|s| is_selectable_connector_secret_purpose(&s.purpose))
             .cloned()
             .collect();
         assert_eq!(cred_secrets, expected_cred_secrets);
