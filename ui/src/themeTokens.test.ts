@@ -22,6 +22,15 @@ const TAILWIND_SHADES = [
 ] as const;
 
 const WCAG_AA_NORMAL_TEXT_RATIO = 4.5;
+const WCAG_AA_UI_COMPONENT_RATIO = 3.0;
+const SEMANTIC_TOKEN_FAMILIES = [
+  'primary',
+  'success',
+  'warning',
+  'error',
+  'tertiary',
+  'accent',
+] as const;
 
 function extractBlock(css: string, selector: string): string {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -30,6 +39,27 @@ function extractBlock(css: string, selector: string): string {
     throw new Error(`Could not find CSS block for selector "${selector}" in src/index.css`);
   }
   return match[1];
+}
+
+function extractNestedBlock(css: string, header: string): string {
+  const escaped = header.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const match = new RegExp(`${escaped}\\s*\\{`).exec(css);
+  if (!match) {
+    throw new Error(`Could not find nested CSS block "${header}" in src/index.css`);
+  }
+  let depth = 1;
+  let index = match.index + match[0].length;
+  const start = index;
+  while (index < css.length && depth > 0) {
+    const ch = css[index];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') depth -= 1;
+    index += 1;
+  }
+  if (depth !== 0) {
+    throw new Error(`Unclosed CSS block "${header}" in src/index.css`);
+  }
+  return css.slice(start, index - 1);
 }
 
 function parseHexTokens(block: string): Map<string, string> {
@@ -214,5 +244,157 @@ describe('Material 3 @theme inline palette remap & WCAG contrast contract', () =
         `${name}: --md-placeholder (${placeholderHex}) on --md-surface-container-lowest (${surfaceHex}) = ${ratio.toFixed(2)}:1`,
       ).toBeGreaterThanOrEqual(WCAG_AA_NORMAL_TEXT_RATIO);
     }
+  });
+
+  it('scopes :root[data-theme="dark"] token overrides to @media screen and keeps semantic tokens out of @media print', () => {
+    const screenMediaBlock = extractNestedBlock(css, '@media screen');
+    const printMediaBlock = extractNestedBlock(css, '@media print');
+
+    // The dark-mode token block must live inside @media screen.
+    const screenDarkTokens = parseHexTokens(
+      extractBlock(screenMediaBlock, ":root[data-theme='dark']"),
+    );
+    expect(screenDarkTokens.size).toBe(darkTokens.size);
+
+    // Removing @media screen and @media print blocks must leave zero :root[data-theme='dark'] rules.
+    const cssWithoutScreenAndPrint = css.replace(screenMediaBlock, '').replace(printMediaBlock, '');
+    expect(cssWithoutScreenAndPrint).not.toMatch(/:root\[data-theme='dark'\]/);
+
+    // @media print must not duplicate any of the six semantic token families.
+    const printTokenOverrides = parseHexTokens(printMediaBlock);
+    const duplicatedSemanticTokens = [...printTokenOverrides.keys()].filter((token) =>
+      SEMANTIC_TOKEN_FAMILIES.some(
+        (family) =>
+          token === `--md-${family}` ||
+          token.startsWith(`--md-${family}-`) ||
+          token.startsWith(`--md-on-${family}`),
+      ),
+    );
+    expect(duplicatedSemanticTokens).toEqual([]);
+
+    // Printable compliance sections must preserve semantic callout tints and borders in PDF output.
+    expect(printMediaBlock).toMatch(
+      /\.print-compliance-section[\s\S]*?print-color-adjust:\s*exact;/,
+    );
+  });
+
+  it('resolves all six semantic token families to light-mode values with WCAG 2.2 AA contrast on print surfaces', () => {
+    const printMediaBlock = extractNestedBlock(css, '@media print');
+    const printOverrides = parseHexTokens(printMediaBlock);
+    // Because dark-mode overrides are scoped to @media screen, print from either light or dark
+    // mode resolves to :root overlaid with @media print neutral refinements.
+    const effectivePrintTokens = new Map<string, string>([...lightTokens, ...printOverrides]);
+
+    const printSurface = effectivePrintTokens.get('--md-surface');
+    const printCardSurface = effectivePrintTokens.get('--md-surface-container-lowest');
+    expect(printSurface).toBe('#ffffff');
+    expect(printCardSurface).toBe('#ffffff');
+
+    // Every semantic token family inherits its canonical :root light-mode values in print.
+    for (const family of SEMANTIC_TOKEN_FAMILIES) {
+      const familyTokens = [...lightTokens.entries()].filter(
+        ([key]) =>
+          key === `--md-${family}` ||
+          key.startsWith(`--md-${family}-`) ||
+          key.startsWith(`--md-on-${family}`),
+      );
+      expect(familyTokens.length, `expected tokens for family "${family}"`).toBeGreaterThan(0);
+      for (const [token, lightHex] of familyTokens) {
+        expect(effectivePrintTokens.get(token), `${token} in print`).toBe(lightHex);
+      }
+    }
+
+    const failures: string[] = [];
+
+    // Every --md-on-*-container token must meet WCAG 2.2 AA (>= 4.5:1) against its tint,
+    // container, and white print surfaces.
+    const onContainerTokens = [...effectivePrintTokens.entries()].filter(([key]) =>
+      /^--md-on-[a-z0-9-]+-container$/.test(key),
+    );
+    for (const [fgToken, fgHex] of onContainerTokens) {
+      const role = fgToken.replace(/^--md-on-/, '').replace(/-container$/, '');
+      const surfaces = [
+        `--md-${role}-container`,
+        `--md-${role}-tint`,
+        '--md-surface',
+        '--md-surface-container-lowest',
+      ];
+      for (const bgToken of surfaces) {
+        const bgHex = effectivePrintTokens.get(bgToken);
+        if (!bgHex) continue;
+        const ratio = contrastRatio(fgHex, bgHex);
+        if (ratio < WCAG_AA_NORMAL_TEXT_RATIO) {
+          failures.push(
+            `print: ${fgToken} (${fgHex}) on ${bgToken} (${bgHex}) = ${ratio.toFixed(2)}:1 (< ${WCAG_AA_NORMAL_TEXT_RATIO}:1)`,
+          );
+        }
+      }
+    }
+
+    // Semantic foregrounds used for text and icons on white print surfaces must meet WCAG 2.2 AA.
+    const semanticTextChecks: ReadonlyArray<{
+      fg: string;
+      bgs: readonly string[];
+      minRatio: number;
+    }> = [
+      { fg: '--md-primary', bgs: ['--md-surface'], minRatio: WCAG_AA_NORMAL_TEXT_RATIO },
+      {
+        fg: '--md-primary-text',
+        bgs: ['--md-surface', '--md-primary-tint'],
+        minRatio: WCAG_AA_NORMAL_TEXT_RATIO,
+      },
+      {
+        fg: '--md-primary-strong-text',
+        bgs: ['--md-surface', '--md-primary-tint', '--md-primary-container'],
+        minRatio: WCAG_AA_NORMAL_TEXT_RATIO,
+      },
+      {
+        fg: '--md-success',
+        bgs: ['--md-surface', '--md-success-tint'],
+        minRatio: WCAG_AA_NORMAL_TEXT_RATIO,
+      },
+      {
+        fg: '--md-warning',
+        bgs: ['--md-surface', '--md-warning-tint'],
+        minRatio: WCAG_AA_UI_COMPONENT_RATIO,
+      },
+      {
+        fg: '--md-error',
+        bgs: ['--md-surface', '--md-error-tint'],
+        minRatio: WCAG_AA_NORMAL_TEXT_RATIO,
+      },
+      {
+        fg: '--md-error-text',
+        bgs: ['--md-surface', '--md-error-tint'],
+        minRatio: WCAG_AA_NORMAL_TEXT_RATIO,
+      },
+      {
+        fg: '--md-tertiary',
+        bgs: ['--md-surface', '--md-tertiary-tint'],
+        minRatio: WCAG_AA_NORMAL_TEXT_RATIO,
+      },
+      {
+        fg: '--md-accent',
+        bgs: ['--md-surface', '--md-accent-tint'],
+        minRatio: WCAG_AA_NORMAL_TEXT_RATIO,
+      },
+    ];
+
+    for (const { fg, bgs, minRatio } of semanticTextChecks) {
+      const fgHex = effectivePrintTokens.get(fg);
+      expect(fgHex, `print: missing ${fg}`).toBeTruthy();
+      for (const bg of bgs) {
+        const bgHex = effectivePrintTokens.get(bg);
+        expect(bgHex, `print: missing ${bg}`).toBeTruthy();
+        const ratio = contrastRatio(fgHex!, bgHex!);
+        if (ratio < minRatio) {
+          failures.push(
+            `print: ${fg} (${fgHex}) on ${bg} (${bgHex}) = ${ratio.toFixed(2)}:1 (< ${minRatio}:1)`,
+          );
+        }
+      }
+    }
+
+    expect(failures).toEqual([]);
   });
 });
