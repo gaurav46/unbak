@@ -20,8 +20,8 @@ use unbak_server::models::{
     SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
 };
 use unbak_server::{
-    AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
-    run_scheduler_tick, secret_string,
+    AppState, InMemoryStore, MAX_APPLY_DRIFT_CHANGES, MetadataStore, NewUser, build_router,
+    hash_password_async, run_scheduler_tick, secret_string,
 };
 use uuid::Uuid;
 
@@ -62,10 +62,10 @@ async fn create_and_login(
     app: &Router,
     store: &InMemoryStore,
     username: &str,
-    password: &str,
     roles: Vec<Role>,
 ) -> String {
-    let hash = hash_password_async(secret_string(password))
+    let password = format!("pw-{}!Aa1", Uuid::new_v4());
+    let hash = hash_password_async(secret_string(&password))
         .await
         .expect("hash password");
     store
@@ -179,46 +179,12 @@ async fn schema_drift_ledger_pipeline_gates_idempotent_retry_and_auto_resolve() 
     let mut events_rx = state.events.subscribe();
     let app = build_router(state);
 
-    let viewer_tok = create_and_login(
-        &app,
-        &store,
-        "viewer.drift",
-        "SyntheticPass!1234",
-        vec![Role::Viewer],
-    )
-    .await;
-    let steward_tok = create_and_login(
-        &app,
-        &store,
-        "steward.drift",
-        "SyntheticPass!1234",
-        vec![Role::DataSteward],
-    )
-    .await;
-    let approver_tok = create_and_login(
-        &app,
-        &store,
-        "approver.drift",
-        "SyntheticPass!1234",
-        vec![Role::Approver],
-    )
-    .await;
-    let operator_tok = create_and_login(
-        &app,
-        &store,
-        "operator.drift",
-        "SyntheticPass!1234",
-        vec![Role::Operator],
-    )
-    .await;
-    let admin_tok = create_and_login(
-        &app,
-        &store,
-        "admin.drift",
-        "SyntheticPass!1234",
-        vec![Role::Admin],
-    )
-    .await;
+    let viewer_tok = create_and_login(&app, &store, "viewer.drift", vec![Role::Viewer]).await;
+    let steward_tok =
+        create_and_login(&app, &store, "steward.drift", vec![Role::DataSteward]).await;
+    let approver_tok = create_and_login(&app, &store, "approver.drift", vec![Role::Approver]).await;
+    let operator_tok = create_and_login(&app, &store, "operator.drift", vec![Role::Operator]).await;
+    let admin_tok = create_and_login(&app, &store, "admin.drift", vec![Role::Admin]).await;
 
     // 1. Create connection and sink.
     let (status, conn_val) = send_json(
@@ -736,54 +702,19 @@ async fn apply_schema_changes_to_draft_lifecycle_and_guardrails() {
     let state = AppState::new(store.clone());
     let app = build_router(state);
 
-    let viewer_tok = create_and_login(
-        &app,
-        &store,
-        "viewer.apply",
-        "SyntheticPass!1234",
-        vec![Role::Viewer],
-    )
-    .await;
-    let steward_tok = create_and_login(
-        &app,
-        &store,
-        "steward.apply",
-        "SyntheticPass!1234",
-        vec![Role::DataSteward],
-    )
-    .await;
-    let approver_tok = create_and_login(
-        &app,
-        &store,
-        "approver.apply",
-        "SyntheticPass!1234",
-        vec![Role::Approver],
-    )
-    .await;
+    let viewer_tok = create_and_login(&app, &store, "viewer.apply", vec![Role::Viewer]).await;
+    let steward_tok =
+        create_and_login(&app, &store, "steward.apply", vec![Role::DataSteward]).await;
+    let approver_tok = create_and_login(&app, &store, "approver.apply", vec![Role::Approver]).await;
     let dual_tok = create_and_login(
         &app,
         &store,
         "dual.apply",
-        "SyntheticPass!1234",
         vec![Role::DataSteward, Role::Approver],
     )
     .await;
-    let operator_tok = create_and_login(
-        &app,
-        &store,
-        "operator.apply",
-        "SyntheticPass!1234",
-        vec![Role::Operator],
-    )
-    .await;
-    let admin_tok = create_and_login(
-        &app,
-        &store,
-        "admin.apply",
-        "SyntheticPass!1234",
-        vec![Role::Admin],
-    )
-    .await;
+    let operator_tok = create_and_login(&app, &store, "operator.apply", vec![Role::Operator]).await;
+    let admin_tok = create_and_login(&app, &store, "admin.apply", vec![Role::Admin]).await;
 
     // Create two connections and one sink so we can verify mixed-connection rejection.
     let (status, conn1_val) = send_json(
@@ -1110,6 +1041,27 @@ async fn apply_schema_changes_to_draft_lifecycle_and_guardrails() {
     )
     .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 2b. Batch exceeding MAX_APPLY_DRIFT_CHANGES -> 422.
+    let oversized_ids: Vec<Uuid> = (0..=MAX_APPLY_DRIFT_CHANGES)
+        .map(|_| Uuid::new_v4())
+        .collect();
+    let (status, oversized_err) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/apply-to-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": oversized_ids,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        oversized_err.to_string().contains("maximum batch size"),
+        "expected batch size error, got: {oversized_err}"
+    );
 
     // 3. Mixed source connections -> 422.
     let (status, mixed_err) = send_json(

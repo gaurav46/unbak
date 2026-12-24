@@ -1638,6 +1638,9 @@ pub const DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT: usize = 100;
 /// Maximum number of schema changes returned by a single `GET /api/schema-changes` page request.
 pub const MAX_SCHEMA_CHANGES_PAGE_LIMIT: usize = 500;
 
+/// Maximum number of schema change IDs accepted in a single `POST /api/schema-changes/apply-to-draft` batch.
+pub const MAX_APPLY_DRIFT_CHANGES: usize = 500;
+
 /// Default number of recent runs returned by `GET /api/pipelines/{id}/sync-summary` when `limit` is omitted.
 pub const DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT: usize = 8;
 
