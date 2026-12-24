@@ -274,7 +274,7 @@ export function PipelineSyncStatusPanel({
               <span aria-hidden="true">·</span>
               <span>{formatDurationCompact(activeStreamsRun.duration_secs)}</span>
               <span aria-hidden="true">·</span>
-              <span className="text-indigo-300">Click to open</span>
+              <span className="text-primary-container">Click to open</span>
             </div>
           )}
 
@@ -355,7 +355,7 @@ export function PipelineSyncStatusPanel({
                           width={barWidth}
                           height={otherHeight}
                           rx={3}
-                          className="fill-slate-300"
+                          className="fill-outline"
                         />
                       )}
                       {failedHeight > 0 && (
@@ -418,7 +418,7 @@ export function PipelineSyncStatusPanel({
               <span aria-hidden="true">·</span>
               <span>{formatDurationCompact(activeRowsRun.duration_secs)}</span>
               <span aria-hidden="true">·</span>
-              <span className="text-indigo-300">Click to open</span>
+              <span className="text-primary-container">Click to open</span>
             </div>
           )}
 
