@@ -3372,14 +3372,15 @@ function PolicyVersionEditor({
           tableRule={paramRule}
           columnRule={activeParamColumn}
           presets={transformPresets}
-          editable={editable}
+          editable={editable && paramRule.mode !== 'preserve_destination'}
           canAuthor={canAuthor}
           canPreview={canPreview}
           onUpdateColumn={(patch) => {
+            if (!editable || paramRule.mode === 'preserve_destination') return;
             const targetTableKey = tableKey(paramRule);
             update((tables) =>
               tables.map((t) =>
-                tableKey(t) === targetTableKey
+                tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
                   ? {
                       ...t,
                       columns: t.columns.map((c) =>
@@ -3408,7 +3409,7 @@ function PolicyVersionEditor({
             tableRule={overrideRule}
             columnRule={activeOverrideColumn}
             presets={transformPresets}
-            editable={editable}
+            editable={editable && overrideRule.mode !== 'preserve_destination'}
             canAuthor={canAuthor}
             canPreview={canPreview}
             onUpdateColumn={() => {
@@ -3422,13 +3423,16 @@ function PolicyVersionEditor({
                 (col) => col !== overrideTarget.column,
               ),
               onApply: (nextPredicate: string, nextOverride: RowColumnOverrideSpec) => {
+                if (!editable || overrideRule.mode === 'preserve_destination') return;
                 const targetTableKey = tableKey(overrideRule);
                 const targetRowIdx = overrideTarget.rowRuleIndex;
                 const targetCol = overrideTarget.column;
                 const compacted: RowColumnOverride = compactRowOverride(nextOverride);
                 update((tables) =>
                   tables.map((t) => {
-                    if (tableKey(t) !== targetTableKey) return t;
+                    if (tableKey(t) !== targetTableKey || t.mode === 'preserve_destination') {
+                      return t;
+                    }
                     const nextRows = (t.rows ?? []).map((rr, i) => {
                       if (i !== targetRowIdx) return rr;
                       return {
@@ -3526,6 +3530,7 @@ interface CrossTableColumnRow extends ColumnRowView {
   rowKey: string;
   tableKey: string;
   tableIncluded: boolean;
+  tablePreserved: boolean;
   drift: SchemaChange | undefined;
 }
 
@@ -4318,6 +4323,7 @@ function TableRuleEditor({
               rule: col,
               drift: driftByColumn.get(name.toLowerCase()),
               tableIncluded: true,
+              tablePreserved: isPreserved,
               selected: isRowSelected(name),
               isPreviewing: previewColumn === name,
               isConfiguring: activeParamColumn === name,
@@ -4417,7 +4423,7 @@ function TableRuleEditor({
                         {overrideEntries.map(([colName, ov]) => {
                           const isColActive =
                             isRuleActive && activeOverrideTarget?.column === colName;
-                          const actionVerb = editable ? 'Edit' : 'View';
+                          const actionVerb = rulesEditable ? 'Edit' : 'View';
                           const visibleLabel =
                             overrideEntries.length > 1 ? `${actionVerb} ${colName}` : actionVerb;
                           const spec = normalizeRowOverride(ov);
@@ -4626,6 +4632,7 @@ function buildCrossTableRows(
     const tableRule = ruleByTable.get(tKey);
     const catalog = catalogByTable.get(tKey);
     const tableIncluded = Boolean(tableRule);
+    const tablePreserved = tableRule?.mode === 'preserve_destination';
     const driftByCol = new Map<string, SchemaChange>();
     for (const change of unresolvedDriftByTable.get(tKey) ?? []) {
       if (change.column_name) {
@@ -4643,6 +4650,7 @@ function buildCrossTableRows(
         rowKey: crossTableRowKey(tKey, col.name),
         tableKey: tKey,
         tableIncluded,
+        tablePreserved,
         drift: driftByCol.get(col.name.toLowerCase()),
       });
     }
@@ -4701,6 +4709,7 @@ function AllColumnsRuleEditor({
   const [allowStateFilter, setAllowStateFilter] = useState<AllowStateFilter>('all');
   const [actionFilter, setActionFilter] = useState<ActionFilterValue>('');
   const [includedTablesOnly, setIncludedTablesOnly] = useState(false);
+  const [hidePreservedTables, setHidePreservedTables] = useState(false);
 
   const [selectedRowKeys, setSelectedRowKeys] = useState<Set<string>>(() => new Set());
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
@@ -4738,6 +4747,7 @@ function AllColumnsRuleEditor({
         includedTablesOnly,
         atRiskOnly,
         isCrossTableRowAtRisk,
+        hidePreservedTables,
       ),
     [
       rows,
@@ -4749,6 +4759,7 @@ function AllColumnsRuleEditor({
       includedTablesOnly,
       atRiskOnly,
       isCrossTableRowAtRisk,
+      hidePreservedTables,
     ],
   );
 
@@ -4760,6 +4771,10 @@ function AllColumnsRuleEditor({
   const selectedCount = visibleSelectedRows.length;
   const selectedExcludedCount = useMemo(
     () => visibleSelectedRows.filter((r) => !r.tableIncluded).length,
+    [visibleSelectedRows],
+  );
+  const selectedPreservedCount = useMemo(
+    () => visibleSelectedRows.filter((r) => r.tablePreserved).length,
     [visibleSelectedRows],
   );
   const allVisibleSelected = visible.length > 0 && selectedCount === visible.length;
@@ -4774,7 +4789,8 @@ function AllColumnsRuleEditor({
     classificationFilter !== '' ||
     allowStateFilter !== 'all' ||
     actionFilter !== '' ||
-    includedTablesOnly;
+    includedTablesOnly ||
+    hidePreservedTables;
 
   const pruneSelectionToVisible = (nextVisible: ReadonlySet<string>) => {
     setSelectedRowKeys((prev) => {
@@ -4796,6 +4812,7 @@ function AllColumnsRuleEditor({
     nextAllow: AllowStateFilter,
     nextAct: ActionFilterValue,
     nextIncludedOnly: boolean,
+    nextHidePreserved: boolean,
   ) => {
     if (selectedRowKeys.size === 0) return;
     const nextVisible = new Set(
@@ -4809,6 +4826,7 @@ function AllColumnsRuleEditor({
         nextIncludedOnly,
         atRiskOnly,
         isCrossTableRowAtRisk,
+        nextHidePreserved,
       ).map((r) => r.rowKey),
     );
     pruneSelectionToVisible(nextVisible);
@@ -4833,6 +4851,7 @@ function AllColumnsRuleEditor({
         includedTablesOnly,
         atRiskOnly,
         isCrossTableRowAtRisk,
+        hidePreservedTables,
       ).map((r) => r.rowKey),
     );
     pruneSelectionToVisible(nextVisible);
@@ -4845,6 +4864,7 @@ function AllColumnsRuleEditor({
     setAllowStateFilter('all');
     setActionFilter('');
     setIncludedTablesOnly(false);
+    setHidePreservedTables(false);
   };
 
   const toggleSelectRow = (rowKey: string) => {
@@ -4861,8 +4881,10 @@ function AllColumnsRuleEditor({
   };
 
   const setColumnForTable = (tKey: string, colName: string, next: PolicyColumnRule | null) => {
+    const targetTable = tables.find((t) => tableKey(t) === tKey);
+    if (!editable || !targetTable || targetTable.mode === 'preserve_destination') return;
     const nextTables = tables.map((t) => {
-      if (tableKey(t) !== tKey) return t;
+      if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
       const others = t.columns.filter((c) => c.column !== colName);
       return { ...t, columns: next ? [...others, next] : others };
     });
@@ -4870,7 +4892,7 @@ function AllColumnsRuleEditor({
     onUpdateTables(
       (currentTables) =>
         currentTables.map((t) => {
-          if (tableKey(t) !== tKey) return t;
+          if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
           const others = t.columns.filter((c) => c.column !== colName);
           return { ...t, columns: next ? [...others, next] : others };
         }),
@@ -4879,8 +4901,10 @@ function AllColumnsRuleEditor({
   };
 
   const patchColumnForTable = (tKey: string, colName: string, patch: Partial<PolicyColumnRule>) => {
+    const targetTable = tables.find((t) => tableKey(t) === tKey);
+    if (!editable || !targetTable || targetTable.mode === 'preserve_destination') return;
     const nextTables = tables.map((t) => {
-      if (tableKey(t) !== tKey) return t;
+      if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
       return {
         ...t,
         columns: t.columns.map((c) => (c.column === colName ? { ...c, ...patch } : c)),
@@ -4890,7 +4914,7 @@ function AllColumnsRuleEditor({
     onUpdateTables(
       (currentTables) =>
         currentTables.map((t) => {
-          if (tableKey(t) !== tKey) return t;
+          if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
           return {
             ...t,
             columns: t.columns.map((c) => (c.column === colName ? { ...c, ...patch } : c)),
@@ -4900,15 +4924,32 @@ function AllColumnsRuleEditor({
     );
   };
 
+  const formatBulkSkippedSummary = (skippedPreserved: number, skippedExcluded: number): string => {
+    const parts: string[] = [];
+    if (skippedPreserved > 0) parts.push(`${skippedPreserved} in preserved tables`);
+    if (skippedExcluded > 0) parts.push(`${skippedExcluded} in excluded tables`);
+    return parts.length > 0 ? `${parts.join(' and ')} skipped` : '';
+  };
+
   const collectBulkTargets = () => {
-    const eligible = visibleSelectedRows.filter(
-      (r) => r.tableIncluded || autoIncludeExcludedTables,
-    );
-    const skippedExcluded = visibleSelectedRows.length - eligible.length;
+    const skippedPreserved = visibleSelectedRows.filter((r) => r.tablePreserved).length;
+    const nonPreserved = visibleSelectedRows.filter((r) => !r.tablePreserved);
+    const eligible = nonPreserved.filter((r) => r.tableIncluded || autoIncludeExcludedTables);
+    const skippedExcluded = nonPreserved.length - eligible.length;
     if (eligible.length === 0) {
-      announce(
-        `Skipped ${skippedExcluded} ${skippedExcluded === 1 ? 'column' : 'columns'} in excluded tables. Enable "Auto-include excluded tables" to include them.`,
-      );
+      if (skippedPreserved > 0 && skippedExcluded > 0) {
+        announce(
+          `Skipped ${skippedPreserved} ${skippedPreserved === 1 ? 'column' : 'columns'} in preserved tables and ${skippedExcluded} in excluded tables.`,
+        );
+      } else if (skippedPreserved > 0) {
+        announce(
+          `Skipped ${skippedPreserved} ${skippedPreserved === 1 ? 'column' : 'columns'} in preserved tables. Switch table mode to De-identify to edit them.`,
+        );
+      } else {
+        announce(
+          `Skipped ${skippedExcluded} ${skippedExcluded === 1 ? 'column' : 'columns'} in excluded tables. Enable "Auto-include excluded tables" to include them.`,
+        );
+      }
       return null;
     }
 
@@ -4919,7 +4960,7 @@ function AllColumnsRuleEditor({
       targetsByTable.set(row.tableKey, list);
     }
 
-    return { eligible, skippedExcluded, targetsByTable };
+    return { eligible, skippedExcluded, skippedPreserved, targetsByTable };
   };
 
   const buildAutoIncludedTables = (
@@ -4946,7 +4987,7 @@ function AllColumnsRuleEditor({
     if (!editable || visibleSelectedRows.length === 0) return;
     const bulkTargets = collectBulkTargets();
     if (!bulkTargets) return;
-    const { eligible, skippedExcluded, targetsByTable } = bulkTargets;
+    const { eligible, skippedExcluded, skippedPreserved, targetsByTable } = bulkTargets;
 
     const buildColumnRule = (row: CrossTableColumnRow): PolicyColumnRule => {
       const label = asLabel(row.catalogLabel);
@@ -4960,6 +5001,7 @@ function AllColumnsRuleEditor({
     const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] => {
       const existingByKey = new Map(currentTables.map((t) => [tableKey(t), t]));
       const nextTables: PolicyTableRule[] = currentTables.map((t) => {
+        if (t.mode === 'preserve_destination') return t;
         const tKey = tableKey(t);
         const targets = targetsByTable.get(tKey);
         if (!targets) return t;
@@ -4997,18 +5039,29 @@ function AllColumnsRuleEditor({
       onUpdateTables(mutateTables, undoMessage);
     }
 
+    const skippedSummary = formatBulkSkippedSummary(skippedPreserved, skippedExcluded);
     announce(
-      skippedExcluded > 0
-        ? `Allowed ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedExcluded} in excluded tables skipped).`
+      skippedSummary
+        ? `Allowed ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedSummary}).`
         : `Allowed ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} across ${targetsByTable.size} ${targetsByTable.size === 1 ? 'table' : 'tables'}.`,
     );
   };
 
   const applyBulkDeny = () => {
     if (!editable || visibleSelectedRows.length === 0) return;
+    const skippedPreserved = visibleSelectedRows.filter((r) => r.tablePreserved).length;
+    const eligibleRows = visibleSelectedRows.filter((r) => r.tableIncluded && !r.tablePreserved);
+    if (eligibleRows.length === 0) {
+      if (skippedPreserved > 0) {
+        announce(
+          `Skipped ${skippedPreserved} ${skippedPreserved === 1 ? 'column' : 'columns'} in preserved tables. Switch table mode to De-identify to edit them.`,
+        );
+      }
+      return;
+    }
+
     const targetsByTable = new Map<string, Set<string>>();
-    for (const row of visibleSelectedRows) {
-      if (!row.tableIncluded) continue;
+    for (const row of eligibleRows) {
       const set = targetsByTable.get(row.tableKey) ?? new Set<string>();
       set.add(row.name);
       targetsByTable.set(row.tableKey, set);
@@ -5016,6 +5069,7 @@ function AllColumnsRuleEditor({
 
     const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] =>
       currentTables.map((t) => {
+        if (t.mode === 'preserve_destination') return t;
         const targetSet = targetsByTable.get(tableKey(t));
         if (!targetSet) return t;
         const nextCols = t.columns.filter((c) => !targetSet.has(c.column));
@@ -5037,13 +5091,15 @@ function AllColumnsRuleEditor({
       pruneSelectionForNextTables(previewNext);
       const undoMessage =
         modifiedTables.size > 1
-          ? `Denied ${formatNumber(visibleSelectedRows.length)} ${visibleSelectedRows.length === 1 ? 'column' : 'columns'} across ${formatNumber(modifiedTables.size)} tables.`
+          ? `Denied ${formatNumber(eligibleRows.length)} ${eligibleRows.length === 1 ? 'column' : 'columns'} across ${formatNumber(modifiedTables.size)} tables.`
           : null;
       onUpdateTables(mutateTables, undoMessage);
     }
 
     announce(
-      `Denied ${visibleSelectedRows.length} ${visibleSelectedRows.length === 1 ? 'column' : 'columns'}.`,
+      skippedPreserved > 0
+        ? `Denied ${eligibleRows.length} ${eligibleRows.length === 1 ? 'column' : 'columns'} (${skippedPreserved} in preserved tables skipped).`
+        : `Denied ${visibleSelectedRows.length} ${visibleSelectedRows.length === 1 ? 'column' : 'columns'}.`,
     );
   };
 
@@ -5054,7 +5110,7 @@ function AllColumnsRuleEditor({
     if (!canApplyBulkAttributes) return;
     const bulkTargets = collectBulkTargets();
     if (!bulkTargets) return;
-    const { eligible, skippedExcluded, targetsByTable } = bulkTargets;
+    const { eligible, skippedExcluded, skippedPreserved, targetsByTable } = bulkTargets;
 
     const trimmedKey = bulkKeyName.trim();
     const buildAddedColumnRule = (row: CrossTableColumnRow): PolicyColumnRule => {
@@ -5078,6 +5134,7 @@ function AllColumnsRuleEditor({
     const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] => {
       const existingByKey = new Map(currentTables.map((t) => [tableKey(t), t]));
       const nextTables: PolicyTableRule[] = currentTables.map((t) => {
+        if (t.mode === 'preserve_destination') return t;
         const tKey = tableKey(t);
         const targets = targetsByTable.get(tKey);
         if (!targets) return t;
@@ -5130,9 +5187,10 @@ function AllColumnsRuleEditor({
         : null;
     onUpdateTables(mutateTables, undoMessage);
 
+    const skippedSummary = formatBulkSkippedSummary(skippedPreserved, skippedExcluded);
     announce(
-      skippedExcluded > 0
-        ? `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedExcluded} in excluded tables skipped).`
+      skippedSummary
+        ? `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedSummary}).`
         : `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} across ${affectedTableCount} ${affectedTableCount === 1 ? 'table' : 'tables'}.`,
     );
   };
@@ -5183,6 +5241,7 @@ function AllColumnsRuleEditor({
                     allowStateFilter,
                     actionFilter,
                     includedTablesOnly,
+                    hidePreservedTables,
                   );
                 }}
                 placeholder="Filter columns…"
@@ -5202,6 +5261,7 @@ function AllColumnsRuleEditor({
                     allowStateFilter,
                     actionFilter,
                     includedTablesOnly,
+                    hidePreservedTables,
                   );
                 }}
                 placeholder="Filter tables…"
@@ -5219,6 +5279,7 @@ function AllColumnsRuleEditor({
               allowStateFilter,
               actionFilter,
               includedTablesOnly,
+              hidePreservedTables,
             );
           }}
           allowStateFilter={allowStateFilter}
@@ -5231,6 +5292,7 @@ function AllColumnsRuleEditor({
               next,
               actionFilter,
               includedTablesOnly,
+              hidePreservedTables,
             );
           }}
           actionFilter={actionFilter}
@@ -5243,27 +5305,50 @@ function AllColumnsRuleEditor({
               allowStateFilter,
               next,
               includedTablesOnly,
+              hidePreservedTables,
             );
           }}
           afterSelectsControls={
-            <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
-              <Checkbox
-                checked={includedTablesOnly}
-                onChange={(e) => {
-                  const next = e.target.checked;
-                  setIncludedTablesOnly(next);
-                  pruneSelectionForFilters(
-                    filter,
-                    tableFilter,
-                    classificationFilter,
-                    allowStateFilter,
-                    actionFilter,
-                    next,
-                  );
-                }}
-              />
-              Included tables only
-            </label>
+            <>
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
+                <Checkbox
+                  checked={includedTablesOnly}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setIncludedTablesOnly(next);
+                    pruneSelectionForFilters(
+                      filter,
+                      tableFilter,
+                      classificationFilter,
+                      allowStateFilter,
+                      actionFilter,
+                      next,
+                      hidePreservedTables,
+                    );
+                  }}
+                />
+                Included tables only
+              </label>
+              <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
+                <Checkbox
+                  checked={hidePreservedTables}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setHidePreservedTables(next);
+                    pruneSelectionForFilters(
+                      filter,
+                      tableFilter,
+                      classificationFilter,
+                      allowStateFilter,
+                      actionFilter,
+                      includedTablesOnly,
+                      next,
+                    );
+                  }}
+                />
+                Hide preserved tables
+              </label>
+            </>
           }
           hasActiveFilters={hasActiveFilters}
           onClearFilters={clearFilters}
@@ -5324,6 +5409,19 @@ function AllColumnsRuleEditor({
             and will be skipped unless &ldquo;Auto-include excluded tables&rdquo; is enabled.
           </p>
         )}
+        {selectedPreservedCount > 0 && (
+          <p
+            className="flex items-center gap-1.5 rounded-md border border-amber-200 bg-amber-50/70 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
+            data-testid="preserved-tables-guardrail-note"
+          >
+            <Lock className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+            <span>
+              {formatNumber(selectedPreservedCount)} selected{' '}
+              {selectedPreservedCount === 1 ? 'column belongs' : 'columns belong'} to preserved
+              tables and will be skipped.
+            </span>
+          </p>
+        )}
       </div>
 
       {/* Virtualized cross-table column grid */}
@@ -5342,6 +5440,7 @@ function AllColumnsRuleEditor({
             rowKey,
             tableKey: tKey,
             tableIncluded,
+            tablePreserved,
             name,
             catalogLabel,
             rule: col,
@@ -5356,12 +5455,15 @@ function AllColumnsRuleEditor({
             rule: col,
             drift,
             tableIncluded,
+            tablePreserved,
             selected: isRowSelected(rowKey),
             isPreviewing: previewTarget?.tableKey === tKey && previewTarget?.column === name,
             isConfiguring: paramTarget?.tableKey === tKey && paramTarget?.column === name,
             allowDisabledTitle: !tableIncluded
               ? `${tKey} is excluded from the policy allow-list. Include the table in the sidebar or use bulk auto-include.`
-              : undefined,
+              : tablePreserved
+                ? `${tKey} is in Preserve destination mode. Saved column rules are read-only until you switch table mode.`
+                : undefined,
           };
         }}
         allVisibleSelected={allVisibleSelected}

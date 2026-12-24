@@ -16,6 +16,7 @@ import {
   ChevronDown,
   ChevronRight,
   Info,
+  Lock,
   Pencil,
   Plus,
   Trash2,
@@ -132,7 +133,7 @@ export function TransformPresetDrawer({
   tableRule,
   columnRule,
   presets,
-  editable,
+  editable: editableProp,
   canAuthor,
   canPreview,
   onUpdateColumn,
@@ -140,6 +141,8 @@ export function TransformPresetDrawer({
   returnFocusRef,
   conditionalOverride,
 }: TransformPresetDrawerProps) {
+  const isTablePreserved = tableRule.mode === 'preserve_destination';
+  const editable = editableProp && !isTablePreserved;
   const isOverrideMode = Boolean(conditionalOverride);
   const titleId = useId();
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -184,6 +187,7 @@ export function TransformPresetDrawer({
   );
 
   const applyRulePatch = (patch: Partial<PolicyColumnRule>) => {
+    if (!editable) return;
     if (isOverrideMode) {
       setDraftOverride((prev) => ({
         action: patch.action ?? prev.action,
@@ -501,7 +505,7 @@ export function TransformPresetDrawer({
     (canPreview && (Boolean(previewError) || isPreviewLoading));
 
   const handleApplyOverride = () => {
-    if (!conditionalOverride) return;
+    if (!conditionalOverride || !editable) return;
     const trimmedPredicate = draftPredicate.trim();
     if (!trimmedPredicate) {
       setPredicateError('Enter a row predicate expression.');
@@ -1177,6 +1181,19 @@ export function TransformPresetDrawer({
         ) : undefined
       }
     >
+      {isTablePreserved && (
+        <div
+          data-testid="transform-preset-preserved-notice"
+          className="flex items-start gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-950"
+        >
+          <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-sky-700" aria-hidden="true" />
+          <p className="leading-relaxed">
+            Rules are locked while table mode is set to Preserve destination. Switch table mode back
+            to De-identify to make changes.
+          </p>
+        </div>
+      )}
+
       {/* Conditional predicate editor (conditional-override mode) */}
       {isOverrideMode && (
         <div className="space-y-1.5">

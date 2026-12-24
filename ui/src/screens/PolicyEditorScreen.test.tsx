@@ -4308,4 +4308,182 @@ describe('PolicyEditorScreen', () => {
     const breakingTableButton = screen.getByRole('button', { name: breakingKey });
     expect(breakingTableButton).toHaveClass('min-w-0', 'wrap-break-word');
   });
+
+  it('enforces per-row lock state in All Columns, skips preserved tables on bulk actions, and supports Hide preserved tables filter', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+
+    // Switch dbo.Patients to preserve_destination mode.
+    const modeSelect = screen.getByRole('combobox', { name: /table mode for dbo\.patients/i });
+    await user.selectOptions(modeSelect, 'preserve_destination');
+
+    // Switch to All Columns mode.
+    await user.click(within(tableList).getByRole('button', { name: /^all columns$/i }));
+    const grid = screen.getByTestId('policy-all-columns-grid');
+
+    // Filter to patient_id across included tables (dbo.Patients is preserved, dbo.Encounters is editable).
+    const colFilter = screen.getByLabelText(/^filter columns$/i);
+    await user.click(colFilter);
+    await user.paste('mrn');
+    await user.click(screen.getByLabelText(/included tables only/i));
+
+    // Locked row dbo.Patients.mrn shows Preserved badge and disables Allow, Classification, Action, Key name, and Parameters.
+    const mrnRow = within(grid)
+      .getByRole('checkbox', { name: 'Allow column dbo.Patients.mrn' })
+      .closest('[role="row"]');
+    expect(mrnRow).not.toBeNull();
+    expect(within(mrnRow as HTMLElement).getByText('Preserved')).toBeInTheDocument();
+
+    const mrnAllow = within(grid).getByRole('checkbox', { name: 'Allow column dbo.Patients.mrn' });
+    const mrnClass = within(grid).getByLabelText('Classification for dbo.Patients.mrn');
+    const mrnAction = within(grid).getByLabelText('Action for dbo.Patients.mrn');
+    const mrnKey = within(grid).getByLabelText('Key name for dbo.Patients.mrn');
+    const mrnParams = within(grid).getByRole('button', {
+      name: /configure parameters for dbo\.patients\.mrn/i,
+    });
+    const mrnPreview = within(grid).getByRole('button', { name: 'Preview dbo.Patients.mrn' });
+
+    expect(mrnAllow).toBeDisabled();
+    expect(mrnAllow).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnClass).toBeDisabled();
+    expect(mrnClass).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnAction).toBeDisabled();
+    expect(mrnAction).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnKey).toBeDisabled();
+    expect(mrnKey).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnParams).toBeDisabled();
+    expect(mrnParams).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    // Preview button remains active on preserved tables.
+    expect(mrnPreview).toBeEnabled();
+
+    // Selecting only preserved row shows guardrail note and bulk Deny/Apply/Allow skip without mutating.
+    await user.click(
+      within(grid).getByRole('checkbox', { name: 'Select column dbo.Patients.mrn' }),
+    );
+    expect(screen.getByTestId('preserved-tables-guardrail-note')).toHaveTextContent(
+      /1 selected column belongs to preserved tables and will be skipped\./i,
+    );
+
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const initialMrnAction = (mrnAction as HTMLSelectElement).value;
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'redact');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+    expect(mrnAction).toHaveValue(initialMrnAction);
+
+    await user.click(within(bulkBar).getByRole('button', { name: /^deny$/i }));
+    expect(mrnAllow).toBeChecked();
+
+    await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
+    expect(mrnAllow).toBeChecked();
+
+    // Filter to patient_id (present in both preserved dbo.Patients and editable dbo.Encounters).
+    await user.clear(colFilter);
+    await user.click(colFilter);
+    await user.paste('patient_id');
+
+    const selectAllCb = within(grid).getByRole('checkbox', { name: /select all visible columns/i });
+    await user.click(selectAllCb);
+    expect(within(bulkBar).getByText('2 selected')).toBeInTheDocument();
+    expect(screen.getByTestId('preserved-tables-guardrail-note')).toHaveTextContent(
+      /1 selected column belongs to preserved tables and will be skipped\./i,
+    );
+
+    const patientsIdAction = within(grid).getByLabelText<HTMLSelectElement>(
+      'Action for dbo.Patients.patient_id',
+    );
+    const encountersIdAction = within(grid).getByLabelText<HTMLSelectElement>(
+      'Action for dbo.Encounters.patient_id',
+    );
+    const initialPatientsIdAction = patientsIdAction.value;
+
+    // Bulk Apply updates editable dbo.Encounters.patient_id but leaves preserved dbo.Patients.patient_id untouched.
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'redact');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+    expect(patientsIdAction).toHaveValue(initialPatientsIdAction);
+    expect(encountersIdAction).toHaveValue('redact');
+
+    // Bulk Deny removes editable dbo.Encounters.patient_id while preserving dbo.Patients.patient_id.
+    await user.click(within(bulkBar).getByRole('button', { name: /^deny$/i }));
+    expect(
+      within(grid).getByRole('checkbox', { name: 'Allow column dbo.Patients.patient_id' }),
+    ).toBeChecked();
+    expect(
+      within(grid).getByRole('checkbox', { name: 'Allow column dbo.Encounters.patient_id' }),
+    ).not.toBeChecked();
+
+    // Bulk Allow re-allows editable dbo.Encounters.patient_id without mutating preserved dbo.Patients.
+    await user.click(within(bulkBar).getByRole('button', { name: /^allow$/i }));
+    expect(
+      within(grid).getByRole('checkbox', { name: 'Allow column dbo.Encounters.patient_id' }),
+    ).toBeChecked();
+    expect(patientsIdAction).toHaveValue(initialPatientsIdAction);
+
+    // Toggling Hide preserved tables filters out preserved rows and prunes them from selection.
+    const hidePreservedCb = screen.getByLabelText(/hide preserved tables/i);
+    await user.click(hidePreservedCb);
+    expect(
+      within(grid).queryByRole('checkbox', { name: 'Allow column dbo.Patients.patient_id' }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(grid).getByRole('checkbox', { name: 'Allow column dbo.Encounters.patient_id' }),
+    ).toBeInTheDocument();
+    expect(within(bulkBar).getByText('1 selected')).toBeInTheDocument();
+    expect(screen.queryByTestId('preserved-tables-guardrail-note')).not.toBeInTheDocument();
+
+    // Clear filters resets Hide preserved tables and restores preserved rows.
+    await user.click(screen.getByRole('button', { name: /^clear filters$/i }));
+    expect(hidePreservedCb).not.toBeChecked();
+    expect(
+      within(grid).getByRole('checkbox', { name: 'Allow column dbo.Patients.patient_id' }),
+    ).toBeInTheDocument();
+  });
+
+  it('displays View on conditional row overrides for preserve_destination tables and opens TransformPresetDrawer in read-only mode with lock banner', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    // Add a conditional row override on dbo.Patients first.
+    const rowRulesSection = screen.getByRole('region', { name: /^row rules$/i });
+    const ruleKindSelect = within(rowRulesSection).getByLabelText(/row rule kind/i);
+    await user.selectOptions(ruleKindSelect, 'when');
+    const predicateInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
+    await user.click(predicateInput);
+    await user.paste("mrn LIKE 'VIP%'");
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
+    await user.click(within(rowRulesSection).getByRole('button', { name: /add rule/i }));
+
+    // Initially editable: button says Edit.
+    expect(
+      within(rowRulesSection).getByRole('button', { name: /^edit .* override in row rule/i }),
+    ).toBeInTheDocument();
+
+    // Switch table mode to preserve_destination.
+    const modeSelect = screen.getByRole('combobox', { name: /table mode for dbo\.patients/i });
+    await user.selectOptions(modeSelect, 'preserve_destination');
+
+    // Override button now says View instead of Edit.
+    expect(
+      within(rowRulesSection).queryByRole('button', { name: /^edit .* override in row rule/i }),
+    ).not.toBeInTheDocument();
+    const viewBtn = within(rowRulesSection).getByRole('button', {
+      name: /^view .* override in row rule/i,
+    });
+    expect(viewBtn).toHaveTextContent(/^View/);
+
+    // Clicking View opens TransformPresetDrawer in read-only mode with the preserved lock banner.
+    await user.click(viewBtn);
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByTestId('transform-preset-preserved-notice')).toHaveTextContent(
+      /rules are locked while table mode is set to preserve destination/i,
+    );
+    expect(within(dialog).getByLabelText('When condition')).toBeDisabled();
+    expect(within(dialog).getByLabelText(/workspace preset/i)).toBeDisabled();
+    expect(within(dialog).getByLabelText(/^action$/i)).toBeDisabled();
+    expect(within(dialog).queryByTestId('apply-override-button')).not.toBeInTheDocument();
+  });
 });
