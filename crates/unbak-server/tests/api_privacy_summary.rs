@@ -437,6 +437,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
     // 7 columns: id (Not Sensitive), mrn (Protected),
     // At-Risk: email (keep), phone (keep), date_of_birth (missing), zip_code (missing), api_secret (missing)
     assert_eq!(saved_summary.total_columns, 7);
+    assert_eq!(saved_summary.columns.len(), 7);
     assert_eq!(saved_summary.at_risk_columns, 5);
     assert_eq!(saved_summary.protected_columns, 1);
     assert_eq!(saved_summary.not_sensitive_columns, 1);

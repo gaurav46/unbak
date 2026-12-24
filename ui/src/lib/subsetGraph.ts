@@ -23,7 +23,7 @@ export interface SubsetPreviewEdge {
   origin: SubsetEdgeOrigin;
 }
 
-interface SubsetPreviewStep {
+export interface SubsetPreviewStep {
   table: string;
   mode: TableMode;
   role: SubsetPreviewRole;
@@ -37,7 +37,7 @@ interface SubsetPreviewStep {
   unionParentTables?: string[];
 }
 
-interface SubsetPreviewWave {
+export interface SubsetPreviewWave {
   index: number;
   steps: SubsetPreviewStep[];
 }

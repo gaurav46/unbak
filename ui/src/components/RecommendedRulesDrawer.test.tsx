@@ -49,6 +49,7 @@ const SAMPLE_SUMMARY: PolicyPrivacySummaryResponse = {
   not_sensitive_pct: 0,
   total_recommendations: 1,
   tables: [],
+  columns: [],
   recommendation_groups: [
     {
       label: 'phi.direct',

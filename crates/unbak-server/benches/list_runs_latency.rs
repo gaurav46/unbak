@@ -36,6 +36,7 @@ async fn run_benchmark() {
             StartRunRequest {
                 snapshot_id: None,
                 partition_count: Some(1),
+                selected_tables: None,
             },
         )
         .await
@@ -104,6 +105,8 @@ async fn run_benchmark() {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 destination_targets: Vec::new(),
+                selected_tables: None,
+                policy_tables_total: None,
             })
             .expect("seed historical run");
     }
@@ -218,6 +221,7 @@ async fn run_high_history_benchmark() {
             StartRunRequest {
                 snapshot_id: None,
                 partition_count: Some(1),
+                selected_tables: None,
             },
         )
         .await
@@ -259,6 +263,8 @@ async fn run_high_history_benchmark() {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 destination_targets: Vec::new(),
+                selected_tables: None,
+                policy_tables_total: None,
             })
             .expect("seed high-history run");
     }

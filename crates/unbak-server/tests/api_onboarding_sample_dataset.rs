@@ -27,6 +27,8 @@ struct TestHarness {
     state: AppState,
     admin_token: String,
     operator_token: String,
+    steward_token: String,
+    approver_token: String,
     viewer_token: String,
 }
 
@@ -54,6 +56,8 @@ async fn setup() -> TestHarness {
     for (username, role) in [
         ("sample-admin", Role::Admin),
         ("sample-operator", Role::Operator),
+        ("sample-steward", Role::DataSteward),
+        ("sample-approver", Role::Approver),
         ("sample-viewer", Role::Viewer),
     ] {
         let password_hash = hash_password_async(secret_string(&test_password))
@@ -74,6 +78,8 @@ async fn setup() -> TestHarness {
     let app = build_router(state.clone());
     let admin_token = login(&app, "sample-admin", &test_password).await;
     let operator_token = login(&app, "sample-operator", &test_password).await;
+    let steward_token = login(&app, "sample-steward", &test_password).await;
+    let approver_token = login(&app, "sample-approver", &test_password).await;
     let viewer_token = login(&app, "sample-viewer", &test_password).await;
 
     TestHarness {
@@ -81,6 +87,8 @@ async fn setup() -> TestHarness {
         state,
         admin_token,
         operator_token,
+        steward_token,
+        approver_token,
         viewer_token,
     }
 }
@@ -469,4 +477,453 @@ async fn sample_connections_never_trigger_network_probes_or_worker_discovery() {
     let snaps: Vec<SourceSnapshot> = serde_json::from_value(snaps_body).expect("parse snapshots");
     assert_eq!(snaps.len(), 1);
     assert!(snaps[0].is_sample);
+}
+
+async fn create_approved_policy_and_pipeline(
+    harness: &TestHarness,
+    connection_id: uuid::Uuid,
+    sink_id: uuid::Uuid,
+    policy_name: &str,
+    pipeline_name: &str,
+) -> (uuid::Uuid, uuid::Uuid) {
+    let (pol_st, pol_body) = send_json(
+        &harness.app,
+        Method::POST,
+        "/api/policies",
+        &harness.admin_token,
+        Some(json!({
+            "name": policy_name,
+            "description": "synthetic onboarding policy",
+            "connection_id": connection_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(pol_st, StatusCode::CREATED, "create policy: {pol_body}");
+    let policy_id: uuid::Uuid =
+        serde_json::from_value(pol_body["id"].clone()).expect("parse policy id");
+
+    let (ver_st, ver_body) = send_json(
+        &harness.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        &harness.admin_token,
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "mode": "de_identify",
+                    "columns": [
+                        { "column": "patient_id", "action": "keep", "classification": "public" }
+                    ],
+                    "rows": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(ver_st, StatusCode::CREATED, "create version: {ver_body}");
+
+    let (sub_st, sub_body) = send_json(
+        &harness.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(sub_st, StatusCode::OK, "submit version: {sub_body}");
+
+    let (app_st, app_body) = send_json(
+        &harness.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        &harness.approver_token,
+        Some(json!({ "comment": "approved for test" })),
+    )
+    .await;
+    assert_eq!(app_st, StatusCode::OK, "approve version: {app_body}");
+
+    let (pipe_st, pipe_body) = send_json(
+        &harness.app,
+        Method::POST,
+        "/api/pipelines",
+        &harness.admin_token,
+        Some(json!({
+            "name": pipeline_name,
+            "connection_id": connection_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(pipe_st, StatusCode::CREATED, "create pipeline: {pipe_body}");
+    let pipeline_id: uuid::Uuid =
+        serde_json::from_value(pipe_body["id"].clone()).expect("parse pipeline id");
+
+    (policy_id, pipeline_id)
+}
+
+#[tokio::test]
+async fn delete_sample_dataset_blocks_by_default_and_cascades_cleanly_while_preserving_user_resources()
+ {
+    let harness = setup().await;
+
+    // Seed sample dataset.
+    let (seed_st, seed_body) = send_json(
+        &harness.app,
+        Method::POST,
+        "/api/onboarding/sample-dataset",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(seed_st, StatusCode::OK);
+    let seeded: SeedSampleDatasetResponse =
+        serde_json::from_value(seed_body).expect("parse seed response");
+
+    // Create a user-owned source, sink, policy, and pipeline to ensure they stay untouched.
+    let (uconn_st, uconn_body) = send_json(
+        &harness.app,
+        Method::POST,
+        "/api/connections",
+        &harness.admin_token,
+        Some(json!({
+            "name": "user-owned-source",
+            "kind": "mssql_bak",
+            "config": { "bucket": "s3://user-backups/prod" }
+        })),
+    )
+    .await;
+    assert_eq!(uconn_st, StatusCode::CREATED);
+    let user_conn: Connection = serde_json::from_value(uconn_body).expect("parse user conn");
+
+    let (usink_st, usink_body) = send_json(
+        &harness.app,
+        Method::POST,
+        "/api/sinks",
+        &harness.admin_token,
+        Some(json!({
+            "name": "user-owned-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "https://ch.example.com:8443", "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(usink_st, StatusCode::CREATED);
+    let user_sink: SinkRecord = serde_json::from_value(usink_body).expect("parse user sink");
+
+    let (user_policy_id, user_pipeline_id) = create_approved_policy_and_pipeline(
+        &harness,
+        user_conn.id,
+        user_sink.id,
+        "user-owned-policy",
+        "user-owned-pipeline",
+    )
+    .await;
+
+    // Create a sample-bound policy and pipeline.
+    let (sample_policy_id, sample_pipeline_id) = create_approved_policy_and_pipeline(
+        &harness,
+        seeded.connection.id,
+        seeded.sink.id,
+        "clinical-pii-masking",
+        "clinical-sandbox-sync",
+    )
+    .await;
+
+    // 1. Default DELETE (without cascade=true) returns 409 Conflict with exact counts and deletes nothing.
+    let (conflict_st, conflict_body) = send_json(
+        &harness.app,
+        Method::DELETE,
+        "/api/onboarding/sample-dataset",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(
+        conflict_st,
+        StatusCode::CONFLICT,
+        "expected 409 Conflict: {conflict_body}"
+    );
+    let conflict_msg = conflict_body["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        conflict_msg.contains("1 policy(ies)") && conflict_msg.contains("1 pipeline(s)"),
+        "conflict message should report policy and pipeline counts: {conflict_msg}"
+    );
+
+    // Explicit cascade=false also returns 409 Conflict.
+    let (conflict_false_st, _) = send_json(
+        &harness.app,
+        Method::DELETE,
+        "/api/onboarding/sample-dataset?cascade=false",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(conflict_false_st, StatusCode::CONFLICT);
+
+    // All sample and dependent records remain intact.
+    let (conns_st, conns_body) = send_json(
+        &harness.app,
+        Method::GET,
+        "/api/connections",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(conns_st, StatusCode::OK);
+    let conns: Vec<Connection> = serde_json::from_value(conns_body).expect("parse conns");
+    assert_eq!(conns.len(), 2);
+
+    // 2. RBAC checks for ?cascade=true: Operator lacks policies:author, DataSteward lacks connections:manage & pipelines:manage.
+    let (op_st, _) = send_json(
+        &harness.app,
+        Method::DELETE,
+        "/api/onboarding/sample-dataset?cascade=true",
+        &harness.operator_token,
+        None,
+    )
+    .await;
+    assert_eq!(op_st, StatusCode::FORBIDDEN);
+
+    let (stew_st, _) = send_json(
+        &harness.app,
+        Method::DELETE,
+        "/api/onboarding/sample-dataset?cascade=true",
+        &harness.steward_token,
+        None,
+    )
+    .await;
+    assert_eq!(stew_st, StatusCode::FORBIDDEN);
+
+    let (view_st, _) = send_json(
+        &harness.app,
+        Method::DELETE,
+        "/api/onboarding/sample-dataset?cascade=true",
+        &harness.viewer_token,
+        None,
+    )
+    .await;
+    assert_eq!(view_st, StatusCode::FORBIDDEN);
+
+    // 3. Admin calls ?cascade=true -> atomically removes sample resources + sample-bound policy & pipeline.
+    let (del_st, del_body) = send_json(
+        &harness.app,
+        Method::DELETE,
+        "/api/onboarding/sample-dataset?cascade=true",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(del_st, StatusCode::OK, "cascade delete failed: {del_body}");
+    let deleted: DeleteSampleDatasetResponse =
+        serde_json::from_value(del_body).expect("parse delete response");
+    assert!(deleted.deleted);
+    assert_eq!(deleted.connections_deleted, 1);
+    assert_eq!(deleted.sinks_deleted, 1);
+    assert_eq!(deleted.snapshots_deleted, 1);
+    assert_eq!(deleted.policies_deleted, 1);
+    assert_eq!(deleted.pipelines_deleted, 1);
+
+    // Subsequent queries return only user-owned resources with zero 404s.
+    let (pol_list_st, pol_list_body) = send_json(
+        &harness.app,
+        Method::GET,
+        "/api/policies",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(pol_list_st, StatusCode::OK);
+    let remaining_policies = pol_list_body.as_array().expect("policies array");
+    assert_eq!(remaining_policies.len(), 1);
+    assert_eq!(
+        remaining_policies[0]["id"].as_str(),
+        Some(user_policy_id.to_string().as_str())
+    );
+
+    let (pipe_list_st, pipe_list_body) = send_json(
+        &harness.app,
+        Method::GET,
+        "/api/pipelines",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(pipe_list_st, StatusCode::OK);
+    let remaining_pipelines = pipe_list_body.as_array().expect("pipelines array");
+    assert_eq!(remaining_pipelines.len(), 1);
+    assert_eq!(
+        remaining_pipelines[0]["id"].as_str(),
+        Some(user_pipeline_id.to_string().as_str())
+    );
+
+    // Deleted sample policy and pipeline are gone.
+    let (gone_pol_st, _) = send_json(
+        &harness.app,
+        Method::GET,
+        &format!("/api/policies/{sample_policy_id}/versions"),
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(gone_pol_st, StatusCode::NOT_FOUND);
+
+    let (gone_pipe_st, _) = send_json(
+        &harness.app,
+        Method::DELETE,
+        &format!("/api/pipelines/{sample_pipeline_id}"),
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(gone_pipe_st, StatusCode::NOT_FOUND);
+
+    // Audit entry records cascade, policies_deleted, and pipelines_deleted.
+    let (audit_st, audit_body) = send_json(
+        &harness.app,
+        Method::GET,
+        "/api/audit?limit=50",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(audit_st, StatusCode::OK);
+    let events: Vec<AuditEntry> =
+        serde_json::from_value(audit_body["entries"].clone()).expect("parse audit");
+    let del_audit = events
+        .iter()
+        .find(|e| e.action == "onboarding.sample_dataset.delete")
+        .expect("expected onboarding.sample_dataset.delete audit entry");
+    assert_eq!(del_audit.metadata["cascade"], json!(true));
+    assert_eq!(del_audit.metadata["policies_deleted"], json!(1));
+    assert_eq!(del_audit.metadata["pipelines_deleted"], json!(1));
+}
+
+#[tokio::test]
+async fn cascade_delete_blocks_when_sample_pipeline_has_active_run_and_clears_historical_run_after_abort()
+ {
+    let harness = setup().await;
+
+    let (seed_st, seed_body) = send_json(
+        &harness.app,
+        Method::POST,
+        "/api/onboarding/sample-dataset",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(seed_st, StatusCode::OK);
+    let seeded: SeedSampleDatasetResponse =
+        serde_json::from_value(seed_body).expect("parse seed response");
+
+    let (_, sample_pipeline_id) = create_approved_policy_and_pipeline(
+        &harness,
+        seeded.connection.id,
+        seeded.sink.id,
+        "clinical-active-policy",
+        "clinical-active-pipeline",
+    )
+    .await;
+
+    // Trigger a run (enters `planned` active state).
+    let (run_st, run_body) = send_json(
+        &harness.app,
+        Method::POST,
+        &format!("/api/pipelines/{sample_pipeline_id}/runs"),
+        &harness.admin_token,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(run_st, StatusCode::CREATED, "start run: {run_body}");
+    let run_id: uuid::Uuid = serde_json::from_value(run_body["id"].clone()).expect("parse run id");
+
+    // Cascade delete must fail with 409 Conflict naming the active run and deleting nothing.
+    let (block_st, block_body) = send_json(
+        &harness.app,
+        Method::DELETE,
+        "/api/onboarding/sample-dataset?cascade=true",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(
+        block_st,
+        StatusCode::CONFLICT,
+        "expected 409 Conflict for active run: {block_body}"
+    );
+    let block_msg = block_body["error"]["message"].as_str().unwrap_or_default();
+    assert!(
+        block_msg.contains(&run_id.to_string()),
+        "conflict message should name active run id {run_id}: {block_msg}"
+    );
+
+    // Nothing was deleted.
+    let (conns_st, conns_body) = send_json(
+        &harness.app,
+        Method::GET,
+        "/api/connections",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(conns_st, StatusCode::OK);
+    assert_eq!(conns_body.as_array().expect("conns array").len(), 1);
+
+    // Abort the active run.
+    let (abort_st, abort_body) = send_json(
+        &harness.app,
+        Method::POST,
+        &format!("/api/runs/{run_id}/abort"),
+        &harness.admin_token,
+        Some(json!({ "reason": "clearing sample run" })),
+    )
+    .await;
+    assert_eq!(abort_st, StatusCode::OK, "abort run: {abort_body}");
+
+    // Now cascade delete succeeds and clears pipeline_id on the historical run.
+    let (del_st, del_body) = send_json(
+        &harness.app,
+        Method::DELETE,
+        "/api/onboarding/sample-dataset?cascade=true",
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(
+        del_st,
+        StatusCode::OK,
+        "cascade delete after abort: {del_body}"
+    );
+    let deleted: DeleteSampleDatasetResponse =
+        serde_json::from_value(del_body).expect("parse delete response");
+    assert_eq!(deleted.policies_deleted, 1);
+    assert_eq!(deleted.pipelines_deleted, 1);
+
+    let (hist_st, hist_body) = send_json(
+        &harness.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}"),
+        &harness.admin_token,
+        None,
+    )
+    .await;
+    assert_eq!(
+        hist_st,
+        StatusCode::OK,
+        "historical run preserved: {hist_body}"
+    );
+    assert!(hist_body["pipeline_id"].is_null());
+    assert_eq!(
+        hist_body["pipeline_name"].as_str(),
+        Some("clinical-active-pipeline")
+    );
 }
