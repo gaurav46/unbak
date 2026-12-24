@@ -3,7 +3,7 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
 use arrow_schema::{Schema, SchemaRef};
@@ -11,7 +11,10 @@ use arrow_select::filter::{filter, filter_record_batch};
 use arrow_select::interleave::interleave;
 use arrow_select::zip::zip;
 use unbak_core::{KeyProvider, SecretBytes, Transform};
-use unbak_policy::{ColumnRule, CompiledColumnPlan, CompiledTablePlan, EntityType, TableMode};
+use unbak_policy::{
+    BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledTablePlan, EntityType, RowPredicate,
+    TableMode,
+};
 use unbak_types::LogicalType;
 use zeroize::Zeroizing;
 
@@ -44,6 +47,52 @@ struct BatchDeidStats {
     exclusion_skipped_zero_match: usize,
     exclusion_skipped_all_excluded: usize,
     exclusion_filtered_batches: usize,
+    exclude_predicate_binds: usize,
+    conditional_predicate_binds: usize,
+}
+
+struct BoundPredicateCache {
+    schema: SchemaRef,
+    predicates: Vec<BoundPredicate>,
+}
+
+fn bind_predicate_list<'a, I>(
+    cache: &RwLock<Option<Arc<BoundPredicateCache>>>,
+    schema: &SchemaRef,
+    predicates: I,
+    #[cfg(test)] bind_counter: &mut usize,
+) -> Result<Arc<BoundPredicateCache>>
+where
+    I: IntoIterator<Item = &'a RowPredicate>,
+{
+    {
+        let guard = cache
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(cached) = guard.as_ref()
+            && (Arc::ptr_eq(&cached.schema, schema) || cached.schema.as_ref() == schema.as_ref())
+        {
+            return Ok(Arc::clone(cached));
+        }
+    }
+
+    let bound = predicates
+        .into_iter()
+        .map(|pred| pred.bind(schema.as_ref()))
+        .collect::<unbak_policy::Result<Vec<_>>>()?;
+    #[cfg(test)]
+    {
+        *bind_counter += 1;
+    }
+    let entry = Arc::new(BoundPredicateCache {
+        schema: Arc::clone(schema),
+        predicates: bound,
+    });
+    let mut guard = cache
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = Some(Arc::clone(&entry));
+    Ok(entry)
 }
 
 /// Ephemeral, stateless-across-batches context created once per [`DeidTransform::apply`] call.
@@ -88,6 +137,8 @@ pub struct DeidTransform {
     base_semi_structured: Vec<Option<CompiledSemiStructuredPlan>>,
     conditional_semi_structured: Vec<Option<CompiledSemiStructuredPlan>>,
     conditional_rules_by_column: Vec<Vec<usize>>,
+    bound_excludes: RwLock<Option<Arc<BoundPredicateCache>>>,
+    bound_conditionals: RwLock<Option<Arc<BoundPredicateCache>>>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
 }
@@ -168,6 +219,8 @@ impl DeidTransform {
             base_semi_structured,
             conditional_semi_structured,
             conditional_rules_by_column,
+            bound_excludes: RwLock::new(None),
+            bound_conditionals: RwLock::new(None),
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
         })
@@ -252,11 +305,20 @@ impl DeidTransform {
             ctx.stats = exclusion_stats;
         }
 
-        // 3. Evaluate conditional-rule row masks once per rule.
+        // 3. Evaluate conditional-rule row masks once per rule using schema-bound predicates.
         let mut cond_masks: Vec<BooleanArray> =
             Vec::with_capacity(self.plan.conditional_rules.len());
-        for cond in &self.plan.conditional_rules {
-            cond_masks.push(cond.when.evaluate_mask(&filtered)?);
+        if !self.plan.conditional_rules.is_empty() {
+            let bound_conditionals = bind_predicate_list(
+                &self.bound_conditionals,
+                filtered.schema_ref(),
+                self.plan.conditional_rules.iter().map(|cond| &cond.when),
+                #[cfg(test)]
+                &mut ctx.stats.conditional_predicate_binds,
+            )?;
+            for pred in &bound_conditionals.predicates {
+                cond_masks.push(pred.evaluate_mask(&filtered)?);
+            }
         }
 
         // 4. Transform each output column in exact compiled output order (hidden & Drop columns
@@ -443,12 +505,19 @@ impl DeidTransform {
             return Ok(batch.clone());
         }
 
+        let bound_excludes = bind_predicate_list(
+            &self.bound_excludes,
+            batch.schema_ref(),
+            self.plan.exclude_predicates.iter(),
+            #[cfg(test)]
+            &mut stats.exclude_predicate_binds,
+        )?;
         let n = batch.num_rows();
         let mut keep: Option<Vec<bool>> = None;
         let mut remaining_kept = n;
         let mut all_excluded = false;
 
-        for pred in &self.plan.exclude_predicates {
+        for pred in &bound_excludes.predicates {
             let excluded = pred.evaluate_mask(batch)?;
             if all_excluded {
                 continue;
@@ -2999,5 +3068,111 @@ mod tests {
             matches!(err, DeidError::Policy(_)),
             "expected Policy predicate evaluation error, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn deid_transform_binds_predicates_once_per_schema_across_batches() {
+        let col = |name: &str, ordinal: u32, logical_type: LogicalType, pk: bool| ColumnMeta {
+            name: name.to_owned(),
+            ordinal,
+            native_type: unbak_types::NativeType::new(if pk { "bigint" } else { "varchar" }),
+            logical_type,
+            nullable: !pk,
+            is_primary_key: pk,
+        };
+        let meta = TableMeta {
+            id: TableId::new("dbo", "bind_once_test"),
+            columns: vec![
+                col("id", 0, LogicalType::Int64, true),
+                col("status", 1, LogicalType::Utf8, false),
+                col("region", 2, LogicalType::Utf8, false),
+            ],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-bind-once".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table: meta.id.clone(),
+                columns: ["id", "status", "region"]
+                    .into_iter()
+                    .map(|c| ColumnPolicy::new(c, ColumnRule::Keep))
+                    .collect(),
+                row_rules: vec![
+                    RowRule::ExcludeWhen(
+                        RowPredicate::parse("status = 'deleted'").expect("excl pred"),
+                    ),
+                    RowRule::ConditionalColumn {
+                        when: RowPredicate::parse("region = 'eu'").expect("cond pred"),
+                        column: "region".to_owned(),
+                        rule: ColumnRule::Redact {
+                            mask_char: '*',
+                            keep_last: 1,
+                        },
+                    },
+                ],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let classifications = ["id", "status", "region"]
+            .into_iter()
+            .map(|c| (c.to_owned(), ClassificationLabel::Public))
+            .collect();
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let keys = test_keys().await;
+        let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
+
+        let batch1 = exclusion_test_batch();
+        let (out1, stats1) = xform.apply_inner_with_stats(&batch1).expect("batch 1");
+        assert_eq!(out1.num_rows(), 3);
+        assert_eq!(stats1.exclude_predicate_binds, 1);
+        assert_eq!(stats1.conditional_predicate_binds, 1);
+
+        // Steady-state batch sharing the same SchemaRef must perform zero re-binds.
+        let batch2 = RecordBatch::try_new(
+            batch1.schema(),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(StringArray::from(vec![Some("active"), Some("active")])),
+                Arc::new(StringArray::from(vec![Some("us"), Some("eu")])),
+            ],
+        )
+        .expect("batch 2");
+        let (out2, stats2) = xform.apply_inner_with_stats(&batch2).expect("batch 2");
+        assert_eq!(out2.num_rows(), 2);
+        assert_eq!(stats2.exclude_predicate_binds, 0);
+        assert_eq!(stats2.conditional_predicate_binds, 0);
+
+        // Reordered schema triggers a fresh bind once, then stays cached.
+        let reordered_schema = Arc::new(Schema::new(vec![
+            Field::new("region", DataType::Utf8, true),
+            Field::new("id", DataType::Int64, false),
+            Field::new("status", DataType::Utf8, true),
+        ]));
+        let batch3 = RecordBatch::try_new(
+            Arc::clone(&reordered_schema),
+            vec![
+                Arc::new(StringArray::from(vec![Some("eu")])),
+                Arc::new(Int64Array::from(vec![30])),
+                Arc::new(StringArray::from(vec![Some("active")])),
+            ],
+        )
+        .expect("batch 3");
+        let (out3, stats3) = xform.apply_inner_with_stats(&batch3).expect("batch 3");
+        assert_eq!(out3.num_rows(), 1);
+        assert_eq!(stats3.exclude_predicate_binds, 1);
+        assert_eq!(stats3.conditional_predicate_binds, 1);
+
+        let (_out4, stats4) = xform.apply_inner_with_stats(&batch3).expect("batch 4");
+        assert_eq!(stats4.exclude_predicate_binds, 0);
+        assert_eq!(stats4.conditional_predicate_binds, 0);
     }
 }

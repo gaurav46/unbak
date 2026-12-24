@@ -34,3 +34,7 @@ unbak-testkit.workspace = true
 [[bench]]
 name = "partition_writer_throughput"
 harness = false
+
+[[bench]]
+name = "distributed_commit_throughput"
+harness = false
