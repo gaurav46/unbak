@@ -67,3 +67,7 @@ harness = false
 [[bench]]
 name = "selective_uncompressed_cache"
 harness = false
+
+[[bench]]
+name = "lob_decode"
+harness = false
