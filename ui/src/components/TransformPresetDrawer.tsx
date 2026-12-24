@@ -1,5 +1,6 @@
 import {
   Fragment,
+  memo,
   useEffect,
   useId,
   useMemo,
@@ -249,7 +250,7 @@ function buildRegexAfterSegments(
   return result;
 }
 
-export function TransformPresetDrawer({
+export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   policyId,
   snapshotId,
   environment,
@@ -2482,4 +2483,4 @@ export function TransformPresetDrawer({
       )}
     </>,
   );
-}
+});
