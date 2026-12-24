@@ -1,4 +1,14 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+} from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertTriangle,
   ArrowRight,
@@ -30,6 +40,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { AsyncSection } from './AsyncSection';
 import { DetailPopover } from './DetailPopover';
 import { EmptyState } from './EmptyState';
@@ -40,6 +51,10 @@ import { ScrollableRegion } from './ScrollableRegion';
 
 const MAX_NOTE_BYTES = 1024;
 const LONG_RESOLUTION_NOTE_THRESHOLD = 140;
+const ESTIMATED_ROW_HEIGHT_PX = 68;
+const VIRTUAL_TABLE_OVERSCAN = 6;
+const VIRTUAL_TABLE_INITIAL_RECT = { width: 960, height: 560 } as const;
+const STICKY_HEADER_SCROLL_PADDING_TOP_PX = 40;
 type TriageTargetStatus = 'acknowledged' | 'resolved';
 
 interface SchemaChangeFilters {
@@ -48,15 +63,8 @@ interface SchemaChangeFilters {
   severityFilter: 'all' | SchemaChangeSeverity;
 }
 
-function matchesSchemaChangeFilters(
-  change: SchemaChange,
-  filters: SchemaChangeFilters,
-  normalizedTerm: string,
-): boolean {
-  if (filters.statusFilter !== 'all' && change.status !== filters.statusFilter) return false;
-  if (filters.severityFilter !== 'all' && change.severity !== filters.severityFilter) return false;
-  if (!normalizedTerm) return true;
-  const haystack = [
+function buildSchemaChangeSearchHaystack(change: SchemaChange): string {
+  return [
     `${change.schema_name}.${change.table_name}`,
     change.column_name ?? '',
     formatChangeKindLabel(change.change_kind),
@@ -68,6 +76,17 @@ function matchesSchemaChangeFilters(
   ]
     .join(' ')
     .toLowerCase();
+}
+
+function matchesSchemaChangeFilters(
+  change: SchemaChange,
+  filters: SchemaChangeFilters,
+  normalizedTerm: string,
+  haystack: string,
+): boolean {
+  if (filters.statusFilter !== 'all' && change.status !== filters.statusFilter) return false;
+  if (filters.severityFilter !== 'all' && change.severity !== filters.severityFilter) return false;
+  if (!normalizedTerm) return true;
   return haystack.includes(normalizedTerm);
 }
 
@@ -184,19 +203,17 @@ export function SchemaChangesPanel({
     id: string;
     targetStatus: TriageTargetStatus;
   } | null>(null);
-  const [triageNote, setTriageNote] = useState('');
   const [actionError, setActionError] = useState<string | null>(null);
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
-  const [bulkNote, setBulkNote] = useState('');
   const [bulkPendingStatus, setBulkPendingStatus] = useState<TriageTargetStatus | null>(null);
   const [prunedSelectionNotice, setPrunedSelectionNotice] = useState<string | null>(null);
   const [confirmBreakingBulk, setConfirmBreakingBulk] = useState(false);
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
-  const triageNoteInputRef = useRef<HTMLInputElement | null>(null);
   const rowActionRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+  const visibleTriageableIdSetRef = useRef<Set<string>>(new Set());
   const prevTriagingRowRef = useRef<{
     id: string;
     targetStatus: TriageTargetStatus;
@@ -213,9 +230,18 @@ export function SchemaChangesPanel({
   });
   const pipelinesQuery = usePipelines(canReadCatalog);
   const resolveMutation = useResolveSchemaChange();
+  const { mutate: resolveChange } = resolveMutation;
   const bulkResolveMutation = useBulkResolveSchemaChanges();
 
   const allChanges = useMemo(() => changesQuery.data ?? [], [changesQuery.data]);
+
+  const searchHaystacksById = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const change of allChanges) {
+      map.set(change.id, buildSchemaChangeSearchHaystack(change));
+    }
+    return map;
+  }, [allChanges]);
 
   const unresolvedCount = useMemo(
     () => allChanges.filter((c) => c.status === 'unresolved').length,
@@ -256,8 +282,10 @@ export function SchemaChangesPanel({
   const filteredChanges = useMemo(() => {
     const term = searchTerm.trim().toLowerCase();
     const filters: SchemaChangeFilters = { searchTerm, statusFilter, severityFilter };
-    return allChanges.filter((c) => matchesSchemaChangeFilters(c, filters, term));
-  }, [allChanges, searchTerm, statusFilter, severityFilter]);
+    return allChanges.filter((c) =>
+      matchesSchemaChangeFilters(c, filters, term, searchHaystacksById.get(c.id) ?? ''),
+    );
+  }, [allChanges, searchHaystacksById, searchTerm, statusFilter, severityFilter]);
 
   const triageableFilteredChanges = useMemo(
     () => filteredChanges.filter((c) => c.status !== 'resolved'),
@@ -268,6 +296,10 @@ export function SchemaChangesPanel({
     () => new Set(triageableFilteredChanges.map((c) => c.id)),
     [triageableFilteredChanges],
   );
+
+  useLayoutEffect(() => {
+    visibleTriageableIdSetRef.current = visibleTriageableIdSet;
+  }, [visibleTriageableIdSet]);
 
   const activeSelectedChanges = useMemo(
     () => triageableFilteredChanges.filter((c) => selectedIds.has(c.id)),
@@ -316,38 +348,41 @@ export function SchemaChangesPanel({
   }, [selectedBreakingCount, selectedAcknowledgedCount]);
 
   const applyFilterChange = (nextPatch: Partial<SchemaChangeFilters>) => {
-    const nextFilters: SchemaChangeFilters = {
-      searchTerm,
-      statusFilter,
-      severityFilter,
-      ...nextPatch,
-    };
-    const normalizedTerm = nextFilters.searchTerm.trim().toLowerCase();
-    const nextVisibleTriageableIds = new Set(
-      allChanges
-        .filter(
-          (c) =>
-            c.status !== 'resolved' && matchesSchemaChangeFilters(c, nextFilters, normalizedTerm),
-        )
-        .map((c) => c.id),
-    );
-    const retainedIds = activeSelectedIds.filter((id) => nextVisibleTriageableIds.has(id));
-    const removedCount = activeSelectedIds.length - retainedIds.length;
-
-    if (removedCount > 0) {
-      setSelectedIds(new Set(retainedIds));
-      setConfirmBreakingBulk(false);
-      if (retainedIds.length === 0) {
-        setBulkNote('');
+    if (selectedIds.size > 0) {
+      const nextFilters: SchemaChangeFilters = {
+        searchTerm,
+        statusFilter,
+        severityFilter,
+        ...nextPatch,
+      };
+      const normalizedTerm = nextFilters.searchTerm.trim().toLowerCase();
+      const retainedIds: string[] = [];
+      for (const change of activeSelectedChanges) {
+        if (
+          change.status !== 'resolved' &&
+          matchesSchemaChangeFilters(
+            change,
+            nextFilters,
+            normalizedTerm,
+            searchHaystacksById.get(change.id) ?? '',
+          )
+        ) {
+          retainedIds.push(change.id);
+        }
       }
-      const notice = `Cleared ${removedCount} hidden ${removedCount === 1 ? 'selection' : 'selections'} after updating filters.`;
-      setPrunedSelectionNotice(notice);
-      announce(notice);
-    } else if (selectedIds.size !== retainedIds.length) {
-      setSelectedIds(new Set(retainedIds));
-      if (retainedIds.length === 0) {
-        setBulkNote('');
+      const removedCount = activeSelectedIds.length - retainedIds.length;
+
+      if (removedCount > 0) {
+        setSelectedIds(new Set(retainedIds));
         setConfirmBreakingBulk(false);
+        const notice = `Cleared ${removedCount} hidden ${removedCount === 1 ? 'selection' : 'selections'} after updating filters.`;
+        setPrunedSelectionNotice(notice);
+        announce(notice);
+      } else if (selectedIds.size !== retainedIds.length) {
+        setSelectedIds(new Set(retainedIds));
+        if (retainedIds.length === 0) {
+          setConfirmBreakingBulk(false);
+        }
       }
     }
 
@@ -366,8 +401,8 @@ export function SchemaChangesPanel({
 
   const allVisibleSelected =
     triageableFilteredChanges.length > 0 &&
-    triageableFilteredChanges.every((c) => selectedIds.has(c.id));
-  const someVisibleSelected = triageableFilteredChanges.some((c) => selectedIds.has(c.id));
+    activeSelectedIds.length === triageableFilteredChanges.length;
+  const someVisibleSelected = activeSelectedIds.length > 0;
 
   useEffect(() => {
     if (selectAllRef.current) {
@@ -387,7 +422,6 @@ export function SchemaChangesPanel({
     prevTriagingRowRef.current = triagingRow;
 
     if (triagingRow) {
-      triageNoteInputRef.current?.focus();
       return;
     }
 
@@ -428,93 +462,108 @@ export function SchemaChangesPanel({
     }
   }, [triagingRow, statusFilter]);
 
-  const setRowActionRef = (key: string) => (el: HTMLButtonElement | null) => {
+  const registerRowActionRef = useCallback((key: string, el: HTMLButtonElement | null) => {
     if (el) {
       rowActionRefs.current.set(key, el);
     } else {
       rowActionRefs.current.delete(key);
     }
-  };
+  }, []);
 
-  const handleToggleSelectAll = () => {
+  const handleToggleSelectAll = useCallback(() => {
     setConfirmBreakingBulk(false);
     if (allVisibleSelected) {
       setSelectedIds(new Set());
-      setBulkNote('');
     } else {
       setSelectedIds(new Set(triageableFilteredChanges.map((c) => c.id)));
     }
-  };
+  }, [allVisibleSelected, triageableFilteredChanges]);
 
-  const handleToggleRowSelection = (changeId: string) => {
+  const handleToggleRowSelection = useCallback((changeId: string) => {
     setConfirmBreakingBulk(false);
-    const next = new Set(activeSelectedIds);
-    if (next.has(changeId)) {
-      next.delete(changeId);
-    } else if (visibleTriageableIdSet.has(changeId)) {
-      next.add(changeId);
-    }
-    setSelectedIds(next);
-    if (next.size === 0) {
-      setBulkNote('');
-    }
-  };
+    setSelectedIds((prev) => {
+      const visibleSet = visibleTriageableIdSetRef.current;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (visibleSet.has(id)) {
+          next.add(id);
+        }
+      }
+      if (next.has(changeId)) {
+        next.delete(changeId);
+      } else if (visibleSet.has(changeId)) {
+        next.add(changeId);
+      }
+      return next;
+    });
+  }, []);
 
-  const handleClearSelection = () => {
+  const handleClearSelection = useCallback(() => {
     armBulkFocusRestore();
     setSelectedIds(new Set());
-    setBulkNote('');
     setConfirmBreakingBulk(false);
     setPrunedSelectionNotice(null);
-  };
+  }, [armBulkFocusRestore]);
 
-  const handleConfirmRowTriage = (change: SchemaChange, targetStatus: TriageTargetStatus) => {
+  const handleStartRowTriage = useCallback((changeId: string, targetStatus: TriageTargetStatus) => {
     setActionError(null);
-    const trimmed = triageNote.trim();
-    if (trimmed && utf8ByteLength(trimmed) > MAX_NOTE_BYTES) {
-      setActionError('Resolution note must not exceed 1,024 bytes.');
-      return;
-    }
+    setTriagingRow({ id: changeId, targetStatus });
+  }, []);
 
-    resolveMutation.mutate(
-      {
-        id: change.id,
-        body: {
-          status: targetStatus,
-          note: trimmed ? trimmed : null,
-        },
-      },
-      {
-        onSuccess: () => {
-          pendingRowFocusCloseRef.current =
-            targetStatus === 'acknowledged' ? 'confirm-acknowledged' : 'confirm-resolved';
-          setTriagingRow(null);
-          setTriageNote('');
-          if (targetStatus === 'resolved') {
-            setSelectedIds((prev) => {
-              if (!prev.has(change.id)) return prev;
-              const next = new Set(prev);
-              next.delete(change.id);
-              return next;
-            });
-          }
-          const target = change.column_name
-            ? `${change.schema_name}.${change.table_name}.${change.column_name}`
-            : `${change.schema_name}.${change.table_name}`;
-          announce(
-            targetStatus === 'acknowledged'
-              ? `Acknowledged schema change on ${target}`
-              : `Marked schema change on ${target} as resolved`,
-          );
-        },
-        onError: (err) => {
-          setActionError(errorMessage(err));
-        },
-      },
-    );
-  };
+  const handleCancelRowTriage = useCallback(() => {
+    pendingRowFocusCloseRef.current = 'cancel';
+    setTriagingRow(null);
+  }, []);
 
-  const handleBulkTriage = async (targetStatus: TriageTargetStatus) => {
+  const handleConfirmRowTriage = useCallback(
+    (change: SchemaChange, targetStatus: TriageTargetStatus, noteText: string) => {
+      setActionError(null);
+      const trimmed = noteText.trim();
+      if (trimmed && utf8ByteLength(trimmed) > MAX_NOTE_BYTES) {
+        setActionError('Resolution note must not exceed 1,024 bytes.');
+        return;
+      }
+
+      resolveChange(
+        {
+          id: change.id,
+          body: {
+            status: targetStatus,
+            note: trimmed ? trimmed : null,
+          },
+        },
+        {
+          onSuccess: () => {
+            pendingRowFocusCloseRef.current =
+              targetStatus === 'acknowledged' ? 'confirm-acknowledged' : 'confirm-resolved';
+            setTriagingRow(null);
+            if (targetStatus === 'resolved') {
+              setSelectedIds((prev) => {
+                if (!prev.has(change.id)) return prev;
+                const next = new Set(prev);
+                next.delete(change.id);
+                return next;
+              });
+            }
+            const target = change.column_name
+              ? `${change.schema_name}.${change.table_name}.${change.column_name}`
+              : `${change.schema_name}.${change.table_name}`;
+            announce(
+              targetStatus === 'acknowledged'
+                ? `Acknowledged schema change on ${target}`
+                : `Marked schema change on ${target} as resolved`,
+            );
+          },
+          onError: (err) => {
+            setActionError(errorMessage(err));
+          },
+        },
+      );
+    },
+    [resolveChange, announce],
+  );
+
+  const handleBulkTriage = async (targetStatus: TriageTargetStatus, noteText: string) => {
     const ids =
       targetStatus === 'acknowledged' ? [...eligibleAcknowledgeIds] : [...activeSelectedIds];
     if (ids.length === 0 || isBulkPending) return;
@@ -522,7 +571,7 @@ export function SchemaChangesPanel({
     setActionError(null);
     setPrunedSelectionNotice(null);
 
-    const trimmed = bulkNote.trim();
+    const trimmed = noteText.trim();
     if (trimmed && utf8ByteLength(trimmed) > MAX_NOTE_BYTES) {
       setActionError('Resolution note must not exceed 1,024 bytes.');
       return;
@@ -548,7 +597,6 @@ export function SchemaChangesPanel({
       if (failedIds.length === 0) {
         armBulkFocusRestore();
         setSelectedIds(new Set());
-        setBulkNote('');
         setConfirmBreakingBulk(false);
         announce(
           targetStatus === 'acknowledged'
@@ -746,109 +794,18 @@ export function SchemaChangesPanel({
 
       {/* Inline Bulk Action Bar */}
       {isBulkBarVisible && (
-        <div data-testid="bulk-triage-bar" className="border-b border-indigo-200 bg-indigo-50">
-          {/* Top Band: Selection Summary, Note Input, and Bulk Actions */}
-          <div className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex flex-wrap items-center gap-3 min-w-0 flex-1">
-              <div className="text-xs whitespace-nowrap">
-                <span className="font-semibold text-indigo-900">
-                  {activeSelectedIds.length} visible selected
-                </span>
-                {selectionBreakdownParts.length > 0 && (
-                  <span className="ml-1.5 text-slate-600">
-                    ({selectionBreakdownParts.join(' · ')})
-                  </span>
-                )}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-                <TextInput
-                  type="text"
-                  aria-label="Bulk triage note"
-                  value={bulkNote}
-                  disabled={isBulkPending}
-                  onChange={(e) => setBulkNote(e.target.value)}
-                  placeholder="Optional triage note for selected changes…"
-                  className="w-full sm:w-64 rounded-md px-3 py-1.5 text-xs"
-                />
-                <span className="text-[11px] text-slate-600 whitespace-nowrap">
-                  Blank keeps existing notes · No PHI · max 1,024 bytes
-                </span>
-              </div>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-2">
-              <ActionButton
-                tone="outlined-primary"
-                pending={bulkPendingStatus === 'acknowledged'}
-                pendingLabel="Acknowledging…"
-                disabled={
-                  isBulkPending ||
-                  eligibleAcknowledgeIds.length === 0 ||
-                  (requiresBreakingConfirmation && !confirmBreakingBulk)
-                }
-                disabledReason={
-                  eligibleAcknowledgeIds.length === 0
-                    ? 'All selected changes are already acknowledged.'
-                    : requiresBreakingConfirmation && !confirmBreakingBulk
-                      ? 'Confirm breaking triage before submitting updates that affect blocked pipeline drift gates.'
-                      : undefined
-                }
-                onClick={() => void handleBulkTriage('acknowledged')}
-                className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
-              >
-                {`Acknowledge (${eligibleAcknowledgeIds.length})`}
-              </ActionButton>
-              <ActionButton
-                tone="primary"
-                pending={bulkPendingStatus === 'resolved'}
-                pendingLabel="Resolving…"
-                disabled={isBulkPending || (requiresBreakingConfirmation && !confirmBreakingBulk)}
-                disabledReason={
-                  requiresBreakingConfirmation && !confirmBreakingBulk
-                    ? 'Confirm breaking triage before submitting updates that affect blocked pipeline drift gates.'
-                    : undefined
-                }
-                onClick={() => void handleBulkTriage('resolved')}
-                className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
-              >
-                {`Mark Resolved (${activeSelectedIds.length})`}
-              </ActionButton>
-              <OutlinedButton
-                tone="neutral"
-                disabled={isBulkPending}
-                onClick={handleClearSelection}
-                className="rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
-              >
-                Clear
-              </OutlinedButton>
-            </div>
-          </div>
-
-          {/* Bottom Band: Integrated Rose-Tinted Drift-Gate Guard Strip */}
-          {requiresBreakingConfirmation && (
-            <div
-              data-testid="bulk-breaking-gate-guard"
-              className="border-t border-rose-200 bg-rose-50 px-5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs"
-            >
-              <div className="flex items-center gap-2 font-medium text-rose-900">
-                <ShieldAlert className="h-3.5 w-3.5 text-rose-700 shrink-0" aria-hidden="true" />
-                <span>
-                  {selectedBlockingBreakingCount} selected breaking{' '}
-                  {selectedBlockingBreakingCount === 1 ? 'change affects' : 'changes affect'}{' '}
-                  blocked pipeline drift gates
-                </span>
-              </div>
-              <label className="inline-flex items-center gap-2 font-semibold text-rose-900 cursor-pointer select-none">
-                <Checkbox
-                  checked={confirmBreakingBulk}
-                  disabled={isBulkPending}
-                  onChange={(e) => setConfirmBreakingBulk(e.target.checked)}
-                />
-                <span>Confirm breaking triage</span>
-              </label>
-            </div>
-          )}
-        </div>
+        <BulkTriageBar
+          selectedCount={activeSelectedIds.length}
+          selectionBreakdownParts={selectionBreakdownParts}
+          eligibleAcknowledgeCount={eligibleAcknowledgeIds.length}
+          bulkPendingStatus={bulkPendingStatus}
+          requiresBreakingConfirmation={requiresBreakingConfirmation}
+          selectedBlockingBreakingCount={selectedBlockingBreakingCount}
+          confirmBreakingBulk={confirmBreakingBulk}
+          onConfirmBreakingChange={setConfirmBreakingBulk}
+          onBulkTriage={handleBulkTriage}
+          onClearSelection={handleClearSelection}
+        />
       )}
 
       {/* Triage Table */}
@@ -945,285 +902,639 @@ export function SchemaChangesPanel({
                 )}
               </div>
             ) : (
-              <ScrollableRegion ref={tableScrollRef} axis="x" ariaLabel="Schema changes table">
-                <table className="w-full min-w-[920px] border-collapse text-left">
-                  <thead>
-                    <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                      {canAuthorPolicies && (
-                        <th scope="col" className="w-10 pl-5 pr-2 py-2.5">
-                          <Checkbox
-                            ref={selectAllRef}
-                            aria-label="Select all schema changes"
-                            checked={allVisibleSelected}
-                            disabled={triageableFilteredChanges.length === 0 || isBulkPending}
-                            onChange={handleToggleSelectAll}
-                          />
-                        </th>
-                      )}
-                      <th scope="col" className="px-4 py-2.5">
-                        Change
-                      </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Table &amp; Column
-                      </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Details
-                      </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Impacted Policy
-                      </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Status
-                      </th>
-                      <th scope="col" className="px-4 py-2.5 text-right">
-                        Actions
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100 text-xs">
-                    {filteredChanges.map((change) => {
-                      const isBreaking = change.severity === 'breaking';
-                      const tableKey = `${change.schema_name}.${change.table_name}`;
-                      const targetLabel = change.column_name ?? tableKey;
-                      const primaryPolicy = change.affected_policies[0];
-                      const isTriaging = triagingRow?.id === change.id;
-                      const isTriageable = change.status !== 'resolved';
-                      const isSelected = isTriageable && selectedIds.has(change.id);
-
-                      return (
-                        <tr
-                          key={change.id}
-                          className={`align-top transition-colors ${
-                            isSelected
-                              ? 'bg-indigo-50 hover:bg-indigo-50'
-                              : 'bg-white hover:bg-slate-50'
-                          }`}
-                        >
-                          {canAuthorPolicies && (
-                            <td className="pl-5 pr-2 py-3">
-                              <Checkbox
-                                aria-label={`Select ${tableKey}${change.column_name ? ` ${change.column_name}` : ''}`}
-                                checked={isSelected}
-                                disabled={!isTriageable || isBulkPending}
-                                onChange={() => handleToggleRowSelection(change.id)}
-                                className="mt-0.5"
-                              />
-                            </td>
-                          )}
-
-                          {/* Change */}
-                          <td className="px-4 py-3 whitespace-nowrap">
-                            <div className="flex flex-col items-start gap-1">
-                              <span
-                                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
-                                  isBreaking
-                                    ? 'border-rose-300 bg-rose-50 text-rose-800'
-                                    : 'border-slate-300 bg-slate-100 text-slate-700'
-                                }`}
-                              >
-                                {isBreaking ? 'Breaking' : 'Non-breaking'}
-                              </span>
-                              <span className="font-semibold text-slate-900">
-                                {formatChangeKindLabel(change.change_kind)}
-                              </span>
-                            </div>
-                          </td>
-
-                          {/* Table & Column */}
-                          <td className="px-4 py-3">
-                            <div className="font-mono text-xs text-slate-600">{tableKey}</div>
-                            {change.column_name ? (
-                              <div className="font-mono text-xs font-semibold text-slate-900 mt-0.5">
-                                {change.column_name}
-                              </div>
-                            ) : (
-                              <div className="text-[11px] text-slate-500 mt-0.5">Table-level</div>
-                            )}
-                          </td>
-
-                          {/* Details */}
-                          <td className="px-4 py-3">
-                            <ChangeDetails change={change} />
-                          </td>
-
-                          {/* Impacted Policy */}
-                          <td className="px-4 py-3">
-                            {change.affected_policies.length === 0 ? (
-                              <span className="text-slate-500">None (deny-by-default)</span>
-                            ) : (
-                              <div className="flex flex-col items-start gap-1">
-                                {change.affected_policies.map((pol) => (
-                                  <button
-                                    key={`${pol.policy_id}-${pol.policy_version}`}
-                                    type="button"
-                                    onClick={() => onOpenPolicy?.(pol.policy_id, tableKey)}
-                                    className="inline-flex items-center gap-1 rounded-md border border-primary bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-900 hover:bg-indigo-100 transition-colors text-left"
-                                  >
-                                    <span>{pol.policy_name}</span>
-                                    <span className="font-mono text-[10px] text-indigo-700">
-                                      v{pol.policy_version}
-                                    </span>
-                                  </button>
-                                ))}
-                              </div>
-                            )}
-                          </td>
-
-                          {/* Status */}
-                          <td className="px-4 py-3">
-                            <StatusPill status={change.status} />
-                            {change.resolution_note &&
-                              (change.resolution_note.length > LONG_RESOLUTION_NOTE_THRESHOLD ? (
-                                <DetailPopover
-                                  heading="Resolution note"
-                                  content={change.resolution_note}
-                                  ariaLabel={`Resolution note for ${targetLabel}`}
-                                  scrollContainerRef={tableScrollRef}
-                                  resetKey={popoverResetKey}
-                                  triggerClassName="mt-1 block max-w-[220px] rounded-xs text-left text-[11px] text-slate-600 hover:text-slate-900 whitespace-normal wrap-anywhere cursor-pointer"
-                                >
-                                  <span>
-                                    {`${change.resolution_note
-                                      .slice(0, LONG_RESOLUTION_NOTE_THRESHOLD)
-                                      .trimEnd()}…`}
-                                  </span>
-                                  <span className="ml-1 font-medium text-indigo-700 underline underline-offset-2">
-                                    Read note
-                                  </span>
-                                </DetailPopover>
-                              ) : (
-                                <p className="mt-1 max-w-[220px] text-[11px] text-slate-500 whitespace-normal wrap-anywhere">
-                                  {change.resolution_note}
-                                </p>
-                              ))}
-                          </td>
-
-                          {/* Actions */}
-                          <td className="px-4 py-3 text-right">
-                            {isTriaging ? (
-                              <div className="inline-flex flex-col items-end gap-1.5 min-w-[230px]">
-                                <span className="text-[11px] font-semibold text-slate-700">
-                                  {triagingRow.targetStatus === 'acknowledged'
-                                    ? 'Acknowledge change'
-                                    : 'Mark change resolved'}
-                                </span>
-                                <TextInput
-                                  ref={triageNoteInputRef}
-                                  type="text"
-                                  aria-label={
-                                    triagingRow.targetStatus === 'acknowledged'
-                                      ? `Acknowledgement note for ${targetLabel}`
-                                      : `Resolution note for ${targetLabel}`
-                                  }
-                                  value={triageNote}
-                                  onChange={(e) => setTriageNote(e.target.value)}
-                                  onKeyDown={(e) => {
-                                    if (e.key === 'Escape' && !resolveMutation.isPending) {
-                                      e.preventDefault();
-                                      e.stopPropagation();
-                                      pendingRowFocusCloseRef.current = 'cancel';
-                                      setTriagingRow(null);
-                                      setTriageNote('');
-                                    }
-                                  }}
-                                  placeholder="Optional triage note…"
-                                  className="w-full rounded-md px-2 py-1 text-xs"
-                                />
-                                <span className="text-[11px] text-slate-600">
-                                  Do not include PHI. Max 1,024 bytes.
-                                </span>
-                                <div className="flex items-center gap-1.5">
-                                  <OutlinedButton
-                                    tone="primary"
-                                    disabled={resolveMutation.isPending}
-                                    onClick={() =>
-                                      handleConfirmRowTriage(change, triagingRow.targetStatus)
-                                    }
-                                    className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold"
-                                  >
-                                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                                    Confirm
-                                  </OutlinedButton>
-                                  <OutlinedButton
-                                    tone="neutral"
-                                    disabled={resolveMutation.isPending}
-                                    onClick={() => {
-                                      pendingRowFocusCloseRef.current = 'cancel';
-                                      setTriagingRow(null);
-                                      setTriageNote('');
-                                    }}
-                                    className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs"
-                                  >
-                                    <X className="h-3.5 w-3.5" aria-hidden="true" />
-                                    Cancel
-                                  </OutlinedButton>
-                                </div>
-                              </div>
-                            ) : (
-                              <div className="inline-flex flex-col items-end gap-1.5">
-                                {primaryPolicy && onOpenPolicy && (
-                                  <OutlinedButton
-                                    ref={setRowActionRef(`${change.id}:open-policy`)}
-                                    tone="primary"
-                                    onClick={() => onOpenPolicy(primaryPolicy.policy_id, tableKey)}
-                                    className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                                  >
-                                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                                    Open in Policy
-                                  </OutlinedButton>
-                                )}
-                                {canAuthorPolicies && isTriageable && (
-                                  <div className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
-                                    {change.status === 'unresolved' && (
-                                      <OutlinedButton
-                                        ref={setRowActionRef(`${change.id}:acknowledged`)}
-                                        tone="neutral"
-                                        disabled={isBulkPending}
-                                        onClick={() => {
-                                          setActionError(null);
-                                          setTriagingRow({
-                                            id: change.id,
-                                            targetStatus: 'acknowledged',
-                                          });
-                                          setTriageNote('');
-                                        }}
-                                        className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                                      >
-                                        Acknowledge
-                                      </OutlinedButton>
-                                    )}
-                                    <OutlinedButton
-                                      ref={setRowActionRef(`${change.id}:resolved`)}
-                                      tone="neutral"
-                                      disabled={isBulkPending}
-                                      onClick={() => {
-                                        setActionError(null);
-                                        setTriagingRow({
-                                          id: change.id,
-                                          targetStatus: 'resolved',
-                                        });
-                                        setTriageNote('');
-                                      }}
-                                      className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                                    >
-                                      Mark Resolved
-                                    </OutlinedButton>
-                                  </div>
-                                )}
-                              </div>
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </ScrollableRegion>
+              <SchemaChangesTable
+                filteredChanges={filteredChanges}
+                canAuthorPolicies={canAuthorPolicies}
+                selectAllRef={selectAllRef}
+                tableScrollRef={tableScrollRef}
+                allVisibleSelected={allVisibleSelected}
+                triageableCount={triageableFilteredChanges.length}
+                isBulkPending={isBulkPending}
+                selectedIds={selectedIds}
+                triagingRow={triagingRow}
+                isResolvePending={resolveMutation.isPending}
+                popoverResetKey={popoverResetKey}
+                onOpenPolicy={onOpenPolicy}
+                onToggleSelectAll={handleToggleSelectAll}
+                onToggleRowSelection={handleToggleRowSelection}
+                onStartRowTriage={handleStartRowTriage}
+                onConfirmRowTriage={handleConfirmRowTriage}
+                onCancelRowTriage={handleCancelRowTriage}
+                onRegisterActionRef={registerRowActionRef}
+              />
             )}
           </AsyncSection>
         )}
       </div>
     </section>
+  );
+}
+
+interface BulkTriageBarProps {
+  selectedCount: number;
+  selectionBreakdownParts: readonly string[];
+  eligibleAcknowledgeCount: number;
+  bulkPendingStatus: TriageTargetStatus | null;
+  requiresBreakingConfirmation: boolean;
+  selectedBlockingBreakingCount: number;
+  confirmBreakingBulk: boolean;
+  onConfirmBreakingChange: (checked: boolean) => void;
+  onBulkTriage: (targetStatus: TriageTargetStatus, noteText: string) => Promise<void>;
+  onClearSelection: () => void;
+}
+
+function BulkTriageBar({
+  selectedCount,
+  selectionBreakdownParts,
+  eligibleAcknowledgeCount,
+  bulkPendingStatus,
+  requiresBreakingConfirmation,
+  selectedBlockingBreakingCount,
+  confirmBreakingBulk,
+  onConfirmBreakingChange,
+  onBulkTriage,
+  onClearSelection,
+}: BulkTriageBarProps) {
+  const [bulkNote, setBulkNote] = useState('');
+  const isBulkPending = bulkPendingStatus !== null;
+
+  return (
+    <div data-testid="bulk-triage-bar" className="border-b border-indigo-200 bg-indigo-50">
+      {/* Top Band: Selection Summary, Note Input, and Bulk Actions */}
+      <div className="px-5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3 min-w-0 flex-1">
+          <div className="text-xs whitespace-nowrap">
+            <span className="font-semibold text-indigo-900">{selectedCount} visible selected</span>
+            {selectionBreakdownParts.length > 0 && (
+              <span className="ml-1.5 text-slate-600">({selectionBreakdownParts.join(' · ')})</span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+            <TextInput
+              type="text"
+              aria-label="Bulk triage note"
+              value={bulkNote}
+              disabled={isBulkPending}
+              onChange={(e) => setBulkNote(e.target.value)}
+              placeholder="Optional triage note for selected changes…"
+              className="w-full sm:w-64 rounded-md px-3 py-1.5 text-xs"
+            />
+            <span className="text-[11px] text-slate-600 whitespace-nowrap">
+              Blank keeps existing notes · No PHI · max 1,024 bytes
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <ActionButton
+            tone="outlined-primary"
+            pending={bulkPendingStatus === 'acknowledged'}
+            pendingLabel="Acknowledging…"
+            disabled={
+              isBulkPending ||
+              eligibleAcknowledgeCount === 0 ||
+              (requiresBreakingConfirmation && !confirmBreakingBulk)
+            }
+            disabledReason={
+              eligibleAcknowledgeCount === 0
+                ? 'All selected changes are already acknowledged.'
+                : requiresBreakingConfirmation && !confirmBreakingBulk
+                  ? 'Confirm breaking triage before submitting updates that affect blocked pipeline drift gates.'
+                  : undefined
+            }
+            onClick={() => void onBulkTriage('acknowledged', bulkNote)}
+            className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+          >
+            {`Acknowledge (${eligibleAcknowledgeCount})`}
+          </ActionButton>
+          <ActionButton
+            tone="primary"
+            pending={bulkPendingStatus === 'resolved'}
+            pendingLabel="Resolving…"
+            disabled={isBulkPending || (requiresBreakingConfirmation && !confirmBreakingBulk)}
+            disabledReason={
+              requiresBreakingConfirmation && !confirmBreakingBulk
+                ? 'Confirm breaking triage before submitting updates that affect blocked pipeline drift gates.'
+                : undefined
+            }
+            onClick={() => void onBulkTriage('resolved', bulkNote)}
+            className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+          >
+            {`Mark Resolved (${selectedCount})`}
+          </ActionButton>
+          <OutlinedButton
+            tone="neutral"
+            disabled={isBulkPending}
+            onClick={onClearSelection}
+            className="rounded-md px-2.5 py-1.5 text-xs font-medium whitespace-nowrap"
+          >
+            Clear
+          </OutlinedButton>
+        </div>
+      </div>
+
+      {/* Bottom Band: Integrated Rose-Tinted Drift-Gate Guard Strip */}
+      {requiresBreakingConfirmation && (
+        <div
+          data-testid="bulk-breaking-gate-guard"
+          className="border-t border-rose-200 bg-rose-50 px-5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs"
+        >
+          <div className="flex items-center gap-2 font-medium text-rose-900">
+            <ShieldAlert className="h-3.5 w-3.5 text-rose-700 shrink-0" aria-hidden="true" />
+            <span>
+              {selectedBlockingBreakingCount} selected breaking{' '}
+              {selectedBlockingBreakingCount === 1 ? 'change affects' : 'changes affect'} blocked
+              pipeline drift gates
+            </span>
+          </div>
+          <label className="inline-flex items-center gap-2 font-semibold text-rose-900 cursor-pointer select-none">
+            <Checkbox
+              checked={confirmBreakingBulk}
+              disabled={isBulkPending}
+              onChange={(e) => onConfirmBreakingChange(e.target.checked)}
+            />
+            <span>Confirm breaking triage</span>
+          </label>
+        </div>
+      )}
+    </div>
+  );
+}
+
+interface InlineTriageFormProps {
+  change: SchemaChange;
+  targetLabel: string;
+  targetStatus: TriageTargetStatus;
+  isPending: boolean;
+  onConfirm: (change: SchemaChange, targetStatus: TriageTargetStatus, noteText: string) => void;
+  onCancel: () => void;
+}
+
+function InlineTriageForm({
+  change,
+  targetLabel,
+  targetStatus,
+  isPending,
+  onConfirm,
+  onCancel,
+}: InlineTriageFormProps) {
+  const [triageNote, setTriageNote] = useState('');
+  const triageNoteInputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    triageNoteInputRef.current?.focus();
+  }, []);
+
+  return (
+    <div className="inline-flex flex-col items-end gap-1.5 min-w-[230px]">
+      <span className="text-[11px] font-semibold text-slate-700">
+        {targetStatus === 'acknowledged' ? 'Acknowledge change' : 'Mark change resolved'}
+      </span>
+      <TextInput
+        ref={triageNoteInputRef}
+        type="text"
+        aria-label={
+          targetStatus === 'acknowledged'
+            ? `Acknowledgement note for ${targetLabel}`
+            : `Resolution note for ${targetLabel}`
+        }
+        value={triageNote}
+        onChange={(e) => setTriageNote(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Escape' && !isPending) {
+            e.preventDefault();
+            e.stopPropagation();
+            onCancel();
+          }
+        }}
+        placeholder="Optional triage note…"
+        className="w-full rounded-md px-2 py-1 text-xs"
+      />
+      <span className="text-[11px] text-slate-600">Do not include PHI. Max 1,024 bytes.</span>
+      <div className="flex items-center gap-1.5">
+        <OutlinedButton
+          tone="primary"
+          disabled={isPending}
+          onClick={() => onConfirm(change, targetStatus, triageNote)}
+          className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold"
+        >
+          <Check className="h-3.5 w-3.5" aria-hidden="true" />
+          Confirm
+        </OutlinedButton>
+        <OutlinedButton
+          tone="neutral"
+          disabled={isPending}
+          onClick={onCancel}
+          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs"
+        >
+          <X className="h-3.5 w-3.5" aria-hidden="true" />
+          Cancel
+        </OutlinedButton>
+      </div>
+    </div>
+  );
+}
+
+interface SchemaChangeRowProps {
+  change: SchemaChange;
+  rowIndex: number;
+  canAuthorPolicies: boolean;
+  isSelected: boolean;
+  isBulkPending: boolean;
+  triagingTargetStatus: TriageTargetStatus | null;
+  isResolvePending: boolean;
+  popoverResetKey: string;
+  tableScrollRef: RefObject<HTMLDivElement | null>;
+  onOpenPolicy?: (policyId: string, tableKey?: string) => void;
+  onToggleSelection: (changeId: string) => void;
+  onStartRowTriage: (changeId: string, targetStatus: TriageTargetStatus) => void;
+  onConfirmRowTriage: (
+    change: SchemaChange,
+    targetStatus: TriageTargetStatus,
+    noteText: string,
+  ) => void;
+  onCancelRowTriage: () => void;
+  onRegisterActionRef: (key: string, el: HTMLButtonElement | null) => void;
+  measureElement: (node: HTMLTableRowElement | null) => void;
+}
+
+const SchemaChangeRow = memo(function SchemaChangeRow({
+  change,
+  rowIndex,
+  canAuthorPolicies,
+  isSelected,
+  isBulkPending,
+  triagingTargetStatus,
+  isResolvePending,
+  popoverResetKey,
+  tableScrollRef,
+  onOpenPolicy,
+  onToggleSelection,
+  onStartRowTriage,
+  onConfirmRowTriage,
+  onCancelRowTriage,
+  onRegisterActionRef,
+  measureElement,
+}: SchemaChangeRowProps) {
+  const rowRef = useRef<HTMLTableRowElement | null>(null);
+  const isBreaking = change.severity === 'breaking';
+  const tableKey = `${change.schema_name}.${change.table_name}`;
+  const targetLabel = change.column_name ?? tableKey;
+  const primaryPolicy = change.affected_policies[0];
+  const isTriageable = change.status !== 'resolved';
+
+  const setRowRef = useCallback(
+    (node: HTMLTableRowElement | null) => {
+      rowRef.current = node;
+      measureElement(node);
+    },
+    [measureElement],
+  );
+
+  useLayoutEffect(() => {
+    if (rowRef.current) {
+      measureElement(rowRef.current);
+    }
+  }, [triagingTargetStatus, measureElement]);
+
+  return (
+    <tr
+      ref={setRowRef}
+      data-index={rowIndex}
+      aria-rowindex={rowIndex + 2}
+      className={`align-top transition-colors ${
+        isSelected ? 'bg-indigo-50 hover:bg-indigo-50' : 'bg-white hover:bg-slate-50'
+      }`}
+    >
+      {canAuthorPolicies && (
+        <td className="pl-5 pr-2 py-3">
+          <Checkbox
+            aria-label={`Select ${tableKey}${change.column_name ? ` ${change.column_name}` : ''}`}
+            checked={isSelected}
+            disabled={!isTriageable || isBulkPending}
+            onChange={() => onToggleSelection(change.id)}
+            className="mt-0.5"
+          />
+        </td>
+      )}
+
+      {/* Change */}
+      <td className="px-4 py-3 whitespace-nowrap">
+        <div className="flex flex-col items-start gap-1">
+          <span
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-bold uppercase tracking-wide ${
+              isBreaking
+                ? 'border-rose-300 bg-rose-50 text-rose-800'
+                : 'border-slate-300 bg-slate-100 text-slate-700'
+            }`}
+          >
+            {isBreaking ? 'Breaking' : 'Non-breaking'}
+          </span>
+          <span className="font-semibold text-slate-900">
+            {formatChangeKindLabel(change.change_kind)}
+          </span>
+        </div>
+      </td>
+
+      {/* Table & Column */}
+      <td className="px-4 py-3">
+        <div className="font-mono text-xs text-slate-600">{tableKey}</div>
+        {change.column_name ? (
+          <div className="font-mono text-xs font-semibold text-slate-900 mt-0.5">
+            {change.column_name}
+          </div>
+        ) : (
+          <div className="text-[11px] text-slate-500 mt-0.5">Table-level</div>
+        )}
+      </td>
+
+      {/* Details */}
+      <td className="px-4 py-3">
+        <ChangeDetails change={change} />
+      </td>
+
+      {/* Impacted Policy */}
+      <td className="px-4 py-3">
+        {change.affected_policies.length === 0 ? (
+          <span className="text-slate-500">None (deny-by-default)</span>
+        ) : (
+          <div className="flex flex-col items-start gap-1">
+            {change.affected_policies.map((pol) => (
+              <button
+                key={`${pol.policy_id}-${pol.policy_version}`}
+                type="button"
+                onClick={() => onOpenPolicy?.(pol.policy_id, tableKey)}
+                className="inline-flex items-center gap-1 rounded-md border border-primary bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-900 hover:bg-indigo-100 transition-colors text-left"
+              >
+                <span>{pol.policy_name}</span>
+                <span className="font-mono text-[10px] text-indigo-700">v{pol.policy_version}</span>
+              </button>
+            ))}
+          </div>
+        )}
+      </td>
+
+      {/* Status */}
+      <td className="px-4 py-3">
+        <StatusPill status={change.status} />
+        {change.resolution_note &&
+          (change.resolution_note.length > LONG_RESOLUTION_NOTE_THRESHOLD ? (
+            <DetailPopover
+              heading="Resolution note"
+              content={change.resolution_note}
+              ariaLabel={`Resolution note for ${targetLabel}`}
+              scrollContainerRef={tableScrollRef}
+              resetKey={popoverResetKey}
+              triggerClassName="mt-1 block max-w-[220px] rounded-xs text-left text-[11px] text-slate-600 hover:text-slate-900 whitespace-normal wrap-anywhere cursor-pointer"
+            >
+              <span>
+                {`${change.resolution_note.slice(0, LONG_RESOLUTION_NOTE_THRESHOLD).trimEnd()}…`}
+              </span>
+              <span className="ml-1 font-medium text-indigo-700 underline underline-offset-2">
+                Read note
+              </span>
+            </DetailPopover>
+          ) : (
+            <p className="mt-1 max-w-[220px] text-[11px] text-slate-500 whitespace-normal wrap-anywhere">
+              {change.resolution_note}
+            </p>
+          ))}
+      </td>
+
+      {/* Actions */}
+      <td className="px-4 py-3 text-right">
+        {triagingTargetStatus ? (
+          <InlineTriageForm
+            key={`${change.id}:${triagingTargetStatus}`}
+            change={change}
+            targetLabel={targetLabel}
+            targetStatus={triagingTargetStatus}
+            isPending={isResolvePending}
+            onConfirm={onConfirmRowTriage}
+            onCancel={onCancelRowTriage}
+          />
+        ) : (
+          <div className="inline-flex flex-col items-end gap-1.5">
+            {primaryPolicy && onOpenPolicy && (
+              <OutlinedButton
+                ref={(el) => onRegisterActionRef(`${change.id}:open-policy`, el)}
+                tone="primary"
+                onClick={() => onOpenPolicy(primaryPolicy.policy_id, tableKey)}
+                className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+              >
+                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                Open in Policy
+              </OutlinedButton>
+            )}
+            {canAuthorPolicies && isTriageable && (
+              <div className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
+                {change.status === 'unresolved' && (
+                  <OutlinedButton
+                    ref={(el) => onRegisterActionRef(`${change.id}:acknowledged`, el)}
+                    tone="neutral"
+                    disabled={isBulkPending}
+                    onClick={() => onStartRowTriage(change.id, 'acknowledged')}
+                    className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                  >
+                    Acknowledge
+                  </OutlinedButton>
+                )}
+                <OutlinedButton
+                  ref={(el) => onRegisterActionRef(`${change.id}:resolved`, el)}
+                  tone="neutral"
+                  disabled={isBulkPending}
+                  onClick={() => onStartRowTriage(change.id, 'resolved')}
+                  className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                >
+                  Mark Resolved
+                </OutlinedButton>
+              </div>
+            )}
+          </div>
+        )}
+      </td>
+    </tr>
+  );
+});
+
+interface SchemaChangesTableProps {
+  filteredChanges: readonly SchemaChange[];
+  canAuthorPolicies: boolean;
+  selectAllRef: RefObject<HTMLInputElement | null>;
+  tableScrollRef: RefObject<HTMLDivElement | null>;
+  allVisibleSelected: boolean;
+  triageableCount: number;
+  isBulkPending: boolean;
+  selectedIds: ReadonlySet<string>;
+  triagingRow: { id: string; targetStatus: TriageTargetStatus } | null;
+  isResolvePending: boolean;
+  popoverResetKey: string;
+  onOpenPolicy?: (policyId: string, tableKey?: string) => void;
+  onToggleSelectAll: () => void;
+  onToggleRowSelection: (changeId: string) => void;
+  onStartRowTriage: (changeId: string, targetStatus: TriageTargetStatus) => void;
+  onConfirmRowTriage: (
+    change: SchemaChange,
+    targetStatus: TriageTargetStatus,
+    noteText: string,
+  ) => void;
+  onCancelRowTriage: () => void;
+  onRegisterActionRef: (key: string, el: HTMLButtonElement | null) => void;
+}
+
+function SchemaChangesTable({
+  filteredChanges,
+  canAuthorPolicies,
+  selectAllRef,
+  tableScrollRef,
+  allVisibleSelected,
+  triageableCount,
+  isBulkPending,
+  selectedIds,
+  triagingRow,
+  isResolvePending,
+  popoverResetKey,
+  onOpenPolicy,
+  onToggleSelectAll,
+  onToggleRowSelection,
+  onStartRowTriage,
+  onConfirmRowTriage,
+  onCancelRowTriage,
+  onRegisterActionRef,
+}: SchemaChangesTableProps) {
+  const getItemKey = useCallback(
+    (index: number) => filteredChanges[index]?.id ?? index,
+    [filteredChanges],
+  );
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: filteredChanges.length,
+    getScrollElement: () => tableScrollRef.current,
+    getItemKey,
+    estimateSize: () => ESTIMATED_ROW_HEIGHT_PX,
+    overscan: VIRTUAL_TABLE_OVERSCAN,
+    initialRect: VIRTUAL_TABLE_INITIAL_RECT,
+    observeElementRect: observeElementRectWithFallback,
+    measureElement: (element) => {
+      const height = element.getBoundingClientRect().height;
+      return height > 0 ? height : ESTIMATED_ROW_HEIGHT_PX;
+    },
+  });
+
+  const measureRowElement = useCallback(
+    (node: HTMLTableRowElement | null) => {
+      rowVirtualizer.measureElement(node);
+    },
+    [rowVirtualizer],
+  );
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+  const topSpacerHeight = virtualRows.length > 0 ? virtualRows[0]!.start : 0;
+  const bottomSpacerHeight =
+    virtualRows.length > 0
+      ? Math.max(0, totalHeight - virtualRows[virtualRows.length - 1]!.end)
+      : 0;
+  const columnCount = canAuthorPolicies ? 7 : 6;
+
+  return (
+    <ScrollableRegion
+      ref={tableScrollRef}
+      axis="both"
+      ariaLabel="Schema changes table"
+      scrollPaddingTop={STICKY_HEADER_SCROLL_PADDING_TOP_PX}
+      className="max-h-[560px]"
+    >
+      <table
+        aria-rowcount={filteredChanges.length + 1}
+        className="w-full min-w-[920px] border-collapse text-left"
+      >
+        <thead className="sticky top-0 z-10 bg-slate-50">
+          <tr
+            aria-rowindex={1}
+            className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500"
+          >
+            {canAuthorPolicies && (
+              <th scope="col" className="w-10 pl-5 pr-2 py-2.5">
+                <Checkbox
+                  ref={selectAllRef}
+                  aria-label="Select all schema changes"
+                  checked={allVisibleSelected}
+                  disabled={triageableCount === 0 || isBulkPending}
+                  onChange={onToggleSelectAll}
+                />
+              </th>
+            )}
+            <th scope="col" className="px-4 py-2.5">
+              Change
+            </th>
+            <th scope="col" className="px-4 py-2.5">
+              Table &amp; Column
+            </th>
+            <th scope="col" className="px-4 py-2.5">
+              Details
+            </th>
+            <th scope="col" className="px-4 py-2.5">
+              Impacted Policy
+            </th>
+            <th scope="col" className="px-4 py-2.5">
+              Status
+            </th>
+            <th scope="col" className="px-4 py-2.5 text-right">
+              Actions
+            </th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100 text-xs">
+          {topSpacerHeight > 0 && (
+            <tr aria-hidden="true" data-virtual-spacer="top" className="border-0">
+              <td
+                colSpan={columnCount}
+                style={{ height: topSpacerHeight, padding: 0, border: 0 }}
+              />
+            </tr>
+          )}
+          {virtualRows.map((virtualRow) => {
+            const change = filteredChanges[virtualRow.index];
+            if (!change) return null;
+            const isTriaging = triagingRow?.id === change.id;
+            const isTriageable = change.status !== 'resolved';
+            const isSelected = isTriageable && selectedIds.has(change.id);
+
+            return (
+              <SchemaChangeRow
+                key={change.id}
+                change={change}
+                rowIndex={virtualRow.index}
+                canAuthorPolicies={canAuthorPolicies}
+                isSelected={isSelected}
+                isBulkPending={isBulkPending}
+                triagingTargetStatus={isTriaging ? triagingRow.targetStatus : null}
+                isResolvePending={isTriaging && isResolvePending}
+                popoverResetKey={popoverResetKey}
+                tableScrollRef={tableScrollRef}
+                onOpenPolicy={onOpenPolicy}
+                onToggleSelection={onToggleRowSelection}
+                onStartRowTriage={onStartRowTriage}
+                onConfirmRowTriage={onConfirmRowTriage}
+                onCancelRowTriage={onCancelRowTriage}
+                onRegisterActionRef={onRegisterActionRef}
+                measureElement={measureRowElement}
+              />
+            );
+          })}
+          {bottomSpacerHeight > 0 && (
+            <tr aria-hidden="true" data-virtual-spacer="bottom" className="border-0">
+              <td
+                colSpan={columnCount}
+                style={{ height: bottomSpacerHeight, padding: 0, border: 0 }}
+              />
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </ScrollableRegion>
   );
 }
 

@@ -1,11 +1,16 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { SCHEMA_CHANGE_RESOLVE_CONCURRENCY_LIMIT } from '../api/hooks';
 import type { SchemaChange } from '../api/types';
+import { SchemaChangesPanel } from '../components/SchemaChangesPanel';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
+import { SessionProvider } from '../context/SessionContext';
 import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE, SNAP_CLINICAL_FULL } from '../mocks/data';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -702,5 +707,244 @@ describe('Schema drift ledger UI', () => {
 
     expect(peakConcurrent).toBeGreaterThan(1);
     expect(peakConcurrent).toBeLessThanOrEqual(SCHEMA_CHANGE_RESOLVE_CONCURRENCY_LIMIT);
+  });
+
+  it('virtualizes 1,000 schema changes, updates the scroll window, isolates BulkTriageBar and InlineTriageForm keystrokes from row re-renders, and filters in a single pass', () => {
+    let rowKindReads = 0;
+    let detailsReads = 0;
+    const changes: SchemaChange[] = Array.from({ length: 1000 }, (_, idx) => {
+      const padded = String(idx).padStart(4, '0');
+      const changeKindValue = idx % 2 === 0 ? ('column_added' as const) : ('type_changed' as const);
+      const detailsValue = `synthetic drift detail ${padded}`;
+      const base: SchemaChange = {
+        id: `chg-${padded}`,
+        connection_id: CONN_CLINICAL,
+        snapshot_id: SNAP_CLINICAL_FULL,
+        previous_snapshot_id: SNAP_CLINICAL_FULL,
+        schema_name: 'dbo',
+        table_name: `Table_${String(idx % 20).padStart(2, '0')}`,
+        column_name: `col_${padded}`,
+        change_kind: changeKindValue,
+        severity: idx % 5 === 0 ? 'breaking' : 'non_breaking',
+        previous_native_type: idx % 2 === 0 ? null : 'varchar(32)',
+        new_native_type: 'varchar(128)',
+        previous_logical_type: idx % 2 === 0 ? null : 'utf8',
+        new_logical_type: 'utf8',
+        previous_nullable: null,
+        new_nullable: true,
+        previous_is_primary_key: null,
+        new_is_primary_key: false,
+        details: detailsValue,
+        affected_policy_ids: [],
+        affected_policies: [],
+        status: 'unresolved',
+        resolved_by: null,
+        resolved_at: null,
+        resolution_note: null,
+        detected_at: '2026-12-01T02:00:04Z',
+      };
+      Object.defineProperties(base, {
+        change_kind: {
+          enumerable: true,
+          get() {
+            rowKindReads += 1;
+            return changeKindValue;
+          },
+        },
+        details: {
+          enumerable: true,
+          get() {
+            detailsReads += 1;
+            return detailsValue;
+          },
+        },
+      });
+      return base;
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, staleTime: Infinity } },
+    });
+    queryClient.setQueryData(
+      [
+        'schema-changes',
+        {
+          connection_id: CONN_CLINICAL,
+          snapshot_id: SNAP_CLINICAL_FULL,
+          status: null,
+          severity: null,
+        },
+      ],
+      changes,
+    );
+    queryClient.setQueryData(['pipelines'], []);
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={issueMockSession('alex.steward')}>
+          <LiveAnnouncerProvider>
+            <SchemaChangesPanel connectionId={CONN_CLINICAL} snapshotId={SNAP_CLINICAL_FULL} />
+          </LiveAnnouncerProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const tableRegion = screen.getByRole('region', { name: /schema changes table/i });
+    expect(tableRegion.className).toContain('overflow-auto');
+    expect(tableRegion.className).toContain('max-h-[560px]');
+    expect(tableRegion.style.scrollPaddingTop).toBe('40px');
+
+    const table = within(tableRegion).getByRole('table');
+    expect(table).toHaveAttribute('aria-rowcount', '1001');
+
+    const initialDataRows = tableRegion.querySelectorAll('tbody tr[data-index]');
+    expect(initialDataRows.length).toBeGreaterThan(0);
+    expect(initialDataRows.length).toBeLessThan(40);
+    expect(initialDataRows[0]).toHaveAttribute('aria-rowindex', '2');
+    expect(tableRegion.querySelector('tbody tr[data-virtual-spacer="bottom"]')).not.toBeNull();
+    expect(within(tableRegion).getByText('col_0000')).toBeInTheDocument();
+    expect(within(tableRegion).queryByText('col_0500')).not.toBeInTheDocument();
+
+    // Scroll down to ~row 500 (500 * 68px = 34000px) and verify the virtual window updates.
+    Object.defineProperty(tableRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 34000,
+    });
+    fireEvent.scroll(tableRegion);
+
+    const scrolledDataRows = tableRegion.querySelectorAll('tbody tr[data-index]');
+    expect(scrolledDataRows.length).toBeGreaterThan(0);
+    expect(scrolledDataRows.length).toBeLessThan(40);
+    expect(tableRegion.querySelector('tbody tr[data-virtual-spacer="top"]')).not.toBeNull();
+    expect(tableRegion.querySelector('tbody tr[data-virtual-spacer="bottom"]')).not.toBeNull();
+    expect(within(tableRegion).queryByText('col_0000')).not.toBeInTheDocument();
+    expect(within(tableRegion).getByText('col_0500')).toBeInTheDocument();
+
+    // Scroll back to top.
+    Object.defineProperty(tableRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 0,
+    });
+    fireEvent.scroll(tableRegion);
+    expect(within(tableRegion).getByText('col_0000')).toBeInTheDocument();
+
+    // Toggling one row re-renders only that row (not all mounted sibling rows).
+    rowKindReads = 0;
+    fireEvent.click(screen.getByLabelText(/select dbo\.table_00 col_0000/i));
+    expect(rowKindReads).toBeGreaterThan(0);
+    expect(rowKindReads).toBeLessThan(10);
+
+    // Typing in BulkTriageBar triggers zero SchemaChangeRow re-renders.
+    const bulkNoteInput = screen.getByLabelText(/bulk triage note/i);
+    rowKindReads = 0;
+    for (const value of ['a', 'ab', 'abc', 'abcd', 'abcde']) {
+      fireEvent.change(bulkNoteInput, { target: { value } });
+    }
+    expect(rowKindReads).toBe(0);
+
+    // Typing in InlineTriageForm triggers zero SchemaChangeRow re-renders.
+    const firstRow = within(tableRegion).getByText('col_0000').closest('tr')!;
+    fireEvent.click(within(firstRow).getByRole('button', { name: /^acknowledge$/i }));
+    const inlineNoteInput = within(firstRow).getByLabelText(/acknowledgement note for col_0000/i);
+    rowKindReads = 0;
+    for (const value of ['x', 'xy', 'xyz', 'xyza', 'xyzab']) {
+      fireEvent.change(inlineNoteInput, { target: { value } });
+    }
+    expect(rowKindReads).toBe(0);
+
+    // Clear selection, then verify single-pass search filtering over precomputed haystacks.
+    fireEvent.click(screen.getByRole('button', { name: /^clear$/i }));
+    const searchInput = screen.getByLabelText(/filter schema changes/i);
+    const includesSpy = vi.spyOn(String.prototype, 'includes');
+    detailsReads = 0;
+    try {
+      fireEvent.change(searchInput, { target: { value: 'col_0500' } });
+      const searchMatchCalls = includesSpy.mock.calls.filter(([arg]) => arg === 'col_0500').length;
+      expect(searchMatchCalls).toBe(1000);
+      expect(detailsReads).toBe(0);
+    } finally {
+      includesSpy.mockRestore();
+    }
+
+    expect(table).toHaveAttribute('aria-rowcount', '2');
+    expect(tableRegion.querySelectorAll('tbody tr[data-index]')).toHaveLength(1);
+    expect(within(tableRegion).getByText('col_0500')).toBeInTheDocument();
+  });
+
+  it('restores focus to select-all when a triaging row scrolls out of view before triage finishes', async () => {
+    const changes: SchemaChange[] = Array.from({ length: 100 }, (_, idx) => {
+      const padded = String(idx).padStart(3, '0');
+      return {
+        id: `chg-${padded}`,
+        connection_id: CONN_CLINICAL,
+        snapshot_id: SNAP_CLINICAL_FULL,
+        previous_snapshot_id: SNAP_CLINICAL_FULL,
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        column_name: `col_${padded}`,
+        change_kind: 'column_added',
+        severity: 'non_breaking',
+        previous_native_type: null,
+        new_native_type: 'varchar(64)',
+        previous_logical_type: null,
+        new_logical_type: 'utf8',
+        previous_nullable: null,
+        new_nullable: true,
+        previous_is_primary_key: null,
+        new_is_primary_key: false,
+        details: `column added col_${padded}`,
+        affected_policy_ids: [],
+        affected_policies: [],
+        status: 'unresolved',
+        resolved_by: null,
+        resolved_at: null,
+        resolution_note: null,
+        detected_at: '2026-12-01T02:00:04Z',
+      };
+    });
+
+    const deferred: { finish: (() => void) | null } = { finish: null };
+    server.use(
+      http.get(`${API_BASE}/schema-changes`, () => HttpResponse.json(changes)),
+      http.post(
+        `${API_BASE}/schema-changes/:id/resolve`,
+        () =>
+          new Promise((resolve) => {
+            deferred.finish = () => {
+              changes[0]!.status = 'acknowledged';
+              resolve(HttpResponse.json({ ...changes[0]! }));
+            };
+          }),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const tableRegion = await screen.findByRole('region', { name: /schema changes table/i });
+    expect(await within(tableRegion).findByText('col_000')).toBeInTheDocument();
+
+    const firstRow = within(tableRegion).getByText('col_000').closest('tr')!;
+    await user.click(within(firstRow).getByRole('button', { name: /^acknowledge$/i }));
+    await user.click(within(firstRow).getByRole('button', { name: /^confirm$/i }));
+
+    // Scroll the triaging row out of the virtual viewport while the resolve request is in flight.
+    Object.defineProperty(tableRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 4000,
+    });
+    fireEvent.scroll(tableRegion);
+    expect(within(tableRegion).queryByText('col_000')).not.toBeInTheDocument();
+
+    // Complete the resolve request; focus must fall back to the select-all checkbox.
+    deferred.finish?.();
+    const selectAll = screen.getByLabelText(/select all schema changes/i);
+    await waitFor(() => {
+      expect(selectAll).toHaveFocus();
+    });
   });
 });
