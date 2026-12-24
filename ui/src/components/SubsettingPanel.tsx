@@ -1,4 +1,5 @@
-import { memo, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertTriangle,
   ArrowDown,
@@ -36,13 +37,17 @@ import {
   buildSubsetGraphPreview,
   type SubsetGraphPreview,
   type SubsetPreviewRole,
+  type SubsetPreviewStep,
   type SubsetTableSummary,
 } from '../lib/subsetGraph';
+import { useDebouncedValue } from '../lib/useDebouncedValue';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { Checkbox, ClearableTextInput, FieldError, Select, TextInput } from './FormControls';
 import { LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 import { SubsetCascadeGraph } from './SubsetCascadeGraph';
+import { VirtualizedList } from './VirtualizedList';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 
 interface VirtualFkColumnPair {
@@ -159,6 +164,366 @@ const ZOOM_MAX = 1.75;
 const ZOOM_STEP = 0.15;
 
 const SUBSET_ESTIMATE_DEBOUNCE_MS = 150;
+const SEARCH_FILTER_DEBOUNCE_MS = 150;
+const LAZY_TARGET_SELECT_THRESHOLD = 50;
+const VIRTUAL_OVERSCAN = 8;
+const WAVES_LIST_INITIAL_RECT = { width: 720, height: 420 } as const;
+const TABLE_LIST_INITIAL_RECT = { width: 720, height: 420 } as const;
+const WAVE_HEADER_ESTIMATE_PX = 34;
+const WAVE_STEP_ESTIMATE_PX = 44;
+const TABLE_ROW_ESTIMATE_PX = 36;
+const TABLE_HEADER_HEIGHT_PX = 36;
+
+type FlattenedWaveItem =
+  | { kind: 'wave-header'; waveIndex: number; isFirstWave: boolean }
+  | {
+      kind: 'wave-step';
+      waveIndex: number;
+      step: SubsetPreviewStep;
+      isFirstInWave: boolean;
+      isLastInWave: boolean;
+    };
+
+interface FormattedTableRow {
+  table_ref: string;
+  wave_index: number;
+  role: SubsetPreviewRole;
+  roleBadgeClassName: string;
+  roleText: string;
+  hasEstimate: boolean;
+  source_rows: number | null;
+  estimated_output_rows: number | null;
+  row_retention_pct: number | null;
+  source_bytes: number | null;
+  estimated_output_bytes: number | null;
+  sourceRowsText: string | null;
+  estimatedOutputRowsText: string | null;
+  retentionText: string | null;
+  sourceBytesText: string | null;
+  estimatedOutputBytesText: string | null;
+}
+
+function renderVolumeCell(
+  formatted: string | null,
+  hasEstimate: boolean,
+  hasEstimateError: boolean,
+) {
+  if (formatted !== null) {
+    return formatted;
+  }
+  if (hasEstimate && !hasEstimateError) {
+    return 'Unknown';
+  }
+  return (
+    <>
+      <span aria-hidden="true" className="text-slate-400">
+        -
+      </span>
+      <span className="sr-only">Estimate unavailable</span>
+    </>
+  );
+}
+
+interface WaveStepRowProps {
+  step: SubsetPreviewStep;
+  tableEst: TableSubsetEstimate | undefined;
+  isFirstInWave: boolean;
+  isLastInWave: boolean;
+}
+
+const WaveStepRow = memo(function WaveStepRow({
+  step,
+  tableEst,
+  isFirstInWave,
+  isLastInWave,
+}: WaveStepRowProps) {
+  return (
+    <div
+      className={`flex flex-wrap items-center justify-between gap-2 border-x border-slate-200 bg-white px-3 py-1.5 text-xs ${
+        isFirstInWave ? '' : 'border-t border-slate-100'
+      } ${isLastInWave ? 'rounded-b-md border-b pb-2' : ''}`}
+    >
+      <div className="flex flex-wrap items-center gap-2 min-w-0">
+        <span className="font-mono font-medium text-slate-900">{step.table}</span>
+        <span
+          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleBadgeClass(step.role, step.isUnionTarget)}`}
+        >
+          {roleLabel(step.role, step.samplePercent, step.isUnionTarget)}
+        </span>
+      </div>
+      <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1">
+        {step.incomingEdges.length > 0 && (
+          <span className="inline-flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-600">
+            {step.incomingEdges.map((e, edgeIdx) => (
+              <span
+                key={`${e.origin}:${e.fromTable}:${e.constraintName}:${edgeIdx}`}
+                className="inline-flex items-center gap-1.5"
+              >
+                {edgeIdx > 0 && <span aria-hidden="true">·</span>}
+                <span>
+                  {e.direction === 'parent_to_child'
+                    ? `← ${e.fromTable} (${e.columns.join(', ')} → ${e.referencedColumns.join(', ')})`
+                    : `← refs from ${e.fromTable} (${e.columns.join(', ')})`}
+                </span>
+                {e.origin === 'virtual' && (
+                  <span className="rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-violet-800">
+                    Virtual
+                  </span>
+                )}
+              </span>
+            ))}
+          </span>
+        )}
+        {tableEst && (
+          <div className="flex flex-wrap items-center gap-x-3 font-mono tabular-nums text-[11px] text-slate-600">
+            <span>{formatTableRowFlow(tableEst)}</span>
+            <span>{formatTableByteFlow(tableEst)}</span>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+});
+
+interface SubsetVolumeTableRowProps {
+  row: FormattedTableRow;
+  hasEstimateError: boolean;
+}
+
+const SubsetVolumeTableRow = memo(function SubsetVolumeTableRow({
+  row,
+  hasEstimateError,
+}: SubsetVolumeTableRowProps) {
+  return (
+    <tr className="hover:bg-slate-50/60">
+      <td className="px-3 py-2 font-mono font-medium text-slate-900">{row.table_ref}</td>
+      <td className="px-2.5 py-2 font-mono tabular-nums text-slate-600">
+        Wave {row.wave_index + 1}
+      </td>
+      <td className="px-2.5 py-2">
+        <span
+          className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${row.roleBadgeClassName}`}
+        >
+          {row.roleText}
+        </span>
+      </td>
+      <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
+        {renderVolumeCell(row.sourceRowsText, row.hasEstimate, hasEstimateError)}
+      </td>
+      <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-900">
+        {renderVolumeCell(row.estimatedOutputRowsText, row.hasEstimate, hasEstimateError)}
+      </td>
+      <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
+        {renderVolumeCell(row.retentionText, row.hasEstimate, hasEstimateError)}
+      </td>
+      <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
+        {renderVolumeCell(row.sourceBytesText, row.hasEstimate, hasEstimateError)}
+      </td>
+      <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900">
+        {renderVolumeCell(row.estimatedOutputBytesText, row.hasEstimate, hasEstimateError)}
+      </td>
+    </tr>
+  );
+});
+
+interface SubsetVolumeTableProps {
+  rows: readonly FormattedTableRow[];
+  hasEstimateError: boolean;
+  sortField: TableSortField;
+  sortDir: SortDirection;
+  onSort: (field: TableSortField) => void;
+}
+
+function SubsetVolumeTable({
+  rows,
+  hasEstimateError,
+  sortField,
+  sortDir,
+  onSort,
+}: SubsetVolumeTableProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => TABLE_ROW_ESTIMATE_PX,
+    overscan: VIRTUAL_OVERSCAN,
+    initialRect: TABLE_LIST_INITIAL_RECT,
+    getItemKey: (index) => rows[index]?.table_ref ?? index,
+    observeElementRect: observeElementRectWithFallback,
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+  const paddingTop = virtualRows.length > 0 ? virtualRows[0]!.start : 0;
+  const paddingBottom =
+    virtualRows.length > 0
+      ? Math.max(0, totalHeight - virtualRows[virtualRows.length - 1]!.end)
+      : 0;
+
+  const ariaSortFor = (field: TableSortField): 'ascending' | 'descending' | 'none' => {
+    if (sortField !== field) return 'none';
+    return sortDir === 'asc' ? 'ascending' : 'descending';
+  };
+
+  const sortButtonClass = (field: TableSortField, align: 'left' | 'right'): string => {
+    const base =
+      align === 'right'
+        ? 'inline-flex items-center justify-end gap-1'
+        : 'inline-flex items-center gap-1';
+    return sortField === field
+      ? `${base} font-semibold text-indigo-700`
+      : `${base} hover:text-slate-900`;
+  };
+
+  const renderSortIcon = (field: TableSortField) => {
+    if (sortField !== field) {
+      return <ArrowUpDown className="h-3 w-3 text-slate-400" aria-hidden="true" />;
+    }
+    return sortDir === 'asc' ? (
+      <ArrowUp className="h-3 w-3 text-indigo-700" aria-hidden="true" />
+    ) : (
+      <ArrowDown className="h-3 w-3 text-indigo-700" aria-hidden="true" />
+    );
+  };
+
+  return (
+    <ScrollableRegion
+      ref={scrollContainerRef}
+      axis="both"
+      ariaLabel="Subset volume table"
+      scrollPaddingTop={TABLE_HEADER_HEIGHT_PX}
+      className="max-h-[420px] rounded-md border border-slate-200 bg-white"
+    >
+      <table className="w-full border-collapse text-left text-xs">
+        <thead className="sticky top-0 z-10">
+          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
+            <th scope="col" aria-sort={ariaSortFor('table')} className="px-3 py-2">
+              <button
+                type="button"
+                onClick={() => onSort('table')}
+                className={sortButtonClass('table', 'left')}
+              >
+                Table {renderSortIcon('table')}
+              </button>
+            </th>
+            <th scope="col" aria-sort={ariaSortFor('wave')} className="px-2.5 py-2">
+              <button
+                type="button"
+                onClick={() => onSort('wave')}
+                className={sortButtonClass('wave', 'left')}
+              >
+                Wave {renderSortIcon('wave')}
+              </button>
+            </th>
+            <th scope="col" className="px-2.5 py-2">
+              Role
+            </th>
+            <th
+              scope="col"
+              aria-sort={ariaSortFor('source_rows')}
+              className="px-2.5 py-2 text-right"
+            >
+              <button
+                type="button"
+                onClick={() => onSort('source_rows')}
+                className={sortButtonClass('source_rows', 'right')}
+              >
+                Source rows {renderSortIcon('source_rows')}
+              </button>
+            </th>
+            <th
+              scope="col"
+              aria-sort={ariaSortFor('estimated_output_rows')}
+              className="px-2.5 py-2 text-right"
+            >
+              <button
+                type="button"
+                onClick={() => onSort('estimated_output_rows')}
+                className={sortButtonClass('estimated_output_rows', 'right')}
+              >
+                Est. output rows {renderSortIcon('estimated_output_rows')}
+              </button>
+            </th>
+            <th
+              scope="col"
+              aria-sort={ariaSortFor('row_retention_pct')}
+              className="px-2.5 py-2 text-right"
+            >
+              <button
+                type="button"
+                onClick={() => onSort('row_retention_pct')}
+                className={sortButtonClass('row_retention_pct', 'right')}
+              >
+                Retention {renderSortIcon('row_retention_pct')}
+              </button>
+            </th>
+            <th
+              scope="col"
+              aria-sort={ariaSortFor('source_bytes')}
+              className="px-2.5 py-2 text-right"
+            >
+              <button
+                type="button"
+                onClick={() => onSort('source_bytes')}
+                className={sortButtonClass('source_bytes', 'right')}
+              >
+                Source bytes {renderSortIcon('source_bytes')}
+              </button>
+            </th>
+            <th
+              scope="col"
+              aria-sort={ariaSortFor('estimated_output_bytes')}
+              className="px-3 py-2 text-right"
+            >
+              <button
+                type="button"
+                onClick={() => onSort('estimated_output_bytes')}
+                className={sortButtonClass('estimated_output_bytes', 'right')}
+              >
+                Est. output bytes {renderSortIcon('estimated_output_bytes')}
+              </button>
+            </th>
+          </tr>
+        </thead>
+        <tbody className="divide-y divide-slate-100">
+          {rows.length === 0 ? (
+            <tr>
+              <td colSpan={8} className="px-3 py-6 text-center text-xs text-slate-600">
+                No tables match the active filter.
+              </td>
+            </tr>
+          ) : (
+            <>
+              {paddingTop > 0 && (
+                <tr aria-hidden="true">
+                  <td colSpan={8} style={{ height: `${paddingTop}px`, padding: 0, border: 0 }} />
+                </tr>
+              )}
+              {virtualRows.map((virtualRow) => {
+                const row = rows[virtualRow.index];
+                if (!row) return null;
+                return (
+                  <SubsetVolumeTableRow
+                    key={row.table_ref}
+                    row={row}
+                    hasEstimateError={hasEstimateError}
+                  />
+                );
+              })}
+              {paddingBottom > 0 && (
+                <tr aria-hidden="true">
+                  <td colSpan={8} style={{ height: `${paddingBottom}px`, padding: 0, border: 0 }} />
+                </tr>
+              )}
+            </>
+          )}
+        </tbody>
+      </table>
+    </ScrollableRegion>
+  );
+}
 
 function provenanceLabel(provenance: PolicySubsetEstimateResponse['provenance']): string {
   return provenance === 'run_calibrated' ? 'Calibrated from last run' : 'Catalog heuristic';
@@ -271,7 +636,12 @@ function CascadePreviewBody({
     return { roleCounts: counts, totalTableCount: refs.length, allTableRefs: refs };
   }, [preview.waves]);
 
-  const normalizedSearch = searchQuery.trim().toLowerCase();
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, {
+    delayMs: SEARCH_FILTER_DEBOUNCE_MS,
+    flushImmediately: (value) => value.trim().length === 0,
+  });
+  const normalizedLiveSearch = searchQuery.trim().toLowerCase();
+  const normalizedSearch = debouncedSearchQuery.trim().toLowerCase();
 
   const handleZoomIn = () => {
     setZoom((z) => Math.min(ZOOM_MAX, Number((z + ZOOM_STEP).toFixed(2))));
@@ -305,8 +675,8 @@ function CascadePreviewBody({
   );
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' && normalizedSearch.length > 0 && viewMode === 'graph') {
-      const match = allTableRefs.find((ref) => ref.toLowerCase().includes(normalizedSearch));
+    if (e.key === 'Enter' && normalizedLiveSearch.length > 0 && viewMode === 'graph') {
+      const match = allTableRefs.find((ref) => ref.toLowerCase().includes(normalizedLiveSearch));
       if (match) {
         e.preventDefault();
         setSelectedTable(match);
@@ -314,38 +684,44 @@ function CascadePreviewBody({
     }
   };
 
-  const tableRows = useMemo(() => {
-    const rows: Array<{
-      table_ref: string;
-      wave_index: number;
-      role: SubsetPreviewRole;
-      samplePercent?: number;
-      isUnionTarget?: boolean;
-      hasEstimate: boolean;
-      source_rows: number | null;
-      estimated_output_rows: number | null;
-      row_retention_pct: number | null;
-      source_bytes: number | null;
-      estimated_output_bytes: number | null;
-      calibrated: boolean;
-    }> = [];
+  const tableRows = useMemo<FormattedTableRow[]>(() => {
+    if (viewMode !== 'table') {
+      return [];
+    }
+    const rows: FormattedTableRow[] = [];
 
     for (const wave of preview.waves) {
       for (const step of wave.steps) {
         const est = estimateByTable.get(step.table);
+        const approx =
+          step.role === 'full' || step.role === 'truncate' || step.role === 'preserve_destination'
+            ? ''
+            : '~';
+        const sourceRows = est?.source_rows ?? null;
+        const estimatedOutputRows = est?.estimated_output_rows ?? null;
+        const rowRetentionPct = est?.row_retention_pct ?? null;
+        const sourceBytes = est?.source_bytes ?? null;
+        const estimatedOutputBytes = est?.estimated_output_bytes ?? null;
+
         rows.push({
           table_ref: step.table,
           wave_index: wave.index,
           role: step.role,
-          samplePercent: step.samplePercent,
-          isUnionTarget: step.isUnionTarget,
+          roleBadgeClassName: roleBadgeClass(step.role, step.isUnionTarget),
+          roleText: roleLabel(step.role, step.samplePercent, step.isUnionTarget),
           hasEstimate: Boolean(est),
-          source_rows: est?.source_rows ?? null,
-          estimated_output_rows: est?.estimated_output_rows ?? null,
-          row_retention_pct: est?.row_retention_pct ?? null,
-          source_bytes: est?.source_bytes ?? null,
-          estimated_output_bytes: est?.estimated_output_bytes ?? null,
-          calibrated: est?.calibrated ?? false,
+          source_rows: sourceRows,
+          estimated_output_rows: estimatedOutputRows,
+          row_retention_pct: rowRetentionPct,
+          source_bytes: sourceBytes,
+          estimated_output_bytes: estimatedOutputBytes,
+          sourceRowsText: sourceRows != null ? formatNumber(sourceRows) : null,
+          estimatedOutputRowsText:
+            estimatedOutputRows != null ? `${approx}${formatNumber(estimatedOutputRows)}` : null,
+          retentionText: rowRetentionPct != null ? `${rowRetentionPct.toFixed(1)}%` : null,
+          sourceBytesText: sourceBytes != null ? formatBytes(sourceBytes) : null,
+          estimatedOutputBytesText:
+            estimatedOutputBytes != null ? `${approx}${formatBytes(estimatedOutputBytes)}` : null,
         });
       }
     }
@@ -388,9 +764,12 @@ function CascadePreviewBody({
       return cmp !== 0 ? cmp : a.table_ref.localeCompare(b.table_ref);
     });
     return rows;
-  }, [preview.waves, estimateByTable, sortField, sortDir]);
+  }, [viewMode, preview.waves, estimateByTable, sortField, sortDir]);
 
   const filteredTableRows = useMemo(() => {
+    if (viewMode !== 'table') {
+      return [];
+    }
     if (activeRoleFilter === null && normalizedSearch.length === 0) {
       return tableRows;
     }
@@ -401,9 +780,12 @@ function CascadePreviewBody({
       }
       return true;
     });
-  }, [tableRows, activeRoleFilter, normalizedSearch]);
+  }, [viewMode, tableRows, activeRoleFilter, normalizedSearch]);
 
   const filteredWaves = useMemo(() => {
+    if (viewMode !== 'waves') {
+      return [];
+    }
     if (activeRoleFilter === null && normalizedSearch.length === 0) {
       return preview.waves;
     }
@@ -419,64 +801,89 @@ function CascadePreviewBody({
         }),
       }))
       .filter((wave) => wave.steps.length > 0);
-  }, [preview.waves, activeRoleFilter, normalizedSearch]);
+  }, [viewMode, preview.waves, activeRoleFilter, normalizedSearch]);
 
   const armWavesEmptyClearFocus = useDismissFocusRestore({
     isVisible: viewMode === 'waves' && filteredWaves.length === 0,
     returnFocusRef: searchInputRef,
   });
 
-  const handleSort = (field: TableSortField) => {
-    if (sortField === field) {
-      setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
-    } else {
-      setSortField(field);
-      setSortDir(field === 'table' || field === 'wave' ? 'asc' : 'desc');
+  const flattenedWaveItems = useMemo<FlattenedWaveItem[]>(() => {
+    if (viewMode !== 'waves') {
+      return [];
     }
-  };
-
-  const ariaSortFor = (field: TableSortField): 'ascending' | 'descending' | 'none' => {
-    if (sortField !== field) return 'none';
-    return sortDir === 'asc' ? 'ascending' : 'descending';
-  };
-
-  const sortButtonClass = (field: TableSortField, align: 'left' | 'right'): string => {
-    const base =
-      align === 'right'
-        ? 'inline-flex items-center justify-end gap-1'
-        : 'inline-flex items-center gap-1';
-    return sortField === field
-      ? `${base} font-semibold text-indigo-700`
-      : `${base} hover:text-slate-900`;
-  };
-
-  const renderVolumeCell = (formatted: string | null, hasEstimate: boolean) => {
-    if (formatted !== null) {
-      return formatted;
+    const items: FlattenedWaveItem[] = [];
+    for (let waveIdx = 0; waveIdx < filteredWaves.length; waveIdx += 1) {
+      const wave = filteredWaves[waveIdx]!;
+      items.push({
+        kind: 'wave-header',
+        waveIndex: wave.index,
+        isFirstWave: waveIdx === 0,
+      });
+      const stepCount = wave.steps.length;
+      for (let stepIdx = 0; stepIdx < stepCount; stepIdx += 1) {
+        items.push({
+          kind: 'wave-step',
+          waveIndex: wave.index,
+          step: wave.steps[stepIdx]!,
+          isFirstInWave: stepIdx === 0,
+          isLastInWave: stepIdx === stepCount - 1,
+        });
+      }
     }
-    if (hasEstimate && !hasEstimateError) {
-      return 'Unknown';
-    }
-    return (
-      <>
-        <span aria-hidden="true" className="text-slate-400">
-          -
-        </span>
-        <span className="sr-only">Estimate unavailable</span>
-      </>
-    );
-  };
+    return items;
+  }, [viewMode, filteredWaves]);
 
-  const renderSortIcon = (field: TableSortField) => {
-    if (sortField !== field) {
-      return <ArrowUpDown className="h-3 w-3 text-slate-400" aria-hidden="true" />;
-    }
-    return sortDir === 'asc' ? (
-      <ArrowUp className="h-3 w-3 text-indigo-700" aria-hidden="true" />
-    ) : (
-      <ArrowDown className="h-3 w-3 text-indigo-700" aria-hidden="true" />
-    );
-  };
+  const estimateWaveItemSize = useCallback(
+    (index: number) =>
+      flattenedWaveItems[index]?.kind === 'wave-header'
+        ? WAVE_HEADER_ESTIMATE_PX
+        : WAVE_STEP_ESTIMATE_PX,
+    [flattenedWaveItems],
+  );
+
+  const getWaveItemKey = useCallback(
+    (item: FlattenedWaveItem) =>
+      item.kind === 'wave-header'
+        ? `wave:${item.waveIndex}`
+        : `step:${item.waveIndex}:${item.step.table}`,
+    [],
+  );
+
+  const renderWaveItem = useCallback(
+    (item: FlattenedWaveItem) => {
+      if (item.kind === 'wave-header') {
+        return (
+          <div className={item.isFirstWave ? '' : 'pt-2'}>
+            <div className="rounded-t-md border border-b-0 border-slate-200 bg-white px-3 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Wave {item.waveIndex + 1}
+            </div>
+          </div>
+        );
+      }
+      return (
+        <WaveStepRow
+          step={item.step}
+          tableEst={estimateByTable.get(item.step.table)}
+          isFirstInWave={item.isFirstInWave}
+          isLastInWave={item.isLastInWave}
+        />
+      );
+    },
+    [estimateByTable],
+  );
+
+  const handleSort = useCallback(
+    (field: TableSortField) => {
+      if (sortField === field) {
+        setSortDir((prev) => (prev === 'desc' ? 'asc' : 'desc'));
+      } else {
+        setSortField(field);
+        setSortDir(field === 'table' || field === 'wave' ? 'asc' : 'desc');
+      }
+    },
+    [sortField],
+  );
 
   return (
     <div
@@ -867,7 +1274,7 @@ function CascadePreviewBody({
               preview={preview}
               estimateByTable={estimateByTable}
               activeRoleFilter={activeRoleFilter}
-              searchQuery={searchQuery}
+              searchQuery={debouncedSearchQuery}
               selectedTable={selectedTable}
               onSelectTable={setSelectedTable}
               zoom={zoom}
@@ -882,7 +1289,7 @@ function CascadePreviewBody({
               formatTableByteFlow={formatTableByteFlow}
             />
           ) : viewMode === 'waves' ? (
-            filteredWaves.length === 0 ? (
+            flattenedWaveItems.length === 0 ? (
               <div className="rounded-md border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-600 space-y-2">
                 <p>No tables match the active filter.</p>
                 <button
@@ -898,240 +1305,27 @@ function CascadePreviewBody({
                 </button>
               </div>
             ) : (
-              <ol className="space-y-2">
-                {filteredWaves.map((wave) => (
-                  <li
-                    key={wave.index}
-                    className="rounded-md border border-slate-200 bg-white px-3 py-2 space-y-1.5"
-                  >
-                    <div className="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                      Wave {wave.index + 1}
-                    </div>
-                    <ul className="divide-y divide-slate-100">
-                      {wave.steps.map((step) => {
-                        const tableEst = estimateByTable.get(step.table);
-                        return (
-                          <li
-                            key={step.table}
-                            className="flex flex-wrap items-center justify-between gap-2 py-1.5 first:pt-0 last:pb-0 text-xs"
-                          >
-                            <div className="flex flex-wrap items-center gap-2 min-w-0">
-                              <span className="font-mono font-medium text-slate-900">
-                                {step.table}
-                              </span>
-                              <span
-                                className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleBadgeClass(step.role, step.isUnionTarget)}`}
-                              >
-                                {roleLabel(step.role, step.samplePercent, step.isUnionTarget)}
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap items-center justify-end gap-x-4 gap-y-1">
-                              {step.incomingEdges.length > 0 && (
-                                <span className="inline-flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-600">
-                                  {step.incomingEdges.map((e, edgeIdx) => (
-                                    <span
-                                      key={`${e.origin}:${e.fromTable}:${e.constraintName}:${edgeIdx}`}
-                                      className="inline-flex items-center gap-1.5"
-                                    >
-                                      {edgeIdx > 0 && <span aria-hidden="true">·</span>}
-                                      <span>
-                                        {e.direction === 'parent_to_child'
-                                          ? `← ${e.fromTable} (${e.columns.join(', ')} → ${e.referencedColumns.join(', ')})`
-                                          : `← refs from ${e.fromTable} (${e.columns.join(', ')})`}
-                                      </span>
-                                      {e.origin === 'virtual' && (
-                                        <span className="rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 font-sans text-[10px] font-semibold text-violet-800">
-                                          Virtual
-                                        </span>
-                                      )}
-                                    </span>
-                                  ))}
-                                </span>
-                              )}
-                              {tableEst && (
-                                <div className="flex flex-wrap items-center gap-x-3 font-mono tabular-nums text-[11px] text-slate-600">
-                                  <span>{formatTableRowFlow(tableEst)}</span>
-                                  <span>{formatTableByteFlow(tableEst)}</span>
-                                </div>
-                              )}
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </li>
-                ))}
-              </ol>
+              <VirtualizedList
+                ariaLabel="Foreign-key cascade waves"
+                items={flattenedWaveItems}
+                estimateSize={estimateWaveItemSize}
+                getItemKey={getWaveItemKey}
+                renderItem={renderWaveItem}
+                measureElement={true}
+                overscan={VIRTUAL_OVERSCAN}
+                initialRect={WAVES_LIST_INITIAL_RECT}
+                className="max-h-[420px]"
+                data-testid="subset-waves-list"
+              />
             )
           ) : (
-            <ScrollableRegion
-              ariaLabel="Subset volume table"
-              className="rounded-md border border-slate-200 bg-white"
-            >
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-600">
-                    <th scope="col" aria-sort={ariaSortFor('table')} className="px-3 py-2">
-                      <button
-                        type="button"
-                        onClick={() => handleSort('table')}
-                        className={sortButtonClass('table', 'left')}
-                      >
-                        Table {renderSortIcon('table')}
-                      </button>
-                    </th>
-                    <th scope="col" aria-sort={ariaSortFor('wave')} className="px-2.5 py-2">
-                      <button
-                        type="button"
-                        onClick={() => handleSort('wave')}
-                        className={sortButtonClass('wave', 'left')}
-                      >
-                        Wave {renderSortIcon('wave')}
-                      </button>
-                    </th>
-                    <th scope="col" className="px-2.5 py-2">
-                      Role
-                    </th>
-                    <th
-                      scope="col"
-                      aria-sort={ariaSortFor('source_rows')}
-                      className="px-2.5 py-2 text-right"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleSort('source_rows')}
-                        className={sortButtonClass('source_rows', 'right')}
-                      >
-                        Source rows {renderSortIcon('source_rows')}
-                      </button>
-                    </th>
-                    <th
-                      scope="col"
-                      aria-sort={ariaSortFor('estimated_output_rows')}
-                      className="px-2.5 py-2 text-right"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleSort('estimated_output_rows')}
-                        className={sortButtonClass('estimated_output_rows', 'right')}
-                      >
-                        Est. output rows {renderSortIcon('estimated_output_rows')}
-                      </button>
-                    </th>
-                    <th
-                      scope="col"
-                      aria-sort={ariaSortFor('row_retention_pct')}
-                      className="px-2.5 py-2 text-right"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleSort('row_retention_pct')}
-                        className={sortButtonClass('row_retention_pct', 'right')}
-                      >
-                        Retention {renderSortIcon('row_retention_pct')}
-                      </button>
-                    </th>
-                    <th
-                      scope="col"
-                      aria-sort={ariaSortFor('source_bytes')}
-                      className="px-2.5 py-2 text-right"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleSort('source_bytes')}
-                        className={sortButtonClass('source_bytes', 'right')}
-                      >
-                        Source bytes {renderSortIcon('source_bytes')}
-                      </button>
-                    </th>
-                    <th
-                      scope="col"
-                      aria-sort={ariaSortFor('estimated_output_bytes')}
-                      className="px-3 py-2 text-right"
-                    >
-                      <button
-                        type="button"
-                        onClick={() => handleSort('estimated_output_bytes')}
-                        className={sortButtonClass('estimated_output_bytes', 'right')}
-                      >
-                        Est. output bytes {renderSortIcon('estimated_output_bytes')}
-                      </button>
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100">
-                  {filteredTableRows.length === 0 ? (
-                    <tr>
-                      <td colSpan={8} className="px-3 py-6 text-center text-xs text-slate-600">
-                        No tables match the active filter.
-                      </td>
-                    </tr>
-                  ) : (
-                    filteredTableRows.map((row) => {
-                      const approx =
-                        row.role === 'full' ||
-                        row.role === 'truncate' ||
-                        row.role === 'preserve_destination'
-                          ? ''
-                          : '~';
-                      return (
-                        <tr key={row.table_ref} className="hover:bg-slate-50/60">
-                          <td className="px-3 py-2 font-mono font-medium text-slate-900">
-                            {row.table_ref}
-                          </td>
-                          <td className="px-2.5 py-2 font-mono tabular-nums text-slate-600">
-                            Wave {row.wave_index + 1}
-                          </td>
-                          <td className="px-2.5 py-2">
-                            <span
-                              className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold ${roleBadgeClass(row.role, row.isUnionTarget)}`}
-                            >
-                              {roleLabel(row.role, row.samplePercent, row.isUnionTarget)}
-                            </span>
-                          </td>
-                          <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
-                            {renderVolumeCell(
-                              row.source_rows != null ? formatNumber(row.source_rows) : null,
-                              row.hasEstimate,
-                            )}
-                          </td>
-                          <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-900">
-                            {renderVolumeCell(
-                              row.estimated_output_rows != null
-                                ? `${approx}${formatNumber(row.estimated_output_rows)}`
-                                : null,
-                              row.hasEstimate,
-                            )}
-                          </td>
-                          <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
-                            {renderVolumeCell(
-                              row.row_retention_pct != null
-                                ? `${row.row_retention_pct.toFixed(1)}%`
-                                : null,
-                              row.hasEstimate,
-                            )}
-                          </td>
-                          <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
-                            {renderVolumeCell(
-                              row.source_bytes != null ? formatBytes(row.source_bytes) : null,
-                              row.hasEstimate,
-                            )}
-                          </td>
-                          <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900">
-                            {renderVolumeCell(
-                              row.estimated_output_bytes != null
-                                ? `${approx}${formatBytes(row.estimated_output_bytes)}`
-                                : null,
-                              row.hasEstimate,
-                            )}
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </ScrollableRegion>
+            <SubsetVolumeTable
+              rows={filteredTableRows}
+              hasEstimateError={hasEstimateError}
+              sortField={sortField}
+              sortDir={sortDir}
+              onSort={handleSort}
+            />
           )}
         </>
       )}
@@ -1259,6 +1453,24 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     [tables],
   );
 
+  const tablesByKey = useMemo(() => {
+    const map = new Map<string, SubsetTableSummary>();
+    for (const t of tables) {
+      map.set(tableKey(t), t);
+    }
+    return map;
+  }, [tables]);
+
+  const eligibleTargetsByKey = useMemo(() => {
+    const map = new Map<string, SubsetTableSummary>();
+    for (const t of eligibleTargets) {
+      map.set(tableKey(t), t);
+    }
+    return map;
+  }, [eligibleTargets]);
+
+  const [expandedTargetRowIdx, setExpandedTargetRowIdx] = useState<number | null>(null);
+
   const preview = useMemo(
     () => buildSubsetGraphPreview(tables, catalogTables, subsetting),
     [tables, catalogTables, subsetting],
@@ -1303,7 +1515,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   };
 
   const handleTargetTableChange = (index: number, key: string) => {
-    const match = eligibleTargets.find((t) => tableKey(t) === key);
+    const match = eligibleTargetsByKey.get(key);
     if (!match) return;
     patchTarget(index, {
       target_schema: match.schema_name,
@@ -1332,6 +1544,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   const handleRemoveTarget = (index: number) => {
     if (!editable || !subsetting || targets.length <= 1) return;
     armTargetRemovalFocus(index);
+    setExpandedTargetRowIdx(null);
     setSamplePercentDrafts(null);
     patch({ targets: targets.filter((_, i) => i !== index) });
   };
@@ -1473,7 +1686,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   const handleOpenAddVirtualFk = () => {
     if (!editable || !subsetting || tables.length === 0) return;
     setVfkExpanded(true);
-    const parentDefault = tables.find((t) => tableKey(t) === primaryTargetKey) ?? tables[0]!;
+    const parentDefault = tablesByKey.get(primaryTargetKey) ?? tables[0]!;
     const childDefault =
       tables.find((t) => tableKey(t) !== tableKey(parentDefault)) ?? parentDefault;
     setVfkDraft({
@@ -1549,8 +1762,8 @@ export const SubsettingPanel = memo(function SubsettingPanel({
       });
       return;
     }
-    const childTable = tables.find((t) => tableKey(t) === vfkDraft.childTableKey);
-    const parentTable = tables.find((t) => tableKey(t) === vfkDraft.parentTableKey);
+    const childTable = tablesByKey.get(vfkDraft.childTableKey);
+    const parentTable = tablesByKey.get(vfkDraft.parentTableKey);
     if (!childTable || !parentTable) {
       setVfkDraft({
         ...vfkDraft,
@@ -1728,8 +1941,8 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                 const rowSelectId = `${targetSelectId}-target-${idx}`;
                 const rowErrorId = `${rowSelectId}-error`;
                 const isDuplicate = (targetKeyCounts.get(rowTargetKey) ?? 0) > 1;
-                const isEligible = eligibleTargets.some((t) => tableKey(t) === rowTargetKey);
-                const matchingTable = tables.find((t) => tableKey(t) === rowTargetKey);
+                const isEligible = eligibleTargetsByKey.has(rowTargetKey);
+                const matchingTable = tablesByKey.get(rowTargetKey);
                 const matchingMode = matchingTable?.mode ?? 'de_identify';
                 const invalidReason: 'duplicate' | 'truncated' | 'preserved' | 'removed' | null =
                   isDuplicate
@@ -1743,6 +1956,8 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                           : 'removed';
                 const unionParents = unionParentsByTable.get(rowTargetKey) ?? [];
                 const displayedPct = getDisplayedSamplePercent(idx, target.sample_percent);
+                const shouldLazyLoadOptions = eligibleTargets.length > LAZY_TARGET_SELECT_THRESHOLD;
+                const showAllOptions = !shouldLazyLoadOptions || expandedTargetRowIdx === idx;
 
                 return (
                   <li
@@ -1769,6 +1984,18 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                           invalid={Boolean(invalidReason)}
                           aria-describedby={invalidReason ? rowErrorId : undefined}
                           value={rowTargetKey}
+                          onFocus={
+                            shouldLazyLoadOptions ? () => setExpandedTargetRowIdx(idx) : undefined
+                          }
+                          onPointerDown={
+                            shouldLazyLoadOptions ? () => setExpandedTargetRowIdx(idx) : undefined
+                          }
+                          onBlur={
+                            shouldLazyLoadOptions
+                              ? () =>
+                                  setExpandedTargetRowIdx((prev) => (prev === idx ? null : prev))
+                              : undefined
+                          }
                           onChange={(e) => handleTargetTableChange(idx, e.target.value)}
                           className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
                         >
@@ -1788,16 +2015,22 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                               (no eligible non-truncated tables)
                             </option>
                           )}
-                          {eligibleTargets.map((t) => {
-                            const k = tableKey(t);
-                            const usedElsewhere =
-                              k !== rowTargetKey && selectedTargetKeysSet.has(k);
-                            return (
-                              <option key={k} value={k} disabled={usedElsewhere}>
-                                {usedElsewhere ? `${k} (already added)` : k}
-                              </option>
-                            );
-                          })}
+                          {showAllOptions
+                            ? eligibleTargets.map((t) => {
+                                const k = tableKey(t);
+                                const usedElsewhere =
+                                  k !== rowTargetKey && selectedTargetKeysSet.has(k);
+                                return (
+                                  <option key={k} value={k} disabled={usedElsewhere}>
+                                    {usedElsewhere ? `${k} (already added)` : k}
+                                  </option>
+                                );
+                              })
+                            : isEligible && (
+                                <option key={rowTargetKey} value={rowTargetKey}>
+                                  {rowTargetKey}
+                                </option>
+                              )}
                         </Select>
                         {unionParents.length > 0 && (
                           <div
@@ -2060,10 +2293,8 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                       value={vfkDraft.childTableKey}
                       onChange={(e) => {
                         const nextChildKey = e.target.value;
-                        const childObj = tables.find((t) => tableKey(t) === nextChildKey);
-                        const parentObj = tables.find(
-                          (t) => tableKey(t) === vfkDraft.parentTableKey,
-                        );
+                        const childObj = tablesByKey.get(nextChildKey);
+                        const parentObj = tablesByKey.get(vfkDraft.parentTableKey);
                         setVfkDraft({
                           ...vfkDraft,
                           childTableKey: nextChildKey,
@@ -2115,8 +2346,8 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                       value={vfkDraft.parentTableKey}
                       onChange={(e) => {
                         const nextParentKey = e.target.value;
-                        const childObj = tables.find((t) => tableKey(t) === vfkDraft.childTableKey);
-                        const parentObj = tables.find((t) => tableKey(t) === nextParentKey);
+                        const childObj = tablesByKey.get(vfkDraft.childTableKey);
+                        const parentObj = tablesByKey.get(nextParentKey);
                         setVfkDraft({
                           ...vfkDraft,
                           parentTableKey: nextParentKey,
