@@ -281,12 +281,19 @@ export function useSeedSampleDataset() {
 export function useDeleteSampleDataset() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () => apiCall('delete', '/onboarding/sample-dataset'),
+    mutationFn: (options?: { cascade?: boolean }) =>
+      apiCall(
+        'delete',
+        '/onboarding/sample-dataset',
+        options?.cascade ? { query: { cascade: true } } : undefined,
+      ),
     onSuccess: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['connections'] }),
         queryClient.invalidateQueries({ queryKey: ['sinks'] }),
         queryClient.invalidateQueries({ queryKey: ['snapshots'] }),
+        invalidatePolicyListsAndQueue(queryClient),
+        queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
         invalidateGovernanceReadiness(queryClient),
         queryClient.invalidateQueries({ queryKey: ['audit'] }),
       ]);
@@ -1284,6 +1291,23 @@ export function useDryRunPipeline() {
   });
 }
 
+export function usePipelineSyncSummary(
+  pipelineId: string | null,
+  options?: { enabled?: boolean; limit?: number },
+) {
+  const limit = options?.limit ?? 8;
+  return useQuery({
+    queryKey: ['pipeline-sync-summary', pipelineId, limit],
+    enabled: Boolean(pipelineId) && (options?.enabled ?? false),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/pipelines/{id}/sync-summary', {
+        path: { id: pipelineId ?? '' },
+        query: { limit },
+        signal,
+      }),
+  });
+}
+
 export interface RunListFilters {
   pipeline_id?: string;
   status?: RunStatus;
@@ -1303,6 +1327,7 @@ export function useStartRun() {
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
       void invalidateRunsList(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
     },
   });
 }
@@ -1376,6 +1401,7 @@ export function useAbortRun() {
       queryClient.setQueryData(['runs', run.id], run);
       void invalidateRunsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['runs', run.id, 'logs'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
     },
   });
 }
@@ -1389,6 +1415,7 @@ export function useRetryFailedPartitions() {
       queryClient.setQueryData(['runs', run.id], run);
       void invalidateRunsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['runs', run.id, 'logs'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
     },
   });
 }

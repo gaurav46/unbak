@@ -89,6 +89,8 @@ fn build_failed_run(
         destination_namespace_format: None,
         destination_table_prefix: None,
         destination_targets: Vec::new(),
+        selected_tables: None,
+        policy_tables_total: None,
         partitions: stored_parts,
     };
     (run, keys)
@@ -110,6 +112,7 @@ async fn run_benchmark() {
             StartRunRequest {
                 snapshot_id: None,
                 partition_count: Some(1),
+                selected_tables: None,
             },
         )
         .await

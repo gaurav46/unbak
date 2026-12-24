@@ -1472,6 +1472,7 @@ describe('usePolicyPrivacySummary', () => {
       not_sensitive_pct: 0,
       total_recommendations: atRiskColumns,
       tables: [],
+      columns: [],
       recommendation_groups: [],
     };
   }
@@ -2262,16 +2263,22 @@ describe('Sample dataset mutation cache synchronization', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
   });
 
-  it('useDeleteSampleDataset invalidates governance readiness and removes cached snapshot catalog and classification queries', async () => {
+  it('useDeleteSampleDataset invalidates governance readiness, policies, pipelines, and removes cached snapshot queries', async () => {
+    const receivedCascadeParams: (string | null)[] = [];
     server.use(
-      http.delete(`${API_BASE}/onboarding/sample-dataset`, () =>
-        HttpResponse.json({
+      http.delete(`${API_BASE}/onboarding/sample-dataset`, ({ request }) => {
+        const url = new URL(request.url);
+        receivedCascadeParams.push(url.searchParams.get('cascade'));
+        return HttpResponse.json({
           deleted: true,
           connections_deleted: 1,
           sinks_deleted: 1,
           snapshots_deleted: 1,
-        }),
-      ),
+          suggestions_deleted: 5,
+          policies_deleted: url.searchParams.get('cascade') === 'true' ? 1 : 0,
+          pipelines_deleted: url.searchParams.get('cascade') === 'true' ? 1 : 0,
+        });
+      }),
     );
 
     const queryClient = new QueryClient({
@@ -2294,11 +2301,19 @@ describe('Sample dataset mutation cache synchronization', () => {
     );
 
     const { result } = renderHook(() => useDeleteSampleDataset(), { wrapper });
-    await result.current.mutateAsync();
+    await result.current.mutateAsync({ cascade: true });
 
+    expect(receivedCascadeParams).toEqual(['true']);
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['sinks'] });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['snapshots'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['policies'], exact: true });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['policies', 'include-archived'],
+      exact: true,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['approvals', 'queue'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipelines'] });
     expect(invalidateSpy).toHaveBeenCalledWith({
       queryKey: ['governance', 'readiness'],
       exact: true,
