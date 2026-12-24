@@ -1012,7 +1012,7 @@ fn read_stage_name(kind: &str, target_kind: ProbeJobTargetKind) -> &'static str 
     match (target_kind, kind) {
         (ProbeJobTargetKind::Connection, "postgres") => "Read Access",
         (ProbeJobTargetKind::Connection, "mssql-bak") => "Read Access",
-        (ProbeJobTargetKind::Sink, "clickhouse") => "Target Database",
+        (ProbeJobTargetKind::Sink, "clickhouse") => "Write Access",
         (ProbeJobTargetKind::Sink, "iceberg") => "Warehouse Write Access",
         _ => "Data-Plane Access",
     }
@@ -2780,6 +2780,7 @@ async fn probe_clickhouse_database(
     runtime: &WorkerProbeRuntime,
     forwarder: Option<&SshLoopbackForwarder>,
 ) -> ProbeStepResult {
+    const STEP_NAME: &str = "Write Access";
     let started = Instant::now();
     let url = clickhouse_url(config);
     let database = config
@@ -2792,7 +2793,7 @@ async fn probe_clickhouse_database(
     let (PinnedHttpClient { client, .. }, request_url) = if let Some(fwd) = forwarder {
         match runtime.build_tunneled_http_client(url, fwd.local_addr()) {
             Ok(pair) => pair,
-            Err(err) => return err.into_fatal_step("Target Database", started),
+            Err(err) => return err.into_fatal_step(STEP_NAME, started),
         }
     } else {
         match runtime
@@ -2800,7 +2801,7 @@ async fn probe_clickhouse_database(
             .await
         {
             Ok(pinned) => (pinned, url.to_owned()),
-            Err(err) => return err.into_fatal_step("Target Database", started),
+            Err(err) => return err.into_fatal_step(STEP_NAME, started),
         }
     };
 
@@ -2810,7 +2811,7 @@ async fn probe_clickhouse_database(
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
     {
         return fatal_step(
-            "Target Database",
+            STEP_NAME,
             started,
             "ClickHouse database name contains unsupported characters",
             Some(
@@ -2830,45 +2831,142 @@ async fn probe_clickhouse_database(
             let status = resp.status();
             let body = read_bounded_text(resp, MAX_PROBE_RESPONSE_BYTES).await;
             if status.is_success() && body.lines().any(|line| line.trim() == database) {
-                ProbeStepResult {
-                    name: "Target Database".to_owned(),
-                    status: ProbeStepStatus::Pass,
-                    message: format!("Target ClickHouse database `{database}` is visible"),
-                    hint: None,
-                    latency_ms: Some(elapsed_ms(started)),
-                }
+                // Database is visible; continue to non-destructive write check below.
             } else if status.is_success() {
-                fatal_step(
-                    "Target Database",
+                return fatal_step(
+                    STEP_NAME,
                     started,
                     format!(
                         "Target ClickHouse database `{database}` was not found or is not visible"
                     ),
                     Some(format!(
-                        "Create database `{database}` or grant SELECT/INSERT privileges to this user."
+                        "Create database `{database}` or grant CREATE TABLE, INSERT, and DROP TABLE privileges to this user."
                     )),
-                )
+                );
             } else {
-                fatal_step(
-                    "Target Database",
+                return fatal_step(
+                    STEP_NAME,
                     started,
                     format!(
                         "ClickHouse database visibility check failed (HTTP {})",
                         status.as_u16()
                     ),
                     Some("Verify user permissions on `system.databases`.".to_owned()),
-                )
+                );
             }
         }
-        Err(err) => fatal_step(
-            "Target Database",
+        Err(err) => {
+            return fatal_step(
+                STEP_NAME,
+                started,
+                format!(
+                    "ClickHouse database check failed: {}",
+                    sanitize_reqwest_error(err)
+                ),
+                None,
+            );
+        }
+    }
+
+    let quoted_db = format!("`{}`", database.replace('`', "``"));
+    let probe_table = format!("_unbak_probe_{}", Uuid::new_v4().simple());
+    let qualified_table = format!("{quoted_db}.`{probe_table}`");
+
+    let create_sql =
+        format!("CREATE TABLE {qualified_table} (probe UInt8) ENGINE = MergeTree ORDER BY tuple()");
+    let create_req =
+        apply_clickhouse_auth(client.post(&request_url), config, creds).body(create_sql);
+    match create_req.send().await {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            return fatal_step(
+                STEP_NAME,
+                started,
+                format!(
+                    "ClickHouse probe table creation failed in `{database}` (HTTP {})",
+                    resp.status().as_u16()
+                ),
+                Some(format!(
+                    "Grant CREATE TABLE, INSERT, and DROP TABLE privileges on `{database}`.* to this user."
+                )),
+            );
+        }
+        Err(err) => {
+            return fatal_step(
+                STEP_NAME,
+                started,
+                format!(
+                    "ClickHouse probe table creation request failed: {}",
+                    sanitize_reqwest_error(err)
+                ),
+                Some("Verify ClickHouse network reachability and user permissions.".to_owned()),
+            );
+        }
+    }
+
+    let insert_sql = format!("INSERT INTO {qualified_table} (probe) VALUES (1)");
+    let insert_req =
+        apply_clickhouse_auth(client.post(&request_url), config, creds).body(insert_sql);
+    let insert_error = match insert_req.send().await {
+        Ok(resp) if resp.status().is_success() => None,
+        Ok(resp) => Some(format!(
+            "ClickHouse probe row insert failed in `{database}` (HTTP {})",
+            resp.status().as_u16()
+        )),
+        Err(err) => Some(format!(
+            "ClickHouse probe row insert request failed: {}",
+            sanitize_reqwest_error(err)
+        )),
+    };
+
+    let drop_sql = format!("DROP TABLE IF EXISTS {qualified_table}");
+    let drop_req = apply_clickhouse_auth(client.post(&request_url), config, creds).body(drop_sql);
+    let drop_error = match drop_req.send().await {
+        Ok(resp) if resp.status().is_success() => None,
+        Ok(resp) => Some(format!(
+            "ClickHouse probe table cleanup failed in `{database}` (HTTP {})",
+            resp.status().as_u16()
+        )),
+        Err(err) => Some(format!(
+            "ClickHouse probe table cleanup request failed: {}",
+            sanitize_reqwest_error(err)
+        )),
+    };
+
+    if let Some(insert_msg) = insert_error {
+        let message = match drop_error {
+            Some(drop_msg) => format!("{insert_msg}; {drop_msg}"),
+            None => insert_msg,
+        };
+        return fatal_step(
+            STEP_NAME,
             started,
-            format!(
-                "ClickHouse database check failed: {}",
-                sanitize_reqwest_error(err)
-            ),
-            None,
+            message,
+            Some(format!(
+                "Grant INSERT and DROP TABLE privileges on `{database}`.* to this user."
+            )),
+        );
+    }
+
+    if let Some(drop_msg) = drop_error {
+        return fatal_step(
+            STEP_NAME,
+            started,
+            drop_msg,
+            Some(format!(
+                "Grant DROP TABLE privilege on `{database}`.* to this user and remove `{database}`.`{probe_table}`."
+            )),
+        );
+    }
+
+    ProbeStepResult {
+        name: STEP_NAME.to_owned(),
+        status: ProbeStepStatus::Pass,
+        message: format!(
+            "Verified write access (CREATE, INSERT, DROP) in ClickHouse database `{database}`"
         ),
+        hint: None,
+        latency_ms: Some(elapsed_ms(started)),
     }
 }
 
