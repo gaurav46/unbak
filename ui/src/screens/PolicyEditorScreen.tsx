@@ -817,6 +817,13 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
   onSelectTable,
   measureRef,
 }: PolicyTableSidebarRowProps) {
+  const driftSuffix =
+    driftCount > 0
+      ? `unresolved schema ${driftCount === 1 ? 'change' : 'changes'}${
+          hasBreakingDrift ? ' (breaking)' : ''
+        }`
+      : '';
+
   return (
     <li
       ref={measureRef}
@@ -840,7 +847,7 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
         type="button"
         aria-pressed={isActiveTable}
         onClick={() => onSelectTable(key)}
-        className={`flex-1 text-left font-mono text-xs ${
+        className={`min-w-0 flex-1 wrap-break-word text-left font-mono text-xs ${
           isActiveTable ? 'font-bold text-indigo-800' : 'text-slate-700'
         }`}
       >
@@ -867,12 +874,22 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
       )}
       {driftCount > 0 && (
         <span
-          title={`${driftCount} unresolved schema change(s)`}
-          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-            hasBreakingDrift ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-900'
+          data-testid={`table-drift-badge-${key}`}
+          title={`${driftCount} ${driftSuffix}`}
+          className={`inline-flex items-center gap-1 shrink-0 whitespace-nowrap tabular-nums rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${
+            hasBreakingDrift
+              ? 'border-rose-200 bg-rose-100 text-rose-800'
+              : 'border-amber-200 bg-amber-100 text-amber-900'
           }`}
         >
-          {driftCount}
+          {hasBreakingDrift ? (
+            <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+          ) : (
+            <GitCompare className="h-3 w-3 shrink-0" aria-hidden="true" />
+          )}
+          <span>{driftCount}</span>{' '}
+          <span aria-hidden="true">{hasBreakingDrift ? 'breaking' : 'drift'}</span>{' '}
+          <span className="sr-only">{driftSuffix}</span>
         </span>
       )}
     </li>

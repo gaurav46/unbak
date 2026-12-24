@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
@@ -15,7 +15,7 @@ import * as policyDiff from '../lib/policyDiff';
 import * as policyDraftStorage from '../lib/policyDraftStorage';
 import { loadPolicyDraft, savePolicyDraft } from '../lib/policyDraftStorage';
 import * as privacySummaryLib from '../lib/privacySummary';
-import { POLICY_DRAFT_SAVE_DEBOUNCE_MS } from './PolicyEditorScreen';
+import { POLICY_DRAFT_SAVE_DEBOUNCE_MS, PolicyTableSidebarList } from './PolicyEditorScreen';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import {
   CONN_CLAIMS,
@@ -4204,5 +4204,91 @@ describe('PolicyEditorScreen', () => {
     });
     expect(subsetEstimatePosts).toHaveLength(1);
     expect(subsetEstimatePosts[0]?.snapshot_id).toBe(expectedSnapshotId);
+  });
+
+  it('renders distinct severity icons, visible labels, sr-only context, and wrapping layout for sidebar drift badges', () => {
+    const breakingKey = 'dbo.PatientsWithVeryLongClinicalTableName';
+    const nonBreakingKey = 'dbo.Encounters';
+    const pluralBreakingKey = 'dbo.LabResults';
+
+    render(
+      <PolicyTableSidebarList
+        filteredTableKeys={[breakingKey, nonBreakingKey, pluralBreakingKey]}
+        tableSearch=""
+        atRiskOnly={false}
+        includedTableModeByKey={
+          new Map([
+            [breakingKey, 'truncate'],
+            [nonBreakingKey, 'de_identify'],
+            [pluralBreakingKey, 'de_identify'],
+          ])
+        }
+        unresolvedDriftSummaryByTable={
+          new Map([
+            [breakingKey, { count: 1, hasBreaking: true }],
+            [nonBreakingKey, { count: 2, hasBreaking: false }],
+            [pluralBreakingKey, { count: 3, hasBreaking: true }],
+          ])
+        }
+        tablePrivacyByRef={
+          new Map([
+            [breakingKey, { atRisk: 2, atRiskColumns: new Set(['col_a', 'col_b']) }],
+            [nonBreakingKey, { atRisk: 0, atRiskColumns: new Set() }],
+            [pluralBreakingKey, { atRisk: 0, atRiskColumns: new Set() }],
+          ])
+        }
+        activeTableKey={breakingKey}
+        editable
+        onToggleTable={vi.fn()}
+        onSelectTable={vi.fn()}
+      />,
+    );
+
+    // Breaking singular drift row (combined with Truncate and at-risk badges)
+    const breakingBadge = screen.getByTestId(`table-drift-badge-${breakingKey}`);
+    expect(breakingBadge).toHaveAttribute('title', '1 unresolved schema change (breaking)');
+    expect(breakingBadge).toHaveClass('border-rose-200', 'bg-rose-100', 'text-rose-800');
+
+    const breakingIcon = breakingBadge.querySelector('svg');
+    expect(breakingIcon).not.toBeNull();
+    expect(breakingIcon).toHaveAttribute('aria-hidden', 'true');
+
+    const breakingVisibleLabel = within(breakingBadge).getByText('breaking');
+    expect(breakingVisibleLabel).toHaveAttribute('aria-hidden', 'true');
+
+    const breakingSrOnly = breakingBadge.querySelector('.sr-only');
+    expect(breakingSrOnly).not.toBeNull();
+    expect(breakingSrOnly).toHaveTextContent(/^unresolved schema change \(breaking\)$/);
+    expect(breakingSrOnly?.textContent).not.toMatch(/\b1\b/);
+
+    // Non-breaking plural drift row
+    const nonBreakingBadge = screen.getByTestId(`table-drift-badge-${nonBreakingKey}`);
+    expect(nonBreakingBadge).toHaveAttribute('title', '2 unresolved schema changes');
+    expect(nonBreakingBadge).toHaveClass('border-amber-200', 'bg-amber-100', 'text-amber-900');
+
+    const nonBreakingIcon = nonBreakingBadge.querySelector('svg');
+    expect(nonBreakingIcon).not.toBeNull();
+    expect(nonBreakingIcon).toHaveAttribute('aria-hidden', 'true');
+    // Breaking (AlertTriangle) and non-breaking (GitCompare) render distinct SVG icons.
+    expect(breakingIcon?.innerHTML).not.toBe(nonBreakingIcon?.innerHTML);
+
+    const nonBreakingVisibleLabel = within(nonBreakingBadge).getByText('drift');
+    expect(nonBreakingVisibleLabel).toHaveAttribute('aria-hidden', 'true');
+
+    const nonBreakingSrOnly = nonBreakingBadge.querySelector('.sr-only');
+    expect(nonBreakingSrOnly).not.toBeNull();
+    expect(nonBreakingSrOnly).toHaveTextContent(/^unresolved schema changes$/);
+    expect(nonBreakingSrOnly?.textContent).not.toMatch(/\b2\b/);
+
+    // Breaking plural drift row
+    const pluralBreakingBadge = screen.getByTestId(`table-drift-badge-${pluralBreakingKey}`);
+    expect(pluralBreakingBadge).toHaveAttribute('title', '3 unresolved schema changes (breaking)');
+    expect(pluralBreakingBadge.querySelector('.sr-only')).toHaveTextContent(
+      /^unresolved schema changes \(breaking\)$/,
+    );
+
+    // Table selection button allows wrapping when Truncate, at-risk, and drift badges appear together.
+    const breakingTableButton = screen.getByRole('button', { name: breakingKey });
+    expect(breakingTableButton).toHaveClass('min-w-0', 'wrap-break-word');
   });
 });
