@@ -20,6 +20,7 @@ import {
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
 import type { AppRoute } from '../lib/router';
+import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 
@@ -264,9 +265,9 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
           )}
 
           {!hasError && workersQuery.isLoading ? (
-            <p className="py-4 text-center text-xs text-on-surface-variant">
+            <LoadingStatus as="p" className="py-4 text-center text-xs text-on-surface-variant">
               Loading worker fleet status…
-            </p>
+            </LoadingStatus>
           ) : workers.length === 0 ? (
             !hasError && (
               <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-950">
