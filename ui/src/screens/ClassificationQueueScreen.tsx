@@ -363,6 +363,7 @@ export function ClassificationQueueScreen({
   const canReadCatalog = hasPermission('catalog:read');
   const canReview = hasPermission('classifications:review');
   const canManageRules = hasPermission('classifications:rules_manage');
+  const canViewMaskedSamples = hasPermission('samples:view_masked');
   const canUnmask = hasPermission('samples:unmask');
 
   const [localTab, setLocalTab] = useState<ClassificationTab>(selectedTab ?? 'queue');
@@ -456,18 +457,18 @@ export function ClassificationQueueScreen({
     [allSuggestions],
   );
 
-  const effectiveTableFilter = tableOptions.includes(tableFilter) ? tableFilter : '';
+  const hasUnmatchedTableFilter = tableFilter !== '' && !tableOptions.includes(tableFilter);
 
   const suggestions = useMemo(
     () =>
       filterSuggestions(allSuggestions, {
         statusFilter,
         searchText,
-        tableFilter: effectiveTableFilter,
+        tableFilter,
         labelFilter,
         minScore,
       }),
-    [allSuggestions, statusFilter, searchText, effectiveTableFilter, labelFilter, minScore],
+    [allSuggestions, statusFilter, searchText, tableFilter, labelFilter, minScore],
   );
 
   const visibleIdSet = useMemo(() => new Set(suggestions.map((s) => s.id)), [suggestions]);
@@ -496,10 +497,17 @@ export function ClassificationQueueScreen({
   }, [pendingCardDecisions]);
 
   const hasActiveFilters =
+    statusFilter !== 'all' ||
     searchText.trim().length > 0 ||
-    effectiveTableFilter !== '' ||
+    tableFilter !== '' ||
     labelFilter !== '' ||
     minScore > 0;
+
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const armFilterClearFocus = useDismissFocusRestore({
+    isVisible: hasActiveFilters,
+    returnFocusRef: searchInputRef,
+  });
 
   const {
     register: registerFocusTarget,
@@ -529,7 +537,7 @@ export function ClassificationQueueScreen({
     snapshotId: selection.snapshotId,
     statusFilter,
     searchText,
-    tableFilter: effectiveTableFilter,
+    tableFilter,
     labelFilter,
     minScore,
   });
@@ -543,7 +551,7 @@ export function ClassificationQueueScreen({
       currentViewRef.current.snapshotId !== selection.snapshotId ||
       currentViewRef.current.statusFilter !== statusFilter ||
       currentViewRef.current.searchText !== searchText ||
-      currentViewRef.current.tableFilter !== effectiveTableFilter ||
+      currentViewRef.current.tableFilter !== tableFilter ||
       currentViewRef.current.labelFilter !== labelFilter ||
       currentViewRef.current.minScore !== minScore
     ) {
@@ -552,18 +560,18 @@ export function ClassificationQueueScreen({
         snapshotId: selection.snapshotId,
         statusFilter,
         searchText,
-        tableFilter: effectiveTableFilter,
+        tableFilter,
         labelFilter,
         minScore,
       };
     }
-  }, [selection.snapshotId, statusFilter, searchText, effectiveTableFilter, labelFilter, minScore]);
+  }, [selection.snapshotId, statusFilter, searchText, tableFilter, labelFilter, minScore]);
 
   const applyFilterChange = (nextPatch: Partial<QueueFilters>) => {
     const nextFilters: QueueFilters = {
       statusFilter,
       searchText,
-      tableFilter: effectiveTableFilter,
+      tableFilter,
       labelFilter,
       minScore,
       ...nextPatch,
@@ -592,6 +600,18 @@ export function ClassificationQueueScreen({
     if (nextPatch.tableFilter !== undefined) setTableFilter(nextPatch.tableFilter);
     if (nextPatch.labelFilter !== undefined) setLabelFilter(nextPatch.labelFilter);
     if (nextPatch.minScore !== undefined) setMinScore(nextPatch.minScore);
+  };
+
+  const handleClearFilters = () => {
+    armFilterClearFocus();
+    applyFilterChange({
+      statusFilter: 'all',
+      searchText: '',
+      tableFilter: '',
+      labelFilter: '',
+      minScore: 0,
+    });
+    onClearDeepLinkFilter?.();
   };
 
   const toggleSelect = useCallback(
@@ -1194,6 +1214,7 @@ export function ClassificationQueueScreen({
                   >
                     <div className="flex flex-wrap items-center gap-2">
                       <TextInput
+                        ref={searchInputRef}
                         type="search"
                         aria-label="Filter suggestions by table or column"
                         value={searchText}
@@ -1203,11 +1224,14 @@ export function ClassificationQueueScreen({
                       />
                       <Select
                         aria-label="Filter by table"
-                        value={effectiveTableFilter}
+                        value={tableFilter}
                         onChange={(e) => applyFilterChange({ tableFilter: e.target.value })}
                         className="rounded-md px-2 py-1 text-xs"
                       >
                         <option value="">All tables</option>
+                        {hasUnmatchedTableFilter && (
+                          <option value={tableFilter}>{tableFilter} (0 suggestions)</option>
+                        )}
                         {tableOptions.map((tbl) => (
                           <option key={tbl} value={tbl}>
                             {tbl}
@@ -1246,15 +1270,7 @@ export function ClassificationQueueScreen({
                       {hasActiveFilters && (
                         <button
                           type="button"
-                          onClick={() => {
-                            applyFilterChange({
-                              searchText: '',
-                              tableFilter: '',
-                              labelFilter: '',
-                              minScore: 0,
-                            });
-                            onClearDeepLinkFilter?.();
-                          }}
+                          onClick={handleClearFilters}
                           className="text-xs font-medium text-indigo-800 hover:underline px-1 py-1"
                         >
                           Clear filters
@@ -1354,16 +1370,28 @@ export function ClassificationQueueScreen({
                         headingTabIndex={-1}
                         title="No suggestions for this snapshot and filter."
                         description={
-                          hasActiveFilters || statusFilter !== 'all'
-                            ? 'Try adjusting or clearing the active filters above.'
+                          hasActiveFilters
+                            ? hasUnmatchedTableFilter
+                              ? statusFilter !== 'all'
+                                ? `No classification suggestions match ${tableFilter} and the active ${statusFilter.charAt(0).toUpperCase()}${statusFilter.slice(1)} status filter. Clear filters to view all suggestions for this snapshot.`
+                                : `No classification suggestions match ${tableFilter}. Clear filters to view all suggestions for this snapshot.`
+                              : 'Try adjusting or clearing the active filters to view all suggestions for this snapshot.'
                             : hasPermission('connections:manage')
                               ? 'Scan a source snapshot to generate automated classification suggestions.'
                               : 'Automated classification suggestions appear after a source snapshot is scanned.'
                         }
                         note={
-                          !(hasActiveFilters || statusFilter !== 'all') &&
-                          !hasPermission('connections:manage')
+                          !hasActiveFilters && !hasPermission('connections:manage')
                             ? formatRbacRequirement('connections:manage', 'run discovery scans')
+                            : undefined
+                        }
+                        action={
+                          hasActiveFilters
+                            ? {
+                                label: 'Clear filters',
+                                onClick: handleClearFilters,
+                                variant: 'outlined',
+                              }
                             : undefined
                         }
                       />
@@ -1374,6 +1402,7 @@ export function ClassificationQueueScreen({
                       suggestions={suggestions}
                       selectedIds={selectedIds}
                       canReview={canReview}
+                      canViewMaskedSamples={canViewMaskedSamples}
                       canUnmask={canUnmask}
                       pendingCardDecisions={pendingCardDecisions}
                       failedReviewsById={failedReviewsById}
@@ -1991,6 +2020,7 @@ interface VirtualizedSuggestionListProps {
   suggestions: readonly ClassificationSuggestion[];
   selectedIds: ReadonlySet<string>;
   canReview: boolean;
+  canViewMaskedSamples: boolean;
   canUnmask: boolean;
   pendingCardDecisions: ReadonlyMap<string, ReviewDecision>;
   failedReviewsById: ReadonlyMap<string, FailedReviewItem>;
@@ -2021,6 +2051,7 @@ const VirtualizedSuggestionList = memo(function VirtualizedSuggestionList({
   suggestions,
   selectedIds,
   canReview,
+  canViewMaskedSamples,
   canUnmask,
   pendingCardDecisions,
   failedReviewsById,
@@ -2219,6 +2250,7 @@ const VirtualizedSuggestionList = memo(function VirtualizedSuggestionList({
                 checked={selectedIds.has(sug.id)}
                 onToggle={onToggleSelect}
                 canReview={canReview}
+                canViewMaskedSamples={canViewMaskedSamples}
                 canUnmask={canUnmask}
                 pendingDecision={pendingCardDecisions.get(sug.id) ?? null}
                 reviewError={failedReviewsById.get(sug.id) ?? null}
@@ -2246,6 +2278,7 @@ interface SuggestionCardProps {
   checked: boolean;
   onToggle: (id: string) => void;
   canReview: boolean;
+  canViewMaskedSamples: boolean;
   canUnmask: boolean;
   pendingDecision: ReviewDecision | null;
   reviewError: FailedReviewItem | null;
@@ -2271,6 +2304,7 @@ const SuggestionCard = memo(function SuggestionCard({
   checked,
   onToggle,
   canReview,
+  canViewMaskedSamples,
   canUnmask,
   pendingDecision,
   reviewError,
@@ -2302,7 +2336,7 @@ const SuggestionCard = memo(function SuggestionCard({
   const shownSamples = unmasked ? unmasked.unmasked_samples : sug.masked_samples;
 
   const confirmUnmask = () => {
-    if (!reason.trim()) return;
+    if (!reason.trim() || isUnmaskPending) return;
     onUnmask(sug.id, qualifiedName, reason, () => {
       setPromptOpen(false);
       setReason('');
@@ -2511,42 +2545,50 @@ const SuggestionCard = memo(function SuggestionCard({
                   {...panelProps}
                   className="rounded-md border border-rose-200 bg-white p-3 space-y-2"
                 >
-                  <label
-                    htmlFor={`unmask-reason-${sug.id}`}
-                    className="block text-xs font-semibold text-slate-800"
+                  <form
+                    onSubmit={(e) => {
+                      e.preventDefault();
+                      confirmUnmask();
+                    }}
+                    className="space-y-2"
                   >
-                    Audit justification (recorded in the audit log)
-                  </label>
-                  <div className="flex flex-wrap gap-2">
-                    <TextInput
-                      id={`unmask-reason-${sug.id}`}
-                      type="text"
-                      value={reason}
-                      onChange={(e) => setReason(e.target.value)}
-                      className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px] rounded-md px-2.5 py-1.5 text-xs"
-                    />
-                    <ActionButton
-                      tone="danger"
-                      disabled={reason.trim().length === 0}
-                      pending={isUnmaskPending}
-                      pendingLabel="Unmasking…"
-                      onClick={confirmUnmask}
-                      className="rounded-full bg-rose-700 px-3 py-1.5 text-xs font-semibold hover:bg-rose-800"
+                    <label
+                      htmlFor={`unmask-reason-${sug.id}`}
+                      className="block text-xs font-semibold text-slate-800"
                     >
-                      Confirm Audited Unmask
-                    </ActionButton>
-                    <OutlinedButton
-                      onClick={() => setPromptOpen(false)}
-                      className="rounded-md px-2.5 py-1.5 text-xs"
-                    >
-                      Cancel
-                    </OutlinedButton>
-                  </div>
-                  {unmaskError && (
-                    <div role="alert" className="text-xs text-rose-700">
-                      {unmaskError}
+                      Audit justification (recorded in the audit log)
+                    </label>
+                    <div className="flex flex-wrap gap-2">
+                      <TextInput
+                        id={`unmask-reason-${sug.id}`}
+                        type="text"
+                        value={reason}
+                        onChange={(e) => setReason(e.target.value)}
+                        className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px] rounded-md px-2.5 py-1.5 text-xs"
+                      />
+                      <ActionButton
+                        type="submit"
+                        tone="danger"
+                        disabled={reason.trim().length === 0}
+                        pending={isUnmaskPending}
+                        pendingLabel="Unmasking…"
+                        className="rounded-full bg-rose-700 px-3 py-1.5 text-xs font-semibold hover:bg-rose-800"
+                      >
+                        Confirm Audited Unmask
+                      </ActionButton>
+                      <OutlinedButton
+                        onClick={() => setPromptOpen(false)}
+                        className="rounded-md px-2.5 py-1.5 text-xs"
+                      >
+                        Cancel
+                      </OutlinedButton>
                     </div>
-                  )}
+                    {unmaskError && (
+                      <div role="alert" className="text-xs text-rose-700">
+                        {unmaskError}
+                      </div>
+                    )}
+                  </form>
                 </div>
               )}
             </>
@@ -2554,7 +2596,11 @@ const SuggestionCard = memo(function SuggestionCard({
         </InlineDisclosure>
 
         {shownSamples.length === 0 ? (
-          <div className="text-xs text-slate-500">Samples are not shown for your role.</div>
+          <div className="text-xs text-slate-500">
+            {canViewMaskedSamples || unmasked
+              ? 'No sample values were captured for this column.'
+              : 'Samples are not shown for your role.'}
+          </div>
         ) : (
           <div className="flex flex-wrap gap-2" data-testid={`samples-${sug.id}`}>
             {shownSamples.map((sample, idx) => (
