@@ -4344,7 +4344,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
         aria-colindex={6}
         className={
           p.error_detail
-            ? `px-3 py-2 font-mono ${display.errorDetailColorClass} break-words`
+            ? `px-3 py-2 font-mono ${display.errorDetailColorClass} wrap-break-word`
             : 'px-3 py-2 text-slate-500'
         }
       >
@@ -5737,7 +5737,7 @@ function RunDetail({
                                                     <td
                                                       className={
                                                         p.error_detail
-                                                          ? `px-3 py-2 font-mono ${display.errorDetailColorClass} break-words max-w-md`
+                                                          ? `px-3 py-2 font-mono ${display.errorDetailColorClass} wrap-break-word max-w-md`
                                                           : 'px-3 py-2 text-slate-500'
                                                       }
                                                     >
