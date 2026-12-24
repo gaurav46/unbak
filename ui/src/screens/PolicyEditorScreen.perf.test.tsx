@@ -20,6 +20,7 @@ import * as subsetGraph from '../lib/subsetGraph';
 import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import * as policyColumnGrid from './PolicyColumnGrid';
 
 function buildSyntheticEnterprisePolicy(): {
   policy: Policy;
@@ -296,10 +297,14 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
     }
 
     const subsettingConfig = {
-      target_schema: 'dbo',
-      target_table: 'SyntheticTable_00',
-      sample_percent: 10,
-      root_predicate: null,
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'SyntheticTable_00',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
       seed_ref: 'synthetic-seed-v1',
       lookup_mode: 'full' as const,
       cycle_break_edges: [],
@@ -382,11 +387,113 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
 
     // 6. Changing subsetting settings MUST recompute.
     previewSpy.mockClear();
-    const sampleInput = screen.getByRole('spinbutton', { name: 'Sample percentage (1–100%)' });
+    const sampleInput = screen.getByRole('spinbutton', { name: 'Sample %' });
     fireEvent.change(sampleInput, { target: { value: '25' } });
     expect(previewSpy).toHaveBeenCalledTimes(1);
 
     previewSpy.mockRestore();
+  });
+
+  it('confines scroll re-renders to PolicyColumnGrid in single-table and all-columns views', async () => {
+    const { policy, approvedVersion, draftVersion, catalog } = buildSyntheticEnterprisePolicy();
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policy])),
+      http.get(`${API_BASE}/policies/${policy.id}/versions`, () =>
+        HttpResponse.json([draftVersion, approvedVersion]),
+      ),
+      http.get(`${API_BASE}/policies/${policy.id}/export`, ({ request }) => {
+        const url = new URL(request.url);
+        const ver = Number(url.searchParams.get('version') ?? '2');
+        const payload: PolicyExport = {
+          export_version: '1',
+          policy,
+          version: ver === 1 ? approvedVersion : draftVersion,
+          approvals: [],
+        };
+        return HttpResponse.json(payload);
+      }),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL_FULL}/catalog`, () =>
+        HttpResponse.json(catalog),
+      ),
+    );
+
+    const getRenderedIndices = (grid: HTMLElement): number[] =>
+      Array.from(grid.querySelectorAll('[data-index]'), (el) =>
+        Number(el.getAttribute('data-index')),
+      );
+
+    const filterBarSpy = vi.spyOn(policyColumnGrid, 'PolicyColumnFilterBar');
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Synthetic Enterprise 50x500 Policy' });
+    const tableGrid = await screen.findByTestId('policy-column-grid');
+    const initialTableIndices = getRenderedIndices(tableGrid);
+    expect(initialTableIndices.length).toBeGreaterThan(0);
+    expect(initialTableIndices[0]).toBe(0);
+
+    // 1. Single-table view scroll sequence across 108 columns.
+    filterBarSpy.mockClear();
+    const tableScrollOffsets = [240, 480, 960, 1440, 1920, 2400, 2880, 3360, 3840, 4320];
+    const tTableStart = performance.now();
+    for (const offset of tableScrollOffsets) {
+      tableGrid.scrollTop = offset;
+      fireEvent.scroll(tableGrid);
+    }
+    const tableScrollMs = performance.now() - tTableStart;
+    const tableParentControlRenders = filterBarSpy.mock.calls.length;
+    const scrolledTableIndices = getRenderedIndices(tableGrid);
+
+    expect(scrolledTableIndices.length).toBeGreaterThan(0);
+    expect(Math.min(...scrolledTableIndices)).toBeGreaterThan(0);
+    expect(Math.max(...scrolledTableIndices)).toBeGreaterThan(Math.max(...initialTableIndices));
+
+    // 2. Switch to All Columns view and scroll across 500 columns.
+    fireEvent.click(screen.getByRole('button', { name: 'All Columns' }));
+    const allColumnsGrid = await screen.findByTestId('policy-all-columns-grid');
+    const initialAllIndices = getRenderedIndices(allColumnsGrid);
+    expect(initialAllIndices.length).toBeGreaterThan(0);
+    expect(initialAllIndices[0]).toBe(0);
+
+    filterBarSpy.mockClear();
+    const allColumnsScrollOffsets = [500, 1000, 2000, 4000, 6000, 8000, 10000, 12000, 16000, 20000];
+    const tAllStart = performance.now();
+    for (const offset of allColumnsScrollOffsets) {
+      allColumnsGrid.scrollTop = offset;
+      fireEvent.scroll(allColumnsGrid);
+    }
+    const allColumnsScrollMs = performance.now() - tAllStart;
+    const allColumnsParentControlRenders = filterBarSpy.mock.calls.length;
+    const scrolledAllIndices = getRenderedIndices(allColumnsGrid);
+
+    expect(scrolledAllIndices.length).toBeGreaterThan(0);
+    expect(Math.min(...scrolledAllIndices)).toBeGreaterThan(0);
+    expect(Math.max(...scrolledAllIndices)).toBeGreaterThan(Math.max(...initialAllIndices));
+
+    console.info(
+      JSON.stringify({
+        benchmark: '50-tables-500-columns-scroll',
+        tableGridScroll: {
+          ticks: tableScrollOffsets.length,
+          totalMs: Number(tableScrollMs.toFixed(2)),
+          msPerTick: Number((tableScrollMs / tableScrollOffsets.length).toFixed(2)),
+          parentControlRenders: tableParentControlRenders,
+          renderedRange: [Math.min(...scrolledTableIndices), Math.max(...scrolledTableIndices)],
+        },
+        allColumnsGridScroll: {
+          ticks: allColumnsScrollOffsets.length,
+          totalMs: Number(allColumnsScrollMs.toFixed(2)),
+          msPerTick: Number((allColumnsScrollMs / allColumnsScrollOffsets.length).toFixed(2)),
+          parentControlRenders: allColumnsParentControlRenders,
+          renderedRange: [Math.min(...scrolledAllIndices), Math.max(...scrolledAllIndices)],
+        },
+      }),
+    );
+
+    expect(tableParentControlRenders).toBe(0);
+    expect(allColumnsParentControlRenders).toBe(0);
+
+    filterBarSpy.mockRestore();
   });
 
   it('reduces cold-mount evaluation POSTs from 3 privacy-summary / 2 subset-estimate to 1 each under staggered upstream resolution', async () => {
@@ -397,10 +504,14 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
       definition: {
         ...draftVersion.definition,
         subsetting: {
-          target_schema: 'dbo',
-          target_table: 'SyntheticTable_00',
-          sample_percent: 10,
-          root_predicate: null,
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'SyntheticTable_00',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
           seed_ref: 'synthetic-seed-v1',
           lookup_mode: 'full',
           cycle_break_edges: [],

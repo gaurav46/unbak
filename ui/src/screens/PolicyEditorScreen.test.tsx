@@ -237,9 +237,8 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override action/i), 'redact');
     await user.click(within(rowRulesSection).getByRole('button', { name: /add rule/i }));
-    expect(
-      within(rowRulesSection).getByText(/when region = 'restricted': mrn → redact/i),
-    ).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText("when region = 'restricted'")).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText('mrn → redact')).toBeInTheDocument();
 
     // Delete the exclude_when rule.
     await user.click(
@@ -3213,9 +3212,11 @@ describe('PolicyEditorScreen', () => {
 
     // Open the Configure Conditional Override drawer for the new row rule.
     const editBtn = within(rowRulesSection).getByRole('button', {
-      name: /configure override for mrn in row rule 1/i,
+      name: /^edit mrn override in row rule 1$/i,
     });
+    expect(editBtn).toHaveAttribute('aria-pressed', 'false');
     await user.click(editBtn);
+    expect(editBtn).toHaveAttribute('aria-pressed', 'true');
 
     const dialog = await screen.findByRole('dialog', { name: /configure conditional override/i });
     expect(within(dialog).getByLabelText(/when condition/i)).toHaveValue("region = 'EU'");
@@ -3239,11 +3240,335 @@ describe('PolicyEditorScreen', () => {
         screen.queryByRole('dialog', { name: /configure conditional override/i }),
       ).not.toBeInTheDocument();
     });
+    expect(within(rowRulesSection).getByText("when region = 'EU'")).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText('mrn → redact')).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText("Mask '#' · Last 4")).toBeInTheDocument();
     expect(
-      within(rowRulesSection).getByText(
-        /when region = 'EU': mrn → redact \(mask_char=#, keep_last=4\)/i,
-      ),
+      within(rowRulesSection).queryByText(/mask_char=#, keep_last=4/i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(rowRulesSection).getByRole('button', {
+        name: /^edit mrn override in row rule 1$/i,
+      }),
+    ).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('omits stray dash badges on parameterless overrides and reconciles overrideTarget when deleting row rules', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+
+    // Rule 1: exclude rule (index 0).
+    await user.click(within(rowRulesSection).getByLabelText(/row rule expression/i));
+    await user.paste("status = 'deleted'");
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    // Rule 2: override rule with `keep` action (index 1).
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
+    await user.click(within(rowRulesSection).getByLabelText(/row rule expression/i));
+    await user.paste("region = 'EU'");
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override action/i), 'keep');
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    // No stray dash badge on `keep` override.
+    expect(within(rowRulesSection).getByText("when region = 'EU'")).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText('mrn → keep')).toBeInTheDocument();
+    expect(within(rowRulesSection).queryByText('—')).not.toBeInTheDocument();
+
+    // Open conditional override drawer on rule index 1 (`when region = 'EU'`).
+    await user.click(
+      within(rowRulesSection).getByRole('button', {
+        name: /edit mrn override in row rule 2/i,
+      }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /configure conditional override/i });
+    expect(within(dialog).getByLabelText(/when condition/i)).toHaveValue("region = 'EU'");
+
+    // Delete preceding rule (index 0) while drawer is open: drawer stays bound to `when region = 'EU'` (now index 0).
+    fireEvent.click(
+      within(rowRulesSection).getByRole('button', {
+        name: "Delete row rule exclude when status = 'deleted'",
+      }),
+    );
+    const shiftedDialog = await screen.findByRole('dialog', {
+      name: /configure conditional override/i,
+    });
+    expect(within(shiftedDialog).getByLabelText(/when condition/i)).toHaveValue("region = 'EU'");
+
+    // Delete the active rule itself (now index 0): drawer closes cleanly.
+    fireEvent.click(
+      within(rowRulesSection).getByRole('button', {
+        name: "Delete row rule when region = 'EU'",
+      }),
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /configure conditional override/i }),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('switches a table to Preserve destination, shows the notice, locks entity/column/row controls, and preserves saved rules on switch back', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const modeSelect = screen.getByRole('combobox', { name: /table mode for dbo\.patients/i });
+    const entityTypeInput = screen.getByLabelText<HTMLInputElement>(/entity type/i);
+    const initialEntityType = entityTypeInput.value;
+    const mrnActionSelect = screen.getByRole<HTMLSelectElement>('combobox', {
+      name: /action for mrn/i,
+    });
+    const initialMrnAction = mrnActionSelect.value;
+
+    // Switch to Preserve destination.
+    await user.selectOptions(modeSelect, 'preserve_destination');
+
+    expect(screen.getByTestId('preserve-destination-notice')).toHaveTextContent(
+      /leaves existing destination rows untouched/i,
+    );
+    expect(screen.getByText(/locked in preserve destination mode/i)).toBeInTheDocument();
+    expect(entityTypeInput).toBeDisabled();
+    expect(screen.getByLabelText(/key column/i)).toBeDisabled();
+    expect(screen.getByRole('checkbox', { name: /allow column mrn/i })).toBeDisabled();
+    expect(mrnActionSelect).toBeDisabled();
+    expect(screen.getByRole('button', { name: /configure parameters for mrn/i })).toBeDisabled();
+    expect(screen.queryByRole('button', { name: /add rule/i })).not.toBeInTheDocument();
+
+    // Switch back to De-identify: controls unlock and saved rules remain intact.
+    await user.selectOptions(modeSelect, 'de_identify');
+
+    expect(screen.queryByTestId('preserve-destination-notice')).not.toBeInTheDocument();
+    expect(entityTypeInput).not.toBeDisabled();
+    expect(entityTypeInput.value).toBe(initialEntityType);
+    expect(mrnActionSelect).not.toBeDisabled();
+    expect(mrnActionSelect.value).toBe(initialMrnAction);
+    expect(screen.getByRole('button', { name: /add rule/i })).toBeInTheDocument();
+  });
+
+  it('restores keyboard focus to Filter columns when clearing filters via Enter or Space in TableRuleEditor and AllColumnsView', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+
+    // TableRuleEditor: Enter on Clear filters restores focus to Filter columns input.
+    const tableFilterInput = screen.getByLabelText(/^filter columns$/i);
+    await user.click(tableFilterInput);
+    await user.paste('mrn');
+
+    const tableClearBtn = screen.getByRole('button', { name: /^clear filters$/i });
+    tableClearBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(screen.queryByRole('button', { name: /^clear filters$/i })).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(tableFilterInput).toHaveFocus();
+    expect(tableFilterInput).toHaveValue('');
+
+    // TableRuleEditor: Space on Clear filters also restores focus to Filter columns input.
+    await user.paste('dob');
+    const tableClearBtnSpace = screen.getByRole('button', { name: /^clear filters$/i });
+    tableClearBtnSpace.focus();
+    await user.keyboard(' ');
+
+    expect(screen.queryByRole('button', { name: /^clear filters$/i })).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(tableFilterInput).toHaveFocus();
+    expect(tableFilterInput).toHaveValue('');
+
+    // Switch to All Columns mode and verify Enter and Space on Clear filters.
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+    await user.click(within(tableList).getByRole('button', { name: /^all columns$/i }));
+
+    const allColsFilterInput = screen.getByLabelText(/^filter columns$/i);
+    await user.click(allColsFilterInput);
+    await user.paste('patient_id');
+
+    const allColsClearBtn = screen.getByRole('button', { name: /^clear filters$/i });
+    allColsClearBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(screen.queryByRole('button', { name: /^clear filters$/i })).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(allColsFilterInput).toHaveFocus();
+    expect(allColsFilterInput).toHaveValue('');
+
+    await user.paste('mrn');
+    const allColsClearBtnSpace = screen.getByRole('button', { name: /^clear filters$/i });
+    allColsClearBtnSpace.focus();
+    await user.keyboard(' ');
+
+    expect(screen.queryByRole('button', { name: /^clear filters$/i })).not.toBeInTheDocument();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(allColsFilterInput).toHaveFocus();
+    expect(allColsFilterInput).toHaveValue('');
+  });
+
+  it('aligns row-rule override button accessible name with visible text and toggles aria-pressed in editable mode', async () => {
+    const user = userEvent.setup();
+    const stewardSession = issueMockSession('alex.steward');
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const exportRes = await fetch(`${API_BASE}/policies/${policyId}/export?version=3`, {
+      headers: { Authorization: `Bearer ${stewardSession.accessToken}` },
+    });
+    const exportBody = (await exportRes.json()) as {
+      version: {
+        definition: {
+          tables: Array<{
+            schema_name: string;
+            table_name: string;
+            rows: Array<{ when?: string; column_overrides: Record<string, string> }>;
+          }>;
+        };
+      };
+    };
+    const patients = exportBody.version.definition.tables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+    );
+    if (patients) {
+      patients.rows = [
+        { when: "region = 'EU'", column_overrides: { mrn: 'redact' } },
+        { when: "region = 'UK'", column_overrides: { mrn: 'redact', patient_id: 'null' } },
+      ];
+    }
+    server.use(http.get(`${API_BASE}/policies/:id/export`, () => HttpResponse.json(exportBody)));
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+
+    // Single-override row rule: visible text "Edit" is an exact prefix of aria-label.
+    const singleBtn = within(rowRulesSection).getByRole('button', {
+      name: 'Edit mrn override in row rule 1',
+    });
+    expect(singleBtn).toHaveTextContent(/^Edit$/);
+    expect(singleBtn.getAttribute('aria-label')?.startsWith(singleBtn.textContent.trim())).toBe(
+      true,
+    );
+    expect(singleBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Multi-override row rule: visible text "Edit <col>" is an exact prefix of aria-label.
+    const multiMrnBtn = within(rowRulesSection).getByRole('button', {
+      name: 'Edit mrn override in row rule 2',
+    });
+    expect(multiMrnBtn).toHaveTextContent(/^Edit mrn$/);
+    expect(multiMrnBtn.getAttribute('aria-label')?.startsWith(multiMrnBtn.textContent.trim())).toBe(
+      true,
+    );
+    expect(multiMrnBtn).toHaveAttribute('aria-pressed', 'false');
+
+    const multiPatientBtn = within(rowRulesSection).getByRole('button', {
+      name: 'Edit patient_id override in row rule 2',
+    });
+    expect(multiPatientBtn).toHaveTextContent(/^Edit patient_id$/);
+    expect(
+      multiPatientBtn.getAttribute('aria-label')?.startsWith(multiPatientBtn.textContent.trim()),
+    ).toBe(true);
+    expect(multiPatientBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Opening and re-clicking the same button toggles aria-pressed true -> false.
+    await user.click(singleBtn);
+    expect(
+      await screen.findByRole('dialog', { name: /configure conditional override/i }),
     ).toBeInTheDocument();
+    expect(singleBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(multiMrnBtn).toHaveAttribute('aria-pressed', 'false');
+
+    await user.click(singleBtn);
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /configure conditional override/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(singleBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Switching directly between two override buttons updates aria-pressed on both.
+    await user.click(multiMrnBtn);
+    expect(
+      await screen.findByRole('dialog', { name: /configure conditional override/i }),
+    ).toBeInTheDocument();
+    expect(multiMrnBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(multiPatientBtn).toHaveAttribute('aria-pressed', 'false');
+
+    await user.click(multiPatientBtn);
+    expect(multiMrnBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(multiPatientBtn).toHaveAttribute('aria-pressed', 'true');
+  });
+
+  it('uses View prefix and toggles aria-pressed on row-rule override buttons in read-only mode', async () => {
+    const user = userEvent.setup();
+    const viewerSession = issueMockSession('pat.viewer');
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const exportRes = await fetch(`${API_BASE}/policies/${policyId}/export?version=3`, {
+      headers: { Authorization: `Bearer ${viewerSession.accessToken}` },
+    });
+    const exportBody = (await exportRes.json()) as {
+      version: {
+        definition: {
+          tables: Array<{
+            schema_name: string;
+            table_name: string;
+            rows: Array<{ when?: string; column_overrides: Record<string, string> }>;
+          }>;
+        };
+      };
+    };
+    const patients = exportBody.version.definition.tables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+    );
+    if (patients) {
+      patients.rows = [
+        { when: "region = 'EU'", column_overrides: { mrn: 'redact' } },
+        { when: "region = 'UK'", column_overrides: { mrn: 'redact', patient_id: 'null' } },
+      ];
+    }
+    server.use(http.get(`${API_BASE}/policies/:id/export`, () => HttpResponse.json(exportBody)));
+
+    renderAppAs('pat.viewer', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+
+    const singleViewBtn = within(rowRulesSection).getByRole('button', {
+      name: 'View mrn override in row rule 1',
+    });
+    expect(singleViewBtn).toHaveTextContent(/^View$/);
+    expect(
+      singleViewBtn.getAttribute('aria-label')?.startsWith(singleViewBtn.textContent.trim()),
+    ).toBe(true);
+    expect(singleViewBtn).toHaveAttribute('aria-pressed', 'false');
+
+    const multiMrnViewBtn = within(rowRulesSection).getByRole('button', {
+      name: 'View mrn override in row rule 2',
+    });
+    expect(multiMrnViewBtn).toHaveTextContent(/^View mrn$/);
+    expect(
+      multiMrnViewBtn.getAttribute('aria-label')?.startsWith(multiMrnViewBtn.textContent.trim()),
+    ).toBe(true);
+    expect(multiMrnViewBtn).toHaveAttribute('aria-pressed', 'false');
+
+    const multiPatientViewBtn = within(rowRulesSection).getByRole('button', {
+      name: 'View patient_id override in row rule 2',
+    });
+    expect(multiPatientViewBtn).toHaveTextContent(/^View patient_id$/);
+    expect(
+      multiPatientViewBtn
+        .getAttribute('aria-label')
+        ?.startsWith(multiPatientViewBtn.textContent.trim()),
+    ).toBe(true);
+    expect(multiPatientViewBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Clicking toggles aria-pressed in read-only mode as well.
+    await user.click(singleViewBtn);
+    expect(singleViewBtn).toHaveAttribute('aria-pressed', 'true');
+    await user.click(singleViewBtn);
+    expect(singleViewBtn).toHaveAttribute('aria-pressed', 'false');
   });
 
   it('gates privacy-summary POST on staggered export and snapshot loads and dispatches once per policy with settled definition and snapshot_id', async () => {
@@ -3822,10 +4147,14 @@ describe('PolicyEditorScreen', () => {
                 },
               ],
               subsetting: {
-                target_schema: 'dbo',
-                target_table: 'Patients',
-                sample_percent: 10,
-                root_predicate: null,
+                targets: [
+                  {
+                    target_schema: 'dbo',
+                    target_table: 'Patients',
+                    sample_percent: 10,
+                    root_predicate: null,
+                  },
+                ],
                 seed_ref: 'clinical-seed-v1',
                 lookup_mode: 'full',
                 cycle_break_edges: [],

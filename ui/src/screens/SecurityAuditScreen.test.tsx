@@ -11,18 +11,31 @@ import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
-  it('blocks non-admin Viewer without audit:read or keys:manage, skips pqc-keys fetch, hides posture banner, and shows own permissions', async () => {
+  it('unlocks System Status for Viewer without audit:read or keys:manage, skips pqc-keys and audit fetches, and hides restricted tabs', async () => {
     let pqcKeysCalled = false;
+    let auditCalled = false;
     server.use(
       http.get(`${API_BASE}/crypto/pqc-keys`, () => {
         pqcKeysCalled = true;
         return HttpResponse.json({}, { status: 500 });
       }),
+      http.get(`${API_BASE}/audit`, () => {
+        auditCalled = true;
+        return HttpResponse.json({}, { status: 403 });
+      }),
     );
 
     renderAppAs('pat.viewer', 'security');
 
-    expect(await screen.findByText(/security & audit permissions required/i)).toBeInTheDocument();
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /system status/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(screen.getByTestId('security-tabs-permission-note')).toHaveTextContent(
+      /audit log, pqc keys, and alert channels require security permissions/i,
+    );
+    expect(screen.queryByTestId('security-restricted-tab-notice')).not.toBeInTheDocument();
     expect(
       screen.queryByRole('region', { name: /post-quantum security posture/i }),
     ).not.toBeInTheDocument();
@@ -30,14 +43,32 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       screen.queryByText(/end-to-end nist post-quantum cryptography active/i),
     ).not.toBeInTheDocument();
     expect(pqcKeysCalled).toBe(false);
-    const myPerms = screen.getByRole('list', { name: /your effective permissions/i });
-    expect(within(myPerms).getByText('catalog:read')).toBeInTheDocument();
+    expect(auditCalled).toBe(false);
+    expect(screen.queryByRole('tab', { name: /audit log/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /pqc key management/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('tab', { name: /alert channels & webhooks/i }),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByRole('form', { name: /rotate post-quantum keys/i }),
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole('region', { name: /post-quantum signed audit log/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it('shows a compact inline notice when a user without security permissions lands on a security-only tab while keeping System Status usable', async () => {
+    window.history.replaceState(null, '', '/security?tab=audit');
+    renderAppAs('pat.viewer');
+
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+    const notice = await screen.findByTestId('security-restricted-tab-notice');
+    expect(notice).toHaveTextContent(/security & audit permissions required/i);
+    expect(notice).toHaveTextContent(/audit log requires/i);
+    expect(screen.getByRole('tab', { name: /system status/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
   });
 
   it('gives Approver read-only access to the Security & Audit screen without key rotation', async () => {

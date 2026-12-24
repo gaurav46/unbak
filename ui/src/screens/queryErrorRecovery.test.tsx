@@ -486,4 +486,265 @@ describe('Secondary query error recovery and retry controls', () => {
     expect(await within(drawer).findByText('MRN-****-4821')).toBeInTheDocument();
     expect(within(drawer).queryByTestId('column-preview-error')).not.toBeInTheDocument();
   });
+
+  it('renders QueryErrorBanner instead of EmptyState on empty Pipelines screen when GET /policies fails and recovers on Retry', async () => {
+    const user = userEvent.setup();
+    let failPolicies = true;
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => {
+        if (failPolicies) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Policies catalog temporarily offline' } },
+            { status: 503 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load policies.');
+    expect(alert).toHaveTextContent('Policies catalog temporarily offline');
+    expect(screen.queryByText('No pipelines yet')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Open Policy Editor' })).not.toBeInTheDocument();
+
+    failPolicies = false;
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+
+    expect(await screen.findByText('No pipelines yet')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create First Pipeline' })).toBeInTheDocument();
+    expect(screen.queryByText('Policies catalog temporarily offline')).not.toBeInTheDocument();
+  });
+
+  it('surfaces policy fetch errors with Retry in CreatePipelineForm, preserves draft fields, and recovers', async () => {
+    const user = userEvent.setup();
+    let failPolicies = true;
+    server.use(
+      http.get(`${API_BASE}/policies`, () => {
+        if (failPolicies) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Policy service returned 503' } },
+            { status: 503 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+    await user.click(await screen.findByRole('button', { name: /New Pipeline/i }));
+
+    const form = await screen.findByRole('form', { name: 'Create pipeline' });
+    const alert = await within(form).findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load policies.');
+    expect(alert).toHaveTextContent('Policy service returned 503');
+    expect(
+      within(form).queryByText(
+        /An approved de-identification policy is required before creating a pipeline/i,
+      ),
+    ).not.toBeInTheDocument();
+    expect(
+      within(form).queryByRole('button', { name: 'Open Policy Editor' }),
+    ).not.toBeInTheDocument();
+
+    const policySelect = within(form).getByLabelText<HTMLSelectElement>('Policy');
+    expect(policySelect).toBeDisabled();
+    expect(policySelect.options[0]?.text).toBe('Unable to load policies');
+    expect(within(form).getByRole('button', { name: 'Create Pipeline' })).toBeDisabled();
+
+    // Enter draft values before retrying to verify unsaved fields are preserved.
+    const nameInput = within(form).getByLabelText<HTMLInputElement>('Pipeline name');
+    await user.click(nameInput);
+    await user.paste('nightly-orders-deid');
+    const driftSelect = within(form).getByLabelText<HTMLSelectElement>('Schema-drift gate');
+    await user.selectOptions(driftSelect, 'block_all');
+
+    failPolicies = false;
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => {
+      expect(within(form).queryByText('Unable to load policies.')).not.toBeInTheDocument();
+    });
+    expect(nameInput.value).toBe('nightly-orders-deid');
+    expect(driftSelect.value).toBe('block_all');
+    expect(policySelect).toBeEnabled();
+    expect(policySelect.options.length).toBeGreaterThan(0);
+    await waitFor(() => {
+      expect(within(form).getByRole('button', { name: 'Create Pipeline' })).toBeEnabled();
+    });
+  });
+
+  it('surfaces approved version errors with Retry in CreatePipelineForm and recovers', async () => {
+    const user = userEvent.setup();
+    let failVersions = true;
+    const deferred: { resolve: (() => void) | null } = { resolve: null };
+    server.use(
+      http.get(`${API_BASE}/policies/:id/versions`, async () => {
+        if (failVersions) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Versions endpoint unavailable' } },
+            { status: 503 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          deferred.resolve = resolve;
+        });
+        return undefined;
+      }),
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+    await user.click(await screen.findByRole('button', { name: /New Pipeline/i }));
+
+    const form = await screen.findByRole('form', { name: 'Create pipeline' });
+    const alert = await within(form).findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load approved versions.');
+    expect(alert).toHaveTextContent('Versions endpoint unavailable');
+
+    const versionSelect = within(form).getByLabelText<HTMLSelectElement>(
+      'Policy version (approved)',
+    );
+    expect(versionSelect).toBeDisabled();
+    expect(versionSelect.options[0]?.text).toBe('Unable to load approved versions');
+    expect(within(form).getByRole('button', { name: 'Create Pipeline' })).toBeDisabled();
+
+    failVersions = false;
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => {
+      expect(deferred.resolve).not.toBeNull();
+      expect(versionSelect.options[0]?.text).toBe('Loading approved versions…');
+    });
+
+    deferred.resolve?.();
+    await waitFor(() => {
+      expect(within(form).queryByText('Unable to load approved versions.')).not.toBeInTheDocument();
+      expect(versionSelect).toBeEnabled();
+    });
+    await waitFor(() => {
+      expect(within(form).getByRole('button', { name: 'Create Pipeline' })).toBeEnabled();
+    });
+  });
+
+  it('surfaces policy and approved version errors with Retry in ClonePipelineModal and preserves draft inputs', async () => {
+    const user = userEvent.setup();
+    let failPolicies = true;
+    let failVersions = true;
+    server.use(
+      http.get(`${API_BASE}/policies`, () => {
+        if (failPolicies) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Clone policies fetch failed' } },
+            { status: 503 },
+          );
+        }
+        return undefined;
+      }),
+      http.get(`${API_BASE}/policies/:id/versions`, () => {
+        if (failVersions) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Clone versions fetch failed' } },
+            { status: 503 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+    const cloneButtons = await screen.findAllByRole('button', { name: /^Clone /i });
+    await user.click(cloneButtons[0]!);
+
+    const dialog = await screen.findByRole('dialog', { name: 'Clone Pipeline' });
+    await waitFor(() => {
+      expect(within(dialog).getAllByRole('alert')).toHaveLength(2);
+    });
+    expect(dialog).toHaveTextContent('Unable to load policies.');
+    expect(dialog).toHaveTextContent('Clone policies fetch failed');
+    expect(dialog).toHaveTextContent('Unable to load approved versions.');
+    expect(dialog).toHaveTextContent('Clone versions fetch failed');
+
+    const policySelect = within(dialog).getByLabelText<HTMLSelectElement>('Policy');
+    expect(policySelect).toBeDisabled();
+    expect(policySelect.options[0]?.text).toBe('Unable to load policies');
+
+    const versionSelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      'Policy version (approved)',
+    );
+    expect(versionSelect).toBeDisabled();
+    expect(versionSelect.options[0]?.text).toBe('Unable to load approved versions');
+
+    const submitBtn = within(dialog).getByRole('button', { name: 'Clone Pipeline' });
+    expect(submitBtn).toBeDisabled();
+
+    // Edit name before retrying to verify unsaved edits survive retries.
+    const nameInput = within(dialog).getByLabelText<HTMLInputElement>('New pipeline name');
+    await user.clear(nameInput);
+    await user.paste('cloned-staging-copy');
+
+    failPolicies = false;
+    const retryButtons = within(dialog).getAllByRole('button', { name: 'Retry' });
+    await user.click(retryButtons[0]!);
+    await waitFor(() => {
+      expect(within(dialog).queryByText('Unable to load policies.')).not.toBeInTheDocument();
+    });
+    expect(policySelect).toBeEnabled();
+    expect(submitBtn).toBeDisabled();
+
+    failVersions = false;
+    await user.click(within(dialog).getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByText('Unable to load approved versions.'),
+      ).not.toBeInTheDocument();
+    });
+    expect(nameInput.value).toBe('cloned-staging-copy');
+    expect(versionSelect).toBeEnabled();
+    expect(submitBtn).toBeEnabled();
+  });
+
+  it('replaces plain error text with QueryErrorBanner in EditPipelineForm and preserves unsaved edits on Retry', async () => {
+    const user = userEvent.setup();
+    let failVersions = true;
+    server.use(
+      http.get(`${API_BASE}/policies/:id/versions`, () => {
+        if (failVersions) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Edit versions query failed' } },
+            { status: 503 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+    const editButtons = await screen.findAllByRole('button', { name: /^Edit (?!schedule)/i });
+    await user.click(editButtons[0]!);
+
+    const form = await screen.findByRole('form', { name: /^Edit pipeline /i });
+    const alert = await within(form).findByRole('alert');
+    expect(alert).toHaveTextContent('Unable to load approved versions.');
+    expect(alert).toHaveTextContent('Edit versions query failed');
+
+    const saveBtn = within(form).getByRole('button', { name: 'Save Changes' });
+    expect(saveBtn).toBeDisabled();
+
+    // Modify draft fields before retrying.
+    const nameInput = within(form).getByLabelText<HTMLInputElement>('Pipeline name');
+    await user.clear(nameInput);
+    await user.paste('edited-pipeline-draft');
+
+    failVersions = false;
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => {
+      expect(within(form).queryByText('Unable to load approved versions.')).not.toBeInTheDocument();
+    });
+    expect(nameInput.value).toBe('edited-pipeline-draft');
+    expect(saveBtn).toBeEnabled();
+  });
 });

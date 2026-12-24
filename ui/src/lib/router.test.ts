@@ -141,6 +141,11 @@ describe('router', () => {
     expect(securityRoute).toEqual({ screen: 'security', params: {} });
     expect(serializeRoute(securityRoute)).toBe('/security');
 
+    const securitySystemRoute = parseRoute('/security', '?tab=system');
+    expect(securitySystemRoute).toEqual({ screen: 'security', params: { tab: 'system' } });
+    expect(serializeRoute(securitySystemRoute)).toBe('/security?tab=system');
+    expect(parseRoute('/security', '?tab=invalid')).toEqual({ screen: 'security', params: {} });
+
     const keysRoute = parseRoute(
       '/keys',
       '?secretId=sec-1&purpose=tokenization&unused=true&ignored=1',
@@ -272,6 +277,36 @@ describe('router', () => {
     ).toEqual({
       screen: 'security',
       params: { tab: 'pqc' },
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'worker_fleet_updated',
+          screen: 'security',
+          resource_kind: 'worker_fleet',
+          resource_id: 'worker-prod-east-1',
+          parent_id: null,
+        }),
+      ),
+    ).toEqual({
+      screen: 'security',
+      params: { tab: 'system' },
+    });
+
+    expect(
+      routeFromRealtimeEvent(
+        makeEvent({
+          kind: 'run_started',
+          screen: 'security',
+          resource_kind: 'worker',
+          resource_id: 'worker-prod-east-2',
+          parent_id: null,
+        }),
+      ),
+    ).toEqual({
+      screen: 'security',
+      params: { tab: 'system' },
     });
 
     expect(

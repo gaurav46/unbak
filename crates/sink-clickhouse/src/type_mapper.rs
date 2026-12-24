@@ -417,6 +417,7 @@ mod tests {
             table: TableId::new("dbo", "events"),
             arrow_schema: Arc::new(Schema::new(fields)),
             primary_key: vec!["id".to_owned()],
+            destination_naming: None,
         };
 
         let raw_ddl = build_create_table_ddl("analytics", "events", &schema, WriteMode::Raw)
@@ -472,6 +473,7 @@ mod tests {
             table: TableId::new("dbo", "t"),
             arrow_schema: Arc::new(Schema::new(fields.clone())),
             primary_key: vec![],
+            destination_naming: None,
         };
         let ddl = build_create_table_ddl("default", "t", &no_pk, WriteMode::Raw).expect("ddl");
         assert!(ddl.contains("ORDER BY tuple()"));
@@ -481,6 +483,7 @@ mod tests {
             table: TableId::new("dbo", "t"),
             arrow_schema: Arc::new(Schema::new(fields)),
             primary_key: vec!["k".to_owned()],
+            destination_naming: None,
         };
         let ddl_nk =
             build_create_table_ddl("default", "t", &nullable_pk, WriteMode::Raw).expect("ddl");
@@ -504,6 +507,7 @@ mod tests {
             table: TableId::new("dbo", "empty"),
             arrow_schema: Arc::new(Schema::empty()),
             primary_key: vec![],
+            destination_naming: None,
         };
         assert!(build_create_table_ddl("default", "empty", &empty, WriteMode::Raw).is_err());
 
@@ -515,6 +519,7 @@ mod tests {
                 LogicalType::Int64.to_arrow_field("id", true).expect("id2"),
             ])),
             primary_key: vec![],
+            destination_naming: None,
         };
         assert!(build_create_table_ddl("default", "dup", &dup_col, WriteMode::Raw).is_err());
 
@@ -525,6 +530,7 @@ mod tests {
                 LogicalType::Int64.to_arrow_field("id", false).expect("id"),
             ])),
             primary_key: vec!["missing_pk".to_owned()],
+            destination_naming: None,
         };
         assert!(matches!(
             build_create_table_ddl("default", "t", &unknown_pk, WriteMode::Raw),
@@ -538,6 +544,7 @@ mod tests {
                 LogicalType::Int64.to_arrow_field("id", false).expect("id"),
             ])),
             primary_key: vec!["id".to_owned(), "id".to_owned()],
+            destination_naming: None,
         };
         assert!(build_create_table_ddl("default", "t", &dup_pk, WriteMode::Raw).is_err());
     }

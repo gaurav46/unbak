@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
+pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
 pub use unbak_policy::{FakeKind, GeneralizeMode, ParseErrorFallback};
 use unbak_types::LogicalType;
@@ -1118,6 +1119,41 @@ impl fmt::Debug for ChangePasswordResponse {
 pub struct LogoutResponse {
     /// Always `true` once the caller's bearer token hash has been revoked.
     pub logged_out: bool,
+}
+
+/// Metadata summary for an active interactive browser/CLI session (never contains raw tokens or hashes).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ActiveSessionSummary {
+    /// Unique interactive session identifier.
+    pub id: Uuid,
+    /// Sanitized browser/device summary derived from the `User-Agent` header.
+    pub device: String,
+    /// Sanitized client IP address recorded at sign-in, if available.
+    pub client_ip: Option<String>,
+    /// UTC timestamp when the session was created.
+    pub created_at: Timestamp,
+    /// Last UTC timestamp when this session authenticated a request (throttled updates).
+    pub last_seen_at: Timestamp,
+    /// UTC timestamp when this 12-hour interactive session expires.
+    pub expires_at: Timestamp,
+    /// `true` when this session corresponds to the caller's current bearer token.
+    pub is_current: bool,
+}
+
+/// Response returned by `DELETE /api/auth/sessions/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeSessionResponse {
+    /// Revoked interactive session ID.
+    pub id: Uuid,
+    /// Always `true` once the interactive session has been revoked.
+    pub revoked: bool,
+}
+
+/// Response returned by `POST /api/auth/logout-all`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LogoutOtherSessionsResponse {
+    /// Number of other active interactive sessions revoked (excludes current session and personal API tokens).
+    pub revoked_count: u32,
 }
 
 /// Resource referencing an envelope-encrypted secret (computed on read; never contains plaintext).
@@ -2542,6 +2578,8 @@ pub enum TableMode {
     DeIdentify,
     /// Skip source row scanning and emit an empty table matching the allow-listed output schema.
     Truncate,
+    /// Skip source row scanning and sink writes, leaving existing destination rows untouched.
+    PreserveDestination,
 }
 
 /// Strategy for upstream lookup tables referenced by subsetted tables.
@@ -2586,9 +2624,9 @@ pub struct PolicyVirtualForeignKey {
     pub parent_columns: Vec<String>,
 }
 
-/// Policy-level FK-graph percentage subsetting configuration.
+/// A single target root table within a multi-target [`PolicySubsettingConfig`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct PolicySubsettingConfig {
+pub struct PolicySubsetTarget {
     /// Target root table schema name.
     pub target_schema: String,
     /// Target root table name.
@@ -2598,6 +2636,13 @@ pub struct PolicySubsettingConfig {
     /// Optional root filter predicate applied before percentage sampling.
     #[serde(default)]
     pub root_predicate: Option<String>,
+}
+
+/// Policy-level FK-graph percentage subsetting configuration.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct PolicySubsettingConfig {
+    /// Ordered list of target root tables (must be non-empty).
+    pub targets: Vec<PolicySubsetTarget>,
     /// Deterministic seed reference controlling row-hash membership across retries and workers.
     pub seed_ref: String,
     /// Strategy for upstream lookup tables referenced by subsetted tables.
@@ -2611,6 +2656,69 @@ pub struct PolicySubsettingConfig {
     pub virtual_foreign_keys: Vec<PolicyVirtualForeignKey>,
 }
 
+impl<'de> Deserialize<'de> for PolicySubsettingConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct PolicySubsettingConfigWire {
+            #[serde(default)]
+            targets: Option<Vec<PolicySubsetTarget>>,
+            #[serde(default)]
+            target_schema: Option<String>,
+            #[serde(default)]
+            target_table: Option<String>,
+            #[serde(default)]
+            sample_percent: Option<u8>,
+            #[serde(default)]
+            root_predicate: Option<String>,
+            seed_ref: String,
+            #[serde(default)]
+            lookup_mode: LookupTableMode,
+            #[serde(default)]
+            cycle_break_edges: Vec<PolicyCycleBreakEdge>,
+            #[serde(default)]
+            virtual_foreign_keys: Vec<PolicyVirtualForeignKey>,
+        }
+
+        let wire = PolicySubsettingConfigWire::deserialize(deserializer)?;
+        let targets = if let Some(targets) = wire.targets {
+            if wire.target_schema.is_some()
+                || wire.target_table.is_some()
+                || wire.sample_percent.is_some()
+                || wire.root_predicate.is_some()
+            {
+                return Err(serde::de::Error::custom(
+                    "subsetting config cannot specify both `targets` and legacy scalar `target_schema`/`target_table`/`sample_percent`/`root_predicate` fields",
+                ));
+            }
+            targets
+        } else {
+            let target_schema = wire
+                .target_schema
+                .ok_or_else(|| serde::de::Error::missing_field("targets"))?;
+            let target_table = wire
+                .target_table
+                .ok_or_else(|| serde::de::Error::missing_field("target_table"))?;
+            let sample_percent = wire
+                .sample_percent
+                .ok_or_else(|| serde::de::Error::missing_field("sample_percent"))?;
+            vec![PolicySubsetTarget {
+                target_schema,
+                target_table,
+                sample_percent,
+                root_predicate: wire.root_predicate,
+            }]
+        };
+
+        Ok(Self {
+            targets,
+            seed_ref: wire.seed_ref,
+            lookup_mode: wire.lookup_mode,
+            cycle_break_edges: wire.cycle_break_edges,
+            virtual_foreign_keys: wire.virtual_foreign_keys,
+        })
+    }
+}
+
 /// Table selection and transformation rules within a policy definition.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyTableRule {
@@ -2618,7 +2726,7 @@ pub struct PolicyTableRule {
     pub schema_name: String,
     /// Source table name.
     pub table_name: String,
-    /// Table execution mode (`de_identify` by default, or `truncate` for schema-only zero rows).
+    /// Table execution mode (`de_identify` by default, `truncate` for schema-only zero rows, or `preserve_destination` to leave destination rows untouched).
     #[serde(default)]
     pub mode: TableMode,
     /// Optional primary entity type name.
@@ -3180,6 +3288,8 @@ pub enum SubsetEstimateRole {
     Full,
     /// Truncated table (schema-only, zero output rows).
     Truncate,
+    /// Preserved destination table (source reads and sink writes skipped, zero output rows).
+    PreserveDestination,
 }
 
 /// Request body for `POST /api/policies/{id}/subset-estimate`.
@@ -3212,7 +3322,7 @@ pub struct TableSubsetEstimate {
     pub table_ref: String,
     /// Zero-based topological execution wave index.
     pub wave_index: u32,
-    /// Table execution mode (`de_identify` or `truncate`).
+    /// Table execution mode (`de_identify`, `truncate`, or `preserve_destination`).
     pub mode: TableMode,
     /// Canonical subsetting role for this table.
     pub role: SubsetEstimateRole,
@@ -3508,6 +3618,19 @@ const fn default_retry_backoff_multiplier() -> f64 {
     DEFAULT_RETRY_BACKOFF_MULTIPLIER
 }
 
+/// Default pre-run schema freshness limit in seconds (`900` = 15 minutes).
+pub const DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS: u32 = 900;
+
+/// Minimum allowed pre-run schema freshness limit in seconds (`60` = 1 minute).
+pub const MIN_PRE_RUN_FRESHNESS_LIMIT_SECS: u32 = 60;
+
+/// Maximum allowed pre-run schema freshness limit in seconds (`86_400` = 24 hours).
+pub const MAX_PRE_RUN_FRESHNESS_LIMIT_SECS: u32 = 86_400;
+
+const fn default_pre_run_freshness_limit_secs() -> u32 {
+    DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pipeline {
@@ -3527,6 +3650,23 @@ pub struct Pipeline {
     pub target_mode: TargetMode,
     /// Schema-drift gate enforced before starting runs (`warn`, `block_breaking`, or `block_all`).
     pub drift_policy: DriftPolicy,
+    /// Whether the scheduler verifies source schema freshness before starting scheduled runs.
+    /// Defaults to `true` when `drift_policy` is `block_breaking` or `block_all`.
+    #[serde(default)]
+    pub pre_run_freshness_check_enabled: bool,
+    /// Maximum allowed age (in seconds) of the latest completed snapshot before a scheduled run
+    /// queues a pre-run discovery scan (`60..=86400`, default: `900` / 15 minutes).
+    #[serde(default = "default_pre_run_freshness_limit_secs")]
+    pub pre_run_freshness_limit_secs: u32,
+    /// Active discovery job ID currently blocking a deferred scheduled run, if any.
+    #[serde(default)]
+    pub pending_freshness_discovery_job_id: Option<Uuid>,
+    /// Scheduled slot timestamp waiting on `pending_freshness_discovery_job_id`, if any.
+    #[serde(default)]
+    pub pending_freshness_scheduled_for: Option<Timestamp>,
+    /// Discovery timestamp of the stale snapshot observed when deferring the scheduled run (`None` if no snapshot existed yet).
+    #[serde(default)]
+    pub pending_freshness_snapshot_at: Option<Timestamp>,
     /// Optional 5-field cron schedule (evaluated in `schedule_timezone`, or UTC when `None`).
     pub schedule_cron: Option<String>,
     /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
@@ -3583,6 +3723,16 @@ pub struct Pipeline {
     /// Exponential backoff multiplier (`1.0..=10.0`, default: `2.0`).
     #[serde(default = "default_retry_backoff_multiplier")]
     pub retry_backoff_multiplier: f64,
+    /// Destination namespace resolution strategy (`destination_defined`, `source_defined`, or `custom`).
+    #[serde(default)]
+    pub destination_namespace_mode: DestinationNamespaceMode,
+    /// Optional namespace format or template used when `destination_namespace_mode` is `custom`
+    /// (plain identifier or `${SOURCE_NAMESPACE}` interpolation).
+    #[serde(default)]
+    pub destination_namespace_format: Option<String>,
+    /// Optional prefix prepended to every destination table name written by this pipeline.
+    #[serde(default)]
+    pub destination_table_prefix: Option<String>,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -3608,6 +3758,13 @@ pub struct CreatePipelineRequest {
     /// Defaults to `block_breaking` for `lower-env` policies and `warn` otherwise.
     #[serde(default)]
     pub drift_policy: Option<DriftPolicy>,
+    /// Optional pre-run schema freshness check toggle.
+    /// Defaults to `true` when effective `drift_policy` is `block_breaking` or `block_all`, and `false` otherwise.
+    #[serde(default)]
+    pub pre_run_freshness_check_enabled: Option<bool>,
+    /// Optional pre-run schema freshness limit in seconds (`60..=86400`, defaults to `900` / 15 minutes).
+    #[serde(default)]
+    pub pre_run_freshness_limit_secs: Option<u32>,
     /// Optional 5-field cron schedule.
     pub schedule_cron: Option<String>,
     /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
@@ -3628,6 +3785,16 @@ pub struct CreatePipelineRequest {
     /// Optional exponential backoff multiplier (`1.0..=10.0`, defaults to `2.0`).
     #[serde(default)]
     pub retry_backoff_multiplier: Option<f64>,
+    /// Optional destination namespace mode (`destination_defined`, `source_defined`, or `custom`).
+    /// Defaults to `destination_defined` for ClickHouse sinks and `source_defined` for Iceberg sinks.
+    #[serde(default)]
+    pub destination_namespace_mode: Option<DestinationNamespaceMode>,
+    /// Optional custom destination namespace format (required when `destination_namespace_mode` is `custom`).
+    #[serde(default)]
+    pub destination_namespace_format: Option<String>,
+    /// Optional destination table name prefix.
+    #[serde(default)]
+    pub destination_table_prefix: Option<String>,
 }
 
 /// Request body for `PATCH /api/pipelines/{id}`.
@@ -3654,6 +3821,12 @@ pub struct UpdatePipelineRequest {
     /// Optional updated schema-drift gate policy (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_policy: Option<DriftPolicy>,
+    /// Optional updated pre-run schema freshness check toggle (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_run_freshness_check_enabled: Option<bool>,
+    /// Optional updated pre-run schema freshness limit in seconds (`60..=86400`, omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_run_freshness_limit_secs: Option<u32>,
     /// Optional updated 5-field cron schedule (`null` clears; omitted leaves unchanged).
     #[serde(
         default,
@@ -3683,6 +3856,23 @@ pub struct UpdatePipelineRequest {
     /// Optional updated exponential backoff multiplier (`1.0..=10.0`, omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_backoff_multiplier: Option<f64>,
+    /// Optional updated destination namespace mode (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_namespace_mode: Option<DestinationNamespaceMode>,
+    /// Optional updated custom destination namespace format (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub destination_namespace_format: Option<Option<String>>,
+    /// Optional updated destination table prefix (`null` clears; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub destination_table_prefix: Option<Option<String>>,
 }
 
 /// Response returned by `DELETE /api/pipelines/{id}`.
@@ -3819,6 +4009,12 @@ pub struct ClonePipelineRequest {
     /// Optional schema-drift gate override (defaults to source pipeline's drift policy).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_policy: Option<DriftPolicy>,
+    /// Optional pre-run schema freshness check toggle override (defaults to source pipeline's setting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_run_freshness_check_enabled: Option<bool>,
+    /// Optional pre-run schema freshness limit override in seconds (`60..=86400`, defaults to source pipeline's setting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_run_freshness_limit_secs: Option<u32>,
     /// Optional 5-field cron schedule override (`null` or empty clears to manual-only; omitted inherits source).
     #[serde(
         default,
@@ -3836,6 +4032,23 @@ pub struct ClonePipelineRequest {
     /// Whether automated recurring runs are active on the clone (defaults to `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schedule_enabled: Option<bool>,
+    /// Optional destination namespace mode override (defaults to source pipeline's mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination_namespace_mode: Option<DestinationNamespaceMode>,
+    /// Optional custom destination namespace format override (`null` clears; omitted inherits source).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub destination_namespace_format: Option<Option<String>>,
+    /// Optional destination table prefix override (`null` clears; omitted inherits source).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub destination_table_prefix: Option<Option<String>>,
 }
 
 /// Request body for `POST /api/pipelines/bulk-schedule`.
@@ -3892,10 +4105,22 @@ pub enum ScheduledTickOutcome {
     Skipped {
         /// Updated pipeline with refreshed `next_run_at`.
         pipeline: Pipeline,
-        /// Stable machine-readable skip reason (e.g. `"active_run_overlap"`, `"policy_not_approved"`, or `"schema_drift_blocked"`).
+        /// Stable machine-readable skip reason (e.g. `"active_run_overlap"`, `"policy_not_approved"`,
+        /// `"schema_drift_blocked"`, `"freshness_check_timed_out"`, `"freshness_check_failed"`,
+        /// `"freshness_check_cancelled"`, or `"discovery_queue_full"`).
         reason: &'static str,
         /// Active run ID that caused an overlap skip, if applicable.
         active_run_id: Option<Uuid>,
+    },
+    /// The scheduler deferred run startup while waiting for a pre-run schema freshness discovery job.
+    Deferred {
+        /// Updated pipeline with `pending_freshness_discovery_job_id` set.
+        pipeline: Pipeline,
+        /// Active discovery job (newly queued or deduplicated onto an existing scan).
+        discovery_job: DiscoveryJob,
+        /// `true` if this tick enqueued a new scheduler-initiated discovery job; `false` if it
+        /// deduplicated onto an already-active scan for the connection.
+        queued_new_job: bool,
     },
 }
 
@@ -4029,6 +4254,19 @@ pub struct RunPartition {
     pub finished_at: Option<Timestamp>,
 }
 
+/// Resolved destination namespace and table name snapshotted at run start.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunDestinationTarget {
+    /// Source table schema name.
+    pub source_schema: String,
+    /// Source table name.
+    pub source_table: String,
+    /// Resolved destination namespace / ClickHouse database / Iceberg namespace.
+    pub destination_namespace: String,
+    /// Resolved destination table name (including any configured prefix).
+    pub destination_table: String,
+}
+
 /// Pipeline run record.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Run {
@@ -4077,6 +4315,19 @@ pub struct Run {
     /// Ordered post-job SQL script execution outcomes for this run.
     #[serde(default)]
     pub post_job_results: Vec<PostJobScriptExecution>,
+    /// Destination namespace mode snapshotted from the pipeline at run start.
+    #[serde(default)]
+    pub destination_namespace_mode: Option<DestinationNamespaceMode>,
+    /// Destination namespace format snapshotted from the pipeline at run start.
+    #[serde(default)]
+    pub destination_namespace_format: Option<String>,
+    /// Destination table prefix snapshotted from the pipeline at run start.
+    #[serde(default)]
+    pub destination_table_prefix: Option<String>,
+    /// Resolved per-table destination namespaces and table names snapshotted at run start
+    /// so historical audit trails remain accurate even if the pipeline is edited later.
+    #[serde(default)]
+    pub destination_targets: Vec<RunDestinationTarget>,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -4436,6 +4687,28 @@ pub enum DiscoveryJobStatus {
     Cancelled,
 }
 
+/// Origin that initiated an asynchronous snapshot discovery job.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryJobTrigger {
+    /// Manually triggered by an authenticated operator via `POST /api/connections/{id}/discover`.
+    #[default]
+    Manual,
+    /// Automatically queued by the in-process scheduler for a pre-run schema freshness check.
+    Scheduler,
+}
+
+impl DiscoveryJobTrigger {
+    /// Canonical snake_case string representation matching SQL `CHECK` constraints.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Scheduler => "scheduler",
+        }
+    }
+}
+
 /// Asynchronous snapshot discovery job queued for a registered source connection.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DiscoveryJob {
@@ -4445,7 +4718,10 @@ pub struct DiscoveryJob {
     pub connection_id: Uuid,
     /// Current lifecycle status.
     pub status: DiscoveryJobStatus,
-    /// User ID that requested the scan.
+    /// Origin that initiated the scan (`manual` operator request or `scheduler` pre-run freshness check).
+    #[serde(default)]
+    pub trigger_source: DiscoveryJobTrigger,
+    /// User ID that requested the scan (`None` for scheduler-initiated scans).
     pub requested_by: Option<Uuid>,
     /// Worker ID that currently holds or last held the lease.
     pub lease_owner: Option<String>,
@@ -4685,6 +4961,11 @@ pub struct LeasedProbeJob {
     /// Workers unwrap this envelope into zeroizing `SecretBytes` and drop it immediately after use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrapped_ssh_tunnel_secret: Option<unbak_keys::WrappedSecret>,
+    /// Optional KEK-wrapped TLS client certificate and private key payload (`tls_client_cert`
+    /// purpose) for PostgreSQL mTLS probes. Workers unwrap into zeroizing `SecretBytes` and drop
+    /// immediately after building the per-probe TLS client configuration (ADR 0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapped_tls_secret: Option<unbak_keys::WrappedSecret>,
 }
 
 /// Response returned by `POST /api/worker/probes/lease`.

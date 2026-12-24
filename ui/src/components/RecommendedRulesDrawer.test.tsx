@@ -110,6 +110,17 @@ function renderDrawer(options?: {
 }
 
 describe('RecommendedRulesDrawer', () => {
+  it('uses semantic scrim backdrop classes in light and dark mode and preserves 480px width', () => {
+    renderDrawer();
+
+    const backdrop = screen.getByRole('presentation');
+    expect(backdrop).toHaveClass('justify-end', 'bg-scrim/40', 'dark:bg-scrim/60');
+    expect(backdrop).not.toHaveClass('bg-slate-900/25');
+
+    const dialog = screen.getByTestId('recommended-rules-drawer');
+    expect(dialog).toHaveClass('max-w-[480px]', 'border-l', 'border-outline');
+  });
+
   it('renders the collapsed recommended_action badge outside the toggle button while preserving aria-expanded and Expand/Collapse naming', async () => {
     const user = userEvent.setup();
     renderDrawer();
