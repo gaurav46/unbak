@@ -1283,4 +1283,157 @@ describe('ApprovalsScreen', () => {
       'paths=[$.patient.ssn:redact(mask_char=*, keep_last=4)] · on_parse_error=null',
     );
   });
+
+  it('displays table mode badges and inline notices on Full Policy and added mode/binding rows in Changes', async () => {
+    const user = userEvent.setup();
+    const policyId = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeee01';
+    const policy: Policy = {
+      id: policyId,
+      name: 'Table Modes Policy',
+      description: 'Covers de_identify, truncate, and preserve_destination table modes',
+      environment: 'lower-env',
+      target_mode: 'lake',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8003-000000000001',
+      latest_version: 2,
+      latest_version_state: 'in_review',
+      latest_approved_version: 1,
+      created_by: '00000000-0000-0000-0000-000000000002',
+      created_at: '2026-11-10T09:00:00Z',
+    };
+
+    const v1Def = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          mode: 'de_identify' as const,
+          entity_type: 'patient',
+          entity_key_column: 'patient_id',
+          columns: [
+            {
+              column: 'patient_id',
+              action: 'tokenize' as const,
+              classification: 'public' as const,
+            },
+          ],
+          rows: [],
+        },
+      ],
+    };
+
+    const v2Def = {
+      tables: [
+        ...v1Def.tables,
+        {
+          schema_name: 'dbo',
+          table_name: 'AuditLogs',
+          mode: 'truncate' as const,
+          columns: [
+            { column: 'event_id', action: 'keep' as const, classification: 'public' as const },
+          ],
+          rows: [],
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'ReferenceCodes',
+          mode: 'preserve_destination' as const,
+          entity_type: 'member',
+          entity_key_column: 'member_id',
+          columns: [
+            { column: 'member_id', action: 'tokenize' as const, classification: 'public' as const },
+          ],
+          rows: [],
+        },
+      ],
+    };
+
+    const v1 = {
+      id: 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeee11',
+      policy_id: policyId,
+      version: 1,
+      state: 'approved' as const,
+      author_id: '00000000-0000-0000-0000-000000000002',
+      author_username: 'alex.steward',
+      author_display_name: 'Alex Steward',
+      definition: v1Def,
+      definition_hash: 'sha256:tm-v1',
+      created_at: '2026-11-10T09:00:00Z',
+      submitted_at: '2026-11-10T09:05:00Z',
+      finalized_at: '2026-11-10T09:10:00Z',
+    };
+
+    const v2 = {
+      id: 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeee12',
+      policy_id: policyId,
+      version: 2,
+      state: 'in_review' as const,
+      author_id: '00000000-0000-0000-0000-000000000002',
+      author_username: 'alex.steward',
+      author_display_name: 'Alex Steward',
+      definition: v2Def,
+      definition_hash: 'sha256:tm-v2',
+      created_at: '2026-11-11T09:00:00Z',
+      submitted_at: '2026-11-11T09:05:00Z',
+      finalized_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policy])),
+      http.get(`${API_BASE}/approvals/queue`, () =>
+        HttpResponse.json([
+          {
+            policy,
+            current: { export_version: '1', policy, version: v2, approvals: [] },
+            previous: { export_version: '1', policy, version: v1, approvals: [] },
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+
+    const card = await screen.findByRole('article', {
+      name: /approval review for Table Modes Policy version 2/i,
+    });
+
+    // Changes tab shows added table mode rows for truncate and preserve_destination, and added entity binding.
+    expect(within(card).getByText('Truncate (0 rows)')).toBeInTheDocument();
+    expect(within(card).getByText('Preserve destination')).toBeInTheDocument();
+    expect(within(card).getByText('entity binding')).toBeInTheDocument();
+    expect(within(card).getByText('member via member_id')).toBeInTheDocument();
+
+    // Switch to Full Policy tab and verify mode badges and inline notices for every table.
+    await user.click(within(card).getByRole('tab', { name: /full policy \(3 tables\)/i }));
+    const fullPanel = within(card).getByRole('tabpanel', { name: /full policy \(3 tables\)/i });
+
+    const patientsSection = within(fullPanel).getByRole('region', {
+      name: /table rules for dbo\.patients/i,
+    });
+    expect(within(patientsSection).getByText('De-identify')).toBeInTheDocument();
+    expect(
+      within(patientsSection).queryByText(/skips source row scanning/i),
+    ).not.toBeInTheDocument();
+    expect(within(patientsSection).queryByText(/skips source reads/i)).not.toBeInTheDocument();
+
+    const auditLogsSection = within(fullPanel).getByRole('region', {
+      name: /table rules for dbo\.auditlogs/i,
+    });
+    expect(within(auditLogsSection).getByText('Truncate (0 rows)')).toBeInTheDocument();
+    expect(
+      within(auditLogsSection).getByText(
+        /Truncate mode skips source row scanning and emits an empty output table matching the allow-listed output schema\./i,
+      ),
+    ).toBeInTheDocument();
+
+    const refCodesSection = within(fullPanel).getByRole('region', {
+      name: /table rules for dbo\.referencecodes/i,
+    });
+    expect(within(refCodesSection).getByText('Preserve destination')).toBeInTheDocument();
+    expect(
+      within(refCodesSection).getByText(
+        /Preserve destination skips source reads and leaves existing destination rows untouched\./i,
+      ),
+    ).toBeInTheDocument();
+  });
 });

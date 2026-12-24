@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
-import type { ClassificationLabel, ColumnAction } from '../api/types';
-import { formatActorName, formatClassificationLabel, formatColumnAction } from './presentation';
+import type { ClassificationLabel, ColumnAction, TableMode } from '../api/types';
+import {
+  formatActorName,
+  formatClassificationLabel,
+  formatColumnAction,
+  formatTableMode,
+} from './presentation';
 
 describe('presentation helpers', () => {
   it.each<[ClassificationLabel, string]>([
@@ -34,6 +39,21 @@ describe('presentation helpers', () => {
     ['cast', 'Cast'],
   ])('maps column action %s to %s', (action, expected) => {
     expect(formatColumnAction(action)).toBe(expected);
+  });
+
+  it.each<[TableMode, string]>([
+    ['de_identify', 'De-identify'],
+    ['truncate', 'Truncate (0 rows)'],
+    ['preserve_destination', 'Preserve destination'],
+  ])('maps table mode %s to %s', (mode, expected) => {
+    expect(formatTableMode(mode)).toBe(expected);
+  });
+
+  it('handles missing, blank, and unknown table modes', () => {
+    expect(formatTableMode(null)).toBe('De-identify');
+    expect(formatTableMode(undefined)).toBe('De-identify');
+    expect(formatTableMode('   ')).toBe('De-identify');
+    expect(formatTableMode('custom_mode')).toBe('custom_mode');
   });
 
   it('resolves actor names with current-user, display-name, username, and deleted-user fallbacks', () => {

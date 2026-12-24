@@ -1,4 +1,4 @@
-import type { ClassificationLabel, ColumnAction } from '../api/types';
+import type { ClassificationLabel, ColumnAction, TableMode } from '../api/types';
 
 const CLASSIFICATION_LABELS: Record<ClassificationLabel, string> = {
   'phi.direct': 'Direct PHI',
@@ -24,12 +24,22 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   xml_mask: 'XML Mask',
 };
 
+const TABLE_MODE_LABELS: Record<TableMode, string> = {
+  de_identify: 'De-identify',
+  truncate: 'Truncate (0 rows)',
+  preserve_destination: 'Preserve destination',
+};
+
 function isKnownClassification(label: string): label is ClassificationLabel {
   return Object.prototype.hasOwnProperty.call(CLASSIFICATION_LABELS, label);
 }
 
 function isKnownColumnAction(action: string): action is ColumnAction {
   return Object.prototype.hasOwnProperty.call(COLUMN_ACTION_LABELS, action);
+}
+
+function isKnownTableMode(mode: string): mode is TableMode {
+  return Object.prototype.hasOwnProperty.call(TABLE_MODE_LABELS, mode);
 }
 
 /**
@@ -45,6 +55,13 @@ export function formatClassificationLabel(label: string | null | undefined): str
 /** Maps canonical `ColumnAction` wire values to readable display labels. */
 export function formatColumnAction(action: string): string {
   return isKnownColumnAction(action) ? COLUMN_ACTION_LABELS[action] : action;
+}
+
+/** Maps canonical `TableMode` wire values to readable display labels, defaulting to `De-identify`. */
+export function formatTableMode(mode: string | null | undefined): string {
+  const trimmed = mode?.trim();
+  if (!trimmed) return TABLE_MODE_LABELS.de_identify;
+  return isKnownTableMode(trimmed) ? TABLE_MODE_LABELS[trimmed] : trimmed;
 }
 
 export interface ActorIdentity {
