@@ -2521,6 +2521,8 @@ struct StoreInner {
     pipelines: BTreeMap<Uuid, Pipeline>,
     pipelines_by_policy: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pipelines_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    scheduled_pipelines_by_next_run: BTreeSet<(Timestamp, Uuid)>,
+    pipelines_by_pending_freshness_job: BTreeMap<Uuid, BTreeSet<Uuid>>,
     runs: BTreeMap<Uuid, Run>,
     runs_by_started_at: BTreeSet<(Timestamp, Uuid)>,
     runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
@@ -2832,6 +2834,8 @@ impl StoreInner {
             pipelines: BTreeMap::new(),
             pipelines_by_policy: BTreeMap::new(),
             pipelines_by_connection: BTreeMap::new(),
+            scheduled_pipelines_by_next_run: BTreeSet::new(),
+            pipelines_by_pending_freshness_job: BTreeMap::new(),
             runs: BTreeMap::new(),
             runs_by_started_at: BTreeSet::new(),
             runs_by_pipeline: BTreeMap::new(),
@@ -2854,6 +2858,19 @@ impl StoreInner {
         }
     }
 
+    fn scheduled_pipeline_index_key(pipeline: &Pipeline) -> Option<(Timestamp, Uuid)> {
+        if pipeline.schedule_enabled
+            && pipeline.schedule_cron.is_some()
+            && pipeline.pending_freshness_discovery_job_id.is_none()
+        {
+            pipeline
+                .next_run_at
+                .map(|next_run_at| (next_run_at, pipeline.id))
+        } else {
+            None
+        }
+    }
+
     fn index_pipeline(&mut self, pipeline: &Pipeline) {
         self.pipelines_by_policy
             .entry(pipeline.policy_id)
@@ -2863,6 +2880,15 @@ impl StoreInner {
             .entry(pipeline.connection_id)
             .or_default()
             .insert(pipeline.id);
+        if let Some(key) = Self::scheduled_pipeline_index_key(pipeline) {
+            self.scheduled_pipelines_by_next_run.insert(key);
+        }
+        if let Some(job_id) = pipeline.pending_freshness_discovery_job_id {
+            self.pipelines_by_pending_freshness_job
+                .entry(job_id)
+                .or_default()
+                .insert(pipeline.id);
+        }
     }
 
     fn unindex_pipeline(&mut self, pipeline: &Pipeline) {
@@ -2881,6 +2907,39 @@ impl StoreInner {
                 self.pipelines_by_connection.remove(&pipeline.connection_id);
             }
         }
+        if let Some(key) = Self::scheduled_pipeline_index_key(pipeline) {
+            self.scheduled_pipelines_by_next_run.remove(&key);
+        }
+        if let Some(job_id) = pipeline.pending_freshness_discovery_job_id
+            && let Some(set) = self.pipelines_by_pending_freshness_job.get_mut(&job_id)
+        {
+            set.remove(&pipeline.id);
+            if set.is_empty() {
+                self.pipelines_by_pending_freshness_job.remove(&job_id);
+            }
+        }
+    }
+
+    fn mutate_pipeline<R>(
+        &mut self,
+        pipeline_id: Uuid,
+        mutate: impl FnOnce(&mut Pipeline) -> R,
+    ) -> Option<R> {
+        let mut pipeline = self.pipelines.remove(&pipeline_id)?;
+        self.unindex_pipeline(&pipeline);
+        let result = mutate(&mut pipeline);
+        self.index_pipeline(&pipeline);
+        self.pipelines.insert(pipeline_id, pipeline);
+        Some(result)
+    }
+
+    fn replace_pipeline(&mut self, updated: Pipeline) {
+        let pipeline_id = updated.id;
+        if let Some(existing) = self.pipelines.remove(&pipeline_id) {
+            self.unindex_pipeline(&existing);
+        }
+        self.index_pipeline(&updated);
+        self.pipelines.insert(pipeline_id, updated);
     }
 
     fn actor_effective_state(
@@ -4189,14 +4248,13 @@ impl StoreInner {
         reason: ScheduledSkipReason,
         audit_permit: ReservedAuditSlot<'_>,
     ) -> Option<(ScheduledTickOutcome, oneshot::Receiver<Result<AuditEntry>>)> {
-        let updated_pipeline = {
-            let p = self.pipelines.get_mut(&pipeline_id)?;
+        let updated_pipeline = self.mutate_pipeline(pipeline_id, |p| {
             p.next_run_at = Some(next_slot);
             p.pending_freshness_discovery_job_id = None;
             p.pending_freshness_scheduled_for = None;
             p.pending_freshness_snapshot_at = None;
             p.clone()
-        };
+        })?;
         let (reason_label, active_run_id, metadata) = match reason {
             ScheduledSkipReason::ActiveRunOverlap { active_run_id } => (
                 "active_run_overlap",
@@ -4363,16 +4421,15 @@ impl StoreInner {
         };
         self.insert_run(run.clone());
 
-        let updated_pipeline = {
-            let Some(p) = self.pipelines.get_mut(&pipeline_id) else {
-                return Ok(None);
-            };
+        let Some(updated_pipeline) = self.mutate_pipeline(pipeline_id, |p| {
             p.last_scheduled_at = Some(now);
             p.next_run_at = Some(next_slot);
             p.pending_freshness_discovery_job_id = None;
             p.pending_freshness_scheduled_for = None;
             p.pending_freshness_snapshot_at = None;
             p.clone()
+        }) else {
+            return Ok(None);
         };
 
         let audit_event = AuditEvent {
@@ -4433,11 +4490,11 @@ impl StoreInner {
             return Ok(None);
         };
         if !pipeline_snapshot.schedule_enabled {
-            if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+            self.mutate_pipeline(pipeline_id, |p| {
                 p.pending_freshness_discovery_job_id = None;
                 p.pending_freshness_scheduled_for = None;
                 p.pending_freshness_snapshot_at = None;
-            }
+            });
             return Ok(None);
         }
 
@@ -4452,23 +4509,23 @@ impl StoreInner {
         }
 
         let Some(ref cron_expr) = pipeline_snapshot.schedule_cron else {
-            if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+            self.mutate_pipeline(pipeline_id, |p| {
                 p.pending_freshness_discovery_job_id = None;
                 p.pending_freshness_scheduled_for = None;
                 p.pending_freshness_snapshot_at = None;
-            }
+            });
             return Ok(None);
         };
         let parsed = match CronSchedule::parse(cron_expr) {
             Ok(schedule) => schedule,
             Err(_) => {
-                if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+                self.mutate_pipeline(pipeline_id, |p| {
                     p.schedule_enabled = false;
                     p.next_run_at = None;
                     p.pending_freshness_discovery_job_id = None;
                     p.pending_freshness_scheduled_for = None;
                     p.pending_freshness_snapshot_at = None;
-                }
+                });
                 return Ok(None);
             }
         };
@@ -4476,13 +4533,13 @@ impl StoreInner {
             Some(name) => match parse_timezone(name) {
                 Ok(tz) => tz,
                 Err(_) => {
-                    if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+                    self.mutate_pipeline(pipeline_id, |p| {
                         p.schedule_enabled = false;
                         p.next_run_at = None;
                         p.pending_freshness_discovery_job_id = None;
                         p.pending_freshness_scheduled_for = None;
                         p.pending_freshness_snapshot_at = None;
-                    }
+                    });
                     return Ok(None);
                 }
             },
@@ -13252,13 +13309,7 @@ impl MetadataStore for InMemoryStore {
                     created_by: existing.created_by,
                     created_at: existing.created_at,
                 };
-                if existing.policy_id != updated.policy_id
-                    || existing.connection_id != updated.connection_id
-                {
-                    guard.unindex_pipeline(&existing);
-                    guard.index_pipeline(&updated);
-                }
-                guard.pipelines.insert(updated.id, updated.clone());
+                guard.replace_pipeline(updated.clone());
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -13375,7 +13426,7 @@ impl MetadataStore for InMemoryStore {
         self.audited_write(|guard| {
             let pipeline = guard
                 .pipelines
-                .get_mut(&pipeline_id)
+                .get(&pipeline_id)
                 .ok_or(ServerError::NotFound {
                     resource: "pipeline",
                     id: pipeline_id.to_string(),
@@ -13450,38 +13501,45 @@ impl MetadataStore for InMemoryStore {
                 now,
             )?;
 
-            pipeline.schedule_cron = resolved_schedule.cron;
-            pipeline.schedule_timezone = resolved_schedule.timezone;
-            pipeline.schedule_enabled = resolved_schedule.enabled;
-            pipeline.next_run_at = resolved_schedule.next_run_at;
-            if clearing_cron || !pipeline.schedule_enabled {
-                pipeline.pending_freshness_discovery_job_id = None;
-                pipeline.pending_freshness_scheduled_for = None;
-                pipeline.pending_freshness_snapshot_at = None;
-            }
-            if clearing_cron {
-                pipeline.auto_disabled_at = None;
-                pipeline.auto_disable_reason = None;
-            }
+            let updated = guard
+                .mutate_pipeline(pipeline_id, |pipeline| {
+                    pipeline.schedule_cron = resolved_schedule.cron;
+                    pipeline.schedule_timezone = resolved_schedule.timezone;
+                    pipeline.schedule_enabled = resolved_schedule.enabled;
+                    pipeline.next_run_at = resolved_schedule.next_run_at;
+                    if clearing_cron || !pipeline.schedule_enabled {
+                        pipeline.pending_freshness_discovery_job_id = None;
+                        pipeline.pending_freshness_scheduled_for = None;
+                        pipeline.pending_freshness_snapshot_at = None;
+                    }
+                    if clearing_cron {
+                        pipeline.auto_disabled_at = None;
+                        pipeline.auto_disable_reason = None;
+                    }
 
-            pipeline.failure_warning_count = next_warn_count;
-            pipeline.failure_warning_window_hours = next_warn_window_hours;
-            pipeline.failure_auto_disable_count = next_auto_disable_count;
-            pipeline.failure_auto_disable_window_hours = next_auto_disable_window_hours;
-            pipeline.retry_max_attempts = retry_policy.max_attempts;
-            pipeline.retry_initial_delay_secs = retry_policy.initial_delay_secs;
-            pipeline.retry_max_delay_secs = retry_policy.max_delay_secs;
-            pipeline.retry_backoff_multiplier = retry_policy.backoff_multiplier;
+                    pipeline.failure_warning_count = next_warn_count;
+                    pipeline.failure_warning_window_hours = next_warn_window_hours;
+                    pipeline.failure_auto_disable_count = next_auto_disable_count;
+                    pipeline.failure_auto_disable_window_hours = next_auto_disable_window_hours;
+                    pipeline.retry_max_attempts = retry_policy.max_attempts;
+                    pipeline.retry_initial_delay_secs = retry_policy.initial_delay_secs;
+                    pipeline.retry_max_delay_secs = retry_policy.max_delay_secs;
+                    pipeline.retry_backoff_multiplier = retry_policy.backoff_multiplier;
 
-            if pipeline.schedule_enabled && (!was_enabled || was_auto_disabled) {
-                pipeline.consecutive_failures = 0;
-                pipeline.first_failure_at = None;
-                pipeline.failure_warning_sent_at = None;
-                pipeline.auto_disabled_at = None;
-                pipeline.auto_disable_reason = None;
-            }
+                    if pipeline.schedule_enabled && (!was_enabled || was_auto_disabled) {
+                        pipeline.consecutive_failures = 0;
+                        pipeline.first_failure_at = None;
+                        pipeline.failure_warning_sent_at = None;
+                        pipeline.auto_disabled_at = None;
+                        pipeline.auto_disable_reason = None;
+                    }
 
-            let updated = pipeline.clone();
+                    pipeline.clone()
+                })
+                .ok_or(ServerError::NotFound {
+                    resource: "pipeline",
+                    id: pipeline_id.to_string(),
+                })?;
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -13589,23 +13647,31 @@ impl MetadataStore for InMemoryStore {
                     continue;
                 }
 
-                let Some(pipeline) = guard.pipelines.get_mut(&pipeline_id) else {
-                    continue;
-                };
-
                 if req.schedule_enabled {
-                    let Some(existing_cron) = pipeline.schedule_cron.as_deref() else {
-                        continue;
+                    let next_run_result = {
+                        let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
+                            continue;
+                        };
+                        let Some(existing_cron) = pipeline.schedule_cron.as_deref() else {
+                            continue;
+                        };
+                        compute_next_run_in_tz(
+                            existing_cron,
+                            pipeline.schedule_timezone.as_deref(),
+                            now,
+                        )
                     };
-                    match compute_next_run_in_tz(
-                        existing_cron,
-                        pipeline.schedule_timezone.as_deref(),
-                        now,
-                    ) {
+                    match next_run_result {
                         Ok(next_run_at) => {
-                            pipeline.schedule_enabled = true;
-                            pipeline.next_run_at = Some(next_run_at);
-                            updated.push(pipeline.clone());
+                            if let Some(updated_pipeline) =
+                                guard.mutate_pipeline(pipeline_id, |pipeline| {
+                                    pipeline.schedule_enabled = true;
+                                    pipeline.next_run_at = Some(next_run_at);
+                                    pipeline.clone()
+                                })
+                            {
+                                updated.push(updated_pipeline);
+                            }
                         }
                         Err(err) => {
                             errors.push(BulkPipelineScheduleError {
@@ -13615,13 +13681,17 @@ impl MetadataStore for InMemoryStore {
                             });
                         }
                     }
-                } else {
-                    pipeline.schedule_enabled = false;
-                    pipeline.next_run_at = None;
-                    pipeline.pending_freshness_discovery_job_id = None;
-                    pipeline.pending_freshness_scheduled_for = None;
-                    pipeline.pending_freshness_snapshot_at = None;
-                    updated.push(pipeline.clone());
+                } else if let Some(updated_pipeline) =
+                    guard.mutate_pipeline(pipeline_id, |pipeline| {
+                        pipeline.schedule_enabled = false;
+                        pipeline.next_run_at = None;
+                        pipeline.pending_freshness_discovery_job_id = None;
+                        pipeline.pending_freshness_scheduled_for = None;
+                        pipeline.pending_freshness_snapshot_at = None;
+                        pipeline.clone()
+                    })
+                {
+                    updated.push(updated_pipeline);
                 }
             }
 
@@ -13667,51 +13737,38 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<Vec<ScheduledTickOutcome>> {
         let (deferred_ready_ids, due_ids): (Vec<Uuid>, Vec<Uuid>) = {
             let guard = self.read()?;
-            let mut deferred_ready: Vec<(Timestamp, Uuid)> = guard
-                .pipelines
-                .values()
-                .filter_map(|p| {
-                    let job_id = p.pending_freshness_discovery_job_id?;
-                    let is_still_active = guard.discovery_jobs.get(&job_id).is_some_and(|job| {
-                        matches!(
-                            job.status,
-                            DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
-                        )
-                    });
-                    if is_still_active {
-                        None
-                    } else {
-                        Some((
+            let mut deferred_ready: Vec<(Timestamp, Uuid)> = Vec::new();
+            for (&job_id, pipeline_ids) in &guard.pipelines_by_pending_freshness_job {
+                let is_still_active = guard.discovery_jobs.get(&job_id).is_some_and(|job| {
+                    matches!(
+                        job.status,
+                        DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                    )
+                });
+                if is_still_active {
+                    continue;
+                }
+                for &pipeline_id in pipeline_ids {
+                    if let Some(p) = guard.pipelines.get(&pipeline_id) {
+                        deferred_ready.push((
                             p.pending_freshness_scheduled_for
                                 .or(p.next_run_at)
                                 .unwrap_or(now),
                             p.id,
-                        ))
+                        ));
                     }
-                })
-                .collect();
+                }
+            }
             deferred_ready.sort();
 
-            let mut due: Vec<(Timestamp, Uuid)> = guard
-                .pipelines
-                .values()
-                .filter_map(|p| {
-                    if p.schedule_enabled
-                        && p.schedule_cron.is_some()
-                        && p.pending_freshness_discovery_job_id.is_none()
-                        && let Some(next_run_at) = p.next_run_at
-                        && next_run_at <= now
-                    {
-                        Some((next_run_at, p.id))
-                    } else {
-                        None
-                    }
-                })
+            let due_ids: Vec<Uuid> = guard
+                .scheduled_pipelines_by_next_run
+                .range(..=(now, Uuid::max()))
+                .map(|&(_, id)| id)
                 .collect();
-            due.sort();
             (
                 deferred_ready.into_iter().map(|(_, id)| id).collect(),
-                due.into_iter().map(|(_, id)| id).collect(),
+                due_ids,
             )
         };
 
@@ -13762,10 +13819,10 @@ impl MetadataStore for InMemoryStore {
                             error = %err,
                             "disabling pipeline with unparseable cron schedule"
                         );
-                        if let Some(p) = guard.pipelines.get_mut(&pipeline_id) {
+                        guard.mutate_pipeline(pipeline_id, |p| {
                             p.schedule_enabled = false;
                             p.next_run_at = None;
-                        }
+                        });
                         continue;
                     }
                 };
@@ -13778,10 +13835,10 @@ impl MetadataStore for InMemoryStore {
                                 error = %err,
                                 "disabling pipeline with invalid schedule timezone"
                             );
-                            if let Some(p) = guard.pipelines.get_mut(&pipeline_id) {
+                            guard.mutate_pipeline(pipeline_id, |p| {
                                 p.schedule_enabled = false;
                                 p.next_run_at = None;
-                            }
+                            });
                             continue;
                         }
                     },
@@ -13834,15 +13891,17 @@ impl MetadataStore for InMemoryStore {
                                 .and_then(|jid| guard.discovery_jobs.get(&jid).cloned());
 
                             if let Some(existing_job) = existing_active_job {
-                                let updated_pipeline = {
-                                    let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
-                                        continue;
-                                    };
-                                    p.pending_freshness_discovery_job_id = Some(existing_job.id);
-                                    p.pending_freshness_scheduled_for = Some(scheduled_for);
-                                    p.pending_freshness_snapshot_at =
-                                        latest_snapshot.as_ref().map(|s| s.discovered_at);
-                                    p.clone()
+                                let Some(updated_pipeline) =
+                                    guard.mutate_pipeline(pipeline_id, |p| {
+                                        p.pending_freshness_discovery_job_id =
+                                            Some(existing_job.id);
+                                        p.pending_freshness_scheduled_for = Some(scheduled_for);
+                                        p.pending_freshness_snapshot_at =
+                                            latest_snapshot.as_ref().map(|s| s.discovered_at);
+                                        p.clone()
+                                    })
+                                else {
+                                    continue;
                                 };
                                 let audit_event = AuditEvent {
                                     actor_id: None,
@@ -13912,15 +13971,16 @@ impl MetadataStore for InMemoryStore {
                                         finished_at: None,
                                     };
                                     guard.insert_pending_discovery_job(job.clone());
-                                    let updated_pipeline = {
-                                        let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
-                                            continue;
-                                        };
-                                        p.pending_freshness_discovery_job_id = Some(job.id);
-                                        p.pending_freshness_scheduled_for = Some(scheduled_for);
-                                        p.pending_freshness_snapshot_at =
-                                            latest_snapshot.as_ref().map(|s| s.discovered_at);
-                                        p.clone()
+                                    let Some(updated_pipeline) =
+                                        guard.mutate_pipeline(pipeline_id, |p| {
+                                            p.pending_freshness_discovery_job_id = Some(job.id);
+                                            p.pending_freshness_scheduled_for = Some(scheduled_for);
+                                            p.pending_freshness_snapshot_at =
+                                                latest_snapshot.as_ref().map(|s| s.discovered_at);
+                                            p.clone()
+                                        })
+                                    else {
+                                        continue;
                                     };
                                     let audit_event = AuditEvent {
                                         actor_id: None,
@@ -14005,19 +14065,18 @@ impl MetadataStore for InMemoryStore {
         let waiting_ids: Vec<Uuid> = {
             let guard = self.read()?;
             let mut waiting: Vec<(Timestamp, Uuid)> = guard
-                .pipelines
-                .values()
-                .filter_map(|p| {
-                    if p.pending_freshness_discovery_job_id == Some(job_id) {
-                        Some((
-                            p.pending_freshness_scheduled_for
-                                .or(p.next_run_at)
-                                .unwrap_or(now),
-                            p.id,
-                        ))
-                    } else {
-                        None
-                    }
+                .pipelines_by_pending_freshness_job
+                .get(&job_id)
+                .into_iter()
+                .flatten()
+                .filter_map(|pipeline_id| {
+                    let p = guard.pipelines.get(pipeline_id)?;
+                    Some((
+                        p.pending_freshness_scheduled_for
+                            .or(p.next_run_at)
+                            .unwrap_or(now),
+                        p.id,
+                    ))
                 })
                 .collect();
             waiting.sort();
@@ -15676,58 +15735,67 @@ impl MetadataStore for InMemoryStore {
             guard.set_run_status(run_id, RunStatus::Failed);
             guard.deactivate_run_indexes(run_id);
 
-            if let Some(pid) = transitioned_pipeline_id
-                && let Some(pipeline) = guard.pipelines.get_mut(&pid)
-            {
-                if pipeline.consecutive_failures == 0 || pipeline.first_failure_at.is_none() {
-                    pipeline.first_failure_at = Some(now);
-                }
-                pipeline.consecutive_failures = pipeline.consecutive_failures.saturating_add(1);
-
-                if pipeline.schedule_cron.is_some()
-                    && pipeline.schedule_enabled
-                    && let Some(first_at) = pipeline.first_failure_at
-                {
-                    let elapsed_secs = now.as_second().saturating_sub(first_at.as_second());
-                    let mut auto_disabled = false;
-
-                    if let Some(disable_count) = pipeline.failure_auto_disable_count {
-                        let required_secs = i64::from(pipeline.failure_auto_disable_window_hours)
-                            .saturating_mul(3600);
-                        if pipeline.consecutive_failures >= disable_count
-                            && elapsed_secs >= required_secs
+            if let Some(pid) = transitioned_pipeline_id {
+                pipeline_alert = guard
+                    .mutate_pipeline(pid, |pipeline| {
+                        let mut alert = None;
+                        if pipeline.consecutive_failures == 0 || pipeline.first_failure_at.is_none()
                         {
-                            pipeline.schedule_enabled = false;
-                            pipeline.next_run_at = None;
-                            pipeline.auto_disabled_at = Some(now);
-                            pipeline.auto_disable_reason = Some(format_auto_disable_reason(
-                                pipeline.consecutive_failures,
-                                pipeline.failure_auto_disable_window_hours,
-                                &safe_error_kind,
-                            ));
-                            auto_disabled = true;
-                            pipeline_alert = Some(PipelineFailureAlert::AutoDisabled {
-                                pipeline: pipeline.clone(),
-                            });
+                            pipeline.first_failure_at = Some(now);
                         }
-                    }
+                        pipeline.consecutive_failures =
+                            pipeline.consecutive_failures.saturating_add(1);
 
-                    if !auto_disabled
-                        && pipeline.failure_warning_sent_at.is_none()
-                        && let Some(warn_count) = pipeline.failure_warning_count
-                    {
-                        let required_secs =
-                            i64::from(pipeline.failure_warning_window_hours).saturating_mul(3600);
-                        if pipeline.consecutive_failures >= warn_count
-                            && elapsed_secs >= required_secs
+                        if pipeline.schedule_cron.is_some()
+                            && pipeline.schedule_enabled
+                            && let Some(first_at) = pipeline.first_failure_at
                         {
-                            pipeline.failure_warning_sent_at = Some(now);
-                            pipeline_alert = Some(PipelineFailureAlert::Warning {
-                                pipeline: pipeline.clone(),
-                            });
+                            let elapsed_secs = now.as_second().saturating_sub(first_at.as_second());
+                            let mut auto_disabled = false;
+
+                            if let Some(disable_count) = pipeline.failure_auto_disable_count {
+                                let required_secs =
+                                    i64::from(pipeline.failure_auto_disable_window_hours)
+                                        .saturating_mul(3600);
+                                if pipeline.consecutive_failures >= disable_count
+                                    && elapsed_secs >= required_secs
+                                {
+                                    pipeline.schedule_enabled = false;
+                                    pipeline.next_run_at = None;
+                                    pipeline.auto_disabled_at = Some(now);
+                                    pipeline.auto_disable_reason =
+                                        Some(format_auto_disable_reason(
+                                            pipeline.consecutive_failures,
+                                            pipeline.failure_auto_disable_window_hours,
+                                            &safe_error_kind,
+                                        ));
+                                    auto_disabled = true;
+                                    alert = Some(PipelineFailureAlert::AutoDisabled {
+                                        pipeline: pipeline.clone(),
+                                    });
+                                }
+                            }
+
+                            if !auto_disabled
+                                && pipeline.failure_warning_sent_at.is_none()
+                                && let Some(warn_count) = pipeline.failure_warning_count
+                            {
+                                let required_secs =
+                                    i64::from(pipeline.failure_warning_window_hours)
+                                        .saturating_mul(3600);
+                                if pipeline.consecutive_failures >= warn_count
+                                    && elapsed_secs >= required_secs
+                                {
+                                    pipeline.failure_warning_sent_at = Some(now);
+                                    alert = Some(PipelineFailureAlert::Warning {
+                                        pipeline: pipeline.clone(),
+                                    });
+                                }
+                            }
                         }
-                    }
-                }
+                        alert
+                    })
+                    .flatten();
             }
         } else if guard.is_run_active(run_id)
             && let Some(next_at) = next_attempt_at
@@ -39934,5 +40002,645 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn assert_pipeline_schedule_and_freshness_index_parity(guard: &StoreInner) {
+        let mut expected_scheduled = BTreeSet::new();
+        let mut expected_freshness: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        for pipeline in guard.pipelines.values() {
+            if pipeline.schedule_enabled
+                && pipeline.schedule_cron.is_some()
+                && pipeline.pending_freshness_discovery_job_id.is_none()
+                && let Some(next_run_at) = pipeline.next_run_at
+            {
+                expected_scheduled.insert((next_run_at, pipeline.id));
+            }
+            if let Some(job_id) = pipeline.pending_freshness_discovery_job_id {
+                expected_freshness
+                    .entry(job_id)
+                    .or_default()
+                    .insert(pipeline.id);
+            }
+        }
+        assert_eq!(
+            guard.scheduled_pipelines_by_next_run, expected_scheduled,
+            "scheduled_pipelines_by_next_run out of sync with guard.pipelines"
+        );
+        assert_eq!(
+            guard.pipelines_by_pending_freshness_job, expected_freshness,
+            "pipelines_by_pending_freshness_job out of sync with guard.pipelines"
+        );
+        for (job_id, set) in &guard.pipelines_by_pending_freshness_job {
+            assert!(
+                !set.is_empty(),
+                "empty bucket left behind in pipelines_by_pending_freshness_job for job {job_id}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_schedule_and_freshness_indexes_stay_in_sync_across_all_mutations() {
+        let store = InMemoryStore::new();
+        let (op, base) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+
+        // 1. Create a scheduled pipeline.
+        let created = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "parity-scheduled".to_owned(),
+                    connection_id: base.connection_id,
+                    sink_id: base.sink_id,
+                    policy_id: base.policy_id,
+                    policy_version: base.policy_version,
+                    target_mode: base.target_mode,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: Some(true),
+                    pre_run_freshness_limit_secs: Some(60),
+                    schedule_cron: Some("0 * * * *".to_owned()),
+                    schedule_timezone: Some("UTC".to_owned()),
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: Some(1),
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                },
+            )
+            .await
+            .expect("create scheduled pipeline");
+        assert!(created.schedule_enabled);
+        assert!(created.next_run_at.is_some());
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(
+                guard
+                    .scheduled_pipelines_by_next_run
+                    .contains(&(created.next_run_at.expect("next_run_at"), created.id))
+            );
+        }
+
+        // 2. Clone the scheduled pipeline with schedule enabled.
+        let cloned = store
+            .clone_pipeline(
+                &op,
+                created.id,
+                ClonePipelineRequest {
+                    name: "parity-cloned".to_owned(),
+                    schedule_enabled: Some(true),
+                    ..ClonePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("clone pipeline");
+        assert!(cloned.schedule_enabled);
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+
+        // 3. Update schedule cron via update_pipeline (same policy_id and connection_id).
+        let updated = store
+            .update_pipeline(
+                &op,
+                created.id,
+                UpdatePipelineRequest {
+                    name: None,
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
+                    policy_version: None,
+                    target_mode: None,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: Some(true),
+                    pre_run_freshness_limit_secs: Some(120),
+                    schedule_cron: Some(Some("*/15 * * * *".to_owned())),
+                    schedule_timezone: Some(Some("America/New_York".to_owned())),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    post_job_scripts: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                },
+            )
+            .await
+            .expect("update pipeline schedule fields");
+        assert_eq!(updated.schedule_cron.as_deref(), Some("*/15 * * * *"));
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+
+        // 4. Toggle schedule off and back on via update_pipeline_schedule.
+        store
+            .update_pipeline_schedule(
+                &op,
+                created.id,
+                UpdatePipelineScheduleRequest {
+                    schedule_enabled: Some(false),
+                    ..UpdatePipelineScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("pause schedule");
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+        store
+            .update_pipeline_schedule(
+                &op,
+                created.id,
+                UpdatePipelineScheduleRequest {
+                    schedule_enabled: Some(true),
+                    failure_warning_count: Some(None),
+                    failure_auto_disable_count: Some(Some(1)),
+                    failure_auto_disable_window_hours: Some(1),
+                    ..UpdatePipelineScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("resume schedule");
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+
+        // 5. Bulk pause and bulk resume both pipelines.
+        let bulk_paused = store
+            .bulk_update_pipeline_schedule(
+                &op,
+                BulkPipelineScheduleRequest {
+                    pipeline_ids: vec![created.id, cloned.id],
+                    schedule_enabled: false,
+                },
+            )
+            .await
+            .expect("bulk pause");
+        assert_eq!(bulk_paused.updated.len(), 2);
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(guard.scheduled_pipelines_by_next_run.is_empty());
+        }
+        let bulk_resumed = store
+            .bulk_update_pipeline_schedule(
+                &op,
+                BulkPipelineScheduleRequest {
+                    pipeline_ids: vec![created.id, cloned.id],
+                    schedule_enabled: true,
+                },
+            )
+            .await
+            .expect("bulk resume");
+        assert_eq!(bulk_resumed.updated.len(), 2);
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert_eq!(guard.scheduled_pipelines_by_next_run.len(), 2);
+        }
+
+        // 6. Trigger freshness deferral on `created` via evaluate_scheduled_pipelines.
+        let now = Timestamp::now();
+        let past = now - SignedDuration::from_secs(60);
+        {
+            let mut guard = store.write().expect("write");
+            guard.mutate_pipeline(created.id, |p| {
+                p.next_run_at = Some(past);
+            });
+            guard.mutate_pipeline(cloned.id, |p| {
+                p.next_run_at = Some(now + SignedDuration::from_secs(3600));
+            });
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+        let deferred_outcomes = store
+            .evaluate_scheduled_pipelines(now)
+            .await
+            .expect("evaluate due pipeline into deferral");
+        assert_eq!(deferred_outcomes.len(), 1);
+        let job_id = match &deferred_outcomes[0] {
+            ScheduledTickOutcome::Deferred { discovery_job, .. } => discovery_job.id,
+            other => panic!("expected Deferred outcome, got {other:?}"),
+        };
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(
+                guard
+                    .pipelines_by_pending_freshness_job
+                    .get(&job_id)
+                    .is_some_and(|set| set.contains(&created.id))
+            );
+        }
+
+        // 7. Complete discovery job and resolve deferred pipeline; verify bucket cleanup.
+        {
+            let mut guard = store.write().expect("write");
+            let job = guard.discovery_jobs.get_mut(&job_id).expect("job");
+            job.status = DiscoveryJobStatus::Completed;
+            job.finished_at = Some(now);
+            guard
+                .active_discovery_by_connection
+                .remove(&base.connection_id);
+        }
+        let resolved_outcomes = store
+            .resolve_deferred_pipelines_for_discovery_job(job_id, now)
+            .await
+            .expect("resolve deferred pipeline");
+        assert_eq!(resolved_outcomes.len(), 1);
+        let started_run_id = match &resolved_outcomes[0] {
+            ScheduledTickOutcome::Started { run, .. } => run.id,
+            other => panic!("expected Started outcome, got {other:?}"),
+        };
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(
+                !guard
+                    .pipelines_by_pending_freshness_job
+                    .contains_key(&job_id)
+            );
+        }
+
+        // 8. Trigger failure auto-disable on `created` and verify it is removed from the schedule index.
+        {
+            let mut guard = store.write().expect("write");
+            guard.mutate_pipeline(created.id, |p| {
+                p.consecutive_failures = 1;
+                p.first_failure_at = Some(now - SignedDuration::from_secs(7200));
+            });
+        }
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "parity-worker".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    run_id: Some(started_run_id),
+                },
+                now,
+            )
+            .await
+            .expect("lease partition")
+            .expect("partition available");
+        let failed_partition = store
+            .fail_partition(
+                leased.id,
+                FailPartitionRequest {
+                    worker_id: "parity-worker".to_owned(),
+                    error_kind: "corrupt".to_owned(),
+                    error_detail: "fatal test failure".to_owned(),
+                    retryable: false,
+                    log_entries: Vec::new(),
+                },
+            )
+            .await
+            .expect("fail partition");
+        assert_eq!(failed_partition.status, PartitionStatus::Failed);
+        {
+            let guard = store.read().expect("read");
+            let stored = guard.pipelines.get(&created.id).expect("created pipeline");
+            assert!(!stored.schedule_enabled);
+            assert!(stored.auto_disabled_at.is_some());
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(
+                !guard
+                    .scheduled_pipelines_by_next_run
+                    .iter()
+                    .any(|&(_, id)| id == created.id)
+            );
+        }
+
+        // 9. Delete both pipelines and verify indexes remain completely in sync.
+        store
+            .delete_pipeline(&op, created.id)
+            .await
+            .expect("delete created");
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+        store
+            .delete_pipeline(&op, cloned.id)
+            .await
+            .expect("delete cloned");
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(guard.scheduled_pipelines_by_next_run.is_empty());
+            assert!(guard.pipelines_by_pending_freshness_job.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn scheduled_evaluation_and_discovery_resolution_preserve_deterministic_order() {
+        let store = InMemoryStore::new();
+        let (_op, template) =
+            setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let now = Timestamp::now();
+        let t_earlier = now - SignedDuration::from_secs(120);
+        let t_same = now - SignedDuration::from_secs(60);
+
+        // Controlled UUIDs so ascending order is id_1 < id_2 < id_3.
+        let id_1 = Uuid::from_u128(1);
+        let id_2 = Uuid::from_u128(2);
+        let id_3 = Uuid::from_u128(3);
+
+        // Seed 3 due pipelines with identical next_run_at in reverse UUID order.
+        {
+            let mut guard = store.write().expect("write");
+            for (idx, pid) in [id_3, id_1, id_2].into_iter().enumerate() {
+                let mut p = template.clone();
+                p.id = pid;
+                p.name = format!("order-due-{idx}");
+                p.schedule_cron = Some("0 * * * *".to_owned());
+                p.schedule_enabled = true;
+                p.next_run_at = Some(t_same);
+                p.pre_run_freshness_check_enabled = false;
+                p.pending_freshness_discovery_job_id = None;
+                p.pending_freshness_scheduled_for = None;
+                p.pending_freshness_snapshot_at = None;
+                guard.index_pipeline(&p);
+                guard.pipelines.insert(p.id, p);
+            }
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+
+        let due_outcomes = store
+            .evaluate_scheduled_pipelines(now)
+            .await
+            .expect("evaluate due tie-break");
+        let due_order: Vec<Uuid> = due_outcomes
+            .iter()
+            .map(|o| match o {
+                ScheduledTickOutcome::Started { pipeline, .. }
+                | ScheduledTickOutcome::Skipped { pipeline, .. }
+                | ScheduledTickOutcome::Deferred { pipeline, .. } => pipeline.id,
+            })
+            .collect();
+        assert_eq!(due_order, vec![id_1, id_2, id_3]);
+
+        // Seed 3 deferred pipelines on the same completed job_id:
+        // def_3 has t_earlier, while def_1 and def_2 share t_same (tie-broken by UUID).
+        let def_1 = Uuid::from_u128(11);
+        let def_2 = Uuid::from_u128(12);
+        let def_3 = Uuid::from_u128(13);
+        let shared_job_id = Uuid::new_v4();
+        let active_job_id = Uuid::new_v4();
+        let def_still_waiting = Uuid::from_u128(14);
+
+        {
+            let mut guard = store.write().expect("write");
+            guard.discovery_jobs.insert(
+                shared_job_id,
+                DiscoveryJob {
+                    id: shared_job_id,
+                    connection_id: template.connection_id,
+                    status: DiscoveryJobStatus::Completed,
+                    trigger_source: DiscoveryJobTrigger::Scheduler,
+                    requested_by: None,
+                    lease_owner: Some("order-worker".to_owned()),
+                    lease_expires_at: None,
+                    snapshot_id: None,
+                    tables_discovered: 1,
+                    suggestions_registered: 0,
+                    error_detail: None,
+                    created_at: t_earlier,
+                    started_at: Some(t_earlier),
+                    finished_at: Some(now),
+                },
+            );
+            guard.discovery_jobs.insert(
+                active_job_id,
+                DiscoveryJob {
+                    id: active_job_id,
+                    connection_id: template.connection_id,
+                    status: DiscoveryJobStatus::Pending,
+                    trigger_source: DiscoveryJobTrigger::Scheduler,
+                    requested_by: None,
+                    lease_owner: None,
+                    lease_expires_at: None,
+                    snapshot_id: None,
+                    tables_discovered: 0,
+                    suggestions_registered: 0,
+                    error_detail: None,
+                    created_at: t_same,
+                    started_at: None,
+                    finished_at: None,
+                },
+            );
+
+            for (pid, sched_for, jid, label) in [
+                (def_2, t_same, shared_job_id, "def-2"),
+                (def_3, t_earlier, shared_job_id, "def-3"),
+                (def_1, t_same, shared_job_id, "def-1"),
+                (def_still_waiting, t_earlier, active_job_id, "def-active"),
+            ] {
+                let mut p = template.clone();
+                p.id = pid;
+                p.name = label.to_owned();
+                p.schedule_cron = Some("0 * * * *".to_owned());
+                p.schedule_enabled = true;
+                p.next_run_at = Some(sched_for);
+                p.pending_freshness_discovery_job_id = Some(jid);
+                p.pending_freshness_scheduled_for = Some(sched_for);
+                p.pending_freshness_snapshot_at = None;
+                guard.index_pipeline(&p);
+                guard.pipelines.insert(p.id, p);
+            }
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+
+        let resolved = store
+            .resolve_deferred_pipelines_for_discovery_job(shared_job_id, now)
+            .await
+            .expect("resolve shared job");
+        let resolved_order: Vec<Uuid> = resolved
+            .iter()
+            .map(|o| match o {
+                ScheduledTickOutcome::Started { pipeline, .. }
+                | ScheduledTickOutcome::Skipped { pipeline, .. }
+                | ScheduledTickOutcome::Deferred { pipeline, .. } => pipeline.id,
+            })
+            .collect();
+        assert_eq!(resolved_order, vec![def_3, def_1, def_2]);
+
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(
+                !guard
+                    .pipelines_by_pending_freshness_job
+                    .contains_key(&shared_job_id)
+            );
+            assert!(
+                guard
+                    .pipelines_by_pending_freshness_job
+                    .get(&active_job_id)
+                    .is_some_and(|set| set.contains(&def_still_waiting))
+            );
+        }
+
+        // Complete the active job and verify evaluate_scheduled_pipelines resolves it cleanly.
+        {
+            let mut guard = store.write().expect("write");
+            let job = guard.discovery_jobs.get_mut(&active_job_id).expect("job");
+            job.status = DiscoveryJobStatus::Completed;
+            job.finished_at = Some(now);
+        }
+        let tick_resolved = store
+            .evaluate_scheduled_pipelines(now)
+            .await
+            .expect("evaluate resolves completed deferred job");
+        assert_eq!(tick_resolved.len(), 1);
+        match &tick_resolved[0] {
+            ScheduledTickOutcome::Started { pipeline, .. } => {
+                assert_eq!(pipeline.id, def_still_waiting);
+            }
+            other => panic!("expected Started outcome, got {other:?}"),
+        }
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(guard.pipelines_by_pending_freshness_job.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn indexed_schedule_and_freshness_operations_benchmark_with_5k_pipelines() {
+        use std::time::Instant;
+
+        let store = InMemoryStore::new();
+        let (_op, template) =
+            setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let now = Timestamp::now();
+        let future = now + SignedDuration::from_secs(3600);
+        let past = now - SignedDuration::from_secs(60);
+
+        let due_pipeline_id = Uuid::new_v4();
+        let deferred_pipeline_id = Uuid::new_v4();
+        let deferred_job_id = Uuid::new_v4();
+        let unmatched_job_id = Uuid::new_v4();
+
+        // Seed 5,000 future-scheduled pipelines, 1 due pipeline, and 1 deferred pipeline.
+        {
+            let mut guard = store.write().expect("write");
+            for i in 0..5_000u32 {
+                let mut p = template.clone();
+                p.id = Uuid::new_v4();
+                p.name = format!("bench-future-pipeline-{i}");
+                p.schedule_cron = Some("0 * * * *".to_owned());
+                p.schedule_enabled = true;
+                p.next_run_at = Some(future + SignedDuration::from_secs(i64::from(i % 600)));
+                p.pending_freshness_discovery_job_id = None;
+                p.pending_freshness_scheduled_for = None;
+                p.pending_freshness_snapshot_at = None;
+                guard.index_pipeline(&p);
+                guard.pipelines.insert(p.id, p);
+            }
+
+            let mut due = template.clone();
+            due.id = due_pipeline_id;
+            due.name = "bench-due-pipeline".to_owned();
+            due.schedule_cron = Some("0 * * * *".to_owned());
+            due.schedule_enabled = true;
+            due.next_run_at = Some(past);
+            due.pending_freshness_discovery_job_id = None;
+            due.pending_freshness_scheduled_for = None;
+            due.pending_freshness_snapshot_at = None;
+            guard.index_pipeline(&due);
+            guard.pipelines.insert(due.id, due);
+
+            let completed_job = DiscoveryJob {
+                id: deferred_job_id,
+                connection_id: template.connection_id,
+                status: DiscoveryJobStatus::Completed,
+                trigger_source: DiscoveryJobTrigger::Scheduler,
+                requested_by: None,
+                lease_owner: Some("bench-worker".to_owned()),
+                lease_expires_at: None,
+                snapshot_id: None,
+                tables_discovered: 1,
+                suggestions_registered: 0,
+                error_detail: None,
+                created_at: past,
+                started_at: Some(past),
+                finished_at: Some(now),
+            };
+            guard.discovery_jobs.insert(completed_job.id, completed_job);
+
+            let mut deferred = template.clone();
+            deferred.id = deferred_pipeline_id;
+            deferred.name = "bench-deferred-pipeline".to_owned();
+            deferred.schedule_cron = Some("0 * * * *".to_owned());
+            deferred.schedule_enabled = true;
+            deferred.next_run_at = Some(past);
+            deferred.pending_freshness_discovery_job_id = Some(deferred_job_id);
+            deferred.pending_freshness_scheduled_for = Some(past);
+            deferred.pending_freshness_snapshot_at = None;
+            guard.index_pipeline(&deferred);
+            guard.pipelines.insert(deferred.id, deferred);
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+
+        // Verify the 1 deferred pipeline and 1 due pipeline resolve accurately before timing read-phase loops.
+        let first_resolved = store
+            .resolve_deferred_pipelines_for_discovery_job(deferred_job_id, now)
+            .await
+            .expect("resolve deferred job");
+        assert_eq!(first_resolved.len(), 1);
+
+        let first_eval = store
+            .evaluate_scheduled_pipelines(now)
+            .await
+            .expect("evaluate due pipeline");
+        assert_eq!(first_eval.len(), 1);
+
+        // Measure 100 indexed read-phase calls to resolve_deferred_pipelines_for_discovery_job.
+        let t_resolve = Instant::now();
+        for _ in 0..100 {
+            let empty = store
+                .resolve_deferred_pipelines_for_discovery_job(unmatched_job_id, now)
+                .await
+                .expect("resolve unmatched job");
+            assert!(empty.is_empty());
+        }
+        let resolve_elapsed = t_resolve.elapsed();
+
+        // Measure 100 indexed read-phase calls to evaluate_scheduled_pipelines over 5,002 non-due pipelines.
+        let t_eval = Instant::now();
+        for _ in 0..100 {
+            let idle = store
+                .evaluate_scheduled_pipelines(now)
+                .await
+                .expect("evaluate idle tick");
+            assert!(idle.is_empty());
+        }
+        let eval_elapsed = t_eval.elapsed();
+
+        eprintln!(
+            "5k-pipeline indexed read-phase benchmark: 100x evaluate_scheduled_pipelines={eval_elapsed:?}, 100x resolve_deferred_pipelines_for_discovery_job={resolve_elapsed:?}"
+        );
+
+        // Guard against severe regressions while remaining safe on slow debug CI runners.
+        assert!(
+            eval_elapsed.as_secs() < 2,
+            "evaluate_scheduled_pipelines latency too high: {eval_elapsed:?}"
+        );
+        assert!(
+            resolve_elapsed.as_secs() < 2,
+            "resolve_deferred_pipelines_for_discovery_job latency too high: {resolve_elapsed:?}"
+        );
     }
 }
