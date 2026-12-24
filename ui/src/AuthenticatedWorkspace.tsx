@@ -577,7 +577,7 @@ function AuthenticatedWorkspaceContent({
       commitRoute(
         {
           screen: 'security',
-          params: tab === 'pqc' || tab === 'notifications' ? { tab } : {},
+          params: tab === 'pqc' || tab === 'notifications' || tab === 'system' ? { tab } : {},
         },
         { replace: true },
       );

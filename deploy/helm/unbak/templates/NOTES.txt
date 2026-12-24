@@ -6,7 +6,8 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
    curl -fsS http://127.0.0.1:{{ .Values.server.service.port }}/healthz
    (Returns status, version, and storage_mode ("in_memory") without authentication and omits
    environment flags. Any authenticated user, including viewer, can query GET /api/system/status
-   for storage_mode, ephemeral, and ignored_database_url; unauthenticated requests return HTTP 401.)
+   for storage_mode, ephemeral, ignored_database_url, active_workers_count, stale_workers_count,
+   fleet_status, and last_worker_seen_at; unauthenticated requests return HTTP 401.)
 
 2. Worker pool summary:
    - Deployment: {{ include "unbak.fullname" . }}-worker (zero inbound ports / no Service)
@@ -52,8 +53,9 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
    - Control plane (unbak-server): Initializes InMemoryStore (state and ML-DSA-65 sessions are ephemeral
      and not shared across replicas or pod restarts; keep server.replicaCount=1 until Postgres persistence
      ships) and serves /healthz (reporting storage_mode="in_memory" unauthenticated without environment
-     flags), authenticated GET /api/system/status (reporting storage_mode, ephemeral, and
-     ignored_database_url), /api/events/ws, and /api/* only.
+     flags), authenticated GET /api/system/status (reporting storage_mode, ephemeral,
+     ignored_database_url, active_workers_count, stale_workers_count, fleet_status, and
+     last_worker_seen_at), /api/events/ws, and /api/* only.
      Supported CLI flags (18): --bind (set to 0.0.0.0:{{ printf "%d" (int64 .Values.server.listenPort) }}),
      optional repeatable --cors-origin (passed from `server.corsOrigins`), --bootstrap-admin-user,
      --bootstrap-admin-password-file, --bootstrap-approver-user, --bootstrap-approver-password-file,
