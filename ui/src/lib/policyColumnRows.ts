@@ -19,6 +19,7 @@ export interface ColumnRowView {
   rule: PolicyColumnRule | undefined;
   tableKey?: string;
   tableIncluded?: boolean;
+  tablePreserved?: boolean;
 }
 
 export function asLabel(value: string | null | undefined): ClassificationLabel | null {
@@ -55,12 +56,14 @@ export function filterColumnRows<T extends ColumnRowView>(
   includedTablesOnly = false,
   atRiskOnly = false,
   isRowAtRisk?: (row: T) => boolean,
+  hidePreservedTables = false,
 ): T[] {
   const term = nameQuery.trim().toLowerCase();
   const tableTerm = tableQuery.trim().toLowerCase();
   return candidateRows.filter((r) => {
     if (atRiskOnly && isRowAtRisk && !isRowAtRisk(r)) return false;
     if (includedTablesOnly && r.tableIncluded === false) return false;
+    if (hidePreservedTables && r.tablePreserved === true) return false;
     if (tableTerm && !(r.tableKey ?? '').toLowerCase().includes(tableTerm)) return false;
     if (term && !r.name.toLowerCase().includes(term)) return false;
 

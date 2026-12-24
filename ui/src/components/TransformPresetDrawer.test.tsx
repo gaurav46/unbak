@@ -2388,4 +2388,87 @@ describe('TransformPresetDrawer', () => {
     });
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('enforces read-only mode with a lock banner when tableRule.mode is preserve_destination (column and conditional override modes)', () => {
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const onUpdateColumn = vi.fn();
+    const onApply = vi.fn();
+    const preservedTableRule: PolicyTableRule = {
+      ...SAMPLE_TABLE_RULE,
+      mode: 'preserve_destination',
+    };
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={preservedTableRule}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={onUpdateColumn}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    expect(within(dialog).getByTestId('transform-preset-preserved-notice')).toHaveTextContent(
+      /rules are locked while table mode is set to preserve destination/i,
+    );
+    expect(within(dialog).getByLabelText(/workspace preset/i)).toBeDisabled();
+    expect(within(dialog).getByLabelText(/^action$/i)).toBeDisabled();
+    expect(within(dialog).getByLabelText(/^key name$/i)).toBeDisabled();
+    expect(
+      within(dialog).queryByRole('button', { name: /save as preset/i }),
+    ).not.toBeInTheDocument();
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={preservedTableRule}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={onUpdateColumn}
+              onClose={vi.fn()}
+              conditionalOverride={{
+                rowRuleIndex: 0,
+                predicate: "diagnosis_code LIKE 'F%'",
+                override: { action: 'redact', transform_params: { keep_last: 4 } },
+                onApply,
+              }}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const overrideDialog = screen.getByRole('dialog');
+    expect(
+      within(overrideDialog).getByTestId('transform-preset-preserved-notice'),
+    ).toHaveTextContent(/rules are locked while table mode is set to preserve destination/i);
+    expect(within(overrideDialog).getByLabelText('When condition')).toBeDisabled();
+    expect(within(overrideDialog).getByLabelText(/workspace preset/i)).toBeDisabled();
+    expect(within(overrideDialog).getByLabelText(/^action$/i)).toBeDisabled();
+    expect(within(overrideDialog).queryByTestId('apply-override-button')).not.toBeInTheDocument();
+    expect(onUpdateColumn).not.toHaveBeenCalled();
+    expect(onApply).not.toHaveBeenCalled();
+  });
 });
