@@ -1,9 +1,10 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
-import type { PolicyPreviewResponse } from '../api/types';
+import type { PolicyPreviewResponse, PolicyPrivacySummaryResponse } from '../api/types';
+import * as exportLib from '../lib/export';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -362,5 +363,134 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(
       /no sample rows available for preview for dbo\.Patients\.first_name/i,
     );
+  });
+
+  it('exports pre-run CSV and JSON reports for read-only users', async () => {
+    const user = userEvent.setup();
+    const downloadSpy = vi
+      .spyOn(exportLib, 'triggerBlobDownload')
+      .mockImplementation(() => undefined);
+
+    try {
+      // Viewer (read-only) can export saved version pre-run CSV and JSON reports.
+      renderAppAs('pat.viewer', 'policies');
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+      const csvBtn = await screen.findByTestId('privacy-hub-export-csv');
+      const strip = screen.getByTestId('privacy-hub-strip');
+      const jsonBtn = within(strip).getByTestId('privacy-hub-export-json');
+      expect(csvBtn).toBeEnabled();
+      expect(jsonBtn).toBeEnabled();
+
+      await user.click(csvBtn);
+      await user.click(jsonBtn);
+
+      expect(downloadSpy).toHaveBeenCalledTimes(2);
+      const [csvContent, csvFilename, csvMime] = downloadSpy.mock.calls[0]!;
+      expect(typeof csvContent).toBe('string');
+      if (typeof csvContent !== 'string') throw new Error('Expected string CSV payload');
+      expect(csvFilename).toMatch(/^privacy-report-.*-v\d+\.csv$/);
+      expect(csvMime).toBe('text/csv; charset=utf-8');
+      expect(csvContent).toContain('policy_id,policy_name,policy_version,is_draft');
+      expect(csvContent).toContain('Lower-Env Clinical De-ID');
+      expect(csvContent).toContain('at_risk');
+      expect(csvContent).toContain('protected');
+      expect(csvContent).toContain('not_sensitive');
+
+      const [jsonContent, jsonFilename, jsonMime] = downloadSpy.mock.calls[1]!;
+      expect(typeof jsonContent).toBe('string');
+      if (typeof jsonContent !== 'string') throw new Error('Expected string JSON payload');
+      expect(jsonFilename).toMatch(/^privacy-report-.*-v\d+\.json$/);
+      expect(jsonMime).toBe('application/json; charset=utf-8');
+      const parsed = JSON.parse(jsonContent) as {
+        policy_name: string;
+        is_draft: boolean;
+        total_columns: number;
+        columns: unknown[];
+      };
+      expect(parsed.policy_name).toBe('Lower-Env Clinical De-ID');
+      expect(parsed.is_draft).toBe(false);
+      expect(parsed.columns.length).toBe(parsed.total_columns);
+    } finally {
+      downloadSpy.mockRestore();
+    }
+  });
+
+  it('exports pre-run CSV and JSON reports with draft metadata for unsaved drafts', async () => {
+    const user = userEvent.setup();
+    const downloadSpy = vi
+      .spyOn(exportLib, 'triggerBlobDownload')
+      .mockImplementation(() => undefined);
+
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+      const atRiskMetric = await screen.findByTestId('privacy-hub-at-risk-metric');
+      const initialAtRiskCount = Number(atRiskMetric.textContent?.match(/(\d+) At-Risk/)?.[1] ?? 0);
+
+      // Edit draft by protecting first_name without saving.
+      const tableEditor = screen.getByRole('table');
+      const allowFirstName = within(tableEditor).getByRole('checkbox', {
+        name: /allow column first_name/i,
+      });
+      await user.click(allowFirstName);
+      const firstNameAction = await within(tableEditor).findByLabelText(/action for first_name/i);
+      await user.selectOptions(firstNameAction, 'fake');
+
+      await waitFor(() => {
+        const updatedCount = Number(atRiskMetric.textContent?.match(/(\d+) At-Risk/)?.[1] ?? 0);
+        expect(updatedCount).toBe(initialAtRiskCount - 1);
+      });
+
+      const strip = screen.getByTestId('privacy-hub-strip');
+      await user.click(within(strip).getByTestId('privacy-hub-export-json'));
+
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+      const [jsonContent, jsonFilename] = downloadSpy.mock.calls[0]!;
+      expect(typeof jsonContent).toBe('string');
+      if (typeof jsonContent !== 'string') throw new Error('Expected string JSON payload');
+      expect(jsonFilename).toMatch(/^privacy-report-.*-v\d+-draft\.json$/);
+      const parsed = JSON.parse(jsonContent) as {
+        is_draft: boolean;
+        policy_version: string;
+        at_risk_columns: number;
+      };
+      expect(parsed.is_draft).toBe(true);
+      expect(parsed.policy_version).toMatch(/^v\d+-draft$/);
+      expect(parsed.at_risk_columns).toBe(initialAtRiskCount - 1);
+    } finally {
+      downloadSpy.mockRestore();
+    }
+  });
+
+  it('disables Export CSV and Export JSON when summary has zero catalog columns', async () => {
+    server.use(
+      http.post(`${API_BASE}/policies/:id/privacy-summary`, ({ params }) => {
+        const emptySummary: PolicyPrivacySummaryResponse = {
+          policy_id: String(params.id),
+          snapshot_id: null,
+          environment: 'lower-env',
+          total_columns: 0,
+          at_risk_columns: 0,
+          protected_columns: 0,
+          not_sensitive_columns: 0,
+          at_risk_pct: 0,
+          protected_pct: 0,
+          not_sensitive_pct: 0,
+          total_recommendations: 0,
+          tables: [],
+          columns: [],
+          recommendation_groups: [],
+        };
+        return HttpResponse.json(emptySummary);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const csvBtn = await screen.findByTestId('privacy-hub-export-csv');
+    const strip = screen.getByTestId('privacy-hub-strip');
+
+    expect(csvBtn).toBeDisabled();
+    expect(within(strip).getByTestId('privacy-hub-export-json')).toBeDisabled();
   });
 });

@@ -55,22 +55,22 @@ use crate::models::{
     LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
     LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutOtherSessionsResponse,
     LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
-    PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
-    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SystemStatusResponse, TestConnectionRequest, TestSinkRequest, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
+    PipelineSyncSummaryResponse, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
+    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ResetPasswordRequest,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
+    RunLogsResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
+    TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
     WorkerStatus, WorkspaceSmtpSettings,
 };
@@ -643,6 +643,10 @@ pub fn build_router(mut state: AppState) -> Router {
             patch(update_pipeline_schedule),
         )
         .route("/api/pipelines/{id}/dry-run", post(dry_run_pipeline))
+        .route(
+            "/api/pipelines/{id}/sync-summary",
+            get(get_pipeline_sync_summary),
+        )
         .route("/api/pipelines/{id}/runs", post(start_run))
         .route("/api/runs", get(list_runs))
         .route("/api/runs/{id}", get(get_run))
@@ -2153,12 +2157,27 @@ async fn seed_sample_dataset(
     Ok(Json(seeded))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteSampleDatasetQuery {
+    #[serde(default)]
+    cascade: bool,
+}
+
 async fn delete_sample_dataset(
     user: AuthUser,
     State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<DeleteSampleDatasetQuery>,
 ) -> Result<Json<DeleteSampleDatasetResponse>> {
     user.require_permission(Permission::ConnectionsManage)?;
-    let deleted = state.store.delete_sample_dataset(&user).await?;
+    if query.cascade {
+        user.require_permission(Permission::PoliciesAuthor)?;
+        user.require_permission(Permission::PipelinesManage)?;
+    }
+    let deleted = state
+        .store
+        .delete_sample_dataset(&user, query.cascade)
+        .await?;
     if deleted.deleted {
         if deleted.connections_deleted > 0 {
             emit_event(
@@ -3323,6 +3342,27 @@ async fn dry_run_pipeline(
 ) -> Result<Json<DryRunResponse>> {
     user.require_permission(Permission::PipelinesDryRun)?;
     Ok(Json(state.store.dry_run_pipeline(pipeline_id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PipelineSyncSummaryQuery {
+    limit: Option<usize>,
+}
+
+async fn get_pipeline_sync_summary(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<PipelineSyncSummaryQuery>,
+) -> Result<Json<PipelineSyncSummaryResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state
+            .store
+            .get_pipeline_sync_summary(pipeline_id, query.limit)
+            .await?,
+    ))
 }
 
 async fn start_run(

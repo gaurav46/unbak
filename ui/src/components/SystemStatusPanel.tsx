@@ -17,6 +17,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatTimestamp } from '../lib/format';
 import { deriveSystemStatusDisplay, statusBadgeClasses } from '../lib/systemStatusDisplay';
 import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
+import { resolveDefaultServerUrl } from '../lib/workerCommand';
 import { OutlinedButton, Select, TextInput } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -126,6 +127,8 @@ export function SystemStatusPanel() {
   };
 
   const isRetrying = systemStatusQuery.isFetching || workersQuery.isFetching;
+
+  const serverUrl = resolveDefaultServerUrl();
 
   const fleetDetailText = systemStatusQuery.isError
     ? 'Retry to refresh tracked workers'
@@ -267,8 +270,7 @@ export function SystemStatusPanel() {
                 automatically on its first poll:
               </p>
               <pre className="rounded-lg border border-amber-200 bg-white/90 px-3 py-2 font-mono text-[11px] text-slate-900 whitespace-pre-wrap break-all">
-                unbak-worker --server-url http://127.0.0.1:8080 --worker-id worker-prod-1
-                --api-token-file /path/to/worker-token
+                {`unbak-worker --server-url ${serverUrl} --worker-id worker-prod-1 --token-file /path/to/worker-token`}
               </pre>
             </div>
           </div>
