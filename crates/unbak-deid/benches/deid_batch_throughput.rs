@@ -4,6 +4,7 @@
 //! - Partial redaction (`Redact`), HIPAA Safe Harbor ZIP3 generalization, fakes, and tokenization
 //! - Sparse, zero-match, and full-match `ConditionalColumn` overrides
 //! - Zero-match `ExcludeWhen` row exclusions
+//! - Ordered capture-group `RegexMask` (`replace_all` true/false and `NoMatchFallback::Redact`)
 //!
 //! Run with:
 //! `cargo bench -p unbak-deid --bench deid_batch_throughput`
@@ -23,8 +24,8 @@ use unbak_deid::DeidTransform;
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
     ClassificationLabel, ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag,
-    FakeKind, GeneralizeMode, ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec,
-    PolicyState, RowPredicate, RowRule, TablePolicy,
+    FakeKind, GeneralizeMode, NoMatchFallback, ParseErrorFallback, PathMaskRule, PolicyCompiler,
+    PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -912,6 +913,123 @@ async fn build_wide_table_transform(
         .expect("build wide table transform")
 }
 
+fn build_regex_mask_batch(rows: usize, matched: bool) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "regex_mask_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Int64, false),
+            col_meta(1, "order_note", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Int64, false),
+        Field::new("order_note", DataType::Utf8, false),
+    ]));
+
+    let ids: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(100_000 + i).expect("i64"))
+        .collect();
+    let notes: Vec<String> = if matched {
+        (0..rows)
+            .map(|i| {
+                format!(
+                    "Order ID:{:06} ref ACC-{:06} alt ID:{:06} tail ID:{:06}",
+                    100_000 + (i % 900_000),
+                    200_000 + (i % 800_000),
+                    300_000 + (i % 700_000),
+                    400_000 + (i % 600_000),
+                )
+            })
+            .collect()
+    } else {
+        (0..rows)
+            .map(|i| {
+                format!(
+                    "Unmatched clinical note {:06} with code REF-{:06} status OK",
+                    100_000 + (i % 900_000),
+                    200_000 + (i % 800_000),
+                )
+            })
+            .collect()
+    };
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(notes)),
+        ],
+    )
+    .expect("regex_mask bench batch");
+
+    (meta, batch)
+}
+
+async fn build_regex_mask_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    replace_all: bool,
+    on_no_match: NoMatchFallback,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-regex-mask".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id,
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "order_note",
+                    ColumnRule::RegexMask {
+                        regex_rules: vec![
+                            RegexMaskRule {
+                                pattern: r"ID:([0-9]{6})".to_owned(),
+                                group_rules: vec![ColumnRule::Redact {
+                                    mask_char: '#',
+                                    keep_last: 2,
+                                }],
+                            },
+                            RegexMaskRule {
+                                pattern: r"ALT-([A-Z]{4})".to_owned(),
+                                group_rules: vec![ColumnRule::Redact {
+                                    mask_char: 'X',
+                                    keep_last: 0,
+                                }],
+                            },
+                        ],
+                        replace_all,
+                        on_no_match,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::Public),
+        ("order_note".to_owned(), ClassificationLabel::PhiDirect),
+    ]);
+
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build regex_mask transform")
+}
+
 fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {
     for _ in 0..WARMUP_ITERS {
         let out = transform.apply(batch.clone()).expect("warmup apply");
@@ -1058,5 +1176,21 @@ fn main() {
         let t_wide =
             build_wide_table_transform(&meta_wide, &keys, WIDE_TABLE_CONDITIONAL_RULES).await;
         bench_scenario("wide_table_200cols_50rules", &t_wide, &batch_wide);
+
+        // 7. Ordered capture-group regex_mask workloads (replace_all true/false and Redact fallback).
+        let (meta_rm_match, batch_rm_match) = build_regex_mask_batch(ROWS_PER_BATCH, true);
+        let t_rm_all =
+            build_regex_mask_transform(&meta_rm_match, &keys, true, NoMatchFallback::Redact).await;
+        bench_scenario("regex_mask_replace_all_multi_match", &t_rm_all, &batch_rm_match);
+
+        let t_rm_first =
+            build_regex_mask_transform(&meta_rm_match, &keys, false, NoMatchFallback::Redact).await;
+        bench_scenario("regex_mask_first_match_only", &t_rm_first, &batch_rm_match);
+
+        let (meta_rm_nomatch, batch_rm_nomatch) = build_regex_mask_batch(ROWS_PER_BATCH, false);
+        let t_rm_redact =
+            build_regex_mask_transform(&meta_rm_nomatch, &keys, true, NoMatchFallback::Redact)
+                .await;
+        bench_scenario("regex_mask_no_match_redact", &t_rm_redact, &batch_rm_nomatch);
     });
 }
