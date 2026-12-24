@@ -7,6 +7,8 @@
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use arrow_schema::Schema;
 use async_trait::async_trait;
@@ -821,4 +823,143 @@ async fn ssh_tunnel_probes_reject_non_canonical_ipv4_and_dns_targets_for_postgre
         );
     }
     session.close().await;
+}
+
+fn encrypt_ed25519_key_pem(key: &PrivateKey, passphrase: &str, rounds: u32) -> String {
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).expect("getrandom salt");
+    let mut checkint_bytes = [0u8; 4];
+    getrandom::fill(&mut checkint_bytes).expect("getrandom checkint");
+    let checkint = u32::from_be_bytes(checkint_bytes);
+    let encrypted = key
+        .encrypt_with(
+            russh::keys::ssh_key::Cipher::Aes256Ctr,
+            russh::keys::ssh_key::Kdf::Bcrypt {
+                salt: salt.to_vec(),
+                rounds,
+            },
+            checkint,
+            passphrase,
+        )
+        .expect("encrypt openssh key");
+    encrypted
+        .to_openssh(russh::keys::ssh_key::LineEnding::LF)
+        .expect("encode encrypted openssh pem")
+        .to_string()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn ssh_tunnel_encrypted_key_decode_does_not_block_current_thread_runtime() {
+    let client_key = generate_ed25519_key();
+    let passphrase = format!("kdf-pass-{}", Uuid::new_v4());
+    let wrong_passphrase = format!("wrong-pass-{}", Uuid::new_v4());
+    // 16 bcrypt-pbkdf rounds is heavy enough to stall a single-threaded runtime if decoded inline,
+    // while remaining fast in CI.
+    let encrypted_pem = encrypt_ed25519_key_pem(&client_key, &passphrase, 16);
+
+    let (bastion_addr, bastion_fp) = spawn_test_bastion(
+        "unbak-tunnel",
+        Some(client_key.public_key().clone()),
+        None,
+        HashMap::new(),
+    )
+    .await;
+
+    let cfg = json!({
+        "ssh_tunnel_method": "ssh_key",
+        "ssh_tunnel_host": bastion_addr.ip().to_string(),
+        "ssh_tunnel_port": bastion_addr.port(),
+        "ssh_tunnel_user": "unbak-tunnel",
+        "ssh_tunnel_host_key_fingerprint": bastion_fp
+    });
+    let parsed_ssh = parse_ssh_tunnel_config(&cfg)
+        .expect("parse ssh cfg")
+        .expect("ssh enabled");
+
+    let valid_payload = json!({
+        "private_key": &encrypted_pem,
+        "passphrase": &passphrase,
+    })
+    .to_string();
+    let valid_creds = SshTunnelCredentials::from_secret_bytes(
+        &SecretBytes::new(valid_payload.into_bytes()),
+        parsed_ssh.method,
+    )
+    .expect("parse valid encrypted key credentials");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let stop_flag = Arc::clone(&stop);
+    let tick_counter = Arc::clone(&ticks);
+    let ticker = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        interval.tick().await;
+        let mut last = Instant::now();
+        let mut max_gap = Duration::ZERO;
+        while !stop_flag.load(Ordering::Relaxed) {
+            interval.tick().await;
+            let now = Instant::now();
+            max_gap = max_gap.max(now.saturating_duration_since(last));
+            last = now;
+            tick_counter.fetch_add(1, Ordering::Relaxed);
+        }
+        max_gap
+    });
+
+    // Yield once so the sibling timer task has registered its first interval before connect starts.
+    tokio::task::yield_now().await;
+
+    let connect_start = Instant::now();
+    let session = tokio::time::timeout(
+        Duration::from_secs(30),
+        SshTunnelSession::connect(&parsed_ssh, bastion_addr, &valid_creds),
+    )
+    .await
+    .expect("connect should not time out")
+    .expect("encrypted SSH key authentication should succeed with valid passphrase");
+    let connect_elapsed = connect_start.elapsed();
+
+    stop.store(true, Ordering::Relaxed);
+    let max_gap = ticker.await.expect("ticker task join");
+    let observed_ticks = ticks.load(Ordering::Relaxed);
+
+    assert!(
+        observed_ticks >= 3,
+        "expected sibling timer task to keep ticking during encrypted key decode (observed_ticks={observed_ticks}, connect_elapsed={connect_elapsed:?}, max_gap={max_gap:?})"
+    );
+    assert!(
+        max_gap < connect_elapsed / 2,
+        "sibling timer task stalled during encrypted key decode (max_gap={max_gap:?}, connect_elapsed={connect_elapsed:?}, observed_ticks={observed_ticks})"
+    );
+
+    session.close().await;
+
+    // Verify wrong passphrase still returns the sanitized decode error.
+    let invalid_payload = json!({
+        "private_key": &encrypted_pem,
+        "passphrase": &wrong_passphrase,
+    })
+    .to_string();
+    let invalid_creds = SshTunnelCredentials::from_secret_bytes(
+        &SecretBytes::new(invalid_payload.into_bytes()),
+        parsed_ssh.method,
+    )
+    .expect("parse invalid passphrase credentials");
+    let err = tokio::time::timeout(
+        Duration::from_secs(30),
+        SshTunnelSession::connect(&parsed_ssh, bastion_addr, &invalid_creds),
+    )
+    .await
+    .expect("wrong-passphrase connect should not time out")
+    .expect_err("wrong passphrase must fail SSH private key decoding");
+    assert!(
+        err.message.contains("Failed to decode SSH private key"),
+        "unexpected error message: {}",
+        err.message
+    );
+    assert!(
+        !err.message.contains(&wrong_passphrase) && !err.hint.contains(&wrong_passphrase),
+        "error must not leak passphrase"
+    );
 }

@@ -222,13 +222,21 @@ pub fn parse_row_overflow_pointer(raw: &[u8]) -> BakResult<RowOverflowPointer> {
     })
 }
 
-/// Parse any supported SQL Server complex variable-column pointer (`0x02` `RowOverflowPointer`,
-/// `0x04` `InRowLobRoot`, or `0x01` 16-byte `TextPointer`).
-///
-/// # Errors
-/// Returns [`BakError::InvalidLob`] or [`BakError::UnsupportedFeature`] if malformed or
-/// unsupported.
-pub fn parse_complex_pointer(raw: &[u8]) -> BakResult<ParsedComplexPointer> {
+struct InRowLobRootRaw<'a> {
+    level: u8,
+    timestamp: u32,
+    cur_links: u16,
+    max_links: u16,
+    links_slice: &'a [u8],
+}
+
+enum ComplexPointerRef<'a> {
+    RowOverflow(RowOverflowPointer),
+    InRowRoot(InRowLobRootRaw<'a>),
+    DirectText { timestamp: u32, target: LobAddress },
+}
+
+fn parse_complex_pointer_ref(raw: &[u8]) -> BakResult<ComplexPointerRef<'_>> {
     let ptr_type = *raw.first().ok_or(BakError::InvalidLob {
         file_id: 0,
         page_id: 0,
@@ -237,9 +245,9 @@ pub fn parse_complex_pointer(raw: &[u8]) -> BakResult<ParsedComplexPointer> {
     })?;
 
     match ptr_type {
-        COMPLEX_PTR_ROW_OVERFLOW => Ok(ParsedComplexPointer::RowOverflow(
-            parse_row_overflow_pointer(raw)?,
-        )),
+        COMPLEX_PTR_ROW_OVERFLOW => Ok(ComplexPointerRef::RowOverflow(parse_row_overflow_pointer(
+            raw,
+        )?)),
         COMPLEX_PTR_TEXT => {
             if raw.len() != TEXT_POINTER_SIZE {
                 return Err(BakError::InvalidLob {
@@ -253,7 +261,7 @@ pub fn parse_complex_pointer(raw: &[u8]) -> BakResult<ParsedComplexPointer> {
             let page_id = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
             let file_id = i16::from_le_bytes([raw[12], raw[13]]);
             let slot = u16::from_le_bytes([raw[14], raw[15]]);
-            Ok(ParsedComplexPointer::DirectText {
+            Ok(ComplexPointerRef::DirectText {
                 timestamp,
                 target: LobAddress {
                     file_id,
@@ -303,13 +311,12 @@ pub fn parse_complex_pointer(raw: &[u8]) -> BakResult<ParsedComplexPointer> {
                         slot: 0,
                         detail: "InRowLobRoot child links truncated",
                     })?;
-            let links = parse_child_links(links_slice);
-            Ok(ParsedComplexPointer::InRowRoot(InRowLobRoot {
+            Ok(ComplexPointerRef::InRowRoot(InRowLobRootRaw {
                 level,
                 timestamp,
                 cur_links,
                 max_links,
-                links,
+                links_slice,
             }))
         }
         0x05 => Err(BakError::UnsupportedFeature {
@@ -324,23 +331,58 @@ pub fn parse_complex_pointer(raw: &[u8]) -> BakResult<ParsedComplexPointer> {
     }
 }
 
+/// Parse any supported SQL Server complex variable-column pointer (`0x02` `RowOverflowPointer`,
+/// `0x04` `InRowLobRoot`, or `0x01` 16-byte `TextPointer`).
+///
+/// # Errors
+/// Returns [`BakError::InvalidLob`] or [`BakError::UnsupportedFeature`] if malformed or
+/// unsupported.
+pub fn parse_complex_pointer(raw: &[u8]) -> BakResult<ParsedComplexPointer> {
+    match parse_complex_pointer_ref(raw)? {
+        ComplexPointerRef::RowOverflow(ptr) => Ok(ParsedComplexPointer::RowOverflow(ptr)),
+        ComplexPointerRef::DirectText { timestamp, target } => {
+            Ok(ParsedComplexPointer::DirectText { timestamp, target })
+        }
+        ComplexPointerRef::InRowRoot(root) => Ok(ParsedComplexPointer::InRowRoot(InRowLobRoot {
+            level: root.level,
+            timestamp: root.timestamp,
+            cur_links: root.cur_links,
+            max_links: root.max_links,
+            links: parse_child_links(root.links_slice),
+        })),
+    }
+}
+
+fn decode_child_link(entry: &[u8; LOB_CHILD_LINK_SIZE]) -> LobChildLink {
+    let size = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
+    let page_id = i32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
+    let file_id = i16::from_le_bytes([entry[8], entry[9]]);
+    let slot = u16::from_le_bytes([entry[10], entry[11]]);
+    LobChildLink {
+        size,
+        target: LobAddress {
+            file_id,
+            page_id,
+            slot,
+        },
+    }
+}
+
 fn parse_child_links(raw: &[u8]) -> Vec<LobChildLink> {
-    let mut links = Vec::with_capacity(raw.len() / LOB_CHILD_LINK_SIZE);
-    for entry in raw.as_chunks::<LOB_CHILD_LINK_SIZE>().0 {
-        let size = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-        let page_id = i32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
-        let file_id = i16::from_le_bytes([entry[8], entry[9]]);
-        let slot = u16::from_le_bytes([entry[10], entry[11]]);
-        links.push(LobChildLink {
-            size,
-            target: LobAddress {
-                file_id,
-                page_id,
-                slot,
-            },
-        });
+    let chunks = raw.as_chunks::<LOB_CHILD_LINK_SIZE>().0;
+    let mut links = Vec::with_capacity(chunks.len());
+    for entry in chunks {
+        links.push(decode_child_link(entry));
     }
     links
+}
+
+fn push_child_links_rev(links_slice: &[u8], depth: usize, stack: &mut Vec<(LobAddress, usize)>) {
+    let chunks = links_slice.as_chunks::<LOB_CHILD_LINK_SIZE>().0;
+    stack.reserve(chunks.len());
+    for entry in chunks.iter().rev() {
+        stack.push((decode_child_link(entry).target, depth));
+    }
 }
 
 /// Budget-accounted assembled payload for a resolved row-overflow or LOB column value.
@@ -714,10 +756,7 @@ fn push_lob_node_children(
             slot: addr.slot,
             detail: layout.trunc_detail,
         })?;
-    let links = parse_child_links(links_slice);
-    for link in links.iter().rev() {
-        stack.push((link.target, next_depth));
-    }
+    push_child_links_rev(links_slice, next_depth, stack);
     Ok(())
 }
 
@@ -859,6 +898,72 @@ impl LobPageLruCache {
     }
 }
 
+/// Default upper bound on retained capacity of [`LobScratch::out`] after a resolved LOB guard
+/// drops (unless the caller's pre-reserved budget `reserved_bytes` is larger).
+const DEFAULT_LOB_SCRATCH_RETAIN_BYTES: usize = 64 * 1024;
+
+/// Reusable scratch buffers for SQL Server LOB and row-overflow reassembly across cells.
+#[derive(Debug, Default)]
+pub(crate) struct LobScratch {
+    stack: Vec<(LobAddress, usize)>,
+    visited: HashSet<LobAddress>,
+    out: Vec<u8>,
+    permits: Vec<BudgetPermit>,
+}
+
+impl LobScratch {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    fn clear(&mut self) {
+        self.permits.clear();
+        self.out.clear();
+        self.stack.clear();
+        self.visited.clear();
+    }
+}
+
+/// Borrowed view of a reassembled LOB / row-overflow column value backed by [`LobScratch`].
+///
+/// Dropping this guard immediately releases all acquired [`BudgetPermit`] reservations back to
+/// [`ByteBudget`] and shrinks [`LobScratch::out`] back to a bounded retention cap if an oversized
+/// cell expanded the buffer.
+#[derive(Debug)]
+pub(crate) struct ReassembledLobRef<'a> {
+    scratch: &'a mut LobScratch,
+    retain_cap: usize,
+}
+
+impl ReassembledLobRef<'_> {
+    #[must_use]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.scratch.out
+    }
+
+    pub(crate) fn into_owned(self) -> ReassembledLob {
+        let bytes = std::mem::take(&mut self.scratch.out);
+        let permits = std::mem::take(&mut self.scratch.permits);
+        ReassembledLob {
+            bytes,
+            _permits: permits,
+        }
+    }
+}
+
+impl Drop for ReassembledLobRef<'_> {
+    fn drop(&mut self) {
+        self.scratch.permits.clear();
+        self.scratch.out.clear();
+        if self.scratch.out.capacity() > self.retain_cap {
+            self.scratch.out.shrink_to(self.retain_cap);
+        }
+        self.scratch.stack.clear();
+        self.scratch.visited.clear();
+    }
+}
+
 /// On-demand LOB page fetcher backed by a bounded LRU cache and pre-reserved `ByteBudget` permits.
 pub(crate) trait LazyLobPageFetcher {
     /// Fetch the raw 8 KiB `TextMix`/`TextTree` page for `addr`, checking cancellation and
@@ -891,18 +996,22 @@ impl LobStoreRef<'_> {
         }
     }
 
-    pub(crate) fn resolve_complex_column_with_reserve(
+    pub(crate) fn resolve_complex_column_into<'s>(
         &mut self,
         raw_pointer: &[u8],
         max_lob_bytes: usize,
         budget: Option<&ByteBudget>,
         reserved_bytes: usize,
-    ) -> BakResult<ReassembledLob> {
-        let parsed = parse_complex_pointer(raw_pointer)?;
+        scratch: &'s mut LobScratch,
+    ) -> BakResult<ReassembledLobRef<'s>> {
+        scratch.clear();
+        let guard = ReassembledLobRef {
+            scratch,
+            retain_cap: reserved_bytes.max(DEFAULT_LOB_SCRATCH_RETAIN_BYTES),
+        };
 
-        let mut stack: Vec<(LobAddress, usize)> = Vec::new();
-        let expected_len: Option<usize> = match parsed {
-            ParsedComplexPointer::RowOverflow(ptr) => {
+        let expected_len: Option<usize> = match parse_complex_pointer_ref(raw_pointer)? {
+            ComplexPointerRef::RowOverflow(ptr) => {
                 let declared = usize::try_from(ptr.length).map_err(|_| BakError::Overflow {
                     context: "row_overflow_declared_len",
                 })?;
@@ -913,29 +1022,32 @@ impl LobStoreRef<'_> {
                         limit: max_lob_bytes,
                     });
                 }
-                stack.push((ptr.target, 0));
+                let pre_reserve = if budget.is_some() {
+                    declared.min(reserved_bytes)
+                } else {
+                    declared
+                };
+                if guard.scratch.out.capacity() < pre_reserve {
+                    guard.scratch.out.reserve(pre_reserve);
+                }
+                guard.scratch.stack.push((ptr.target, 0));
                 Some(declared)
             }
-            ParsedComplexPointer::DirectText { target, .. } => {
-                stack.push((target, 0));
+            ComplexPointerRef::DirectText { target, .. } => {
+                guard.scratch.stack.push((target, 0));
                 None
             }
-            ParsedComplexPointer::InRowRoot(root) => {
+            ComplexPointerRef::InRowRoot(root) => {
                 // Push in reverse so DFS pops child links in exact left-to-right order.
-                for link in root.links.iter().rev() {
-                    stack.push((link.target, 1));
-                }
+                push_child_links_rev(root.links_slice, 1, &mut guard.scratch.stack);
                 None
             }
         };
 
-        let mut visited: HashSet<LobAddress> = HashSet::new();
         let mut nodes_visited = 0usize;
-        let mut out: Vec<u8> = Vec::new();
-        let mut permits: Vec<BudgetPermit> = Vec::new();
 
-        while let Some((addr, depth)) = stack.pop() {
-            check_lob_visit(addr, depth, &mut visited, &mut nodes_visited)?;
+        while let Some((addr, depth)) = guard.scratch.stack.pop() {
+            check_lob_visit(addr, depth, &mut guard.scratch.visited, &mut nodes_visited)?;
 
             self.with_page(addr, |raw_page| {
                 let (blob_type, body) = parse_lob_fragment(raw_page, addr)?;
@@ -945,8 +1057,8 @@ impl LobStoreRef<'_> {
                         max_lob_bytes,
                         budget,
                         reserved_bytes,
-                        &mut out,
-                        &mut permits,
+                        &mut guard.scratch.out,
+                        &mut guard.scratch.permits,
                     ),
                     BlobFragmentType::LargeRoot | BlobFragmentType::Internal => {
                         push_lob_node_children(
@@ -955,7 +1067,7 @@ impl LobStoreRef<'_> {
                             addr,
                             depth,
                             nodes_visited,
-                            &mut stack,
+                            &mut guard.scratch.stack,
                         )
                     }
                 }
@@ -963,7 +1075,7 @@ impl LobStoreRef<'_> {
         }
 
         if let Some(declared) = expected_len
-            && out.len() != declared
+            && guard.scratch.out.len() != declared
         {
             return Err(BakError::InvalidLob {
                 file_id: 0,
@@ -973,10 +1085,25 @@ impl LobStoreRef<'_> {
             });
         }
 
-        Ok(ReassembledLob {
-            bytes: out,
-            _permits: permits,
-        })
+        Ok(guard)
+    }
+
+    pub(crate) fn resolve_complex_column_with_reserve(
+        &mut self,
+        raw_pointer: &[u8],
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+        reserved_bytes: usize,
+    ) -> BakResult<ReassembledLob> {
+        let mut scratch = LobScratch::new();
+        let resolved = self.resolve_complex_column_into(
+            raw_pointer,
+            max_lob_bytes,
+            budget,
+            reserved_bytes,
+            &mut scratch,
+        )?;
+        Ok(resolved.into_owned())
     }
 }
 
@@ -1597,5 +1724,371 @@ mod tests {
                 limit: MAX_LOB_CHAIN_NODES,
             } if actual == MAX_LOB_CHAIN_NODES + 1
         ));
+    }
+
+    fn craft_in_row_lob_root_pointer(links: &[(u32, LobAddress)]) -> Vec<u8> {
+        let mut ptr =
+            Vec::with_capacity(IN_ROW_LOB_ROOT_HEADER_SIZE + links.len() * LOB_CHILD_LINK_SIZE);
+        ptr.push(COMPLEX_PTR_IN_ROW_ROOT);
+        ptr.push(1); // level
+        ptr.extend_from_slice(&[0, 0]);
+        ptr.extend_from_slice(&77u32.to_le_bytes()); // timestamp
+        let cnt = u16::try_from(links.len()).expect("links");
+        ptr.extend_from_slice(&cnt.to_le_bytes()); // cur_links
+        ptr.extend_from_slice(&cnt.to_le_bytes()); // max_links
+        for &(size, addr) in links {
+            ptr.extend_from_slice(&size.to_le_bytes());
+            ptr.extend_from_slice(&addr.page_id.to_le_bytes());
+            ptr.extend_from_slice(&addr.file_id.to_le_bytes());
+            ptr.extend_from_slice(&addr.slot.to_le_bytes());
+        }
+        ptr
+    }
+
+    fn craft_direct_text_pointer(target: LobAddress) -> [u8; TEXT_POINTER_SIZE] {
+        let mut ptr = [0u8; TEXT_POINTER_SIZE];
+        ptr[0] = COMPLEX_PTR_TEXT;
+        ptr[4..8].copy_from_slice(&55u32.to_le_bytes());
+        ptr[8..12].copy_from_slice(&target.page_id.to_le_bytes());
+        ptr[12..14].copy_from_slice(&target.file_id.to_le_bytes());
+        ptr[14..16].copy_from_slice(&target.slot.to_le_bytes());
+        ptr
+    }
+
+    #[test]
+    fn lob_scratch_reuses_buffers_across_cells_and_releases_budget_permits() {
+        let chunk_a = vec![b'A'; 512];
+        let chunk_b = vec![b'B'; 512];
+        let chunk_c = vec![b'C'; 256];
+        let p1 = build_lob_page(3, 1, 1300, &[craft_data_fragment(1, &chunk_a)]);
+        let p2 = build_lob_page(3, 1, 1301, &[craft_data_fragment(1, &chunk_b)]);
+        let p3 = build_lob_page(3, 1, 1302, &[craft_data_fragment(2, &chunk_c)]);
+        let store = LobPageStore::from_pages(&[&p1, &p2, &p3]).expect("store");
+        let mut store_ref = LobStoreRef::Borrowed(&store);
+
+        let inrow_ptr =
+            craft_in_row_lob_root_pointer(&[(512, lob_addr(1300, 0)), (1024, lob_addr(1301, 0))]);
+        let ro_ptr = craft_row_overflow_pointer(512, lob_addr(1300, 0));
+        let text_ptr = craft_direct_text_pointer(lob_addr(1302, 0));
+
+        let budget = ByteBudget::new(4096).expect("budget");
+        let mut scratch = LobScratch::new();
+
+        // Warm up scratch with the largest steady-state cell (2-link InRowLobRoot, 1024 B).
+        {
+            let resolved = store_ref
+                .resolve_complex_column_into(
+                    &inrow_ptr,
+                    DEFAULT_MAX_LOB_BYTES,
+                    Some(&budget),
+                    0,
+                    &mut scratch,
+                )
+                .expect("warmup inrow");
+            assert_eq!(resolved.as_bytes().len(), 1024);
+            assert_eq!(&resolved.as_bytes()[..512], chunk_a.as_slice());
+            assert_eq!(&resolved.as_bytes()[512..], chunk_b.as_slice());
+            assert_eq!(budget.stats().in_use, 1024);
+        }
+        assert_eq!(budget.stats().in_use, 0);
+
+        let out_ptr = scratch.out.as_ptr();
+        let out_cap = scratch.out.capacity();
+        let stack_ptr = scratch.stack.as_ptr();
+        let stack_cap = scratch.stack.capacity();
+        assert!(out_cap >= 1024);
+        assert!(stack_cap >= 2);
+
+        // Subsequent steady-state cells must reuse both `out` and `stack` without reallocating.
+        for _ in 0..8 {
+            {
+                let resolved = store_ref
+                    .resolve_complex_column_into(
+                        &ro_ptr,
+                        DEFAULT_MAX_LOB_BYTES,
+                        Some(&budget),
+                        0,
+                        &mut scratch,
+                    )
+                    .expect("row overflow");
+                assert_eq!(resolved.as_bytes(), chunk_a.as_slice());
+                assert_eq!(budget.stats().in_use, 512);
+            }
+            assert_eq!(budget.stats().in_use, 0);
+            assert_eq!(scratch.out.as_ptr(), out_ptr);
+            assert_eq!(scratch.out.capacity(), out_cap);
+            assert_eq!(scratch.stack.as_ptr(), stack_ptr);
+            assert_eq!(scratch.stack.capacity(), stack_cap);
+
+            {
+                let resolved = store_ref
+                    .resolve_complex_column_into(
+                        &inrow_ptr,
+                        DEFAULT_MAX_LOB_BYTES,
+                        Some(&budget),
+                        0,
+                        &mut scratch,
+                    )
+                    .expect("inrow");
+                assert_eq!(resolved.as_bytes().len(), 1024);
+                assert_eq!(budget.stats().in_use, 1024);
+            }
+            assert_eq!(budget.stats().in_use, 0);
+            assert_eq!(scratch.out.as_ptr(), out_ptr);
+            assert_eq!(scratch.out.capacity(), out_cap);
+            assert_eq!(scratch.stack.as_ptr(), stack_ptr);
+            assert_eq!(scratch.stack.capacity(), stack_cap);
+
+            {
+                let resolved = store_ref
+                    .resolve_complex_column_into(
+                        &text_ptr,
+                        DEFAULT_MAX_LOB_BYTES,
+                        Some(&budget),
+                        0,
+                        &mut scratch,
+                    )
+                    .expect("direct text");
+                assert_eq!(resolved.as_bytes(), chunk_c.as_slice());
+                assert_eq!(budget.stats().in_use, 256);
+            }
+            assert_eq!(budget.stats().in_use, 0);
+            assert_eq!(scratch.out.as_ptr(), out_ptr);
+            assert_eq!(scratch.out.capacity(), out_cap);
+            assert_eq!(scratch.stack.as_ptr(), stack_ptr);
+            assert_eq!(scratch.stack.capacity(), stack_cap);
+        }
+    }
+
+    #[test]
+    fn lob_scratch_releases_budget_permits_on_early_error() {
+        let chunk = vec![b'X'; 600];
+        let p1 = build_lob_page(3, 1, 1400, &[craft_data_fragment(1, &chunk)]);
+        let p2 = build_lob_page(3, 1, 1401, &[craft_data_fragment(1, &chunk)]);
+        let store = LobPageStore::from_pages(&[&p1, &p2]).expect("store");
+        let mut store_ref = LobStoreRef::Borrowed(&store);
+        let mut scratch = LobScratch::new();
+
+        // 1) Missing second leaf after first leaf acquired 600 bytes from budget.
+        let budget = ByteBudget::new(2048).expect("budget");
+        let missing_second =
+            craft_in_row_lob_root_pointer(&[(600, lob_addr(1400, 0)), (1200, lob_addr(9999, 0))]);
+        let err = store_ref
+            .resolve_complex_column_into(
+                &missing_second,
+                DEFAULT_MAX_LOB_BYTES,
+                Some(&budget),
+                0,
+                &mut scratch,
+            )
+            .expect_err("missing second leaf must fail");
+        assert!(matches!(err, BakError::InvalidLob { .. }));
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(scratch.permits.is_empty());
+
+        // 2) BudgetExceeded on second leaf after first leaf acquired 600 bytes.
+        let tight = ByteBudget::new(1000).expect("tight budget");
+        let two_leaves =
+            craft_in_row_lob_root_pointer(&[(600, lob_addr(1400, 0)), (1200, lob_addr(1401, 0))]);
+        let err = store_ref
+            .resolve_complex_column_into(
+                &two_leaves,
+                DEFAULT_MAX_LOB_BYTES,
+                Some(&tight),
+                0,
+                &mut scratch,
+            )
+            .expect_err("second leaf must exceed tight budget");
+        assert!(matches!(
+            err,
+            BakError::Core(CoreError::BudgetExceeded { .. })
+        ));
+        assert_eq!(tight.stats().in_use, 0);
+        assert!(scratch.permits.is_empty());
+
+        // 3) RowOverflow declared length mismatch after leaf acquired 600 bytes.
+        let mismatch_ptr = craft_row_overflow_pointer(599, lob_addr(1400, 0));
+        let err = store_ref
+            .resolve_complex_column_into(
+                &mismatch_ptr,
+                DEFAULT_MAX_LOB_BYTES,
+                Some(&budget),
+                0,
+                &mut scratch,
+            )
+            .expect_err("length mismatch must fail");
+        assert!(matches!(err, BakError::InvalidLob { .. }));
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(scratch.permits.is_empty());
+    }
+
+    #[test]
+    fn lob_scratch_shrinks_out_capacity_after_oversized_cell() {
+        // Build a 128 KiB LOB (32 leaves x 4 KiB) exceeding DEFAULT_LOB_SCRATCH_RETAIN_BYTES (64 KiB).
+        let leaf_payload = vec![b'L'; 4096];
+        let mut pages = Vec::with_capacity(32);
+        let mut links = Vec::with_capacity(32);
+        for i in 0..32i32 {
+            let page_id = 1500 + i;
+            pages.push(build_lob_page(
+                3,
+                1,
+                page_id,
+                &[craft_data_fragment(5, &leaf_payload)],
+            ));
+            let cum = u32::try_from((usize::try_from(i).expect("i") + 1) * 4096).expect("u32");
+            links.push((cum, lob_addr(page_id, 0)));
+        }
+        let page_refs: Vec<&[u8]> = pages.iter().map(<[u8; PAGE_SIZE]>::as_slice).collect();
+        let store = LobPageStore::from_pages(&page_refs).expect("store");
+        let mut store_ref = LobStoreRef::Borrowed(&store);
+        let ptr = craft_in_row_lob_root_pointer(&links);
+
+        let budget = ByteBudget::new(256 * 1024).expect("budget");
+        let mut scratch = LobScratch::new();
+
+        // With reserved_bytes = 0, out shrinks back to <= DEFAULT_LOB_SCRATCH_RETAIN_BYTES (64 KiB).
+        {
+            let resolved = store_ref
+                .resolve_complex_column_into(
+                    &ptr,
+                    DEFAULT_MAX_LOB_BYTES,
+                    Some(&budget),
+                    0,
+                    &mut scratch,
+                )
+                .expect("oversized lob");
+            assert_eq!(resolved.as_bytes().len(), 128 * 1024);
+            assert!(resolved.scratch.out.capacity() >= 128 * 1024);
+            assert_eq!(budget.stats().in_use, 128 * 1024);
+        }
+        assert_eq!(budget.stats().in_use, 0);
+        assert_eq!(scratch.out.len(), 0);
+        assert!(
+            scratch.out.capacity() <= DEFAULT_LOB_SCRATCH_RETAIN_BYTES,
+            "expected capacity <= {}, got {}",
+            DEFAULT_LOB_SCRATCH_RETAIN_BYTES,
+            scratch.out.capacity()
+        );
+
+        // With reserved_bytes = 96 KiB (> 64 KiB), out shrinks to <= 96 KiB.
+        let custom_reserve = 96 * 1024;
+        let _reserve = budget
+            .try_acquire(custom_reserve)
+            .expect("try")
+            .expect("permit");
+        {
+            let resolved = store_ref
+                .resolve_complex_column_into(
+                    &ptr,
+                    DEFAULT_MAX_LOB_BYTES,
+                    Some(&budget),
+                    custom_reserve,
+                    &mut scratch,
+                )
+                .expect("oversized lob with reserve");
+            assert_eq!(resolved.as_bytes().len(), 128 * 1024);
+            assert_eq!(budget.stats().in_use, 128 * 1024);
+        }
+        assert_eq!(budget.stats().in_use, custom_reserve);
+        assert!(
+            scratch.out.capacity() <= custom_reserve,
+            "expected capacity <= {custom_reserve}, got {}",
+            scratch.out.capacity()
+        );
+    }
+
+    #[test]
+    fn lob_scratch_never_prereserves_unbudgeted_capacity_beyond_reserved_bytes() {
+        let store = LobPageStore::new();
+        let mut store_ref = LobStoreRef::Borrowed(&store);
+        let budget = ByteBudget::new(4096).expect("budget");
+        let missing_big_ptr = craft_row_overflow_pointer(100_000, lob_addr(9999, 0));
+
+        // reserved_bytes = 0 with budget = Some => zero pre-reservation.
+        let mut scratch_zero = LobScratch::new();
+        let err = store_ref
+            .resolve_complex_column_into(
+                &missing_big_ptr,
+                DEFAULT_MAX_LOB_BYTES,
+                Some(&budget),
+                0,
+                &mut scratch_zero,
+            )
+            .expect_err("missing page must fail");
+        assert!(matches!(err, BakError::InvalidLob { .. }));
+        assert_eq!(scratch_zero.out.capacity(), 0);
+
+        // reserved_bytes = 512 with budget = Some => pre-reserves at most reserved_bytes, never 100_000.
+        let mut scratch_bounded = LobScratch::new();
+        let err = store_ref
+            .resolve_complex_column_into(
+                &missing_big_ptr,
+                DEFAULT_MAX_LOB_BYTES,
+                Some(&budget),
+                512,
+                &mut scratch_bounded,
+            )
+            .expect_err("missing page must fail");
+        assert!(matches!(err, BakError::InvalidLob { .. }));
+        assert!(scratch_bounded.out.capacity() >= 512);
+        assert!(scratch_bounded.out.capacity() < 100_000);
+    }
+
+    #[test]
+    fn lob_scratch_preserves_multilevel_large_root_and_internal_tree_order() {
+        let chunks: [&[u8]; 4] = [b"00-first|", b"01-second|", b"02-third|", b"03-fourth"];
+        let expected: Vec<u8> = chunks.concat();
+
+        let p0 = build_lob_page(3, 1, 1600, &[craft_data_fragment(9, chunks[0])]);
+        let p1 = build_lob_page(3, 1, 1601, &[craft_data_fragment(9, chunks[1])]);
+        let p2 = build_lob_page(3, 1, 1602, &[craft_data_fragment(9, chunks[2])]);
+        let p3 = build_lob_page(3, 1, 1603, &[craft_data_fragment(9, chunks[3])]);
+
+        let int_left =
+            craft_internal_fragment(9, &[(9, lob_addr(1600, 0)), (19, lob_addr(1601, 0))]);
+        let int_right =
+            craft_internal_fragment(9, &[(28, lob_addr(1602, 0)), (37, lob_addr(1603, 0))]);
+        let p4 = build_lob_page(4, 1, 1604, &[int_left, int_right]);
+
+        let large_root =
+            craft_large_root_fragment(9, &[(19, lob_addr(1604, 0)), (37, lob_addr(1604, 1))]);
+        let p5 = build_lob_page(4, 1, 1605, &[large_root]);
+
+        let store = LobPageStore::from_pages(&[&p0, &p1, &p2, &p3, &p4, &p5]).expect("store");
+        let mut store_ref = LobStoreRef::Borrowed(&store);
+        let mut scratch = LobScratch::new();
+
+        let ro_large_root = craft_row_overflow_pointer(
+            u32::try_from(expected.len()).expect("u32"),
+            lob_addr(1605, 0),
+        );
+        {
+            let resolved = store_ref
+                .resolve_complex_column_into(
+                    &ro_large_root,
+                    DEFAULT_MAX_LOB_BYTES,
+                    None,
+                    0,
+                    &mut scratch,
+                )
+                .expect("large root -> internal -> data");
+            assert_eq!(resolved.as_bytes(), expected.as_slice());
+        }
+
+        let inrow_internal =
+            craft_in_row_lob_root_pointer(&[(19, lob_addr(1604, 0)), (37, lob_addr(1604, 1))]);
+        {
+            let resolved = store_ref
+                .resolve_complex_column_into(
+                    &inrow_internal,
+                    DEFAULT_MAX_LOB_BYTES,
+                    None,
+                    0,
+                    &mut scratch,
+                )
+                .expect("inrow -> internal -> data");
+            assert_eq!(resolved.as_bytes(), expected.as_slice());
+        }
     }
 }

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
-use regex::Regex;
+use regex::{CaptureLocations, Regex};
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{
     EntityType, NoMatchFallback, PolicyError, RegexMaskRule, compile_and_inspect_regex_pattern,
@@ -30,7 +30,7 @@ use crate::error::{DeidError, Result};
 #[cfg(test)]
 use crate::fake::FakeSeedLookupStats;
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey};
-use crate::redact::redact_str;
+use crate::redact::redact_str_into;
 use crate::semi_structured::{
     CompiledLeafRule, LeafActionResult, RowTransformCtx, SemiStructuredScratch, apply_leaf_rule,
 };
@@ -259,6 +259,11 @@ fn regex_mask_string_array<'a, O: OffsetSizeTrait>(
     let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(24));
     let mut scratch = SemiStructuredScratch::default();
     let mut row_out = Zeroizing::new(String::with_capacity(64));
+    let mut capture_locs: Vec<CaptureLocations> = compiled
+        .rules
+        .iter()
+        .map(|rule| rule.regex.capture_locations())
+        .collect();
 
     for i in 0..n {
         if typed.is_null(i) {
@@ -291,8 +296,14 @@ fn regex_mask_string_array<'a, O: OffsetSizeTrait>(
         };
 
         row_out.clear();
-        let matched =
-            apply_ordered_regex_rules(raw, compiled, replace_all, &mut ctx, &mut row_out)?;
+        let matched = apply_ordered_regex_rules(
+            raw,
+            compiled,
+            replace_all,
+            &mut capture_locs,
+            &mut ctx,
+            &mut row_out,
+        )?;
         if matched {
             builder.append_value(row_out.as_str());
         } else {
@@ -300,8 +311,8 @@ fn regex_mask_string_array<'a, O: OffsetSizeTrait>(
                 NoMatchFallback::Null => builder.append_null(),
                 NoMatchFallback::Keep => builder.append_value(raw),
                 NoMatchFallback::Redact => {
-                    let redacted = Zeroizing::new(redact_str(raw, '*', 0));
-                    builder.append_value(redacted.as_str());
+                    redact_str_into(raw, '*', 0, &mut row_out);
+                    builder.append_value(row_out.as_str());
                 }
                 NoMatchFallback::FailRun => {
                     row_out.zeroize();
@@ -322,65 +333,102 @@ fn apply_ordered_regex_rules<'a>(
     raw: &str,
     compiled: &'a CompiledRegexMaskPlan,
     replace_all: bool,
+    capture_locs: &mut [CaptureLocations],
     ctx: &mut RowTransformCtx<'a, '_>,
     out: &mut String,
 ) -> Result<bool> {
-    for rule in &compiled.rules {
-        if !rule.regex.is_match(raw) {
+    for (rule, locs) in compiled.rules.iter().zip(capture_locs.iter_mut()) {
+        let Some(mut full_match) = rule.regex.captures_read_at(locs, raw, 0) else {
             continue;
-        }
+        };
         out.reserve(raw.len());
         let mut cursor = 0_usize;
-        for caps in rule.regex.captures_iter(raw) {
-            let Some(full_match) = caps.get(0) else {
-                continue;
-            };
-            if full_match.start() < cursor {
-                continue;
-            }
-            if let Some(prefix) = raw.get(cursor..full_match.start()) {
-                out.push_str(prefix);
-            }
+        loop {
+            if full_match.start() >= cursor {
+                if let Some(prefix) = raw.get(cursor..full_match.start()) {
+                    out.push_str(prefix);
+                }
 
-            let mut inner_cursor = full_match.start();
-            for (group_idx, leaf_rule) in &rule.groups {
-                let Some(group_match) = caps.get(*group_idx) else {
-                    continue;
-                };
-                if group_match.start() < inner_cursor {
-                    continue;
-                }
-                if let Some(gap) = raw.get(inner_cursor..group_match.start()) {
-                    out.push_str(gap);
-                }
-                let captured = group_match.as_str();
-                match apply_leaf_rule(captured, leaf_rule, ctx)? {
-                    LeafActionResult::Keep => out.push_str(captured),
-                    LeafActionResult::Remove | LeafActionResult::Null => {}
-                    LeafActionResult::ReplaceOutBuf => {
-                        out.push_str(ctx.scratch.out_buf.as_str());
-                        ctx.scratch.out_buf.zeroize();
+                let mut inner_cursor = full_match.start();
+                for (group_idx, leaf_rule) in &rule.groups {
+                    let Some((start, end)) = locs.get(*group_idx) else {
+                        continue;
+                    };
+                    if start < inner_cursor {
+                        continue;
                     }
-                    LeafActionResult::ReplaceFpeBuf => {
-                        out.push_str(ctx.scratch.fpe.out.as_str());
+                    let Some(captured) = raw.get(start..end) else {
+                        continue;
+                    };
+                    if let Some(gap) = raw.get(inner_cursor..start) {
+                        out.push_str(gap);
                     }
-                    LeafActionResult::ReplaceStr(s) => out.push_str(s),
-                    LeafActionResult::ReplaceOwned(mut owned) => {
-                        out.push_str(owned.as_str());
-                        owned.zeroize();
+                    match apply_leaf_rule(captured, leaf_rule, ctx)? {
+                        LeafActionResult::Keep => out.push_str(captured),
+                        LeafActionResult::Remove | LeafActionResult::Null => {}
+                        LeafActionResult::ReplaceOutBuf => {
+                            out.push_str(ctx.scratch.out_buf.as_str());
+                            ctx.scratch.out_buf.zeroize();
+                        }
+                        LeafActionResult::ReplaceFpeBuf => {
+                            out.push_str(ctx.scratch.fpe.out.as_str());
+                        }
+                        LeafActionResult::ReplaceScrambleBuf => {
+                            out.push_str(ctx.scratch.scramble.as_str());
+                            ctx.scratch.scramble.clear_output_and_zeroize();
+                        }
+                        LeafActionResult::ReplaceStr(s) => out.push_str(s),
                     }
+                    inner_cursor = end;
                 }
-                inner_cursor = group_match.end();
-            }
 
-            if let Some(tail_in_match) = raw.get(inner_cursor..full_match.end()) {
-                out.push_str(tail_in_match);
+                if let Some(tail_in_match) = raw.get(inner_cursor..full_match.end()) {
+                    out.push_str(tail_in_match);
+                }
+                cursor = full_match.end();
             }
-            cursor = full_match.end();
 
             if !replace_all {
                 break;
             }
+
+            let prev_end = full_match.end();
+            let prev_was_non_empty = full_match.start() < full_match.end();
+            let mut next_start = if prev_was_non_empty {
+                prev_end
+            } else {
+                let Some(rest) = raw.get(prev_end..) else {
+                    break;
+                };
+                let Some(ch) = rest.chars().next() else {
+                    break;
+                };
+                prev_end + ch.len_utf8()
+            };
+
+            let next_match = loop {
+                if next_start > raw.len() {
+                    break None;
+                }
+                let Some(m) = rule.regex.captures_read_at(locs, raw, next_start) else {
+                    break None;
+                };
+                if prev_was_non_empty && m.start() == m.end() && m.end() == prev_end {
+                    let Some(rest) = raw.get(m.end()..) else {
+                        break None;
+                    };
+                    let Some(ch) = rest.chars().next() else {
+                        break None;
+                    };
+                    next_start = m.end() + ch.len_utf8();
+                    continue;
+                }
+                break Some(m);
+            };
+            let Some(next_match) = next_match else {
+                break;
+            };
+            full_match = next_match;
         }
         if let Some(rest) = raw.get(cursor..) {
             out.push_str(rest);
@@ -561,5 +609,323 @@ mod tests {
             err,
             Err(DeidError::RegexNoMatch { row_index: 2, .. })
         ));
+    }
+
+    #[test]
+    fn regex_mask_handles_optional_capture_groups_and_multibyte_utf8() {
+        let keys = BTreeMap::new();
+        let rules = vec![RegexMaskRule {
+            pattern: r"ID:([0-9]{3})(?:-EXT:([0-9]{2}))?".to_owned(),
+            group_rules: vec![
+                ColumnRule::Redact {
+                    mask_char: '#',
+                    keep_last: 0,
+                },
+                ColumnRule::Redact {
+                    mask_char: 'X',
+                    keep_last: 0,
+                },
+            ],
+        }];
+
+        let values = vec![
+            Some("café ID:123 日本語 ID:456-EXT:78 résumé"),
+            Some("ID:999-EXT:11 and ID:000"),
+            Some("無一致-café-42"),
+            Some(""),
+            None,
+        ];
+
+        // replace_all = true with NoMatchFallback::Redact across Utf8 and LargeUtf8.
+        let utf8 = StringArray::from(values.clone());
+        let out = regex_mask_array(
+            "notes",
+            &utf8,
+            &rules,
+            true,
+            NoMatchFallback::Redact,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("utf8 optional groups");
+        let out = out.as_any().downcast_ref::<StringArray>().expect("utf8");
+
+        assert_eq!(out.value(0), "café ID:### 日本語 ID:###-EXT:XX résumé");
+        assert_eq!(out.value(1), "ID:###-EXT:XX and ID:###");
+        assert_eq!(out.value(2), "***-****-**");
+        assert_eq!(out.value(3), "");
+        assert!(out.is_null(4));
+
+        let large = LargeStringArray::from(values.clone());
+        let large_out = regex_mask_array(
+            "notes",
+            &large,
+            &rules,
+            true,
+            NoMatchFallback::Redact,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("large utf8 optional groups");
+        let large_out = large_out
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .expect("large utf8");
+        for i in 0..4 {
+            assert_eq!(large_out.value(i), out.value(i));
+        }
+        assert!(large_out.is_null(4));
+
+        // replace_all = false masks only the first match.
+        let first_only = regex_mask_array(
+            "notes",
+            &utf8,
+            &rules,
+            false,
+            NoMatchFallback::Redact,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("utf8 first match only");
+        let first_only = first_only
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(
+            first_only.value(0),
+            "café ID:### 日本語 ID:456-EXT:78 résumé"
+        );
+        assert_eq!(first_only.value(1), "ID:###-EXT:XX and ID:000");
+        assert_eq!(first_only.value(2), "***-****-**");
+        assert_eq!(first_only.value(3), "");
+        assert!(first_only.is_null(4));
+    }
+
+    #[test]
+    fn regex_mask_handles_zero_length_matches_and_empty_rules() {
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".to_owned(), random_test_key());
+
+        let rules = vec![RegexMaskRule {
+            pattern: r"([0-9]*)".to_owned(),
+            group_rules: vec![ColumnRule::Tokenize {
+                key_ref: "k1".to_owned(),
+                format_preserving: false,
+            }],
+        }];
+
+        let inputs = vec![Some("1a2"), Some("123"), Some("ab"), Some("1é2"), Some("")];
+        let arr = StringArray::from(inputs.clone());
+        let re = Regex::new(r"([0-9]*)").expect("compile regex");
+        let compiled = CompiledRegexMaskPlan::compile("zlen", &rules, &EntityType::Patient, &keys)
+            .expect("compile plan");
+        let leaf_rule = &compiled.rules[0].groups[0].1;
+
+        for replace_all in [true, false] {
+            let actual = regex_mask_array(
+                "zlen",
+                &arr,
+                &rules,
+                replace_all,
+                NoMatchFallback::Keep,
+                &EntityType::Patient,
+                None,
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect("zero-length regex_mask");
+            let actual = actual.as_any().downcast_ref::<StringArray>().expect("utf8");
+
+            // Verify match-span equivalence against regex::Regex::captures_iter.
+            let mut scratch = SemiStructuredScratch::default();
+
+            for (idx, raw_opt) in inputs.iter().enumerate() {
+                let raw = raw_opt.expect("non-null");
+                let mut expected = String::new();
+                let mut cursor = 0_usize;
+                let mut ctx = RowTransformCtx {
+                    column: "zlen",
+                    entity_key_column: None,
+                    key_row: idx,
+                    batch_rows: inputs.len(),
+                    entity_key: None,
+                    date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+                    entity_links: None,
+                    date_offsets: None,
+                    linked_fake_seeds: None,
+                    scratch: &mut scratch,
+                    date_shift_stats: None,
+                    fake_seed_stats: None,
+                };
+                for caps in re.captures_iter(raw) {
+                    let full = caps.get(0).expect("group 0");
+                    if full.start() < cursor {
+                        continue;
+                    }
+                    expected.push_str(&raw[cursor..full.start()]);
+                    let g1 = caps.get(1).expect("group 1");
+                    let res = apply_leaf_rule(g1.as_str(), leaf_rule, &mut ctx).expect("leaf");
+                    assert!(matches!(res, LeafActionResult::ReplaceOutBuf));
+                    expected.push_str(ctx.scratch.out_buf.as_str());
+                    ctx.scratch.out_buf.zeroize();
+                    cursor = full.end();
+                    if !replace_all {
+                        break;
+                    }
+                }
+                expected.push_str(&raw[cursor..]);
+                assert_eq!(
+                    actual.value(idx),
+                    expected,
+                    "mismatch for input {raw:?} (replace_all={replace_all})"
+                );
+            }
+        }
+
+        // Empty rules list returns Ok(false) and applies on_no_match cleanly.
+        let empty_rules: Vec<RegexMaskRule> = vec![];
+        let redacted = regex_mask_array(
+            "zlen",
+            &arr,
+            &empty_rules,
+            true,
+            NoMatchFallback::Redact,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("empty rules redact");
+        let redacted = redacted
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(redacted.value(0), "***");
+        assert_eq!(redacted.value(3), "***");
+        assert_eq!(redacted.value(4), "");
+    }
+
+    #[test]
+    fn regex_mask_leaf_rules_reuse_scratch_and_zeroize_buffers() {
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".to_owned(), random_test_key());
+        keys.insert("k-shift".to_owned(), random_test_key());
+
+        let rules = vec![RegexMaskRule {
+            pattern:
+                r"^SSN=([0-9-]+);ZIP=([0-9]{5});FLAG=([A-Za-z]+);CODE=([A-Z0-9-]+);DT=([^;]+)$"
+                    .to_owned(),
+            group_rules: vec![
+                ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                },
+                ColumnRule::Generalize {
+                    mode: unbak_policy::GeneralizeMode::Zip3SafeHarbor,
+                },
+                ColumnRule::Cast(unbak_types::LogicalType::Boolean),
+                ColumnRule::CharacterScramble {
+                    preserve_case: true,
+                    consistent: true,
+                    key_ref: Some("k1".to_owned()),
+                },
+                ColumnRule::DateShift {
+                    key_ref: "k-shift".to_owned(),
+                    max_days: 30,
+                    entity_type: None,
+                    generalize_over_89: false,
+                },
+            ],
+        }];
+
+        let compiled = CompiledRegexMaskPlan::compile("ref", &rules, &EntityType::Patient, &keys)
+            .expect("compile plan");
+        let mut capture_locs: Vec<CaptureLocations> = compiled
+            .rules
+            .iter()
+            .map(|rule| rule.regex.capture_locations())
+            .collect();
+        let mut scratch = SemiStructuredScratch::default();
+        scratch.out_buf.reserve(64);
+        let initial_cap = scratch.out_buf.capacity();
+        let initial_ptr = scratch.out_buf.as_ptr();
+
+        let mut ctx = RowTransformCtx {
+            column: "ref",
+            entity_key_column: None,
+            key_row: 0,
+            batch_rows: 2,
+            entity_key: Some("PAT-1"),
+            date_ref: crate::date_shift::DateShiftRef::from_reference_date_days(
+                DEFAULT_REFERENCE_DATE_DAYS,
+            ),
+            entity_links: None,
+            date_offsets: None,
+            linked_fake_seeds: None,
+            scratch: &mut scratch,
+            date_shift_stats: None,
+            fake_seed_stats: None,
+        };
+
+        let mut out1 = String::new();
+        let matched1 = apply_ordered_regex_rules(
+            "SSN=900-00-1234;ZIP=03601;FLAG=YeS;CODE=REF-1234;DT=not-a-date",
+            &compiled,
+            false,
+            &mut capture_locs,
+            &mut ctx,
+            &mut out1,
+        )
+        .expect("apply row 1");
+        assert!(matched1);
+        assert!(out1.starts_with("SSN=***-**-1234;ZIP=000;FLAG=true;CODE="));
+        assert!(out1.ends_with(";DT=***-*-****"));
+        assert_eq!(ctx.scratch.out_buf, "");
+        assert_eq!(ctx.scratch.scramble.as_str(), "");
+
+        let mut out2 = String::new();
+        let matched2 = apply_ordered_regex_rules(
+            "SSN=900-00-5678;ZIP=90210;FLAG=maybe;CODE=REF-1234;DT=2024-99-99",
+            &compiled,
+            false,
+            &mut capture_locs,
+            &mut ctx,
+            &mut out2,
+        )
+        .expect("apply row 2");
+        assert!(matched2);
+        assert!(out2.starts_with("SSN=***-**-5678;ZIP=902;FLAG=maybe;CODE="));
+        assert!(out2.ends_with(";DT=****-**-**"));
+        assert_eq!(ctx.scratch.out_buf, "");
+        assert_eq!(ctx.scratch.scramble.as_str(), "");
+
+        // Consistent scramble produces the same CODE across both rows.
+        let code1 = out1
+            .split(";CODE=")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .expect("code1");
+        let code2 = out2
+            .split(";CODE=")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .expect("code2");
+        assert_eq!(code1, code2);
+        assert_eq!(code1.len(), "REF-1234".len());
+
+        // out_buf capacity and allocation pointer remained unchanged across repeated calls.
+        assert_eq!(ctx.scratch.out_buf.capacity(), initial_cap);
+        assert_eq!(ctx.scratch.out_buf.as_ptr(), initial_ptr);
     }
 }
