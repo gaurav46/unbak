@@ -1520,4 +1520,252 @@ describe('AccountScreen', () => {
     // Personal API token remains intact after revoking sessions.
     expect(within(tokensTable).getByText('nightly-iceberg-ci')).toBeInTheDocument();
   });
+
+  it('restores focus to the next non-current Revoke button when revoking a middle session', async () => {
+    const user = userEvent.setup();
+    let mockSessions = [
+      {
+        id: '00000000-0000-4000-8028-000000000001',
+        device: 'Safari on iOS',
+        client_ip: '203.0.113.42',
+        created_at: '2026-12-23T10:00:00Z',
+        last_seen_at: '2026-12-23T11:55:00Z',
+        expires_at: '2026-12-23T22:00:00Z',
+        is_current: false,
+      },
+      {
+        id: '00000000-0000-4000-8028-000000000002',
+        device: 'Chrome on macOS',
+        client_ip: '198.51.100.10',
+        created_at: '2026-12-23T09:00:00Z',
+        last_seen_at: '2026-12-23T11:50:00Z',
+        expires_at: '2026-12-23T21:00:00Z',
+        is_current: true,
+      },
+      {
+        id: '00000000-0000-4000-8028-000000000003',
+        device: 'Firefox on Linux',
+        client_ip: '198.51.100.20',
+        created_at: '2026-12-22T09:15:00Z',
+        last_seen_at: '2026-12-23T08:00:00Z',
+        expires_at: '2026-12-23T21:15:00Z',
+        is_current: false,
+      },
+      {
+        id: '00000000-0000-4000-8028-000000000004',
+        device: 'Edge on Windows',
+        client_ip: '198.51.100.30',
+        created_at: '2026-12-21T16:40:00Z',
+        last_seen_at: '2026-12-22T14:20:00Z',
+        expires_at: '2026-12-24T04:00:00Z',
+        is_current: false,
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/auth/sessions`, () => HttpResponse.json(mockSessions)),
+      http.delete(`${API_BASE}/auth/sessions/:id`, ({ params }) => {
+        const id = String(params.id);
+        mockSessions = mockSessions.filter((s) => s.id !== id);
+        return HttpResponse.json({ id, revoked: true });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'account');
+    const sessionsTable = await screen.findByRole('table', { name: /active sessions/i });
+
+    const firefoxBtn = within(sessionsTable).getByRole('button', {
+      name: /revoke session firefox on linux/i,
+    });
+    firefoxBtn.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(within(sessionsTable).queryByText('Firefox on Linux')).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(
+        within(sessionsTable).getByRole('button', { name: /revoke session edge on windows/i }),
+      ).toHaveFocus();
+    });
+  });
+
+  it('restores focus to the previous non-current Revoke button when revoking the last session', async () => {
+    const user = userEvent.setup();
+    let mockSessions = [
+      {
+        id: '00000000-0000-4000-8029-000000000001',
+        device: 'Chrome on macOS',
+        client_ip: '203.0.113.42',
+        created_at: '2026-12-23T10:00:00Z',
+        last_seen_at: '2026-12-23T11:55:00Z',
+        expires_at: '2026-12-23T22:00:00Z',
+        is_current: true,
+      },
+      {
+        id: '00000000-0000-4000-8029-000000000002',
+        device: 'Safari on iOS',
+        client_ip: '198.51.100.14',
+        created_at: '2026-12-22T09:15:00Z',
+        last_seen_at: '2026-12-23T08:00:00Z',
+        expires_at: '2026-12-23T21:15:00Z',
+        is_current: false,
+      },
+      {
+        id: '00000000-0000-4000-8029-000000000003',
+        device: 'Firefox on Linux',
+        client_ip: '198.51.100.99',
+        created_at: '2026-12-21T16:40:00Z',
+        last_seen_at: '2026-12-22T14:20:00Z',
+        expires_at: '2026-12-24T04:00:00Z',
+        is_current: false,
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/auth/sessions`, () => HttpResponse.json(mockSessions)),
+      http.delete(`${API_BASE}/auth/sessions/:id`, ({ params }) => {
+        const id = String(params.id);
+        mockSessions = mockSessions.filter((s) => s.id !== id);
+        return HttpResponse.json({ id, revoked: true });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'account');
+    const sessionsTable = await screen.findByRole('table', { name: /active sessions/i });
+
+    const firefoxBtn = within(sessionsTable).getByRole('button', {
+      name: /revoke session firefox on linux/i,
+    });
+    firefoxBtn.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(within(sessionsTable).queryByText('Firefox on Linux')).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(
+        within(sessionsTable).getByRole('button', { name: /revoke session safari on ios/i }),
+      ).toHaveFocus();
+    });
+  });
+
+  it('restores focus to the Active Sessions heading when revoking the only non-current session', async () => {
+    const user = userEvent.setup();
+    let mockSessions = [
+      {
+        id: '00000000-0000-4000-8030-000000000001',
+        device: 'Chrome on macOS',
+        client_ip: '203.0.113.42',
+        created_at: '2026-12-23T10:00:00Z',
+        last_seen_at: '2026-12-23T11:55:00Z',
+        expires_at: '2026-12-23T22:00:00Z',
+        is_current: true,
+      },
+      {
+        id: '00000000-0000-4000-8030-000000000002',
+        device: 'Safari on iOS',
+        client_ip: '198.51.100.14',
+        created_at: '2026-12-22T09:15:00Z',
+        last_seen_at: '2026-12-23T08:00:00Z',
+        expires_at: '2026-12-23T21:15:00Z',
+        is_current: false,
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/auth/sessions`, () => HttpResponse.json(mockSessions)),
+      http.delete(`${API_BASE}/auth/sessions/:id`, ({ params }) => {
+        const id = String(params.id);
+        mockSessions = mockSessions.filter((s) => s.id !== id);
+        return HttpResponse.json({ id, revoked: true });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'account');
+    const sessionsTable = await screen.findByRole('table', { name: /active sessions/i });
+
+    const safariBtn = within(sessionsTable).getByRole('button', {
+      name: /revoke session safari on ios/i,
+    });
+    safariBtn.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(within(sessionsTable).queryByText('Safari on iOS')).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /active sessions/i, level: 2 })).toHaveFocus();
+    });
+  });
+
+  it('restores focus to the Active Sessions heading when revoking a session fails and focus drops to document.body', async () => {
+    const user = userEvent.setup();
+    const mockSessions = [
+      {
+        id: '00000000-0000-4000-8031-000000000001',
+        device: 'Chrome on macOS',
+        client_ip: '203.0.113.42',
+        created_at: '2026-12-23T10:00:00Z',
+        last_seen_at: '2026-12-23T11:55:00Z',
+        expires_at: '2026-12-23T22:00:00Z',
+        is_current: true,
+      },
+      {
+        id: '00000000-0000-4000-8031-000000000002',
+        device: 'Safari on iOS',
+        client_ip: '198.51.100.14',
+        created_at: '2026-12-22T09:15:00Z',
+        last_seen_at: '2026-12-23T08:00:00Z',
+        expires_at: '2026-12-23T21:15:00Z',
+        is_current: false,
+      },
+    ];
+
+    const deleteGate: { finish: (() => void) | null } = { finish: null };
+    server.use(
+      http.get(`${API_BASE}/auth/sessions`, () => HttpResponse.json(mockSessions)),
+      http.delete(
+        `${API_BASE}/auth/sessions/:id`,
+        () =>
+          new Promise<Response>((resolve) => {
+            deleteGate.finish = () => {
+              resolve(
+                HttpResponse.json(
+                  { error: { code: 'internal', message: 'session store temporarily unavailable' } },
+                  { status: 500 },
+                ),
+              );
+            };
+          }),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'account');
+    const sessionsTable = await screen.findByRole('table', { name: /active sessions/i });
+
+    const safariBtn = within(sessionsTable).getByRole('button', {
+      name: /revoke session safari on ios/i,
+    });
+    safariBtn.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(safariBtn).toBeDisabled();
+    });
+    // Mirror real browser behavior where disabling a focused button blurs focus to document.body.
+    safariBtn.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    expect(deleteGate.finish).not.toBeNull();
+    deleteGate.finish?.();
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      /session store temporarily unavailable/i,
+    );
+    expect(within(sessionsTable).getByText('Safari on iOS')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: /active sessions/i, level: 2 })).toHaveFocus();
+    });
+  });
 });
