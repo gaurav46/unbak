@@ -9,7 +9,7 @@ use unbak_core::{Catalog, ColumnMeta, ForeignKeyMeta, TableId, TableMeta};
 use unbak_policy::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CycleBreakEdge, EnvironmentTag, LookupTableMode,
     PolicyCompiler, PolicyError, PolicySpec, PolicyState, RowPredicate, SubsetTableRole,
-    SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
+    SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -232,9 +232,11 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
             },
         ],
         subsetting: Some(SubsettingConfig {
-            target_table: TableId::new("dbo", "customers"),
-            sample_percent: 10,
-            root_predicate: Some(RowPredicate::parse("region_code = 'US'").expect("pred")),
+            targets: vec![SubsetTarget {
+                target_table: TableId::new("dbo", "customers"),
+                sample_percent: 10,
+                root_predicate: Some(RowPredicate::parse("region_code = 'US'").expect("pred")),
+            }],
             seed_ref: "staging-seed-2026".to_owned(),
             lookup_mode,
             cycle_break_edges: vec![],
@@ -443,9 +445,11 @@ fn cyclic_foreign_keys_are_rejected_until_broken_by_edge_or_truncate() {
             },
         ],
         subsetting: Some(SubsettingConfig {
-            target_table: TableId::new("dbo", "alpha"),
-            sample_percent: 25,
-            root_predicate: None,
+            targets: vec![SubsetTarget {
+                target_table: TableId::new("dbo", "alpha"),
+                sample_percent: 25,
+                root_predicate: None,
+            }],
             seed_ref: "seed-1".to_owned(),
             lookup_mode: LookupTableMode::Full,
             cycle_break_edges: vec![],
@@ -489,7 +493,7 @@ fn invalid_subsetting_configs_are_rejected() {
 
     // sample_percent = 0
     let mut p0 = ecommerce_policy(LookupTableMode::Full);
-    p0.subsetting.as_mut().unwrap().sample_percent = 0;
+    p0.subsetting.as_mut().unwrap().targets[0].sample_percent = 0;
     assert!(matches!(
         PolicyCompiler::compile_policy(&p0, &catalog, &cls),
         Err(PolicyError::InvalidSubsetting { .. })
@@ -497,7 +501,7 @@ fn invalid_subsetting_configs_are_rejected() {
 
     // sample_percent = 101
     let mut p101 = ecommerce_policy(LookupTableMode::Full);
-    p101.subsetting.as_mut().unwrap().sample_percent = 101;
+    p101.subsetting.as_mut().unwrap().targets[0].sample_percent = 101;
     assert!(matches!(
         PolicyCompiler::compile_policy(&p101, &catalog, &cls),
         Err(PolicyError::InvalidSubsetting { .. })
@@ -505,7 +509,7 @@ fn invalid_subsetting_configs_are_rejected() {
 
     // target table is Truncate
     let mut ptrunc = ecommerce_policy(LookupTableMode::Full);
-    ptrunc.subsetting.as_mut().unwrap().target_table = TableId::new("dbo", "audit_logs");
+    ptrunc.subsetting.as_mut().unwrap().targets[0].target_table = TableId::new("dbo", "audit_logs");
     assert!(matches!(
         PolicyCompiler::compile_policy(&ptrunc, &catalog, &cls),
         Err(PolicyError::InvalidSubsetting { .. })
@@ -513,10 +517,44 @@ fn invalid_subsetting_configs_are_rejected() {
 
     // missing target table
     let mut pmiss = ecommerce_policy(LookupTableMode::Full);
-    pmiss.subsetting.as_mut().unwrap().target_table = TableId::new("dbo", "nonexistent");
+    pmiss.subsetting.as_mut().unwrap().targets[0].target_table = TableId::new("dbo", "nonexistent");
     assert!(matches!(
         PolicyCompiler::compile_policy(&pmiss, &catalog, &cls),
         Err(PolicyError::InvalidSubsetting { .. })
+    ));
+
+    // empty targets list
+    let mut pempty = ecommerce_policy(LookupTableMode::Full);
+    pempty.subsetting.as_mut().unwrap().targets.clear();
+    assert!(matches!(
+        PolicyCompiler::compile_policy(&pempty, &catalog, &cls),
+        Err(PolicyError::InvalidSubsetting { .. })
+    ));
+
+    // duplicate target table
+    let mut pdup = ecommerce_policy(LookupTableMode::Full);
+    let first = pdup.subsetting.as_ref().unwrap().targets[0].clone();
+    pdup.subsetting.as_mut().unwrap().targets.push(first);
+    assert!(matches!(
+        PolicyCompiler::compile_policy(&pdup, &catalog, &cls),
+        Err(PolicyError::InvalidSubsetting { .. })
+    ));
+
+    // unknown column in second target root_predicate
+    let mut pbadcol = ecommerce_policy(LookupTableMode::Full);
+    pbadcol
+        .subsetting
+        .as_mut()
+        .unwrap()
+        .targets
+        .push(SubsetTarget {
+            target_table: TableId::new("dbo", "orders"),
+            sample_percent: 50,
+            root_predicate: Some(RowPredicate::parse("nonexistent_col = 'x'").expect("pred")),
+        });
+    assert!(matches!(
+        PolicyCompiler::compile_policy(&pbadcol, &catalog, &cls),
+        Err(PolicyError::UnknownColumn { .. })
     ));
 
     // JSON/YAML round-trip preserves mode & subsetting
@@ -690,9 +728,11 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
             },
         ],
         subsetting: Some(SubsettingConfig {
-            target_table: TableId::new("dbo", "tenants_users"),
-            sample_percent: 10,
-            root_predicate: None,
+            targets: vec![SubsetTarget {
+                target_table: TableId::new("dbo", "tenants_users"),
+                sample_percent: 10,
+                root_predicate: None,
+            }],
             seed_ref: "seed-1".to_owned(),
             lookup_mode: LookupTableMode::Full,
             cycle_break_edges: vec![],
@@ -782,4 +822,326 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
         PolicyCompiler::compile_policy(&cyclic, &catalog, &cls),
         Err(PolicyError::ForeignKeyCycle { .. })
     ));
+}
+
+#[test]
+fn preserve_destination_table_compiles_without_helpers_excludes_fk_graph_and_rejects_root() {
+    let catalog = ecommerce_catalog();
+    let cls = ecommerce_classifications();
+    let mut policy = ecommerce_policy(LookupTableMode::ReferencedOnly);
+
+    // Switch audit_logs to PreserveDestination and add a row rule to verify compilation skips it.
+    let audit = policy
+        .tables
+        .iter_mut()
+        .find(|t| t.table == TableId::new("dbo", "audit_logs"))
+        .unwrap();
+    audit.mode = TableMode::PreserveDestination;
+    audit.row_rules.push(unbak_policy::RowRule::ExcludeWhen(
+        RowPredicate::parse("message = 'ignore'").expect("pred"),
+    ));
+
+    // Single-table compile skips row-rule/FK helpers and preserves mode.
+    let audit_meta = catalog
+        .tables
+        .iter()
+        .find(|t| t.id == TableId::new("dbo", "audit_logs"))
+        .unwrap();
+    let single =
+        PolicyCompiler::compile(&policy, audit_meta, &cls[&audit_meta.id]).expect("compile");
+    assert_eq!(single.mode, TableMode::PreserveDestination);
+    assert!(single.hidden_columns.is_empty());
+    assert!(single.exclude_predicates.is_empty());
+    assert_eq!(single.mode.to_string(), "preserve_destination");
+
+    // Multi-table compile assigns SubsetTableRole::PreserveDestination in Wave 0.
+    let compiled = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile_policy");
+    let audit_step = compiled.waves[0]
+        .tables
+        .iter()
+        .find(|s| s.table == TableId::new("dbo", "audit_logs"))
+        .expect("audit_logs in wave 0");
+    assert_eq!(audit_step.mode, TableMode::PreserveDestination);
+    assert_eq!(audit_step.role, SubsetTableRole::PreserveDestination);
+    assert!(audit_step.emit_key_sets.is_empty());
+
+    // Setting a PreserveDestination table as the subsetting root is rejected.
+    let mut bad_root = policy.clone();
+    bad_root.subsetting.as_mut().unwrap().targets[0].target_table =
+        TableId::new("dbo", "audit_logs");
+    let err = PolicyCompiler::compile_policy(&bad_root, &catalog, &cls)
+        .expect_err("preserve_destination root must fail");
+    assert!(
+        matches!(err, PolicyError::InvalidSubsetting { ref reason } if reason.contains("preserve_destination")),
+        "unexpected error: {err:?}"
+    );
+
+    // Without subsetting, PreserveDestination also maps to SubsetTableRole::PreserveDestination.
+    let mut no_sub = policy;
+    no_sub.subsetting = None;
+    let compiled_no_sub =
+        PolicyCompiler::compile_policy(&no_sub, &catalog, &cls).expect("compile without subset");
+    let step_no_sub = compiled_no_sub.waves[0]
+        .tables
+        .iter()
+        .find(|s| s.table == TableId::new("dbo", "audit_logs"))
+        .expect("audit_logs step");
+    assert_eq!(step_no_sub.role, SubsetTableRole::PreserveDestination);
+}
+
+#[test]
+fn legacy_single_target_json_and_yaml_deserialize_and_compile_identically() {
+    let catalog = ecommerce_catalog();
+    let cls = ecommerce_classifications();
+    let expected = ecommerce_policy(LookupTableMode::ReferencedOnly);
+
+    // Replace the canonical `targets` array in serialized JSON with legacy scalar fields.
+    let mut json_val: serde_json::Value =
+        serde_json::from_str(&expected.to_json().expect("to_json")).expect("parse json");
+    let sub_obj = json_val["subsetting"].as_object_mut().unwrap();
+    sub_obj.remove("targets");
+    sub_obj.insert(
+        "target_table".to_owned(),
+        serde_json::json!("dbo.customers"),
+    );
+    sub_obj.insert("sample_percent".to_owned(), serde_json::json!(10));
+    sub_obj.insert(
+        "root_predicate".to_owned(),
+        serde_json::json!("region_code = 'US'"),
+    );
+    let legacy_json = serde_json::to_string(&json_val).expect("serialize legacy json");
+
+    let from_legacy_json = PolicySpec::from_json(&legacy_json).expect("legacy json");
+    assert_eq!(from_legacy_json, expected);
+    let plan_legacy =
+        PolicyCompiler::compile_policy(&from_legacy_json, &catalog, &cls).expect("compile legacy");
+    let plan_new = PolicyCompiler::compile_policy(&expected, &catalog, &cls).expect("compile new");
+    assert_eq!(plan_legacy.waves, plan_new.waves);
+
+    let canonical_yaml = expected.to_yaml().expect("to_yaml");
+    let prefix = canonical_yaml
+        .split_once("\nsubsetting:\n")
+        .expect("subsetting section")
+        .0;
+    let legacy_yaml = format!(
+        "{prefix}\nsubsetting:\n  target_table: dbo.customers\n  sample_percent: 10\n  root_predicate: \"region_code = 'US'\"\n  seed_ref: staging-seed-2026\n  lookup_mode: referenced_only\n"
+    );
+    let from_legacy_yaml = PolicySpec::from_yaml(&legacy_yaml).expect("legacy yaml");
+    assert_eq!(from_legacy_yaml, expected);
+}
+
+#[test]
+fn multi_target_disconnected_roots_schedule_in_wave_zero_and_leave_unrelated_full() {
+    let catalog = Catalog {
+        source_kind: "synthetic".to_owned(),
+        database_name: Some("multi_domain".to_owned()),
+        snapshot_id: None,
+        tables: vec![
+            TableMeta {
+                id: TableId::new("dbo", "customers"),
+                columns: vec![col("id", 0, LogicalType::Int64, true)],
+                primary_key: vec!["id".to_owned()],
+                foreign_keys: vec![],
+                estimated_rows: None,
+                estimated_bytes: None,
+            },
+            TableMeta {
+                id: TableId::new("dbo", "orders"),
+                columns: vec![
+                    col("id", 0, LogicalType::Int64, true),
+                    col("customer_id", 1, LogicalType::Int64, false),
+                ],
+                primary_key: vec!["id".to_owned()],
+                foreign_keys: vec![ForeignKeyMeta {
+                    name: "fk_orders_customers".to_owned(),
+                    columns: vec!["customer_id".to_owned()],
+                    referenced_table: TableId::new("dbo", "customers"),
+                    referenced_columns: vec!["id".to_owned()],
+                }],
+                estimated_rows: None,
+                estimated_bytes: None,
+            },
+            TableMeta {
+                id: TableId::new("dbo", "support_tickets"),
+                columns: vec![
+                    col("id", 0, LogicalType::Int64, true),
+                    col("status", 1, LogicalType::Utf8, false),
+                ],
+                primary_key: vec!["id".to_owned()],
+                foreign_keys: vec![],
+                estimated_rows: None,
+                estimated_bytes: None,
+            },
+            TableMeta {
+                id: TableId::new("dbo", "ticket_comments"),
+                columns: vec![
+                    col("id", 0, LogicalType::Int64, true),
+                    col("ticket_id", 1, LogicalType::Int64, false),
+                ],
+                primary_key: vec!["id".to_owned()],
+                foreign_keys: vec![ForeignKeyMeta {
+                    name: "fk_comments_tickets".to_owned(),
+                    columns: vec!["ticket_id".to_owned()],
+                    referenced_table: TableId::new("dbo", "support_tickets"),
+                    referenced_columns: vec!["id".to_owned()],
+                }],
+                estimated_rows: None,
+                estimated_bytes: None,
+            },
+            TableMeta {
+                id: TableId::new("dbo", "app_config"),
+                columns: vec![col("key", 0, LogicalType::Utf8, true)],
+                primary_key: vec!["key".to_owned()],
+                foreign_keys: vec![],
+                estimated_rows: None,
+                estimated_bytes: None,
+            },
+        ],
+    };
+    let mut cls = BTreeMap::new();
+    for tbl in &catalog.tables {
+        let mut m = BTreeMap::new();
+        for c in &tbl.columns {
+            m.insert(c.name.clone(), ClassificationLabel::Public);
+        }
+        cls.insert(tbl.id.clone(), m);
+    }
+
+    let policy = PolicySpec {
+        id: "pol-multi-root".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: catalog
+            .tables
+            .iter()
+            .map(|t| TablePolicy {
+                table: t.id.clone(),
+                mode: TableMode::DeIdentify,
+                columns: t
+                    .columns
+                    .iter()
+                    .map(|c| ColumnPolicy::new(&c.name, ColumnRule::Keep))
+                    .collect(),
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            })
+            .collect(),
+        subsetting: Some(SubsettingConfig {
+            targets: vec![
+                SubsetTarget {
+                    target_table: TableId::new("dbo", "customers"),
+                    sample_percent: 10,
+                    root_predicate: None,
+                },
+                SubsetTarget {
+                    target_table: TableId::new("dbo", "support_tickets"),
+                    sample_percent: 5,
+                    root_predicate: Some(RowPredicate::parse("status = 'open'").expect("pred")),
+                },
+            ],
+            seed_ref: "seed-multi".to_owned(),
+            lookup_mode: LookupTableMode::Full,
+            cycle_break_edges: vec![],
+            virtual_foreign_keys: vec![],
+        }),
+    };
+
+    let plan = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile");
+    assert_eq!(plan.waves.len(), 2);
+
+    // Wave 0 has both disconnected roots (customers, support_tickets) and unrelated app_config (Full).
+    let w0: BTreeMap<&TableId, &SubsetTableRole> = plan.waves[0]
+        .tables
+        .iter()
+        .map(|s| (&s.table, &s.role))
+        .collect();
+    assert_eq!(w0.len(), 3);
+    assert!(matches!(
+        w0[&TableId::new("dbo", "customers")],
+        SubsetTableRole::Root {
+            sample_percent: 10,
+            parent_filters,
+            ..
+        } if parent_filters.is_empty()
+    ));
+    assert!(matches!(
+        w0[&TableId::new("dbo", "support_tickets")],
+        SubsetTableRole::Root {
+            sample_percent: 5,
+            parent_filters,
+            ..
+        } if parent_filters.is_empty()
+    ));
+    assert_eq!(
+        w0[&TableId::new("dbo", "app_config")],
+        &SubsetTableRole::Full
+    );
+
+    // Wave 1 has both downstream tables.
+    let w1: BTreeMap<&TableId, &SubsetTableRole> = plan.waves[1]
+        .tables
+        .iter()
+        .map(|s| (&s.table, &s.role))
+        .collect();
+    assert_eq!(w1.len(), 2);
+    assert!(matches!(
+        w1[&TableId::new("dbo", "orders")],
+        SubsetTableRole::Downstream { .. }
+    ));
+    assert!(matches!(
+        w1[&TableId::new("dbo", "ticket_comments")],
+        SubsetTableRole::Downstream { .. }
+    ));
+}
+
+#[test]
+fn related_parent_and_child_targets_schedule_child_in_later_wave_with_parent_filters() {
+    let catalog = ecommerce_catalog();
+    let cls = ecommerce_classifications();
+    let mut policy = ecommerce_policy(LookupTableMode::ReferencedOnly);
+    policy
+        .subsetting
+        .as_mut()
+        .unwrap()
+        .targets
+        .push(SubsetTarget {
+            target_table: TableId::new("dbo", "orders"),
+            sample_percent: 100,
+            root_predicate: None,
+        });
+
+    let plan = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile");
+    // Wave 0: audit_logs (Truncate), customers (Root, no parent_filters)
+    // Wave 1: orders (Root WITH parent_filters from customers)
+    // Wave 2: order_items (Downstream from orders)
+    // Wave 3: products (UpstreamLookup from order_items)
+    assert_eq!(plan.waves.len(), 4);
+    let orders_step = plan.waves[1]
+        .tables
+        .iter()
+        .find(|s| s.table == TableId::new("dbo", "orders"))
+        .expect("orders in wave 1");
+    match &orders_step.role {
+        SubsetTableRole::Root {
+            sample_percent,
+            parent_filters,
+            ..
+        } => {
+            assert_eq!(*sample_percent, 100);
+            assert_eq!(parent_filters.len(), 1);
+            assert_eq!(
+                parent_filters[0].referenced_key_set.source_table,
+                TableId::new("dbo", "customers")
+            );
+        }
+        other => panic!("expected Root with parent_filters, got {other:?}"),
+    }
+    assert!(
+        plan.waves[2]
+            .tables
+            .iter()
+            .any(|s| s.table == TableId::new("dbo", "order_items"))
+    );
 }

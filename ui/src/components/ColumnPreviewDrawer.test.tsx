@@ -75,6 +75,17 @@ function DrawerHostHarness() {
 }
 
 describe('ColumnPreviewDrawer', () => {
+  it('uses semantic scrim backdrop classes in light and dark mode and preserves 400px width', () => {
+    renderDrawer();
+
+    const backdrop = screen.getByRole('presentation');
+    expect(backdrop).toHaveClass('justify-end', 'bg-scrim/40', 'dark:bg-scrim/60');
+    expect(backdrop).not.toHaveClass('bg-slate-900/25');
+
+    const dialog = screen.getByTestId('column-preview-drawer');
+    expect(dialog).toHaveClass('max-w-[400px]', 'border-l', 'border-outline');
+  });
+
   it('uses the visible Business reason label as the accessible name and links the audit helper via aria-describedby', async () => {
     const user = userEvent.setup();
     renderDrawer();

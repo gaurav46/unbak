@@ -951,4 +951,45 @@ describe('KeysSecretsScreen', () => {
       window.history.replaceState(null, '', '/');
     }
   });
+
+  it('lists ssh_tunnel_credential in default purpose filter when zero tunnel secrets exist and styles its badge', async () => {
+    renderAppAs('casey.admin', 'keys');
+    expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+
+    // Default mock keys have zero ssh_tunnel_credential entries, yet the filter lists it.
+    const purposeSelect = screen.getByRole('combobox', { name: /filter by purpose/i });
+    const optionValues = within(purposeSelect)
+      .getAllByRole('option')
+      .map((opt) => (opt as HTMLOptionElement).value);
+    expect(optionValues).toContain('ssh_tunnel_credential');
+
+    // When an ssh_tunnel_credential secret exists, it renders with its dedicated amber badge style.
+    server.use(
+      http.get(`${API_BASE}/keys`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8019-000000000001',
+            name: 'prod-bastion-ssh-key',
+            purpose: 'ssh_tunnel_credential',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 2,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-01-10T00:00:00Z',
+            rotated_at: '2026-02-14T00:00:00Z',
+            used_by: [],
+          },
+        ]),
+      ),
+    );
+
+    const { unmount } = renderAppAs('casey.admin', 'keys');
+    const row = (await screen.findByText('prod-bastion-ssh-key')).closest('tr');
+    expect(row).not.toBeNull();
+    const badge = within(row!).getByText('ssh_tunnel_credential');
+    expect(badge.className).toContain('bg-amber-50');
+    expect(badge.className).toContain('text-amber-800');
+    expect(badge.className).toContain('border-amber-200');
+    unmount();
+  });
 });
