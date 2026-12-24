@@ -8286,26 +8286,70 @@ describe('PipelinesRunsScreen', () => {
       expect(within(panel).getByText('public.payments')).toBeInTheDocument();
       expect(within(panel).getByText('transient')).toBeInTheDocument();
 
-      // Clicking a bar in the Streams status SVG chart opens that run in RunDetail and scrolls it into view.
+      // Rows loaded legend, aria-label status, and hatch pattern for failed runs (WCAG 1.4.1 / 4.1.2).
+      const rowsLegend = within(panel).getByTestId(`rows-chart-legend-${PIPELINE_CLINICAL}`);
+      expect(within(rowsLegend).getByText('Synced')).toBeInTheDocument();
+      expect(within(rowsLegend).getByText('Failed')).toBeInTheDocument();
+
       const latestBar = within(panel).getByTestId(`streams-bar-${runLatestId}`);
+      const olderBar = within(panel).getByTestId(`streams-bar-${runOlderId}`);
+      const latestRowsBar = within(panel).getByTestId(`rows-bar-${runLatestId}`);
+      const olderRowsBar = within(panel).getByTestId(`rows-bar-${runOlderId}`);
+
+      expect(latestRowsBar).toHaveAttribute('aria-label', expect.stringContaining('status failed'));
+      expect(olderRowsBar).toHaveAttribute(
+        'aria-label',
+        expect.stringContaining('status committed'),
+      );
+      expect(latestBar).toHaveAttribute('aria-pressed', 'false');
+      expect(olderBar).toHaveAttribute('aria-pressed', 'false');
+      expect(latestRowsBar).toHaveAttribute('aria-pressed', 'false');
+      expect(olderRowsBar).toHaveAttribute('aria-pressed', 'false');
+
+      // Clicking a bar in the Streams status SVG chart opens that run in RunDetail and updates aria-pressed.
       await user.click(latestBar);
       await screen.findByRole('article', { name: `Run ${runLatestId}` });
       expect(scrollSpy).toHaveBeenCalled();
+      expect(latestBar).toHaveAttribute('aria-pressed', 'true');
+      expect(latestRowsBar).toHaveAttribute('aria-pressed', 'true');
+      expect(olderBar).toHaveAttribute('aria-pressed', 'false');
+      expect(olderRowsBar).toHaveAttribute('aria-pressed', 'false');
 
-      // Clicking a table row's run link opens that run in RunDetail.
+      // Selected failed bar in Rows loaded preserves rose fill and diagonal SVG hatch overlay.
+      const failedBarRects = latestRowsBar.querySelectorAll('rect');
+      expect(
+        Array.from(failedBarRects).some((rect) =>
+          rect.getAttribute('class')?.includes('fill-rose-900'),
+        ),
+      ).toBe(true);
+      const hatchOverlay = Array.from(failedBarRects).find((rect) =>
+        rect.getAttribute('fill')?.startsWith('url(#rows-failed-hatch-'),
+      );
+      expect(hatchOverlay).toBeDefined();
+      const patternId = hatchOverlay?.getAttribute('fill')?.slice('url(#'.length, -1);
+      expect(patternId).toBeTruthy();
+      expect(panel.querySelector(`pattern#${patternId}`)).not.toBeNull();
+
+      // Clicking a table row's run link opens that run in RunDetail and updates aria-pressed.
       const olderRunLink = within(panel).getByRole('button', {
         name: /open run run-000000 for public\.payments/i,
       });
       await user.click(olderRunLink);
       await screen.findByRole('article', { name: `Run ${runOlderId}` });
+      expect(olderBar).toHaveAttribute('aria-pressed', 'true');
+      expect(olderRowsBar).toHaveAttribute('aria-pressed', 'true');
+      expect(latestBar).toHaveAttribute('aria-pressed', 'false');
+      expect(latestRowsBar).toHaveAttribute('aria-pressed', 'false');
 
-      // Keyboard Enter on a Rows loaded SVG bar also selects that run.
-      const latestRowsBar = within(panel).getByTestId(`rows-bar-${runLatestId}`);
+      // Focusing a failed Rows loaded bar shows Failed status in the tooltip and Enter selects that run.
       act(() => {
         latestRowsBar.focus();
       });
+      const rowsTooltip = within(panel).getByTestId(`rows-chart-tooltip-${PIPELINE_CLINICAL}`);
+      expect(rowsTooltip).toHaveTextContent(/failed/i);
       await user.keyboard('{Enter}');
       await screen.findByRole('article', { name: `Run ${runLatestId}` });
+      expect(latestRowsBar).toHaveAttribute('aria-pressed', 'true');
     } finally {
       if (origScrollDesc) {
         Object.defineProperty(Element.prototype, 'scrollIntoView', origScrollDesc);
@@ -8318,8 +8362,18 @@ describe('PipelinesRunsScreen', () => {
   it('shows empty state for pipelines with zero runs and retryable error state in Status & History', async () => {
     const emptyUrl = buildApiUrl('/pipelines/{id}/sync-summary', { id: PIPELINE_CLINICAL });
     let shouldFail = true;
+    let releaseFirstRequest: () => void = () => {};
+    const firstRequestGate = new Promise<void>((resolve) => {
+      releaseFirstRequest = resolve;
+    });
+    let requestCount = 0;
+
     server.use(
-      http.get(emptyUrl, () => {
+      http.get(emptyUrl, async () => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          await firstRequestGate;
+        }
         if (shouldFail) {
           return HttpResponse.json(
             { error: { code: 'internal_error', message: 'sync rollup unavailable' } },
@@ -8341,11 +8395,22 @@ describe('PipelinesRunsScreen', () => {
     const toggleBtn = await screen.findByTestId(`pipeline-status-toggle-${PIPELINE_CLINICAL}`);
     await user.click(toggleBtn);
 
+    const loadingBox = await screen.findByTestId(
+      `pipeline-sync-summary-loading-${PIPELINE_CLINICAL}`,
+    );
+    expect(loadingBox).toHaveAttribute('role', 'status');
+    expect(loadingBox).toHaveAttribute('aria-live', 'polite');
+    expect(loadingBox).toHaveAttribute('aria-atomic', 'true');
+    expect(loadingBox).toHaveTextContent(/loading sync summary/i);
+
+    releaseFirstRequest();
+
     const errorBox = await screen.findByTestId(
       `pipeline-sync-summary-error-${PIPELINE_CLINICAL}`,
       undefined,
       { timeout: 5000 },
     );
+    expect(errorBox).toHaveAttribute('role', 'alert');
     expect(within(errorBox).getByText(/unable to load sync summary/i)).toBeInTheDocument();
     expect(within(errorBox).getByText(/sync rollup unavailable/i)).toBeInTheDocument();
 
