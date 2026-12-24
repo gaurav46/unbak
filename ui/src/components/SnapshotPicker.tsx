@@ -50,7 +50,7 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
 
   const connectionId = !hasLoadedConnections
     ? null
-    : needsSnapshotOwner && snapshotCatalogQuery.isLoading
+    : needsSnapshotOwner && (snapshotCatalogQuery.isLoading || snapshotCatalogQuery.isError)
       ? null
       : valueConnectionValid
         ? value.connectionId
@@ -66,7 +66,7 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
     if (!canReadCatalog || !hasLoadedConnections) return;
 
     if (needsSnapshotOwner) {
-      if (snapshotCatalogQuery.isLoading) return;
+      if (snapshotCatalogQuery.isLoading || snapshotCatalogQuery.isError) return;
       if (resolvedOwnerValid && resolvedOwnerConnectionId) {
         autoSelectedRef.current = null;
         if (value.connectionId !== resolvedOwnerConnectionId) {
@@ -146,6 +146,7 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
     hasLoadedConnections,
     needsSnapshotOwner,
     snapshotCatalogQuery.isLoading,
+    snapshotCatalogQuery.isError,
     resolvedOwnerValid,
     resolvedOwnerConnectionId,
     connections,
@@ -157,21 +158,47 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
     onChange,
   ]);
 
+  const handleSwitchToFirstConnection = () => {
+    const firstConnection = connections[0];
+    if (!firstConnection) return;
+    const nextSnapshotId = firstConnection.latest_snapshot_id ?? null;
+    autoSelectedRef.current = nextSnapshotId
+      ? { connectionId: firstConnection.id, snapshotId: nextSnapshotId }
+      : null;
+    onChange({ connectionId: firstConnection.id, snapshotId: nextSnapshotId });
+  };
+
   const pickerError = connectionsQuery.error
     ? {
         label: 'Unable to load connections:',
         detail: errorMessage(connectionsQuery.error, 'Could not fetch source connections.'),
         isRetrying: connectionsQuery.isFetching,
         onRetry: () => void connectionsQuery.refetch(),
+        canSwitchConnection: false,
       }
-    : snapshotsQuery.error
+    : needsSnapshotOwner && snapshotCatalogQuery.error
       ? {
-          label: 'Unable to load snapshots:',
-          detail: errorMessage(snapshotsQuery.error, 'Could not fetch snapshots for this source.'),
-          isRetrying: snapshotsQuery.isFetching,
-          onRetry: () => void snapshotsQuery.refetch(),
+          label: 'Unable to load deep-linked snapshot:',
+          detail: errorMessage(
+            snapshotCatalogQuery.error,
+            'Could not resolve the connection for this snapshot.',
+          ),
+          isRetrying: snapshotCatalogQuery.isFetching,
+          onRetry: () => void snapshotCatalogQuery.refetch(),
+          canSwitchConnection: connections.length > 0,
         }
-      : null;
+      : snapshotsQuery.error
+        ? {
+            label: 'Unable to load snapshots:',
+            detail: errorMessage(
+              snapshotsQuery.error,
+              'Could not fetch snapshots for this source.',
+            ),
+            isRetrying: snapshotsQuery.isFetching,
+            onRetry: () => void snapshotsQuery.refetch(),
+            canSwitchConnection: false,
+          }
+        : null;
 
   const selectedConnection = connections.find((c) => c.id === connectionId);
   const selectedSnapshot = snapshots.find((s) => s.id === value.snapshotId);
@@ -217,6 +244,11 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
                     : 'No connections'}
               </option>
             )}
+            {connections.length > 0 && connectionId === null && (
+              <option value="" disabled>
+                Select a connection…
+              </option>
+            )}
             {connections.map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
@@ -231,9 +263,12 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
           </label>
           <Select
             id={`${idPrefix}-snapshot`}
-            value={value.snapshotId ?? ''}
+            value={snapshots.length === 0 ? '' : (value.snapshotId ?? '')}
             disabled={
-              connectionsQuery.isLoading || snapshotsQuery.isLoading || snapshots.length === 0
+              connectionsQuery.isLoading ||
+              (needsSnapshotOwner && snapshotCatalogQuery.isLoading) ||
+              snapshotsQuery.isLoading ||
+              snapshots.length === 0
             }
             onChange={(e) => {
               autoSelectedRef.current = null;
@@ -243,11 +278,15 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
           >
             {snapshots.length === 0 && (
               <option value="">
-                {connectionsQuery.isLoading || snapshotsQuery.isLoading
-                  ? 'Loading…'
-                  : snapshotsQuery.error
-                    ? 'Unable to load snapshots'
-                    : 'No snapshots discovered'}
+                {needsSnapshotOwner && snapshotCatalogQuery.isLoading
+                  ? 'Resolving snapshot…'
+                  : needsSnapshotOwner && snapshotCatalogQuery.isError
+                    ? 'Unable to resolve snapshot'
+                    : connectionsQuery.isLoading || snapshotsQuery.isLoading
+                      ? 'Loading…'
+                      : snapshotsQuery.error
+                        ? 'Unable to load snapshots'
+                        : 'No snapshots discovered'}
               </option>
             )}
             {snapshots.map((s) => (
@@ -271,18 +310,29 @@ export function SnapshotPicker({ idPrefix, value, onChange, enabled = true }: Sn
             <strong className="font-semibold text-rose-900">{pickerError.label}</strong>{' '}
             {pickerError.detail}
           </span>
-          <OutlinedButton
-            tone="danger"
-            disabled={pickerError.isRetrying}
-            onClick={pickerError.onRetry}
-            className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium shrink-0"
-          >
-            <RefreshCw
-              className={`h-3 w-3 ${pickerError.isRetrying ? 'animate-spin' : ''}`}
-              aria-hidden="true"
-            />
-            <span>{pickerError.isRetrying ? 'Retrying…' : 'Retry'}</span>
-          </OutlinedButton>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <OutlinedButton
+              tone="danger"
+              disabled={pickerError.isRetrying}
+              onClick={pickerError.onRetry}
+              className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-medium shrink-0"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${pickerError.isRetrying ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{pickerError.isRetrying ? 'Retrying…' : 'Retry'}</span>
+            </OutlinedButton>
+            {pickerError.canSwitchConnection && (
+              <OutlinedButton
+                tone="neutral"
+                onClick={handleSwitchToFirstConnection}
+                className="inline-flex items-center rounded-md px-2.5 py-1 text-xs font-medium shrink-0"
+              >
+                Switch Connection
+              </OutlinedButton>
+            )}
+          </div>
         </div>
       )}
     </div>
