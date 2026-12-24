@@ -61,6 +61,7 @@ import {
   useRunLineage,
   useRunLogs,
   useRuns,
+  useSiblingPolicyTables,
   useSinks,
   useSnapshots,
   useStartRun,
@@ -2598,6 +2599,7 @@ function ClonePipelineModal({
   const effectiveSinkId = selectedPolicy?.sink_id ?? source?.sink_id ?? null;
   const selectedSink = sinks.find((s) => s.id === effectiveSinkId) ?? null;
   const policyVersionQuery = usePolicyVersion(policyId || null, effectiveVersion);
+  const siblingPolicyTables = useSiblingPolicyTables(effectiveSinkId, allPipelines);
   const policyTables: SourceTableRef[] = useMemo(
     () =>
       (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
@@ -2606,13 +2608,20 @@ function ClonePipelineModal({
       })),
     [policyVersionQuery.data],
   );
+  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map<string, readonly SourceTableRef[]>();
-    if (policyId && effectiveVersion !== null) {
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    if (policyId && effectiveVersion !== null && activePolicyTablesLoaded) {
       map.set(`${policyId}:${effectiveVersion}`, policyTables);
     }
     return map;
-  }, [policyId, effectiveVersion, policyTables]);
+  }, [
+    siblingPolicyTables.policyTablesByKey,
+    policyId,
+    effectiveVersion,
+    activePolicyTablesLoaded,
+    policyTables,
+  ]);
   const namingValidation = useMemo(
     () =>
       validateDestinationNamingDraft(
@@ -2932,6 +2941,19 @@ function ClonePipelineModal({
             }}
             otherPipelines={allPipelines}
             policyTablesByKey={policyTablesByKey}
+            isTablesLoading={
+              Boolean(policyId) &&
+              (approvedVersionsQuery.isLoading ||
+                (effectiveVersion !== null && policyVersionQuery.isLoading))
+            }
+            tablesError={policyVersionQuery.error}
+            isSiblingTablesLoading={siblingPolicyTables.isLoading}
+            siblingTablesError={siblingPolicyTables.error}
+            onRetry={() => {
+              if (policyVersionQuery.error) void policyVersionQuery.refetch();
+              if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+            }}
+            isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
             disabled={clonePipeline.isPending}
           />
         </div>
@@ -3001,6 +3023,9 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
 
   const selectedSink = sinks.find((s) => s.id === pipeline.sink_id) ?? null;
   const policyVersionQuery = usePolicyVersion(pipeline.policy_id, policyVersion);
+  const siblingPolicyTables = useSiblingPolicyTables(pipeline.sink_id, allPipelines, {
+    excludePipelineId: pipeline.id,
+  });
   const policyTables: SourceTableRef[] = useMemo(
     () =>
       (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
@@ -3009,11 +3034,20 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
       })),
     [policyVersionQuery.data],
   );
+  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map<string, readonly SourceTableRef[]>();
-    map.set(`${pipeline.policy_id}:${policyVersion}`, policyTables);
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    if (activePolicyTablesLoaded) {
+      map.set(`${pipeline.policy_id}:${policyVersion}`, policyTables);
+    }
     return map;
-  }, [pipeline.policy_id, policyVersion, policyTables]);
+  }, [
+    siblingPolicyTables.policyTablesByKey,
+    pipeline.policy_id,
+    policyVersion,
+    activePolicyTablesLoaded,
+    policyTables,
+  ]);
   const namingValidation = useMemo(
     () =>
       validateDestinationNamingDraft(
@@ -3217,6 +3251,15 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             otherPipelines={allPipelines}
             policyTablesByKey={policyTablesByKey}
             currentPipelineId={pipeline.id}
+            isTablesLoading={policyVersionQuery.isLoading}
+            tablesError={policyVersionQuery.error}
+            isSiblingTablesLoading={siblingPolicyTables.isLoading}
+            siblingTablesError={siblingPolicyTables.error}
+            onRetry={() => {
+              if (policyVersionQuery.error) void policyVersionQuery.refetch();
+              if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+            }}
+            isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
             disabled={update.isPending}
           />
         </div>
@@ -3774,6 +3817,8 @@ function CreatePipelineForm({
       ? selectedVersion
       : (approvedVersions[0]?.version ?? null);
   const policyVersionQuery = usePolicyVersion(policy?.id ?? null, effectiveVersion);
+  const selectedSinkId = selectedSink?.id ?? null;
+  const siblingPolicyTables = useSiblingPolicyTables(selectedSinkId, allPipelines);
   const policyTables: SourceTableRef[] = useMemo(
     () =>
       (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
@@ -3783,13 +3828,20 @@ function CreatePipelineForm({
     [policyVersionQuery.data],
   );
   const activePolicyId = policy?.id ?? null;
+  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map<string, readonly SourceTableRef[]>();
-    if (activePolicyId && effectiveVersion !== null) {
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    if (activePolicyId && effectiveVersion !== null && activePolicyTablesLoaded) {
       map.set(`${activePolicyId}:${effectiveVersion}`, policyTables);
     }
     return map;
-  }, [activePolicyId, effectiveVersion, policyTables]);
+  }, [
+    siblingPolicyTables.policyTablesByKey,
+    activePolicyId,
+    effectiveVersion,
+    activePolicyTablesLoaded,
+    policyTables,
+  ]);
   const namingDraft: DestinationNamingDraft = useMemo(
     () => ({
       mode: namingModeOverride ?? defaultNamespaceModeForSink(selectedSink),
@@ -4141,6 +4193,19 @@ function CreatePipelineForm({
           }}
           otherPipelines={allPipelines}
           policyTablesByKey={policyTablesByKey}
+          isTablesLoading={
+            Boolean(activePolicyId) &&
+            (approvedVersionsQuery.isLoading ||
+              (effectiveVersion !== null && policyVersionQuery.isLoading))
+          }
+          tablesError={policyVersionQuery.error}
+          isSiblingTablesLoading={siblingPolicyTables.isLoading}
+          siblingTablesError={siblingPolicyTables.error}
+          onRetry={() => {
+            if (policyVersionQuery.error) void policyVersionQuery.refetch();
+            if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+          }}
+          isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
           disabled={create.isPending}
         />
       </div>

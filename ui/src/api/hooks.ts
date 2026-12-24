@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   keepPreviousData,
   useMutation,
+  useQueries,
   useQuery,
   useQueryClient,
   type Query,
@@ -9,6 +10,7 @@ import {
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { isActiveRunStatus } from '../lib/runMetrics';
+import type { SourceTableRef } from '../lib/destinationNaming';
 import { hashPolicyPrivacySummaryRequest } from '../lib/privacySummary';
 import { hashPolicySubsetEstimateRequest } from '../lib/subsetEstimate';
 import { queryRetryDelay, shouldRetryQuery } from '../lib/queryRetry';
@@ -35,6 +37,7 @@ import type {
   CreateSinkRequest,
   CreateTransformPresetRequest,
   CreateUserRequest,
+  Pipeline,
   PipelineScheduleStatus,
   PolicyDefinition,
   PolicyExport,
@@ -933,6 +936,82 @@ export function usePolicyVersion(policyId: string | null, version: number | null
     ...policyExportQuery(policyId ?? '', version ?? 0),
     enabled: Boolean(policyId) && version !== null && version > 0,
   });
+}
+
+/**
+ * Fetch and cache source table lists for all unique `(policy_id, policy_version)` pairs used by
+ * sibling pipelines on `sinkId`, reusing `policyExportQuery` so entries share TanStack Query's
+ * immutable policy-version cache with `usePolicyVersion`.
+ */
+export function useSiblingPolicyTables(
+  sinkId: string | null | undefined,
+  pipelines: readonly Pipeline[],
+  options?: { excludePipelineId?: string },
+) {
+  const excludePipelineId = options?.excludePipelineId;
+  const siblingPolicyPairs = useMemo(() => {
+    if (!sinkId) return [];
+    const seen = new Map<string, { key: string; policyId: string; version: number }>();
+    for (const pipe of pipelines) {
+      if (pipe.sink_id !== sinkId) continue;
+      if (excludePipelineId && pipe.id === excludePipelineId) continue;
+      if (!pipe.policy_id || pipe.policy_version <= 0) continue;
+      const key = `${pipe.policy_id}:${pipe.policy_version}`;
+      if (!seen.has(key)) {
+        seen.set(key, { key, policyId: pipe.policy_id, version: pipe.policy_version });
+      }
+    }
+    return Array.from(seen.values()).sort((a, b) => a.key.localeCompare(b.key));
+  }, [sinkId, pipelines, excludePipelineId]);
+
+  const results = useQueries({
+    queries: siblingPolicyPairs.map(({ policyId, version }) =>
+      policyExportQuery(policyId, version),
+    ),
+  });
+
+  const policyTablesByKey = useMemo(() => {
+    const map = new Map<string, readonly SourceTableRef[]>();
+    for (let i = 0; i < siblingPolicyPairs.length; i += 1) {
+      const pair = siblingPolicyPairs[i];
+      const query = results[i];
+      if (!pair || !query?.isSuccess || !query.data) continue;
+      map.set(
+        pair.key,
+        query.data.version.definition.tables.map((t) => ({
+          schema_name: t.schema_name,
+          table_name: t.table_name,
+        })),
+      );
+    }
+    return map;
+  }, [siblingPolicyPairs, results]);
+
+  let isLoading = false;
+  let isFetching = false;
+  let firstError: unknown = null;
+  for (const query of results) {
+    if (query.isLoading) isLoading = true;
+    if (query.isFetching) isFetching = true;
+    if (query.isError && firstError === null) {
+      firstError = query.error;
+    }
+  }
+
+  const refetchFailed = useCallback(async () => {
+    const failed = results.filter((q) => q.isError);
+    const targets = failed.length > 0 ? failed : results.filter((q) => !q.isSuccess);
+    await Promise.all(targets.map((q) => q.refetch()));
+  }, [results]);
+
+  return {
+    policyTablesByKey,
+    isLoading,
+    isFetching,
+    hasError: firstError !== null,
+    error: firstError,
+    refetchFailed,
+  };
 }
 
 export function useCreatePolicyVersion(policyId: string) {
