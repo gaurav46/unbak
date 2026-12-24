@@ -326,7 +326,7 @@ export function Checkbox({ className, ...props }: CheckboxProps) {
   );
 }
 
-type OutlinedButtonTone = 'neutral' | 'primary' | 'danger';
+type OutlinedButtonTone = 'neutral' | 'primary' | 'warning' | 'danger';
 
 export interface OutlinedButtonProps extends ComponentPropsWithRef<'button'> {
   tone?: OutlinedButtonTone;
@@ -337,6 +337,7 @@ export interface OutlinedButtonProps extends ComponentPropsWithRef<'button'> {
 const OUTLINED_BUTTON_TONES: Record<OutlinedButtonTone, string> = {
   neutral: 'border border-outline bg-white text-slate-700 hover:bg-slate-50',
   primary: 'border border-primary bg-white text-indigo-700 hover:bg-indigo-50',
+  warning: 'border border-amber-600 bg-white text-amber-900 hover:bg-amber-100',
   danger: 'border border-rose-600 bg-white text-rose-700 hover:bg-rose-50',
 };
 
