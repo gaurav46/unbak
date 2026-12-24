@@ -31,6 +31,7 @@ use unbak_server::models::{
     ReportedClassificationSuggestion, ReportedTableSampleRows,
 };
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::client::DiscoveryLeaseClient;
 use crate::error::{Result, WorkerError};
@@ -590,10 +591,16 @@ fn capture_masked_table_rows(
                 let cell = col_indices[ci]
                     .and_then(|arr_idx| format_batch_cell(batch.column(arr_idx).as_ref(), row_idx))
                     .map(|raw| match best_label_by_col.get(col_name) {
-                        Some((_, label)) if *label != ClassificationLabel::Public => {
+                        Some((_, ClassificationLabel::Public)) => raw.as_str().to_owned(),
+                        Some((_, label)) => {
                             masker.mask_value(&Sensitive::new(raw.as_str()), *label)
                         }
-                        _ => raw,
+                        // ADR 0006 deny-by-default: mask unclassified columns unless explicitly
+                        // confirmed Public so detector misses never leak raw source values.
+                        None => masker.mask_value(
+                            &Sensitive::new(raw.as_str()),
+                            ClassificationLabel::Confidential,
+                        ),
                     });
                 tuple.push(cell);
             }
@@ -611,11 +618,11 @@ fn capture_masked_table_rows(
     }
 }
 
-fn format_batch_cell(array: &dyn Array, index: usize) -> Option<String> {
+fn format_batch_cell(array: &dyn Array, index: usize) -> Option<Zeroizing<String>> {
     if index >= array.len() || array.is_null(index) {
         return None;
     }
-    match array.data_type() {
+    let formatted = match array.data_type() {
         DataType::Utf8 => array
             .as_any()
             .downcast_ref::<StringArray>()
@@ -665,7 +672,8 @@ fn format_batch_cell(array: &dyn Array, index: usize) -> Option<String> {
             .downcast_ref::<TimestampMicrosecondArray>()
             .map(|a| a.value(index).to_string()),
         _ => None,
-    }
+    };
+    formatted.map(Zeroizing::new)
 }
 
 /// Poll `client` once for a pending discovery job, execute it under `budget`, `cancel`, and
@@ -1474,6 +1482,11 @@ mod tests {
         );
         assert_eq!(sample_rows.columns.len(), table.columns.len());
         assert_eq!(sample_rows.masked_rows.len(), batch.num_rows());
+        // Unclassified column `member_id` (not confirmed Public) must be masked fail-closed.
+        assert_eq!(
+            sample_rows.masked_rows[0][1].as_deref(),
+            Some("<redacted:1 chars>")
+        );
         for (a, e) in actual.iter().zip(expected.iter()) {
             assert_eq!(a.table_ref, e.table_ref);
             assert_eq!(a.column_name, e.column_name);
@@ -1493,5 +1506,71 @@ mod tests {
             err,
             WorkerError::Core(unbak_core::Error::Cancelled)
         ));
+    }
+
+    #[test]
+    fn capture_masked_table_rows_masks_unclassified_columns_unless_explicitly_public() {
+        use arrow_array::StringArray;
+        use arrow_schema::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("email", DataType::Utf8, true),
+            Field::new("unclassified_notes", DataType::Utf8, true),
+            Field::new("status_code", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("alex.synthetic@example.invalid"),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("synthetic-undetected-note"),
+                    Some("second-unclassified-value"),
+                ])),
+                Arc::new(StringArray::from(vec![Some("ACTIVE"), None])),
+            ],
+        )
+        .expect("batch");
+
+        let col_names = vec![
+            "email".to_owned(),
+            "unclassified_notes".to_owned(),
+            "status_code".to_owned(),
+        ];
+        let mut best_label_by_col = BTreeMap::new();
+        best_label_by_col.insert("email".to_owned(), (0.95, ClassificationLabel::Pii));
+        best_label_by_col.insert("status_code".to_owned(), (1.0, ClassificationLabel::Public));
+
+        let masker = SampleMasker::new();
+        let captured = capture_masked_table_rows(
+            "dbo.synthetic_records",
+            &col_names,
+            &[batch],
+            &best_label_by_col,
+            &masker,
+        )
+        .expect("captured rows");
+
+        assert_eq!(captured.masked_rows.len(), 2);
+        // Classified PII column is format-masked.
+        assert_eq!(
+            captured.masked_rows[0][0].as_deref(),
+            Some("a***@***.invalid")
+        );
+        assert_eq!(captured.masked_rows[1][0], None);
+
+        // Unclassified column (absent from best_label_by_col) is masked fail-closed.
+        let note_0 = captured.masked_rows[0][1].as_deref().expect("masked note");
+        assert_eq!(note_0, "<redacted:25 chars>");
+        assert!(!note_0.contains("synthetic-undetected-note"));
+        let note_1 = captured.masked_rows[1][1].as_deref().expect("masked note");
+        assert_eq!(note_1, "<redacted:25 chars>");
+        assert!(!note_1.contains("second-unclassified-value"));
+
+        // Explicitly confirmed Public column passes through and preserves NULLs.
+        assert_eq!(captured.masked_rows[0][2].as_deref(), Some("ACTIVE"));
+        assert_eq!(captured.masked_rows[1][2], None);
     }
 }
