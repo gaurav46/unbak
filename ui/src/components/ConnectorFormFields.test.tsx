@@ -15,6 +15,10 @@ import type { ConnectionTestResponse } from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { server } from '../mocks/server';
 import {
+  CONNECTION_FIELD_ID_SUFFIX,
+  ConnectionStructuredFields,
+  SINK_FIELD_ID_SUFFIX,
+  SinkStructuredFields,
   TestResultBox,
   connectionToForm,
   emptyConnectionForm,
@@ -240,6 +244,477 @@ describe('ConnectorFormFields validation', () => {
     expect(roundTrippedCh.sshTunnelMethod).toBe('password');
     expect(roundTrippedCh.sshTunnelPort).toBe('2222');
     expect(roundTrippedCh.advancedJson).toBe('');
+  });
+
+  it('scopes known keys per connector kind so unrelated and custom keys stay in advancedJson', () => {
+    const icebergForm = sinkToForm({
+      id: '00000000-0000-4000-8002-000000000020',
+      name: 'iceberg-lake',
+      kind: 'iceberg',
+      object_store_url: 's3://synthetic-warehouse/iceberg/',
+      config: {
+        namespace: 'claims_lake',
+        endpoint: 'https://minio.synthetic.example:9000',
+        catalog_url: 'https://catalog.synthetic.example',
+        database: 'keep_me_custom',
+        retries: 3,
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+
+    expect(icebergForm.endpointUrl).toBe('https://minio.synthetic.example:9000');
+    expect(icebergForm.catalogUri).toBe('https://catalog.synthetic.example');
+    expect(icebergForm.endpoint).toBe('');
+    expect(icebergForm.database).toBe('');
+    expect(JSON.parse(icebergForm.advancedJson)).toEqual({
+      database: 'keep_me_custom',
+      retries: 3,
+    });
+
+    const clickhouseForm = sinkToForm({
+      id: '00000000-0000-4000-8002-000000000021',
+      name: 'ch-prod',
+      kind: 'clickhouse',
+      object_store_url: null,
+      config: {
+        url: 'http://clickhouse.synthetic.example:8123',
+        database: 'clinical_sandbox',
+        namespace: 'custom_ns',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+
+    expect(clickhouseForm.endpoint).toBe('http://clickhouse.synthetic.example:8123');
+    expect(clickhouseForm.namespace).toBe('');
+    expect(JSON.parse(clickhouseForm.advancedJson)).toEqual({ namespace: 'custom_ns' });
+
+    const mssqlForm = connectionToForm({
+      id: '00000000-0000-4000-8001-000000000020',
+      name: 'bak-s3',
+      kind: 'mssql-bak',
+      config: {
+        uri: 's3://synthetic-backups/daily.bak',
+        endpoint: 'https://s3.synthetic.example:9000',
+        host: 'custom_host_metadata',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+
+    expect(mssqlForm.endpointUrl).toBe('https://s3.synthetic.example:9000');
+    expect(mssqlForm.host).toBe('');
+    expect(JSON.parse(mssqlForm.advancedJson)).toEqual({ host: 'custom_host_metadata' });
+
+    const pgForm = connectionToForm({
+      id: '00000000-0000-4000-8001-000000000021',
+      name: 'pg-prod',
+      kind: 'postgres',
+      config: {
+        host: 'pg.synthetic.example',
+        port: 5432,
+        database: 'claims',
+        region: 'custom_region_tag',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+
+    expect(pgForm.region).toBe('');
+    expect(JSON.parse(pgForm.advancedJson)).toEqual({ region: 'custom_region_tag' });
+  });
+
+  it('preserves Iceberg custom endpoint_url and endpoint on round-trip save and normalizes ClickHouse and mssql-bak aliases', () => {
+    const icebergFromAlias = sinkToForm({
+      id: '00000000-0000-4000-8002-000000000030',
+      name: 'iceberg-minio',
+      kind: 'iceberg',
+      object_store_url: 's3://synthetic-warehouse/iceberg/',
+      config: {
+        namespace: 'claims_lake',
+        endpoint: 'https://minio.synthetic.example:9000',
+        catalog_url: 'https://catalog.synthetic.example',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    expect(icebergFromAlias.advancedJson).toBe('');
+    const builtIceberg = validateAndBuildSinkPayload(
+      { ...icebergFromAlias, namespace: 'claims_v2' },
+      { requireName: true, validateUuid: false },
+    );
+    expect(builtIceberg.error).toBeUndefined();
+    expect(builtIceberg.config).toEqual({
+      namespace: 'claims_v2',
+      catalog_uri: 'https://catalog.synthetic.example',
+      endpoint_url: 'https://minio.synthetic.example:9000',
+    });
+
+    const icebergFromCanonical = sinkToForm({
+      id: '00000000-0000-4000-8002-000000000031',
+      name: 'iceberg-canonical',
+      kind: 'iceberg',
+      object_store_url: 's3://synthetic-warehouse/iceberg/',
+      config: {
+        namespace: 'claims_lake',
+        endpoint_url: 'https://s3.synthetic.example:9443',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    const builtIcebergCanonical = validateAndBuildSinkPayload(icebergFromCanonical, {
+      requireName: true,
+      validateUuid: false,
+    });
+    expect(builtIcebergCanonical.error).toBeUndefined();
+    expect(builtIcebergCanonical.config).toEqual({
+      namespace: 'claims_lake',
+      endpoint_url: 'https://s3.synthetic.example:9443',
+    });
+
+    const clickhouseFromAlias = sinkToForm({
+      id: '00000000-0000-4000-8002-000000000032',
+      name: 'ch-alias',
+      kind: 'clickhouse',
+      object_store_url: null,
+      config: {
+        url: 'http://clickhouse.synthetic.example:8123',
+        database: 'clinical_sandbox',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    expect(clickhouseFromAlias.endpoint).toBe('http://clickhouse.synthetic.example:8123');
+    expect(clickhouseFromAlias.advancedJson).toBe('');
+    const builtCh = validateAndBuildSinkPayload(clickhouseFromAlias, {
+      requireName: true,
+      validateUuid: false,
+    });
+    expect(builtCh.error).toBeUndefined();
+    expect(builtCh.config).toEqual({
+      endpoint: 'http://clickhouse.synthetic.example:8123',
+      database: 'clinical_sandbox',
+    });
+
+    const mssqlFromAlias = connectionToForm({
+      id: '00000000-0000-4000-8001-000000000032',
+      name: 'bak-alias',
+      kind: 'mssql-bak',
+      config: {
+        uri: 's3://synthetic-backups/daily.bak',
+        endpoint: 'https://minio.synthetic.example:9000',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    expect(mssqlFromAlias.endpointUrl).toBe('https://minio.synthetic.example:9000');
+    expect(mssqlFromAlias.advancedJson).toBe('');
+    const builtMssql = validateAndBuildConnectionPayload(mssqlFromAlias, {
+      requireName: true,
+      validateUuid: false,
+    });
+    expect(builtMssql.error).toBeUndefined();
+    expect(builtMssql.config).toEqual({
+      uri: 's3://synthetic-backups/daily.bak',
+      endpoint_url: 'https://minio.synthetic.example:9000',
+    });
+  });
+
+  it('ignores matching duplicate alias values and detects conflicting alias pairs', () => {
+    const matchingCh = sinkToForm({
+      id: '00000000-0000-4000-8002-000000000040',
+      name: 'ch-matching',
+      kind: 'clickhouse',
+      object_store_url: null,
+      config: {
+        endpoint: 'http://clickhouse.synthetic.example:8123',
+        url: 'http://clickhouse.synthetic.example:8123',
+        database: 'clinical_sandbox',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    expect(matchingCh.aliasConflicts).toEqual({});
+    expect(
+      validateAndBuildSinkPayload(matchingCh, { requireName: true, validateUuid: false }).error,
+    ).toBeUndefined();
+
+    const conflictingCh = sinkToForm({
+      id: '00000000-0000-4000-8002-000000000041',
+      name: 'ch-conflict',
+      kind: 'clickhouse',
+      object_store_url: null,
+      config: {
+        endpoint: 'http://primary.synthetic.example:8123',
+        url: 'http://alias.synthetic.example:8123',
+        database: 'clinical_sandbox',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    expect(conflictingCh.aliasConflicts?.endpoint).toEqual({
+      canonicalKey: 'endpoint',
+      canonicalValue: 'http://primary.synthetic.example:8123',
+      aliasKey: 'url',
+      aliasValue: 'http://alias.synthetic.example:8123',
+    });
+    const builtCh = validateAndBuildSinkPayload(conflictingCh, {
+      requireName: true,
+      validateUuid: false,
+    });
+    expect(builtCh.firstInvalidField).toBe('endpoint');
+    expect(builtCh.fieldErrors?.endpoint).toMatch(/conflicting endpoint and url/i);
+
+    const conflictingIceberg = sinkToForm({
+      id: '00000000-0000-4000-8002-000000000042',
+      name: 'iceberg-conflict',
+      kind: 'iceberg',
+      object_store_url: 's3://synthetic-warehouse/iceberg/',
+      config: {
+        namespace: 'claims_lake',
+        catalog_uri: 'https://catalog-a.synthetic.example',
+        catalog_url: 'https://catalog-b.synthetic.example',
+        endpoint_url: 'https://s3-a.synthetic.example',
+        endpoint: 'https://s3-b.synthetic.example',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    const builtIceberg = validateAndBuildSinkPayload(conflictingIceberg, {
+      requireName: true,
+      validateUuid: false,
+    });
+    expect(builtIceberg.firstInvalidField).toBe('catalogUri');
+    expect(builtIceberg.fieldErrors?.catalogUri).toMatch(
+      /conflicting catalog_uri and catalog_url/i,
+    );
+    expect(builtIceberg.fieldErrors?.endpointUrl).toMatch(/conflicting endpoint_url and endpoint/i);
+
+    const conflictingMssql = connectionToForm({
+      id: '00000000-0000-4000-8001-000000000042',
+      name: 'bak-conflict',
+      kind: 'mssql-bak',
+      config: {
+        uri: 's3://synthetic-backups/daily.bak',
+        endpoint_url: 'https://s3-a.synthetic.example',
+        endpoint: 'https://s3-b.synthetic.example',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+    const builtMssql = validateAndBuildConnectionPayload(conflictingMssql, {
+      requireName: true,
+      validateUuid: false,
+    });
+    expect(builtMssql.firstInvalidField).toBe('endpointUrl');
+    expect(builtMssql.fieldErrors?.endpointUrl).toMatch(/conflicting endpoint_url and endpoint/i);
+  });
+
+  it('validates optional HTTP URLs for Iceberg catalogUri, Iceberg endpointUrl, and mssql-bak endpointUrl', () => {
+    const badCatalog = validateAndBuildSinkPayload(
+      {
+        ...emptySinkForm('iceberg'),
+        name: 'iceberg-bad-catalog',
+        objectStoreUrl: 's3://synthetic-warehouse/iceberg/',
+        namespace: 'claims_lake',
+        catalogUri: 'ftp://catalog.synthetic.example',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(badCatalog.firstInvalidField).toBe('catalogUri');
+    expect(badCatalog.fieldErrors?.catalogUri).toMatch(/http:\/\/ or https:\/\//i);
+    expect(SINK_FIELD_ID_SUFFIX.catalogUri).toBe('catalog-uri');
+
+    const badIcebergEndpoint = validateAndBuildSinkPayload(
+      {
+        ...emptySinkForm('iceberg'),
+        name: 'iceberg-bad-endpoint',
+        objectStoreUrl: 's3://synthetic-warehouse/iceberg/',
+        namespace: 'claims_lake',
+        endpointUrl: 's3://not-http.synthetic.example',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(badIcebergEndpoint.firstInvalidField).toBe('endpointUrl');
+    expect(badIcebergEndpoint.fieldErrors?.endpointUrl).toMatch(/http:\/\/ or https:\/\//i);
+    expect(SINK_FIELD_ID_SUFFIX.endpointUrl).toBe('endpoint-url');
+
+    const badMssqlEndpoint = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('mssql-bak'),
+        name: 'bak-bad-endpoint',
+        uri: 's3://synthetic-backups/daily.bak',
+        endpointUrl: 'minio.synthetic.example:9000',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(badMssqlEndpoint.firstInvalidField).toBe('endpointUrl');
+    expect(badMssqlEndpoint.fieldErrors?.endpointUrl).toMatch(/http:\/\/ or https:\/\//i);
+    expect(CONNECTION_FIELD_ID_SUFFIX.endpointUrl).toBe('endpoint-url');
+  });
+
+  it('renders Iceberg Endpoint URL, inline optional URL FieldErrors, and resolves alias conflicts in SinkStructuredFields and ConnectionStructuredFields', async () => {
+    const user = userEvent.setup();
+
+    function SinkHarness() {
+      const [form, setForm] = useState(() =>
+        sinkToForm({
+          id: '00000000-0000-4000-8002-000000000050',
+          name: 'iceberg-lake',
+          kind: 'iceberg',
+          object_store_url: 's3://synthetic-warehouse/iceberg/',
+          config: {
+            namespace: 'claims_lake',
+            catalog_uri: 'https://catalog-a.synthetic.example',
+            catalog_url: 'https://catalog-b.synthetic.example',
+            endpoint_url: 'https://s3-a.synthetic.example',
+            endpoint: 'https://s3-b.synthetic.example',
+          },
+          secret_id: null,
+          created_by: '00000000-0000-4000-8000-000000000001',
+          created_at: '2026-01-01T00:00:00Z',
+        }),
+      );
+      const [errors, setErrors] = useState<Record<string, string>>({});
+      return (
+        <form
+          noValidate
+          onSubmit={(e) => {
+            e.preventDefault();
+            const built = validateAndBuildSinkPayload(form, {
+              requireName: true,
+              validateUuid: false,
+            });
+            setErrors((built.fieldErrors as Record<string, string>) ?? {});
+          }}
+        >
+          <SinkStructuredFields
+            idPrefix="edit-sink-test"
+            value={form}
+            onChange={(next) => {
+              setForm(next);
+              setErrors({});
+            }}
+            fieldErrors={errors}
+            canReadKeys={false}
+            canManageKeys={false}
+            keys={[]}
+          />
+          <button type="submit">Save</button>
+        </form>
+      );
+    }
+
+    render(<SinkHarness />);
+
+    expect(screen.getByLabelText(/endpoint url \(optional\)/i)).toHaveValue(
+      'https://s3-a.synthetic.example',
+    );
+    expect(screen.getAllByRole('status')).toHaveLength(2);
+
+    // Resolve catalog conflict via alias choice button and endpoint conflict via canonical choice button.
+    await user.click(
+      screen.getByRole('button', {
+        name: /use catalog_url: https:\/\/catalog-b\.synthetic\.example/i,
+      }),
+    );
+    await user.click(
+      screen.getByRole('button', {
+        name: /use endpoint_url: https:\/\/s3-a\.synthetic\.example/i,
+      }),
+    );
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/catalog uri \(optional\)/i)).toHaveValue(
+      'https://catalog-b.synthetic.example',
+    );
+
+    // Enter invalid scheme in Catalog URI and submit -> renders inline FieldError and aria-invalid.
+    const catalogInput = screen.getByLabelText(/catalog uri \(optional\)/i);
+    await user.clear(catalogInput);
+    await user.type(catalogInput, 'catalog.synthetic.example');
+    await user.click(screen.getByRole('button', { name: 'Save' }));
+    expect(catalogInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /catalog uri must start with http:\/\/ or https:\/\//i,
+    );
+
+    function ConnHarness() {
+      const [form, setForm] = useState(() =>
+        connectionToForm({
+          id: '00000000-0000-4000-8001-000000000050',
+          name: 'bak-s3',
+          kind: 'mssql-bak',
+          config: {
+            uri: 's3://synthetic-backups/daily.bak',
+            endpoint_url: 'https://s3-a.synthetic.example',
+            endpoint: 'https://s3-b.synthetic.example',
+          },
+          secret_id: null,
+          created_by: '00000000-0000-4000-8000-000000000001',
+          created_at: '2026-01-01T00:00:00Z',
+        }),
+      );
+      const [errors, setErrors] = useState<Record<string, string>>({});
+      return (
+        <form
+          noValidate
+          onSubmit={(e) => {
+            e.preventDefault();
+            const built = validateAndBuildConnectionPayload(form, {
+              requireName: true,
+              validateUuid: false,
+            });
+            setErrors((built.fieldErrors as Record<string, string>) ?? {});
+          }}
+        >
+          <ConnectionStructuredFields
+            idPrefix="edit-conn-test"
+            value={form}
+            onChange={(next) => {
+              setForm(next);
+              setErrors({});
+            }}
+            fieldErrors={errors}
+            canReadKeys={false}
+            canManageKeys={false}
+            keys={[]}
+          />
+          <button type="submit">Save Connection</button>
+        </form>
+      );
+    }
+
+    render(<ConnHarness />);
+    expect(screen.getByRole('status')).toHaveTextContent(/conflicting endpoint_url and endpoint/i);
+
+    // Typing directly clears the conflict and validates scheme on submit.
+    const connEndpointInput = screen.getAllByLabelText(/endpoint url \(optional\)/i)[1];
+    expect(connEndpointInput).toBeDefined();
+    if (!connEndpointInput) return;
+    await user.clear(connEndpointInput);
+    await user.type(connEndpointInput, 'not-a-url');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Save Connection' }));
+    expect(connEndpointInput).toHaveAttribute('aria-invalid', 'true');
+    expect(
+      screen
+        .getAllByRole('alert')
+        .some((el) => /endpoint url must start with http:\/\/ or https:\/\//i.test(el.textContent)),
+    ).toBe(true);
   });
 });
 
