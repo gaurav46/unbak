@@ -356,18 +356,6 @@ pub async fn preflight_sink_probe_for_user(
 }
 
 /// Build a `Partial check` response when control-plane pre-flight passed but no active worker
-/// leased and completed the probe job within the long-poll window.
-#[must_use]
-pub fn partial_timeout_response(
-    preflight_steps: Vec<ProbeStepResult>,
-    target_kind: ProbeJobTargetKind,
-    job_id: Uuid,
-    started: Instant,
-) -> ConnectionTestResponse {
-    partial_timeout_response_for_target(preflight_steps, target_kind, false, job_id, started)
-}
-
-/// Build a `Partial check` response when control-plane pre-flight passed but no active worker
 /// leased and completed the probe job within the long-poll window, optionally including a
 /// skipped `SSH Tunnel` step before `TLS & Credentials`.
 #[must_use]
@@ -425,23 +413,11 @@ pub fn partial_timeout_response_for_target(
 }
 
 /// Build a lease-aware `Partial check` response when the long-poll window expired while an
-/// active worker holds the lease on `job`.
+/// active worker holds the lease on `job`, optionally including a pending `SSH Tunnel` step.
 ///
 /// Preserves any intermediate steps already reported by the worker, includes `job.lease_owner`
 /// as `worker_id`, and reports an in-progress message rather than claiming no active worker
 /// leased the probe.
-#[must_use]
-pub fn partial_leased_timeout_response(
-    job: ProbeJob,
-    preflight_steps: Vec<ProbeStepResult>,
-    target_kind: ProbeJobTargetKind,
-    started: Instant,
-) -> ConnectionTestResponse {
-    partial_leased_timeout_response_for_target(job, preflight_steps, target_kind, false, started)
-}
-
-/// Build a lease-aware `Partial check` response when the long-poll window expired while an
-/// active worker holds the lease on `job`, optionally including a pending `SSH Tunnel` step.
 #[must_use]
 pub fn partial_leased_timeout_response_for_target(
     job: ProbeJob,
@@ -1925,10 +1901,11 @@ mod tests {
             finished_at: None,
         };
 
-        let resp = partial_leased_timeout_response(
+        let resp = partial_leased_timeout_response_for_target(
             job,
             vec![],
             ProbeJobTargetKind::Connection,
+            false,
             Instant::now(),
         );
 
