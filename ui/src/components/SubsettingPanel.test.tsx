@@ -2379,6 +2379,8 @@ describe('SubsettingPanel', () => {
     await user.click(within(preview).getByRole('button', { name: 'Graph' }));
 
     const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+    expect(searchInput).toHaveClass('focus-ring-visible');
+    expect(searchInput).not.toHaveClass('focus:outline-none');
     await user.type(searchInput, 'Encounters{Enter}');
     expect(within(preview).getByTestId('subset-table-inspector')).toHaveTextContent(
       'dbo.Encounters',

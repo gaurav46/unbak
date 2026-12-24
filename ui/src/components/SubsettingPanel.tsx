@@ -816,7 +816,7 @@ function CascadePreviewBody({
                     onChange={(e) => setSearchQuery(e.target.value)}
                     onKeyDown={handleSearchKeyDown}
                     placeholder="Find table..."
-                    className="w-full rounded-lg border border-slate-300 bg-white py-1 pl-8 pr-7 text-xs text-slate-900 placeholder:text-slate-500 focus:border-indigo-600 focus:outline-none"
+                    className="w-full rounded-lg border border-slate-300 bg-white py-1 pl-8 pr-7 text-xs text-slate-900 placeholder:text-slate-500 focus:border-indigo-600 focus-ring-visible"
                   />
                   {searchQuery && (
                     <button
