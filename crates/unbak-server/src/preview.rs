@@ -628,7 +628,7 @@ fn execute_row_aligned_preview(
 
         let (header_action, header_key_name, header_rule) = if let Some(ov) = explicit_override {
             let (ov_key_name, ov_used_fallback) =
-                effective_key_name_for_parts(ov.action(), ov.key_name());
+                effective_key_name_for_parts(ov.action(), ov.key_name(), ov.transform_params());
             if ov_used_fallback {
                 warnings.push(format!(
                     "Conditional override `{}` on `{table_ref}.{}` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`",
@@ -707,6 +707,7 @@ fn execute_row_aligned_preview(
             match header_action {
                 ColumnAction::JsonMask => synthesize_json_preview_samples(),
                 ColumnAction::XmlMask => synthesize_xml_preview_samples(),
+                ColumnAction::RegexMask => synthesize_regex_preview_samples(),
                 _ => synthesize_preview_samples(
                     &col_rule.column,
                     &logical_type,
@@ -747,7 +748,11 @@ fn execute_row_aligned_preview(
                     continue;
                 }
                 if let Some(ref val) = raw_opt_inputs[r] {
-                    let (ov_key_name, _) = effective_key_name_for_parts(ov.action(), ov.key_name());
+                    let (ov_key_name, _) = effective_key_name_for_parts(
+                        ov.action(),
+                        ov.key_name(),
+                        ov.transform_params(),
+                    );
                     let ov_rule = to_policy_rule_from_parts(
                         ov.action(),
                         ov.transform_params(),
@@ -830,7 +835,7 @@ fn execute_row_aligned_preview(
             sample_source
         } else if !matches!(
             header_action,
-            ColumnAction::JsonMask | ColumnAction::XmlMask
+            ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask
         ) {
             ctx.column_samples
                 .get(&col_rule.column)
@@ -925,6 +930,7 @@ fn resolve_source_table_rows(
         let vals = match col_rule.map(|c| c.action) {
             Some(ColumnAction::JsonMask) => synthesize_json_preview_samples(),
             Some(ColumnAction::XmlMask) => synthesize_xml_preview_samples(),
+            Some(ColumnAction::RegexMask) => synthesize_regex_preview_samples(),
             _ => {
                 if let Some(cached_col) = ctx.column_samples.get(name) {
                     let cached_vals = cached_col.values.expose_secret();

@@ -507,14 +507,24 @@ export function SchemaChangesPanel({
     [applyDrawerState, activePolicies],
   );
 
-  const handleOpenApplyDrawer = (changes: readonly SchemaChange[], fromBulk: boolean) => {
-    setActionError(null);
-    setApplyDrawerState((prev) => ({
-      openKey: (prev?.openKey ?? 0) + 1,
-      changes,
-      fromBulk,
-    }));
-  };
+  const handleOpenApplyDrawer = useCallback(
+    (changes: readonly SchemaChange[], fromBulk: boolean) => {
+      setActionError(null);
+      setApplyDrawerState((prev) => ({
+        openKey: (prev?.openKey ?? 0) + 1,
+        changes,
+        fromBulk,
+      }));
+    },
+    [],
+  );
+
+  const handleApplyRowToDraft = useCallback(
+    (change: SchemaChange) => {
+      handleOpenApplyDrawer([change], false);
+    },
+    [handleOpenApplyDrawer],
+  );
 
   const handleDraftStaged = (
     result: ApplySchemaChangesToDraftResponse,
@@ -1282,7 +1292,7 @@ export function SchemaChangesPanel({
                 isResolvePending={resolveMutation.isPending}
                 popoverResetKey={popoverResetKey}
                 activePolicies={activePolicies}
-                onApplyRowToDraft={(change) => handleOpenApplyDrawer([change], false)}
+                onApplyRowToDraft={handleApplyRowToDraft}
                 onOpenPolicy={onOpenPolicy}
                 onToggleSelectAll={handleToggleSelectAll}
                 onToggleRowSelection={handleToggleRowSelection}

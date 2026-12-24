@@ -1015,7 +1015,6 @@ export function TransformPresetDrawer({
   const clampedRegexSampleIndex =
     totalRegexSamples > 0 ? Math.min(regexSampleIndex, totalRegexSamples - 1) : 0;
 
-
   const drawerHeader = (
     <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
       <div className="min-w-0">
@@ -1126,7 +1125,9 @@ export function TransformPresetDrawer({
             : undefined
         }
         dialogTestId="transform-preset-drawer"
-        widthClassName={isSemiStructured || isRegexMask || isOverrideMode ? 'max-w-[460px]' : 'max-w-[360px]'}
+        widthClassName={
+          isSemiStructured || isRegexMask || isOverrideMode ? 'max-w-[460px]' : 'max-w-[360px]'
+        }
         header={drawerHeader}
         bodyClassName="space-y-4 px-5 py-4"
         footer={footerContent}
@@ -1166,36 +1167,36 @@ export function TransformPresetDrawer({
                   <span data-testid="transform-preset-preview-status" className="sr-only">
                     {previewStatusMessage}
                   </span>
-                      {isRegexMask && totalRegexSamples > 0 && !previewError && (
-                        <div
-                          className="flex items-center gap-1 text-[11px] text-slate-600"
-                          data-testid="regex-preview-pager"
-                        >
-                          <button
-                            type="button"
-                            aria-label="Previous sample"
-                            disabled={clampedRegexSampleIndex <= 0}
-                            onClick={() => setRegexSampleIndex((i) => Math.max(0, i - 1))}
-                            className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-35"
-                          >
-                            <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                          <span className="tabular-nums">
-                            Sample {clampedRegexSampleIndex + 1} of {totalRegexSamples}
-                          </span>
-                          <button
-                            type="button"
-                            aria-label="Next sample"
-                            disabled={clampedRegexSampleIndex >= totalRegexSamples - 1}
-                            onClick={() =>
-                              setRegexSampleIndex((i) => Math.min(totalRegexSamples - 1, i + 1))
-                            }
-                            className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-35"
-                          >
-                            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
-                        </div>
-                      )}
+                  {isRegexMask && totalRegexSamples > 0 && !previewError && (
+                    <div
+                      className="flex items-center gap-1 text-[11px] text-slate-600"
+                      data-testid="regex-preview-pager"
+                    >
+                      <button
+                        type="button"
+                        aria-label="Previous sample"
+                        disabled={clampedRegexSampleIndex <= 0}
+                        onClick={() => setRegexSampleIndex((i) => Math.max(0, i - 1))}
+                        className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-35"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <span className="tabular-nums">
+                        Sample {clampedRegexSampleIndex + 1} of {totalRegexSamples}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label="Next sample"
+                        disabled={clampedRegexSampleIndex >= totalRegexSamples - 1}
+                        onClick={() =>
+                          setRegexSampleIndex((i) => Math.min(totalRegexSamples - 1, i + 1))
+                        }
+                        className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-35"
+                      >
+                        <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  )}
                   {isOverrideMode ? (
                     isPreviewLoading ? (
                       <span
@@ -1613,7 +1614,9 @@ export function TransformPresetDrawer({
               </div>
             )}
           </div>
-        ) : undefined,
+        )}
+      </div>
+    ) : undefined,
     <>
       {isTablePreserved && (
         <div
