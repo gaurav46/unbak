@@ -2357,15 +2357,28 @@ describe('SubsettingPanel', () => {
     expect(within(filterGroup).getByRole('button', { name: 'Truncate (1)' })).toBeInTheDocument();
     expect(within(filterGroup).getByRole('button', { name: 'Preserved (0)' })).toBeInTheDocument();
 
-    // Filter to Truncate (1): AuditLogs stays bright, Patients & Encounters dim.
+    // Filter to Truncate (1): AuditLogs stays bright, Patients & Encounters dim via opaque tokens.
     await user.click(within(filterGroup).getByRole('button', { name: 'Truncate (1)' }));
-    expect(within(preview).getByTestId('subset-graph-node-dbo.AuditLogs')).not.toHaveAttribute(
-      'data-dimmed',
-    );
-    expect(within(preview).getByTestId('subset-graph-node-dbo.Patients')).toHaveAttribute(
-      'data-dimmed',
-      'true',
-    );
+    const activeAuditNode = within(preview).getByTestId('subset-graph-node-dbo.AuditLogs');
+    expect(activeAuditNode).not.toHaveAttribute('data-dimmed');
+    expect(activeAuditNode).toHaveClass('bg-white');
+    expect(activeAuditNode).not.toHaveClass('opacity-45', 'border-dashed');
+
+    const dimmedPatientsNode = within(preview).getByTestId('subset-graph-node-dbo.Patients');
+    expect(dimmedPatientsNode).toHaveAttribute('data-dimmed', 'true');
+    expect(dimmedPatientsNode).toBeEnabled();
+    expect(dimmedPatientsNode).toHaveClass('bg-slate-100', 'border-dashed');
+    expect(dimmedPatientsNode).not.toHaveClass('opacity-45');
+    dimmedPatientsNode.focus();
+    expect(dimmedPatientsNode).toHaveFocus();
+
+    // Selecting a dimmed node preserves selection border and title styling precedence.
+    await user.click(dimmedPatientsNode);
+    expect(dimmedPatientsNode).toHaveAttribute('data-dimmed', 'true');
+    expect(dimmedPatientsNode).toHaveAttribute('aria-pressed', 'true');
+    expect(dimmedPatientsNode).toHaveClass('bg-slate-100', 'border-2', 'border-indigo-600');
+    expect(dimmedPatientsNode).not.toHaveClass('opacity-45', 'border-dashed');
+    expect(within(dimmedPatientsNode).getByText('dbo.Patients')).toHaveClass('text-indigo-800');
 
     // Switching to Table view preserves the active Truncate role filter.
     await user.click(within(preview).getByRole('button', { name: 'Table' }));
