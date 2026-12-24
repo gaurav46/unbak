@@ -2,8 +2,15 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { useState } from 'react';
-import { describe, expect, it } from 'vitest';
+import {
+  createElement,
+  memo,
+  Profiler,
+  useState,
+  type ComponentType,
+  type ProfilerOnRenderCallback,
+} from 'react';
+import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type { PolicyColumnRule, PolicyPreviewResponse, PolicyTableRule } from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
@@ -12,6 +19,60 @@ import { POLICY_CLINICAL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { TablePreviewPanel } from './TablePreviewPanel';
+import type * as TablePreviewGridModule from './TablePreviewGrid';
+import type * as TransformPresetDrawerModule from './TransformPresetDrawer';
+
+const profilerCounts = vi.hoisted(() => ({
+  grid: 0,
+  drawer: 0,
+}));
+
+const instrumentForProfiler = vi.hoisted(
+  () =>
+    function instrumentComponent<P extends object>(
+      component: ComponentType<P>,
+      profilerId: string,
+      onRender: ProfilerOnRenderCallback,
+    ): ComponentType<P> {
+      const maybeMemo = component as unknown as {
+        $$typeof?: symbol;
+        type?: ComponentType<P>;
+        compare?: ((prev: P, next: P) => boolean) | null;
+      };
+      if (maybeMemo.$$typeof === Symbol.for('react.memo') && maybeMemo.type) {
+        const Inner = maybeMemo.type;
+        const ProfiledInner = (props: P) =>
+          createElement(Profiler, { id: profilerId, onRender }, createElement(Inner, props));
+        return memo(ProfiledInner, maybeMemo.compare ?? undefined) as ComponentType<P>;
+      }
+      return (props: P) =>
+        createElement(Profiler, { id: profilerId, onRender }, createElement(component, props));
+    },
+);
+
+vi.mock('./TablePreviewGrid', async (importOriginal) => {
+  const actual = await importOriginal<typeof TablePreviewGridModule>();
+  return {
+    ...actual,
+    TablePreviewGrid: instrumentForProfiler(actual.TablePreviewGrid, 'table-preview-grid', () => {
+      profilerCounts.grid += 1;
+    }),
+  };
+});
+
+vi.mock('./TransformPresetDrawer', async (importOriginal) => {
+  const actual = await importOriginal<typeof TransformPresetDrawerModule>();
+  return {
+    ...actual,
+    TransformPresetDrawer: instrumentForProfiler(
+      actual.TransformPresetDrawer,
+      'transform-preset-drawer',
+      () => {
+        profilerCounts.drawer += 1;
+      },
+    ),
+  };
+});
 
 const SAMPLE_TABLE_RULE: PolicyTableRule = {
   schema_name: 'dbo',
@@ -234,5 +295,133 @@ describe('TablePreviewPanel', () => {
     // Return to masked mode.
     await user.click(screen.getByTestId('table-preview-return-masked-btn'));
     expect(await screen.findByTestId('table-preview-unmask-btn')).toBeInTheDocument();
+  });
+
+  it('skips grid renders, docked drawer renders, and JSON.stringify per keystroke on a 64x50 table while preserving immediate toggles and loading state', async () => {
+    const colCount = 64;
+    const rowCount = 50;
+    const columns: PolicyColumnRule[] = Array.from({ length: colCount }, (_, i) => ({
+      column: `col_${i}`,
+      action: i % 3 === 0 ? 'keep' : i % 3 === 1 ? 'fake' : 'tokenize',
+      classification: i % 3 === 0 ? 'public' : 'phi.direct',
+      key_name: i % 3 === 0 ? null : 'patient-key',
+      transform_params: i % 3 === 1 ? { kind: 'first_name', link_group: 'person' } : null,
+    }));
+    const rows: PolicyPreviewResponse['rows'] = Array.from({ length: rowCount }, (_, r) => {
+      const cells: PolicyPreviewResponse['rows'][number]['cells'] = {};
+      for (let c = 0; c < colCount; c += 1) {
+        cells[`col_${c}`] = {
+          input: `in_${r}_${c}`,
+          output: c % 3 === 0 ? `in_${r}_${c}` : `out_${r}_${c}`,
+          dropped: false,
+          overridden: false,
+        };
+      }
+      return { row_index: r, excluded: false, cells };
+    });
+    const wideRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'SyntheticWide',
+      entity_type: 'patient',
+      entity_key_column: 'col_0',
+      columns,
+      rows: [],
+    };
+    const wideResponse: PolicyPreviewResponse = {
+      policy_id: POLICY_CLINICAL,
+      snapshot_id: null,
+      schema_name: 'dbo',
+      table_name: 'SyntheticWide',
+      sample_source: 'catalog_masked',
+      total_cached_rows: rowCount,
+      matched_rows: rowCount,
+      audit_entry_id: null,
+      columns: columns.map((col) => ({
+        column: col.column,
+        action: col.action,
+        classification: col.classification ?? null,
+        dropped: false,
+        key_name: col.key_name ?? null,
+        logical_type: 'string',
+        sample_source: 'catalog_masked',
+        samples: [],
+        warnings: [],
+      })),
+      rows,
+    };
+
+    let previewRequests = 0;
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () => {
+        previewRequests += 1;
+        return HttpResponse.json(wideResponse);
+      }),
+    );
+
+    const user = userEvent.setup({ delay: null });
+    renderTablePreview({ initialRule: wideRule, username: 'morgan.approver' });
+
+    await screen.findByTestId('table-preview-grid');
+    // Open docked column drawer and unmask reason form.
+    await user.click(screen.getByTestId('table-preview-col-header-col_0'));
+    await screen.findByTestId('transform-preset-drawer');
+    await user.click(screen.getByTestId('table-preview-unmask-btn'));
+
+    const filterInput = screen.getByTestId('table-preview-row-filter');
+    const reasonInput = screen.getByLabelText(/Business reason for audited unmasked preview/i);
+
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+
+    // 1. Typing 20 characters into reasonInput: 0 grid renders, 0 drawer renders, 0 JSON.stringify calls.
+    profilerCounts.grid = 0;
+    profilerCounts.drawer = 0;
+    stringifySpy.mockClear();
+
+    await user.type(reasonInput, 'QA verification 1234');
+
+    expect(profilerCounts.grid).toBe(0);
+    expect(profilerCounts.drawer).toBe(0);
+    expect(stringifySpy).not.toHaveBeenCalled();
+
+    // 2. Typing 20 characters into rowFilter: 0 grid renders, 0 drawer renders, and 0 hook JSON.stringify calls per keystroke.
+    profilerCounts.grid = 0;
+    profilerCounts.drawer = 0;
+    previewRequests = 0;
+    stringifySpy.mockClear();
+
+    await user.type(filterInput, 'col_0 = 123456789012');
+
+    expect(previewRequests).toBeLessThanOrEqual(1);
+    expect(profilerCounts.grid).toBeLessThanOrEqual(previewRequests);
+    expect(profilerCounts.drawer).toBe(0);
+    expect(stringifySpy.mock.calls.length).toBe(previewRequests);
+    if (previewRequests === 0) {
+      expect(screen.getByText('Updating…')).toBeInTheDocument();
+    }
+
+    // Wait for the debounced filter request to settle before toggling display controls.
+    await waitFor(() => {
+      expect(screen.queryByText('Updating…')).not.toBeInTheDocument();
+    });
+
+    // 3. Toggling displayMode, showDiff, and linked-group highlight updates grid immediately without re-rendering docked drawer.
+    profilerCounts.grid = 0;
+    profilerCounts.drawer = 0;
+
+    await user.click(screen.getByTestId('table-preview-mode-source'));
+    expect(profilerCounts.grid).toBe(1);
+    expect(profilerCounts.drawer).toBe(0);
+
+    await user.click(screen.getByTestId('table-preview-mode-preview'));
+    await user.click(screen.getByTestId('table-preview-diff-toggle'));
+    await user.click(screen.getByTestId('table-preview-link-group-person'));
+    expect(profilerCounts.grid).toBe(4);
+    expect(profilerCounts.drawer).toBe(0);
+
+    // 4. Clearing rowFilter flips isLoading immediately.
+    await user.click(screen.getByLabelText('Clear row filter'));
+    expect(screen.getByText('Updating…')).toBeInTheDocument();
+
+    stringifySpy.mockRestore();
   });
 });

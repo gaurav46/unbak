@@ -58,21 +58,14 @@ export function useTablePreview({
 
   const trimmedFilter = rowFilter.trim();
 
-  const requestPayload: PolicyPreviewRequest = useMemo(
+  const baseTableRule = useMemo(
     () => ({
-      table_rule: {
-        schema_name: tableRule.schema_name,
-        table_name: tableRule.table_name,
-        entity_type: tableRule.entity_type ?? null,
-        entity_key_column: tableRule.entity_key_column ?? null,
-        columns: tableRule.columns.slice(0, 64),
-        rows: tableRule.rows ?? [],
-      },
-      snapshot_id: snapshotId,
-      column: null,
-      row_filter: trimmedFilter.length > 0 ? trimmedFilter : null,
-      use_unmasked: useUnmasked,
-      reason,
+      schema_name: tableRule.schema_name,
+      table_name: tableRule.table_name,
+      entity_type: tableRule.entity_type ?? null,
+      entity_key_column: tableRule.entity_key_column ?? null,
+      columns: tableRule.columns.slice(0, 64),
+      rows: tableRule.rows ?? [],
     }),
     [
       tableRule.schema_name,
@@ -81,25 +74,39 @@ export function useTablePreview({
       tableRule.entity_key_column,
       tableRule.columns,
       tableRule.rows,
-      snapshotId,
-      trimmedFilter,
-      useUnmasked,
-      reason,
     ],
   );
 
-  const hasColumns = requestPayload.table_rule.columns.length > 0;
+  const hasColumns = baseTableRule.columns.length > 0;
   const effectiveEnabled = enabled && hasColumns;
 
-  const requestKey = useMemo(
-    () => JSON.stringify({ policyId, requestPayload, retryToken }),
-    [policyId, requestPayload, retryToken],
+  const baseRuleKey = useMemo(
+    () =>
+      JSON.stringify({
+        policyId,
+        table_rule: baseTableRule,
+        snapshot_id: snapshotId,
+        use_unmasked: useUnmasked,
+        reason,
+        retryToken,
+      }),
+    [policyId, baseTableRule, snapshotId, useUnmasked, reason, retryToken],
   );
+
+  const requestKey = `${baseRuleKey}\0${trimmedFilter}`;
 
   useEffect(() => {
     if (!effectiveEnabled) return;
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
+      const requestPayload: PolicyPreviewRequest = {
+        table_rule: baseTableRule,
+        snapshot_id: snapshotId,
+        column: null,
+        row_filter: trimmedFilter.length > 0 ? trimmedFilter : null,
+        use_unmasked: useUnmasked,
+        reason,
+      };
       void previewPolicyColumns(policyId, requestPayload, controller.signal)
         .then((response) => {
           if (controller.signal.aborted) return;
@@ -135,7 +142,16 @@ export function useTablePreview({
       window.clearTimeout(timer);
       controller.abort();
     };
-  }, [effectiveEnabled, policyId, requestPayload, requestKey, trimmedFilter]);
+  }, [
+    effectiveEnabled,
+    policyId,
+    baseTableRule,
+    snapshotId,
+    trimmedFilter,
+    useUnmasked,
+    reason,
+    requestKey,
+  ]);
 
   const isLoading = effectiveEnabled && fetchState.key !== requestKey;
 
