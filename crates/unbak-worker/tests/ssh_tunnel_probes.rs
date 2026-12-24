@@ -326,6 +326,12 @@ async fn spawn_mock_clickhouse(
                     if body.contains("system.databases") {
                         return (StatusCode::OK, "analytics\n".to_owned());
                     }
+                    if body.starts_with("CREATE TABLE ")
+                        || body.starts_with("INSERT INTO ")
+                        || body.starts_with("DROP TABLE IF EXISTS ")
+                    {
+                        return (StatusCode::OK, String::new());
+                    }
                     (StatusCode::OK, String::new())
                 },
             ),
@@ -551,8 +557,8 @@ async fn clickhouse_probe_and_sink_over_ssh_password_bastion() {
     let db_idx = resp
         .steps
         .iter()
-        .position(|s| s.name == "Target Database")
-        .expect("Target Database step");
+        .position(|s| s.name == "Write Access")
+        .expect("Write Access step");
     assert!(ssh_idx < tls_idx && tls_idx < db_idx);
     assert_eq!(resp.steps[ssh_idx].status, ProbeStepStatus::Pass);
     assert_eq!(resp.steps[tls_idx].status, ProbeStepStatus::Pass);
