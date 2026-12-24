@@ -62,12 +62,17 @@ import type {
   PermissionOverride,
   Pipeline,
   PipelineScheduleStatus,
+  PipelineSyncRunPoint,
+  PipelineSyncSummaryResponse,
+  PipelineTableFreshness,
   PolicyColumnRule,
+  TableSyncStatus,
   PolicyDefinition,
   PolicyEnvironment,
   PolicyPreviewRequest,
   PolicyPreviewResponse,
   PolicyPrivacySummaryRequest,
+  ColumnPrivacyStatus,
   SeedSampleDatasetResponse,
   PolicyPrivacySummaryResponse,
   PolicySubsetEstimateRequest,
@@ -2197,18 +2202,32 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
   return 'committed';
 }
 
-function partitionsFor(pipelineId: string, partitionCount: number) {
+function qualifiedTableName(schemaName: string, tableName: string): string {
+  return schemaName ? `${schemaName}.${tableName}` : tableName;
+}
+
+function partitionsFor(
+  pipelineId: string,
+  partitionCount: number,
+  selectedTables?: readonly string[] | null,
+) {
   const pipeline = state.pipelines.find((p) => p.id === pipelineId);
   if (!pipeline) throw notFound('pipeline', pipelineId);
   const pv = findVersion(pipeline.policy_id, pipeline.policy_version);
-  const perTable = Math.max(
-    1,
-    Math.floor(partitionCount / Math.max(1, pv.definition.tables.length)),
-  );
+  const selectedSet = selectedTables ? new Set(selectedTables) : null;
+  const activeTables = selectedSet
+    ? pv.definition.tables.filter((t) =>
+        selectedSet.has(qualifiedTableName(t.schema_name, t.table_name)),
+      )
+    : pv.definition.tables;
+  const perTable = selectedSet
+    ? Math.max(1, partitionCount)
+    : Math.max(1, Math.floor(partitionCount / Math.max(1, activeTables.length)));
   return {
     pipeline,
     pv,
-    specs: pv.definition.tables.flatMap((t) =>
+    activeTables,
+    specs: activeTables.flatMap((t) =>
       Array.from({ length: perTable }, (_, i) => ({
         schema: t.schema_name,
         table: t.table_name,
@@ -4144,56 +4163,179 @@ export const handlers: HttpHandler[] = [
       suggestions_count: 5,
     };
   }),
-  route('delete', '/onboarding/sample-dataset', ({ caller }): DeleteSampleDatasetResponse => {
-    requirePermission(caller, 'connections:manage');
-    const sampleConnIds = new Set(
-      state.connections.filter((c) => c.is_sample === true).map((c) => c.id),
-    );
-    const sampleSinkIds = new Set(state.sinks.filter((s) => s.is_sample === true).map((s) => s.id));
-    const sampleSnapIds = new Set(
-      state.snapshots
-        .filter((s) => s.is_sample === true || sampleConnIds.has(s.connection_id))
-        .map((s) => s.id),
-    );
+  route(
+    'delete',
+    '/onboarding/sample-dataset',
+    async ({ caller, url }): Promise<DeleteSampleDatasetResponse> => {
+      requirePermission(caller, 'connections:manage');
+      const cascade = url.searchParams.get('cascade') === 'true';
+      if (cascade) {
+        requirePermission(caller, 'policies:author');
+        requirePermission(caller, 'pipelines:manage');
+      }
 
-    state.connections = state.connections.filter((c) => !sampleConnIds.has(c.id));
-    state.sinks = state.sinks.filter((s) => !sampleSinkIds.has(s.id));
-    state.snapshots = state.snapshots.filter((s) => !sampleSnapIds.has(s.id));
-    state.discoveryJobs = state.discoveryJobs.filter((j) => !sampleConnIds.has(j.connection_id));
-    state.suggestions = state.suggestions.filter((s) => !sampleSnapIds.has(s.snapshot_id));
-    for (const snapId of sampleSnapIds) {
-      state.catalogs.delete(snapId);
-    }
+      const sampleConnIds = new Set(
+        state.connections.filter((c) => c.is_sample === true).map((c) => c.id),
+      );
+      const sampleSinkIds = new Set(
+        state.sinks.filter((s) => s.is_sample === true).map((s) => s.id),
+      );
+      const sampleSnapIds = new Set(
+        state.snapshots
+          .filter((s) => s.is_sample === true || sampleConnIds.has(s.connection_id))
+          .map((s) => s.id),
+      );
 
-    for (const connId of sampleConnIds) {
-      emitMockEvent(caller, {
-        kind: 'connection_deleted',
-        resourceKind: 'connection',
-        resourceId: connId,
-        summary: `${caller.username} removed sample source connection`,
-        severity: 'info',
-      });
-    }
-    for (const sinkId of sampleSinkIds) {
-      emitMockEvent(caller, {
-        kind: 'sink_deleted',
-        resourceKind: 'sink',
-        resourceId: sinkId,
-        summary: `${caller.username} removed sample target sink`,
-        severity: 'info',
-      });
-    }
+      const dependentPolicies = state.policies.filter(
+        (p) => sampleConnIds.has(p.connection_id) || sampleSinkIds.has(p.sink_id),
+      );
+      const dependentPolicyIds = new Set(dependentPolicies.map((p) => p.id));
+      const dependentPipelines = state.pipelines.filter(
+        (pl) =>
+          sampleConnIds.has(pl.connection_id) ||
+          sampleSinkIds.has(pl.sink_id) ||
+          dependentPolicyIds.has(pl.policy_id),
+      );
+      const dependentPipelineIds = new Set(dependentPipelines.map((pl) => pl.id));
 
-    const connectionsDeleted = sampleConnIds.size;
-    const sinksDeleted = sampleSinkIds.size;
-    const snapshotsDeleted = sampleSnapIds.size;
-    return {
-      deleted: connectionsDeleted > 0 || sinksDeleted > 0 || snapshotsDeleted > 0,
-      connections_deleted: connectionsDeleted,
-      sinks_deleted: sinksDeleted,
-      snapshots_deleted: snapshotsDeleted,
-    };
-  }),
+      if (!cascade && (dependentPolicyIds.size > 0 || dependentPipelineIds.size > 0)) {
+        throw conflict(
+          `cannot remove sample dataset while referenced by ${dependentPolicyIds.size} policy(ies) and ${dependentPipelineIds.size} pipeline(s); pass cascade=true to remove sample-bound dependents`,
+        );
+      }
+
+      const isActiveRunStatus = (status: string) =>
+        status === 'planned' ||
+        status === 'running' ||
+        status === 'committing' ||
+        status === 'post_job';
+
+      if (cascade) {
+        for (const pipeline of dependentPipelines) {
+          const activeRun = state.runs.find(
+            (r) => r.pipeline_id === pipeline.id && isActiveRunStatus(r.status),
+          );
+          if (activeRun) {
+            throw conflict(
+              `cannot remove sample dataset while pipeline \`${pipeline.name}\` has active run \`${activeRun.id}\` (${activeRun.status})`,
+            );
+          }
+        }
+        const dependentPolicyVersionIds = new Set(
+          state.policyVersions
+            .filter((pv) => dependentPolicyIds.has(pv.policy_id))
+            .map((pv) => pv.id),
+        );
+        for (const policy of dependentPolicies) {
+          const policyVersionIds = new Set(
+            state.policyVersions.filter((pv) => pv.policy_id === policy.id).map((pv) => pv.id),
+          );
+          const activeRun = state.runs.find(
+            (r) => policyVersionIds.has(r.policy_version_id) && isActiveRunStatus(r.status),
+          );
+          if (activeRun) {
+            throw conflict(
+              `cannot remove sample dataset while policy \`${policy.name}\` has active run \`${activeRun.id}\` (${activeRun.status})`,
+            );
+          }
+        }
+
+        // Delete in foreign-key order: pipelines -> approvals -> policy_versions -> policies.
+        for (const pipeline of dependentPipelines) {
+          for (const run of state.runs) {
+            if (run.pipeline_id === pipeline.id) {
+              if (!run.pipeline_name) {
+                run.pipeline_name = pipeline.name;
+              }
+              run.pipeline_id = null;
+            }
+          }
+        }
+        state.pipelines = state.pipelines.filter((pl) => !dependentPipelineIds.has(pl.id));
+        state.approvals = state.approvals.filter(
+          (a) => !dependentPolicyVersionIds.has(a.policy_version_id),
+        );
+        state.policyVersions = state.policyVersions.filter(
+          (pv) => !dependentPolicyIds.has(pv.policy_id),
+        );
+        state.policies = state.policies.filter((p) => !dependentPolicyIds.has(p.id));
+      }
+
+      const suggestionsDeleted = state.suggestions.filter((s) =>
+        sampleSnapIds.has(s.snapshot_id),
+      ).length;
+
+      state.connections = state.connections.filter((c) => !sampleConnIds.has(c.id));
+      state.sinks = state.sinks.filter((s) => !sampleSinkIds.has(s.id));
+      state.snapshots = state.snapshots.filter((s) => !sampleSnapIds.has(s.id));
+      state.discoveryJobs = state.discoveryJobs.filter((j) => !sampleConnIds.has(j.connection_id));
+      state.suggestions = state.suggestions.filter((s) => !sampleSnapIds.has(s.snapshot_id));
+      for (const snapId of sampleSnapIds) {
+        state.catalogs.delete(snapId);
+      }
+
+      for (const connId of sampleConnIds) {
+        emitMockEvent(caller, {
+          kind: 'connection_deleted',
+          resourceKind: 'connection',
+          resourceId: connId,
+          summary: `${caller.username} removed sample source connection`,
+          severity: 'info',
+        });
+      }
+      for (const sinkId of sampleSinkIds) {
+        emitMockEvent(caller, {
+          kind: 'sink_deleted',
+          resourceKind: 'sink',
+          resourceId: sinkId,
+          summary: `${caller.username} removed sample target sink`,
+          severity: 'info',
+        });
+      }
+
+      const connectionsDeleted = sampleConnIds.size;
+      const sinksDeleted = sampleSinkIds.size;
+      const snapshotsDeleted = sampleSnapIds.size;
+      const policiesDeleted = cascade ? dependentPolicyIds.size : 0;
+      const pipelinesDeleted = cascade ? dependentPipelineIds.size : 0;
+      const deleted =
+        connectionsDeleted > 0 ||
+        sinksDeleted > 0 ||
+        snapshotsDeleted > 0 ||
+        suggestionsDeleted > 0 ||
+        policiesDeleted > 0 ||
+        pipelinesDeleted > 0;
+
+      if (deleted) {
+        await appendMockAuditEntry(state, {
+          actor_id: caller.id,
+          actor_role: primaryRoleOf(caller),
+          action: 'onboarding.sample_dataset.delete',
+          resource_kind: 'sample_dataset',
+          resource_id: [...sampleConnIds][0] ?? 'sample-dataset',
+          metadata: {
+            cascade,
+            connections_deleted: connectionsDeleted,
+            sinks_deleted: sinksDeleted,
+            snapshots_deleted: snapshotsDeleted,
+            suggestions_deleted: suggestionsDeleted,
+            policies_deleted: policiesDeleted,
+            pipelines_deleted: pipelinesDeleted,
+          },
+        });
+      }
+
+      return {
+        deleted,
+        connections_deleted: connectionsDeleted,
+        sinks_deleted: sinksDeleted,
+        snapshots_deleted: snapshotsDeleted,
+        suggestions_deleted: suggestionsDeleted,
+        policies_deleted: policiesDeleted,
+        pipelines_deleted: pipelinesDeleted,
+      };
+    },
+  ),
   route('get', '/connections/credential-keys', ({ caller }) => {
     requireAnyPermission(caller, ['connections:manage', 'keys:read']);
     return state.secrets.filter((secret) => ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(secret.purpose));
@@ -6271,6 +6413,7 @@ export const handlers: HttpHandler[] = [
     let protectedColumns = 0;
     let notSensitiveColumns = 0;
     const tables: TablePrivacySummary[] = [];
+    const columns: ColumnPrivacyStatus[] = [];
     const grouped = new Map<ClassificationLabel, RecommendedColumnRule[]>();
 
     for (const tbl of catalogTables) {
@@ -6288,9 +6431,10 @@ export const handlers: HttpHandler[] = [
         totalColumns += 1;
         const bestSug = bestSuggestionByCol.get(col.id);
         const activeRule = activeTable?.get(col.name);
+        const currentAction = activeRule?.action ?? null;
         const approvedLabel = (col.classification_label ?? null) as ClassificationLabel | null;
         let effectiveLabel: ClassificationLabel | null = null;
-        let labelSource: 'approved' | 'suggested' | 'policy' = 'approved';
+        let labelSource: 'approved' | 'suggested' | 'policy' | 'none' = 'none';
         if (approvedLabel) {
           effectiveLabel = approvedLabel;
           labelSource = 'approved';
@@ -6305,16 +6449,45 @@ export const handlers: HttpHandler[] = [
         if (!effectiveLabel || effectiveLabel === 'public') {
           tblNotSensitive += 1;
           notSensitiveColumns += 1;
+          columns.push({
+            schema_name: tbl.schema_name,
+            table_name: tbl.table_name,
+            table_ref: tableRef,
+            column_name: col.name,
+            logical_type: col.logical_type,
+            table_included: included,
+            status: 'not_sensitive',
+            label: effectiveLabel,
+            label_source: labelSource,
+            current_action: currentAction,
+            recommended_action: null,
+            detector: bestSug?.detector ?? null,
+            confidence_score: bestSug?.score ?? null,
+          });
           continue;
         }
 
         if (!included) {
           tblProtected += 1;
           protectedColumns += 1;
+          columns.push({
+            schema_name: tbl.schema_name,
+            table_name: tbl.table_name,
+            table_ref: tableRef,
+            column_name: col.name,
+            logical_type: col.logical_type,
+            table_included: false,
+            status: 'protected',
+            label: effectiveLabel,
+            label_source: labelSource,
+            current_action: null,
+            recommended_action: null,
+            detector: bestSug?.detector ?? null,
+            confidence_score: bestSug?.score ?? null,
+          });
           continue;
         }
 
-        const currentAction = activeRule?.action ?? null;
         if (currentAction === null || currentAction === 'keep') {
           tblAtRisk += 1;
           atRiskColumns += 1;
@@ -6326,6 +6499,21 @@ export const handlers: HttpHandler[] = [
             col.name,
             policy.environment,
           );
+          columns.push({
+            schema_name: tbl.schema_name,
+            table_name: tbl.table_name,
+            table_ref: tableRef,
+            column_name: col.name,
+            logical_type: col.logical_type,
+            table_included: true,
+            status: 'at_risk',
+            label: effectiveLabel,
+            label_source: labelSource,
+            current_action: currentAction,
+            recommended_action: recAction,
+            detector: bestSug?.detector ?? null,
+            confidence_score: bestSug?.score ?? null,
+          });
           const item: RecommendedColumnRule = {
             schema_name: tbl.schema_name,
             table_name: tbl.table_name,
@@ -6333,7 +6521,7 @@ export const handlers: HttpHandler[] = [
             column_name: col.name,
             logical_type: col.logical_type,
             label: effectiveLabel,
-            label_source: labelSource,
+            label_source: labelSource === 'none' ? 'approved' : labelSource,
             current_action: currentAction,
             v1_action: v1Action,
             recommended_action: recAction,
@@ -6347,6 +6535,21 @@ export const handlers: HttpHandler[] = [
         } else {
           tblProtected += 1;
           protectedColumns += 1;
+          columns.push({
+            schema_name: tbl.schema_name,
+            table_name: tbl.table_name,
+            table_ref: tableRef,
+            column_name: col.name,
+            logical_type: col.logical_type,
+            table_included: true,
+            status: 'protected',
+            label: effectiveLabel,
+            label_source: labelSource,
+            current_action: currentAction,
+            recommended_action: null,
+            detector: bestSug?.detector ?? null,
+            confidence_score: bestSug?.score ?? null,
+          });
         }
       }
 
@@ -6384,6 +6587,11 @@ export const handlers: HttpHandler[] = [
     const pct = (count: number, total: number) =>
       total === 0 ? 0 : Math.round((count / total) * 1000) / 10;
 
+    columns.sort(
+      (a, b) =>
+        a.table_ref.localeCompare(b.table_ref) || a.column_name.localeCompare(b.column_name),
+    );
+
     const summary: PolicyPrivacySummaryResponse = {
       policy_id: policy.id,
       snapshot_id: snapshotId,
@@ -6396,6 +6604,7 @@ export const handlers: HttpHandler[] = [
       protected_pct: pct(protectedColumns, totalColumns),
       not_sensitive_pct: pct(notSensitiveColumns, totalColumns),
       tables,
+      columns,
       recommendation_groups: recommendationGroups,
       total_recommendations: recommendationGroups.reduce((acc, g) => acc + g.column_count, 0),
     };
@@ -7928,16 +8137,225 @@ export const handlers: HttpHandler[] = [
       caveats: estimate.caveats,
     };
   }),
+  route('get', '/pipelines/{id}/sync-summary', ({ params, url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const pipeline = state.pipelines.find((p) => p.id === params.id);
+    if (!pipeline) {
+      throw notFound('pipeline', params.id ?? '');
+    }
+    const rawLimit = url.searchParams.get('limit');
+    let parsedLimit = 8;
+    if (rawLimit !== null && rawLimit.trim() !== '') {
+      const n = Number(rawLimit);
+      if (!Number.isInteger(n) || n < 0) {
+        throw validation('limit must be a non-negative integer');
+      }
+      parsedLimit = n;
+    }
+    const effectiveLimit = Math.min(30, Math.max(1, parsedLimit));
+
+    const pipelineRuns = state.runs
+      .filter((r) => r.pipeline_id === pipeline.id)
+      .slice()
+      .sort((a, b) => {
+        const cmp = Date.parse(b.started_at) - Date.parse(a.started_at);
+        return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+      })
+      .slice(0, effectiveLimit);
+
+    const runPoints: PipelineSyncRunPoint[] = [];
+    const tableFreshness = new Map<string, PipelineTableFreshness>();
+
+    for (const run of pipelineRuns) {
+      const perTable = new Map<
+        string,
+        {
+          table_schema: string;
+          table_name: string;
+          totalParts: number;
+          completedParts: number;
+          failedParts: number;
+          leasedParts: number;
+          rowsOut: number;
+          bytesWritten: number;
+          errorKind: string | null;
+          latestFinishedAt: string | null;
+        }
+      >();
+
+      for (const part of run.partitions ?? []) {
+        const key = `${part.table_schema}\u0000${part.table_name}`;
+        let agg = perTable.get(key);
+        if (!agg) {
+          agg = {
+            table_schema: part.table_schema,
+            table_name: part.table_name,
+            totalParts: 0,
+            completedParts: 0,
+            failedParts: 0,
+            leasedParts: 0,
+            rowsOut: 0,
+            bytesWritten: 0,
+            errorKind: null,
+            latestFinishedAt: null,
+          };
+          perTable.set(key, agg);
+        }
+        agg.totalParts += 1;
+        if (part.status === 'completed') {
+          agg.completedParts += 1;
+          if (part.write_manifest) {
+            agg.rowsOut += part.write_manifest.rows_out;
+            agg.bytesWritten += part.write_manifest.bytes_written;
+          }
+          if (
+            part.finished_at &&
+            (!agg.latestFinishedAt ||
+              Date.parse(part.finished_at) > Date.parse(agg.latestFinishedAt))
+          ) {
+            agg.latestFinishedAt = part.finished_at;
+          }
+        } else if (part.status === 'failed') {
+          agg.failedParts += 1;
+          if (agg.errorKind === null && part.error_kind) {
+            agg.errorKind = part.error_kind;
+          }
+        } else if (part.status === 'leased') {
+          agg.leasedParts += 1;
+        }
+      }
+
+      let tablesTotal = 0;
+      let tablesSynced = 0;
+      let tablesFailed = 0;
+
+      for (const [key, stats] of perTable.entries()) {
+        tablesTotal += 1;
+        if (stats.failedParts > 0) {
+          tablesFailed += 1;
+        } else if (stats.totalParts > 0 && stats.completedParts === stats.totalParts) {
+          tablesSynced += 1;
+        }
+
+        const tableCommitted =
+          stats.failedParts === 0 &&
+          stats.totalParts > 0 &&
+          stats.completedParts === stats.totalParts &&
+          (run.status === 'committed' || Boolean(run.data_committed));
+        const committedTs = tableCommitted
+          ? (run.finished_at ?? stats.latestFinishedAt ?? run.started_at)
+          : null;
+
+        const existing = tableFreshness.get(key);
+        if (existing) {
+          if (existing.last_committed_at === null && committedTs !== null) {
+            existing.last_committed_at = committedTs;
+          }
+        } else {
+          let latestStatus: TableSyncStatus;
+          if (stats.failedParts > 0) {
+            latestStatus = 'failed';
+          } else if (tableCommitted) {
+            latestStatus = 'committed';
+          } else if (run.status === 'aborted') {
+            latestStatus = 'aborted';
+          } else if (run.status === 'failed') {
+            latestStatus = 'failed';
+          } else if (
+            stats.leasedParts > 0 ||
+            stats.completedParts > 0 ||
+            run.status === 'running' ||
+            run.status === 'committing' ||
+            run.status === 'post_job'
+          ) {
+            latestStatus = 'running';
+          } else {
+            latestStatus = 'pending';
+          }
+          tableFreshness.set(key, {
+            table_schema: stats.table_schema,
+            table_name: stats.table_name,
+            latest_status: latestStatus,
+            last_committed_at: committedTs,
+            rows_out: stats.rowsOut,
+            bytes_written: stats.bytesWritten,
+            error_kind: stats.errorKind,
+            latest_run_id: run.id,
+          });
+        }
+      }
+
+      const durationSecs = run.finished_at
+        ? Math.max(0, Math.floor((Date.parse(run.finished_at) - Date.parse(run.started_at)) / 1000))
+        : null;
+
+      runPoints.push({
+        run_id: run.id,
+        status: run.status,
+        started_at: run.started_at,
+        finished_at: run.finished_at ?? null,
+        duration_secs: durationSecs,
+        rows_in: run.rows_in,
+        rows_out: run.rows_out,
+        bytes_written: run.bytes_written,
+        tables_total: tablesTotal,
+        tables_synced: tablesSynced,
+        tables_failed: tablesFailed,
+      });
+    }
+
+    runPoints.reverse();
+    const tables = [...tableFreshness.values()].sort(
+      (a, b) =>
+        a.table_schema.localeCompare(b.table_schema) || a.table_name.localeCompare(b.table_name),
+    );
+
+    const response: PipelineSyncSummaryResponse = {
+      pipeline_id: pipeline.id,
+      limit: effectiveLimit,
+      runs: runPoints,
+      tables,
+    };
+    return response;
+  }),
   route(
     'post',
     '/pipelines/{id}/runs',
     async ({ request, params, caller }) => {
       requirePermission(caller, 'runs:execute');
       const body = await jsonBody<StartRunRequest>(request);
-      const { pipeline, pv, specs } = partitionsFor(params.id ?? '', body.partition_count ?? 4);
-      if (pv.state !== 'approved') {
-        throw validation(`run requires an approved policy version (v${pv.version} is ${pv.state})`);
+      const rawSelected = body.selected_tables ?? null;
+      const basePipeline = state.pipelines.find((p) => p.id === (params.id ?? ''));
+      if (!basePipeline) throw notFound('pipeline', params.id ?? '');
+      const basePv = findVersion(basePipeline.policy_id, basePipeline.policy_version);
+      if (basePv.state !== 'approved') {
+        throw validation(
+          `run requires an approved policy version (v${basePv.version} is ${basePv.state})`,
+        );
       }
+      if (rawSelected !== null) {
+        if (rawSelected.length === 0) {
+          throw badRequest('selected_tables must contain at least one table');
+        }
+        const allowed = new Set(
+          basePv.definition.tables.map((t) => qualifiedTableName(t.schema_name, t.table_name)),
+        );
+        const seen = new Set<string>();
+        for (const tableId of rawSelected) {
+          if (seen.has(tableId)) {
+            throw badRequest(`duplicate table in selected_tables: \`${tableId}\``);
+          }
+          if (!allowed.has(tableId)) {
+            throw badRequest(`unknown table in selected_tables: \`${tableId}\``);
+          }
+          seen.add(tableId);
+        }
+      }
+      const { pipeline, pv, activeTables, specs } = partitionsFor(
+        params.id ?? '',
+        body.partition_count ?? 4,
+        rawSelected,
+      );
       if (pipeline.drift_policy !== 'warn') {
         const blocking = state.schemaChanges.filter((c) => {
           if (c.connection_id !== pipeline.connection_id || c.status !== 'unresolved') return false;
@@ -7972,10 +8390,10 @@ export const handlers: HttpHandler[] = [
         finished_at: null,
       }));
       const keyNames = new Set(
-        pv.definition.tables.flatMap((t) => t.columns.map((c) => c.key_name).filter(Boolean)),
+        activeTables.flatMap((t) => t.columns.map((c) => c.key_name).filter(Boolean)),
       );
       const sink = state.sinks.find((s) => s.id === pipeline.sink_id);
-      const destinationTargets = pv.definition.tables.map((t) => {
+      const destinationTargets = activeTables.map((t) => {
         const resolved = resolveDestinationTarget(
           { schema_name: t.schema_name, table_name: t.table_name },
           {
@@ -7993,6 +8411,7 @@ export const handlers: HttpHandler[] = [
           destination_table: resolved.destinationTable,
         };
       });
+      const policyTablesTotal = pv.definition.tables.length;
       const run: Run = {
         id: runId,
         pipeline_id: pipeline.id,
@@ -8000,7 +8419,7 @@ export const handlers: HttpHandler[] = [
         policy_version_id: pv.id,
         snapshot_id: body.snapshot_id ?? null,
         status: 'planned',
-        read_mode: 'selective',
+        read_mode: activeTables.length <= 3 ? 'selective' : 'streaming',
         partitions_total: partitions.length,
         partitions_completed: 0,
         data_committed: false,
@@ -8009,6 +8428,8 @@ export const handlers: HttpHandler[] = [
         destination_namespace_format: pipeline.destination_namespace_format ?? null,
         destination_table_prefix: pipeline.destination_table_prefix ?? null,
         destination_targets: destinationTargets,
+        ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
+        policy_tables_total: policyTablesTotal,
         partitions,
         rows_in: 0,
         rows_out: 0,
@@ -8031,6 +8452,8 @@ export const handlers: HttpHandler[] = [
           pipeline_id: pipeline.id,
           policy_version_id: pv.id,
           partition_count: run.partitions.length,
+          selected_tables: rawSelected,
+          policy_tables_total: policyTablesTotal,
         },
       });
       emitMockEvent(caller, {

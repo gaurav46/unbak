@@ -1,4 +1,4 @@
-import type { ComplianceReport, LineageEdge } from '../api/types';
+import type { ComplianceReport, LineageEdge, PolicyPrivacySummaryResponse } from '../api/types';
 
 export type CsvCellValue = string | number | boolean | null | undefined;
 
@@ -125,6 +125,125 @@ export function formatLineageCsv(edges: readonly LineageEdge[]): string {
 
 export function formatLineageJson(edges: readonly LineageEdge[]): string {
   return `${JSON.stringify(edges, null, 2)}\n`;
+}
+
+export interface PrivacyReportMetadata {
+  policyName: string;
+  versionLabel: string;
+  isDraft: boolean;
+}
+
+/**
+ * Format a pre-run Privacy Hub `PolicyPrivacySummaryResponse` as a self-contained CSV containing
+ * policy metadata, coverage totals, and one row per evaluated catalog column.
+ *
+ * Every cell passes through `sanitizeCsvCell` via `toCsv` to neutralize spreadsheet formulas.
+ */
+export function formatPrivacyReportCsv(
+  summary: PolicyPrivacySummaryResponse,
+  metadata: PrivacyReportMetadata,
+): string {
+  const rationaleByColumn = new Map<string, string>();
+  for (const group of summary.recommendation_groups) {
+    for (const item of group.items) {
+      rationaleByColumn.set(`${item.table_ref}.${item.column_name}`, item.rationale);
+    }
+  }
+
+  const headers = [
+    'policy_id',
+    'policy_name',
+    'policy_version',
+    'is_draft',
+    'snapshot_id',
+    'environment',
+    'total_columns',
+    'at_risk_columns',
+    'protected_columns',
+    'not_sensitive_columns',
+    'schema_name',
+    'table_name',
+    'table_ref',
+    'column_name',
+    'logical_type',
+    'table_included',
+    'privacy_status',
+    'label',
+    'label_source',
+    'current_action',
+    'recommended_action',
+    'detector',
+    'confidence_score',
+    'rationale',
+  ] as const;
+
+  const baseCells: readonly CsvCellValue[] = [
+    summary.policy_id,
+    metadata.policyName,
+    metadata.versionLabel,
+    metadata.isDraft,
+    summary.snapshot_id ?? '',
+    summary.environment,
+    summary.total_columns,
+    summary.at_risk_columns,
+    summary.protected_columns,
+    summary.not_sensitive_columns,
+  ];
+
+  const rows =
+    summary.columns.length > 0
+      ? summary.columns.map((col) => [
+          ...baseCells,
+          col.schema_name,
+          col.table_name,
+          col.table_ref,
+          col.column_name,
+          col.logical_type,
+          col.table_included,
+          col.status,
+          col.label ?? '',
+          col.label_source,
+          col.current_action ?? '',
+          col.recommended_action ?? '',
+          col.detector ?? '',
+          col.confidence_score ?? '',
+          rationaleByColumn.get(`${col.table_ref}.${col.column_name}`) ?? '',
+        ])
+      : [[...baseCells, '', '', '', '', '', '', '', '', '', '', '', '', '', '']];
+
+  return toCsv(headers, rows);
+}
+
+/**
+ * Format a pre-run Privacy Hub `PolicyPrivacySummaryResponse` with policy metadata as pretty JSON.
+ */
+export function formatPrivacyReportJson(
+  summary: PolicyPrivacySummaryResponse,
+  metadata: PrivacyReportMetadata,
+): string {
+  return `${JSON.stringify(
+    {
+      policy_id: summary.policy_id,
+      policy_name: metadata.policyName,
+      policy_version: metadata.versionLabel,
+      is_draft: metadata.isDraft,
+      snapshot_id: summary.snapshot_id,
+      environment: summary.environment,
+      total_columns: summary.total_columns,
+      at_risk_columns: summary.at_risk_columns,
+      protected_columns: summary.protected_columns,
+      not_sensitive_columns: summary.not_sensitive_columns,
+      at_risk_pct: summary.at_risk_pct,
+      protected_pct: summary.protected_pct,
+      not_sensitive_pct: summary.not_sensitive_pct,
+      total_recommendations: summary.total_recommendations,
+      tables: summary.tables,
+      columns: summary.columns,
+      recommendation_groups: summary.recommendation_groups,
+    },
+    null,
+    2,
+  )}\n`;
 }
 
 export function triggerBlobDownload(content: BlobPart, filename: string, mimeType: string): void {
