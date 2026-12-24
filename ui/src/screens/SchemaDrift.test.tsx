@@ -921,10 +921,10 @@ describe('Schema drift ledger UI', () => {
     expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
 
     // Header shows both breaking count and amber Pipeline gates unavailable pill, plus inline retry banner.
-    expect(screen.getByTestId('unresolved-breaking-pill')).toBeInTheDocument();
-    expect(screen.getByTestId('pipeline-gates-error-pill')).toHaveTextContent(
+    expect(await screen.findByTestId('pipeline-gates-error-pill')).toHaveTextContent(
       /pipeline gates unavailable/i,
     );
+    expect(screen.getByTestId('unresolved-breaking-pill')).toBeInTheDocument();
     expect(screen.getByTestId('pipeline-gates-error-banner')).toBeInTheDocument();
 
     // Select an unresolved breaking change: fail-closed guard strip requires confirmation.
