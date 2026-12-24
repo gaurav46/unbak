@@ -5,23 +5,45 @@ import {
   ChevronDown,
   Copy,
   KeyRound,
+  Monitor,
   Plus,
   Terminal,
   X,
 } from 'lucide-react';
-import { useEffect, useId, useRef, useState, type KeyboardEvent, type SubmitEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type SubmitEvent,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { errorMessage } from '../api/client';
-import { useApiTokens, useCreateApiToken, useRevokeApiToken } from '../api/hooks';
+import {
+  useActiveSessions,
+  useApiTokens,
+  useCreateApiToken,
+  useLogoutOtherSessions,
+  usePermissions,
+  useRevokeApiToken,
+  useRevokeSession,
+} from '../api/hooks';
 import type {
+  ActiveSessionSummary,
   ApiTokenStatus,
   ApiTokenSummary,
   CreateApiTokenResponse,
   Permission,
+  PermissionInfo,
 } from '../api/types';
-import { DetailPopover } from '../components/DetailPopover';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
+  Checkbox,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -37,6 +59,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
+import { groupPermissions } from './user-management/shared';
 
 const TTL_PRESETS = [
   { days: 7, label: '7 days' },
@@ -52,41 +75,6 @@ const MS_PER_HOUR = 60 * MS_PER_MINUTE;
 const MS_PER_DAY = 24 * MS_PER_HOUR;
 const EXPIRING_SOON_DAYS = 14;
 
-const PERMISSION_DOMAIN_GROUPS: ReadonlyArray<{
-  readonly label: string;
-  readonly permissions: readonly Permission[];
-}> = [
-  {
-    label: 'Pipelines & Execution',
-    permissions: ['runs:execute', 'pipelines:manage', 'pipelines:dry_run'],
-  },
-  {
-    label: 'Catalog & Sources',
-    permissions: ['catalog:read', 'connections:manage', 'docs:write'],
-  },
-  {
-    label: 'Classification & Samples',
-    permissions: [
-      'classifications:review',
-      'classifications:rules_manage',
-      'samples:view_masked',
-      'samples:unmask',
-    ],
-  },
-  {
-    label: 'Governance & Policies',
-    permissions: ['policies:author', 'policies:approve'],
-  },
-  {
-    label: 'Keys & Audit',
-    permissions: ['keys:read', 'keys:manage', 'audit:read', 'notifications:manage'],
-  },
-  {
-    label: 'Administration',
-    permissions: ['users:manage', 'roles:manage'],
-  },
-];
-
 const WORKER_PRESET_PERMISSIONS: readonly Permission[] = ['runs:execute'];
 
 const READ_ONLY_PRESET_PERMISSIONS: readonly Permission[] = [
@@ -96,6 +84,11 @@ const READ_ONLY_PRESET_PERMISSIONS: readonly Permission[] = [
   'samples:view_masked',
   'pipelines:dry_run',
 ];
+
+type ScopePreset = 'worker' | 'read_only' | 'all';
+
+const POPOVER_VIEWPORT_MARGIN = 8;
+const POPOVER_GAP = 6;
 
 function setsEqual(a: readonly Permission[], b: readonly Permission[]): boolean {
   if (a.length !== b.length) return false;
@@ -146,11 +139,104 @@ function TokenScopesBadge({
   scopes,
   isInactive,
   tokenName,
+  catalogByPermission,
 }: {
   scopes: readonly Permission[] | null | undefined;
   isInactive: boolean;
   tokenName: string;
+  catalogByPermission: ReadonlyMap<Permission, PermissionInfo>;
 }) {
+  const [open, setOpen] = useState(false);
+  const popoverId = useId();
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+
+  const close = useCallback(() => {
+    setOpen(false);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const triggerEl = triggerRef.current;
+    const popoverEl = popoverRef.current;
+    if (!triggerEl || !popoverEl) return;
+
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const popoverRect = popoverEl.getBoundingClientRect();
+    const popoverWidth = popoverRect.width > 0 ? popoverRect.width : 300;
+    const popoverHeight = popoverRect.height > 0 ? popoverRect.height : 140;
+
+    const preferredLeft =
+      triggerRect.right - popoverWidth >= POPOVER_VIEWPORT_MARGIN &&
+      triggerRect.left + popoverWidth > window.innerWidth - POPOVER_VIEWPORT_MARGIN
+        ? triggerRect.right - popoverWidth
+        : triggerRect.left;
+    const maxLeft = Math.max(
+      POPOVER_VIEWPORT_MARGIN,
+      window.innerWidth - popoverWidth - POPOVER_VIEWPORT_MARGIN,
+    );
+    const left = Math.min(Math.max(POPOVER_VIEWPORT_MARGIN, preferredLeft), maxLeft);
+
+    const belowTop = triggerRect.bottom + POPOVER_GAP;
+    const aboveTop = triggerRect.top - popoverHeight - POPOVER_GAP;
+    const maxTop = Math.max(
+      POPOVER_VIEWPORT_MARGIN,
+      window.innerHeight - popoverHeight - POPOVER_VIEWPORT_MARGIN,
+    );
+    const top =
+      belowTop + popoverHeight <= window.innerHeight - POPOVER_VIEWPORT_MARGIN
+        ? belowTop
+        : aboveTop >= POPOVER_VIEWPORT_MARGIN
+          ? aboveTop
+          : Math.min(belowTop, maxTop);
+
+    popoverEl.style.left = `${left}px`;
+    popoverEl.style.top = `${top}px`;
+  }, [open, scopes]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const handleKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        close();
+        triggerRef.current?.focus();
+      }
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (triggerRef.current?.contains(target) || popoverRef.current?.contains(target)) {
+        return;
+      }
+      close();
+    };
+
+    const initialScrollX = window.scrollX;
+    const initialScrollY = window.scrollY;
+    const handleScroll = () => {
+      if (window.scrollX === initialScrollX && window.scrollY === initialScrollY) {
+        return;
+      }
+      close();
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('scroll', handleScroll, { passive: true });
+    window.addEventListener('resize', close, { passive: true });
+
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('scroll', handleScroll);
+      window.removeEventListener('resize', close);
+    };
+  }, [open, close]);
+
   if (!scopes) {
     return (
       <span
@@ -162,6 +248,13 @@ function TokenScopesBadge({
         }`}
       >
         All permissions
+      </span>
+    );
+  }
+  if (scopes.length === 0) {
+    return (
+      <span className="inline-flex items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 font-mono text-xs text-on-surface-variant whitespace-nowrap">
+        0 scopes
       </span>
     );
   }
@@ -177,17 +270,69 @@ function TokenScopesBadge({
       </span>
     );
   }
-  const scopeList = scopes.join(', ');
   return (
-    <DetailPopover
-      heading="Granted scopes"
-      content={scopeList}
-      ariaLabel={`Granted scopes for ${tokenName}`}
-      resetKey={scopes.join(',')}
-      triggerClassName="inline-flex cursor-pointer items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 font-mono text-xs text-on-surface-variant whitespace-nowrap hover:bg-surface-container hover:text-on-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 transition-colors"
-    >
-      {scopes.length} scopes
-    </DetailPopover>
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        aria-expanded={open}
+        aria-controls={open ? popoverId : undefined}
+        aria-describedby={open ? popoverId : undefined}
+        onClick={() => setOpen((prev) => !prev)}
+        className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-xs whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 ${
+          open
+            ? 'border-primary bg-surface-container-high text-primary'
+            : isInactive
+              ? 'border-outline bg-surface-container-low text-slate-500 hover:text-on-surface'
+              : 'border-outline bg-surface-container-low text-on-surface-variant hover:bg-surface-container hover:text-on-surface'
+        }`}
+      >
+        <span>{scopes.length} scopes</span>
+        <ChevronDown
+          className={`h-3.5 w-3.5 shrink-0 transition-transform ${open ? 'rotate-180' : ''}`}
+          aria-hidden="true"
+        />
+      </button>
+      {open &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            id={popoverId}
+            role="dialog"
+            aria-label={`Granted scopes for ${tokenName}`}
+            style={{
+              position: 'fixed',
+              top: POPOVER_VIEWPORT_MARGIN,
+              left: POPOVER_VIEWPORT_MARGIN,
+            }}
+            className="z-50 w-80 max-w-[calc(100vw-16px)] rounded-xl border border-outline-variant bg-surface-container-high p-3 text-left shadow-lg"
+          >
+            <div className="border-b border-outline-variant pb-1.5 text-xs font-semibold text-on-surface-variant">
+              Granted scopes ({scopes.length})
+            </div>
+            <ul className="mt-2 max-h-60 space-y-2 overflow-y-auto text-xs">
+              {scopes.map((scope) => {
+                const info = catalogByPermission.get(scope);
+                return (
+                  <li key={scope} className="flex items-baseline justify-between gap-3">
+                    {info ? (
+                      <>
+                        <span className="font-medium text-on-surface">{info.label}</span>
+                        <code className="shrink-0 font-mono text-[11px] text-on-surface-variant">
+                          {scope}
+                        </code>
+                      </>
+                    ) : (
+                      <code className="font-mono text-xs text-on-surface">{scope}</code>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -242,6 +387,95 @@ export function getExpiryInfo(tok: ApiTokenSummary, nowMs = Date.now()): ExpiryI
     expiringSoon: remainingDays <= EXPIRING_SOON_DAYS,
     expired: false,
   };
+}
+
+function formatUtcDateTime(date: Date): string {
+  return `${date.toLocaleString('en-US', {
+    month: 'short',
+    day: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'UTC',
+  })} UTC`;
+}
+
+function formatSessionSignedIn(
+  iso: string,
+  nowMs = Date.now(),
+): { label: string; exactUtc: string } {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return { label: iso, exactUtc: iso };
+  }
+  const now = new Date(nowMs);
+  const sameUtcDay =
+    date.getUTCFullYear() === now.getUTCFullYear() &&
+    date.getUTCMonth() === now.getUTCMonth() &&
+    date.getUTCDate() === now.getUTCDate();
+  const timePart = date.toLocaleTimeString('en-US', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'UTC',
+  });
+  const exactUtc = formatUtcDateTime(date);
+  if (sameUtcDay) {
+    return { label: `Today, ${timePart} UTC`, exactUtc };
+  }
+  const monthDay = date.toLocaleDateString('en-US', {
+    month: 'short',
+    day: '2-digit',
+    timeZone: 'UTC',
+  });
+  return { label: `${monthDay}, ${timePart} UTC`, exactUtc };
+}
+
+function formatSessionLastSeen(
+  iso: string,
+  nowMs = Date.now(),
+): { label: string; exactUtc: string; isJustNow: boolean } {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return { label: iso, exactUtc: iso, isJustNow: false };
+  }
+  const exactUtc = formatUtcDateTime(date);
+  const diffMs = Math.max(0, nowMs - date.getTime());
+  if (diffMs < MS_PER_MINUTE) {
+    return { label: 'Just now', exactUtc, isJustNow: true };
+  }
+  if (diffMs < MS_PER_HOUR) {
+    const mins = Math.floor(diffMs / MS_PER_MINUTE);
+    return { label: `${mins}m ago`, exactUtc, isJustNow: false };
+  }
+  if (diffMs < MS_PER_DAY) {
+    const hours = Math.floor(diffMs / MS_PER_HOUR);
+    return { label: `${hours}h ago`, exactUtc, isJustNow: false };
+  }
+  return { label: formatDate(iso), exactUtc, isJustNow: false };
+}
+
+function formatSessionExpiry(iso: string, nowMs = Date.now()): { label: string; exactUtc: string } {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) {
+    return { label: iso, exactUtc: iso };
+  }
+  const exactUtc = formatUtcDateTime(date);
+  const remainingMs = date.getTime() - nowMs;
+  if (remainingMs <= 0) {
+    return { label: 'Expired', exactUtc };
+  }
+  if (remainingMs < MS_PER_MINUTE) {
+    return { label: 'In <1m', exactUtc };
+  }
+  const totalMinutes = Math.floor(remainingMs / MS_PER_MINUTE);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours === 0) {
+    return { label: `In ${minutes}m`, exactUtc };
+  }
+  return { label: `In ${hours}h ${String(minutes).padStart(2, '0')}m`, exactUtc };
 }
 
 function TokenStatusBadge({ status }: { status: ApiTokenStatus }) {
@@ -581,14 +815,19 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   const canExecuteRuns = hasPermission('runs:execute');
   const announce = useLiveAnnounce();
   const tokensQuery = useApiTokens();
+  const permissionsQuery = usePermissions();
   const createToken = useCreateApiToken();
   const revokeToken = useRevokeApiToken();
+  const sessionsQuery = useActiveSessions();
+  const revokeSession = useRevokeSession();
+  const logoutOtherSessions = useLogoutOtherSessions();
 
   const [createOpen, setCreateOpen] = useState(false);
   const [tokenName, setTokenName] = useState('');
   const [tokenNameError, setTokenNameError] = useState<string | null>(null);
   const [expiresInDays, setExpiresInDays] = useState<(typeof TTL_PRESETS)[number]['days']>(90);
   const [selectedScopes, setSelectedScopes] = useState<Permission[]>([]);
+  const [lastSelectedPreset, setLastSelectedPreset] = useState<ScopePreset | null>(null);
   const [scopesError, setScopesError] = useState<string | null>(null);
   const [formError, setFormError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<CreateApiTokenResponse | null>(null);
@@ -608,6 +847,11 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   const [revokedConfirmation, setRevokedConfirmation] = useState<string | null>(null);
   const [revokedRevealNotice, setRevokedRevealNotice] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [sessionError, setSessionError] = useState<string | null>(null);
+  const [sessionConfirmation, setSessionConfirmation] = useState<string | null>(null);
+  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
+  const [signingOutOthers, setSigningOutOthers] = useState(false);
+  const sessionsHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
   const modalTitleId = useId();
   const modalDescId = useId();
@@ -807,24 +1051,65 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     selection.addRange(range);
   }
 
-  const availablePermissionSet = new Set<Permission>(user.permissions);
-  const availableDomainGroups = PERMISSION_DOMAIN_GROUPS.map((group) => ({
-    label: group.label,
-    permissions: group.permissions.filter((p) => availablePermissionSet.has(p)),
-  })).filter((group) => group.permissions.length > 0);
+  const permissionsData = permissionsQuery.data;
+  const catalogByPermission = useMemo(() => {
+    const map = new Map<Permission, PermissionInfo>();
+    for (const info of permissionsData ?? []) {
+      map.set(info.permission, info);
+    }
+    return map;
+  }, [permissionsData]);
+
+  const userPermissions = user.permissions;
+  const availablePermissionSet = useMemo(
+    () => new Set<Permission>(userPermissions),
+    [userPermissions],
+  );
+  const availableDomainGroups = useMemo(() => {
+    const catalogEntries = (permissionsData ?? []).filter((info) =>
+      availablePermissionSet.has(info.permission),
+    );
+    const grouped = groupPermissions(catalogEntries);
+    const uncataloged = userPermissions.filter((perm) => !catalogByPermission.has(perm));
+    if (uncataloged.length > 0) {
+      grouped.push([
+        'Other',
+        uncataloged.map((perm) => ({
+          permission: perm,
+          category: 'Other',
+          label: perm,
+          description: '',
+          high_risk: false,
+        })),
+      ]);
+    }
+    return grouped;
+  }, [availablePermissionSet, catalogByPermission, permissionsData, userPermissions]);
+
   const workerPresetScopes = WORKER_PRESET_PERMISSIONS.filter((p) => availablePermissionSet.has(p));
   const readOnlyPresetScopes = READ_ONLY_PRESET_PERMISSIONS.filter((p) =>
     availablePermissionSet.has(p),
   );
   const allMyScopes = user.permissions;
-  const activePreset: 'worker' | 'read_only' | 'all' | 'custom' =
-    workerPresetScopes.length > 0 && setsEqual(selectedScopes, workerPresetScopes)
-      ? 'worker'
-      : readOnlyPresetScopes.length > 0 && setsEqual(selectedScopes, readOnlyPresetScopes)
-        ? 'read_only'
-        : allMyScopes.length > 0 && setsEqual(selectedScopes, allMyScopes)
-          ? 'all'
-          : 'custom';
+  const matchesPreset = (preset: ScopePreset): boolean => {
+    if (preset === 'all') {
+      return allMyScopes.length > 0 && setsEqual(selectedScopes, allMyScopes);
+    }
+    if (preset === 'worker') {
+      return workerPresetScopes.length > 0 && setsEqual(selectedScopes, workerPresetScopes);
+    }
+    return readOnlyPresetScopes.length > 0 && setsEqual(selectedScopes, readOnlyPresetScopes);
+  };
+  const activePreset: ScopePreset | 'custom' =
+    lastSelectedPreset && matchesPreset(lastSelectedPreset)
+      ? lastSelectedPreset
+      : matchesPreset('all')
+        ? 'all'
+        : matchesPreset('worker')
+          ? 'worker'
+          : matchesPreset('read_only')
+            ? 'read_only'
+            : 'custom';
 
   function openCreateDialog() {
     setFormError(null);
@@ -833,6 +1118,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     setTokenName('');
     setExpiresInDays(90);
     setSelectedScopes([...user.permissions]);
+    setLastSelectedPreset(user.permissions.length > 0 ? 'all' : null);
     setCreateOpen(true);
   }
 
@@ -846,13 +1132,15 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
 
   function toggleScope(perm: Permission) {
     setScopesError(null);
+    setLastSelectedPreset(null);
     setSelectedScopes((prev) =>
       prev.includes(perm) ? prev.filter((p) => p !== perm) : [...prev, perm],
     );
   }
 
-  function applyPreset(scopes: readonly Permission[]) {
+  function applyPreset(preset: ScopePreset, scopes: readonly Permission[]) {
     setScopesError(null);
+    setLastSelectedPreset(preset);
     setSelectedScopes([...scopes]);
   }
 
@@ -1011,6 +1299,48 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     }
   }
 
+  const sessions = sessionsQuery.data ?? [];
+  const otherSessionsCount = sessions.filter((s) => !s.is_current).length;
+
+  async function handleRevokeSession(session: ActiveSessionSummary) {
+    setSessionError(null);
+    setRevokingSessionId(session.id);
+    try {
+      await revokeSession.mutateAsync(session.id);
+      if (!mountedRef.current) return;
+      const msg = `Revoked session on ${session.device}.`;
+      setSessionConfirmation(msg);
+      announce(msg);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setSessionError(errorMessage(err));
+    } finally {
+      if (mountedRef.current) {
+        setRevokingSessionId(null);
+      }
+    }
+  }
+
+  async function handleLogoutOtherSessions() {
+    setSessionError(null);
+    setSigningOutOthers(true);
+    try {
+      const res = await logoutOtherSessions.mutateAsync();
+      if (!mountedRef.current) return;
+      const count = res.revoked_count;
+      const msg = count === 1 ? 'Signed out 1 other device.' : `Signed out ${count} other devices.`;
+      setSessionConfirmation(msg);
+      announce(msg);
+    } catch (err) {
+      if (!mountedRef.current) return;
+      setSessionError(errorMessage(err));
+    } finally {
+      if (mountedRef.current) {
+        setSigningOutOthers(false);
+      }
+    }
+  }
+
   return (
     <div className="max-w-5xl w-full mx-auto space-y-5">
       {/* User identity card */}
@@ -1095,6 +1425,194 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 </p>
               )}
             </div>
+          )}
+        </div>
+      </section>
+
+      {/* Active Sessions card */}
+      <section
+        aria-labelledby="active-sessions-heading"
+        className="rounded-2xl border border-outline-variant bg-surface shadow-sm overflow-hidden"
+      >
+        <div className="px-6 py-5 border-b border-outline-variant flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <h2
+              id="active-sessions-heading"
+              ref={sessionsHeadingRef}
+              tabIndex={-1}
+              className="text-base font-semibold text-on-surface focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+            >
+              Active Sessions
+            </h2>
+            <p className="text-xs text-on-surface-variant mt-0.5">
+              Interactive browser sessions expire after 12 hours. Revoking sessions does not affect
+              personal API tokens.
+            </p>
+          </div>
+          <InlineConfirmAction
+            triggerLabel="Sign out other devices"
+            triggerDisabled={otherSessionsCount === 0 || signingOutOthers}
+            triggerTitle={
+              otherSessionsCount === 0
+                ? 'No other active sessions to sign out'
+                : 'Sign out all other active interactive sessions'
+            }
+            confirmLabel="Confirm sign out"
+            confirmPendingLabel="Signing out…"
+            cancelLabel="Cancel"
+            confirmGroupLabel="Confirm signing out other devices"
+            pending={signingOutOthers}
+            onConfirm={handleLogoutOtherSessions}
+            fallbackFocusRef={sessionsHeadingRef}
+            triggerClassName="inline-flex h-9 items-center justify-center rounded-full border border-rose-600 bg-rose-50/70 px-4 text-xs font-semibold text-rose-700 hover:bg-rose-100/80 transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+          />
+        </div>
+
+        <div className="p-6 space-y-4">
+          {sessionError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-medium text-rose-900"
+            >
+              {sessionError}
+            </div>
+          )}
+
+          {sessionConfirmation && (
+            <div
+              role="status"
+              data-testid="session-revoke-confirmation-banner"
+              className="flex items-center justify-between gap-4 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
+            >
+              <div className="flex items-center gap-2.5 min-w-0">
+                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                <span className="break-words">{sessionConfirmation}</span>
+              </div>
+              <button
+                type="button"
+                aria-label="Dismiss session revocation confirmation"
+                onClick={() => {
+                  setSessionConfirmation(null);
+                  restoreFocusOrFallback(sessionsHeadingRef);
+                }}
+                className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-emerald-900 hover:bg-emerald-100 transition-colors shrink-0"
+              >
+                <span>Dismiss</span>
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
+          {sessionsQuery.isError ? (
+            <QueryErrorBanner
+              error={sessionsQuery.error}
+              title="Failed to load active sessions"
+              onRetry={() => void sessionsQuery.refetch()}
+              isRetrying={sessionsQuery.isFetching}
+            />
+          ) : sessionsQuery.isLoading ? (
+            <LoadingStatus className="py-8 text-center text-sm text-on-surface-variant">
+              Loading active sessions…
+            </LoadingStatus>
+          ) : sessions.length === 0 ? (
+            <EmptyState
+              icon={Monitor}
+              title="No active interactive sessions"
+              description="Interactive browser sessions appear here when you sign in. Personal API tokens are managed separately below."
+            />
+          ) : (
+            <ScrollableRegion axis="x" ariaLabel="Active sessions table">
+              <table aria-label="Active sessions" className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-outline-variant text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
+                    <th scope="col" className="py-3 pr-4">
+                      Device
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      IP Address
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Signed In
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Last Seen
+                    </th>
+                    <th scope="col" className="py-3 px-4">
+                      Expires
+                    </th>
+                    <th scope="col" className="py-3 pl-4 text-right">
+                      Actions
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-outline-variant text-sm">
+                  {sessions.map((session) => {
+                    const signedIn = formatSessionSignedIn(session.created_at);
+                    const lastSeen = formatSessionLastSeen(session.last_seen_at);
+                    const expires = formatSessionExpiry(session.expires_at);
+                    const isRevoking = revokingSessionId === session.id;
+                    return (
+                      <tr
+                        key={session.id}
+                        className="hover:bg-surface-container-low/60 transition-colors"
+                      >
+                        <td className="py-4 pr-4">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-medium text-on-surface">{session.device}</span>
+                            {session.is_current && (
+                              <span className="inline-flex items-center rounded-full bg-emerald-100 px-2.5 py-0.5 text-xs font-semibold text-emerald-900">
+                                Current session
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="py-4 px-4 font-mono text-xs text-on-surface tabular-nums whitespace-nowrap">
+                          {session.client_ip ?? '—'}
+                        </td>
+                        <td className="py-4 px-4 text-xs text-on-surface-variant whitespace-nowrap">
+                          <time dateTime={session.created_at} title={signedIn.exactUtc}>
+                            {signedIn.label}
+                          </time>
+                        </td>
+                        <td
+                          className={`py-4 px-4 text-xs whitespace-nowrap ${
+                            lastSeen.isJustNow
+                              ? 'font-medium text-on-surface'
+                              : 'text-on-surface-variant'
+                          }`}
+                        >
+                          <time dateTime={session.last_seen_at} title={lastSeen.exactUtc}>
+                            {lastSeen.label}
+                          </time>
+                        </td>
+                        <td className="py-4 px-4 text-xs text-on-surface-variant whitespace-nowrap">
+                          <time dateTime={session.expires_at} title={expires.exactUtc}>
+                            {expires.label}
+                          </time>
+                        </td>
+                        <td className="py-4 pl-4 text-right whitespace-nowrap">
+                          {session.is_current ? (
+                            <span className="text-xs font-medium text-on-surface-variant">
+                              Current
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={isRevoking || signingOutOthers}
+                              aria-label={`Revoke session ${session.device}`}
+                              onClick={() => void handleRevokeSession(session)}
+                              className="inline-flex h-8 items-center justify-center rounded-full border border-outline-variant bg-surface px-3.5 text-xs font-medium text-on-surface hover:border-primary hover:text-primary transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+                            >
+                              {isRevoking ? 'Revoking…' : 'Revoke'}
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </ScrollableRegion>
           )}
         </div>
       </section>
@@ -1498,15 +2016,26 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 </div>
               )}
 
-              {!canExecuteRuns && (
+              {!revealedCanExecuteRuns && (
                 <p
                   data-testid="worker-permission-notice"
                   className="rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs text-on-surface-variant"
                 >
-                  Running <code className="font-mono text-[11px]">unbak-worker</code> requires the{' '}
-                  <code className="font-mono text-[11px]">runs:execute</code> permission (Operator
-                  or Admin role). This token can still authenticate REST API requests permitted by
-                  your role.
+                  {canExecuteRuns ? (
+                    <>
+                      Running <code className="font-mono text-[11px]">unbak-worker</code> requires{' '}
+                      <code className="font-mono text-[11px]">runs:execute</code>. This scoped token
+                      omits <code className="font-mono text-[11px]">runs:execute</code> and can
+                      authenticate permitted REST API requests only.
+                    </>
+                  ) : (
+                    <>
+                      Running <code className="font-mono text-[11px]">unbak-worker</code> requires
+                      the <code className="font-mono text-[11px]">runs:execute</code> permission
+                      (Operator or Admin role). This token can still authenticate REST API requests
+                      permitted by your role.
+                    </>
+                  )}
                 </p>
               )}
 
@@ -1571,7 +2100,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             />
           ) : (
             <ScrollableRegion axis="x" ariaLabel="Personal API tokens table">
-              <table className="w-full text-left border-collapse">
+              <table aria-label="Personal API tokens" className="w-full text-left border-collapse">
                 <thead>
                   <tr className="border-b border-outline-variant text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
                     <th scope="col" className="py-3 pr-4">
@@ -1623,6 +2152,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                             scopes={tok.scopes}
                             isInactive={isInactive}
                             tokenName={tok.name}
+                            catalogByPermission={catalogByPermission}
                           />
                         </td>
                         <td className="py-4 px-4 whitespace-nowrap text-xs">
@@ -1832,7 +2362,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                       ? 'Requires runs:execute permission'
                       : 'Select only runs:execute for unbak-worker'
                   }
-                  onClick={() => applyPreset(workerPresetScopes)}
+                  onClick={() => applyPreset('worker', workerPresetScopes)}
                   className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     activePreset === 'worker'
                       ? 'bg-primary text-on-primary'
@@ -1850,7 +2380,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                       ? 'No read-only permissions available on your account'
                       : 'Select read-only permissions from your account'
                   }
-                  onClick={() => applyPreset(readOnlyPresetScopes)}
+                  onClick={() => applyPreset('read_only', readOnlyPresetScopes)}
                   className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     activePreset === 'read_only'
                       ? 'bg-primary text-on-primary'
@@ -1863,7 +2393,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                   type="button"
                   aria-pressed={activePreset === 'all'}
                   disabled={createToken.isPending}
-                  onClick={() => applyPreset(allMyScopes)}
+                  onClick={() => applyPreset('all', allMyScopes)}
                   className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                     activePreset === 'all'
                       ? 'bg-primary text-on-primary'
@@ -1881,33 +2411,57 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 rounded-lg border border-outline-variant bg-surface-container-low/60 p-4">
-                {availableDomainGroups.map((group) => (
-                  <fieldset key={group.label} className="space-y-2">
+                {availableDomainGroups.map(([category, items]) => (
+                  <fieldset key={category} className="space-y-2">
                     <legend className="text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant">
-                      {group.label}
+                      {category}
                     </legend>
-                    {group.permissions.map((perm) => {
-                      const checked = selectedScopes.includes(perm);
+                    {items.map((item) => {
+                      const checked = selectedScopes.includes(item.permission);
+                      const hasCatalogLabel = item.label !== item.permission;
+                      const inputId = `${modalTitleId}-scope-${item.permission}`;
                       return (
-                        <label
-                          key={perm}
-                          className="flex items-center gap-2.5 cursor-pointer select-none"
+                        <div
+                          key={item.permission}
+                          className="flex items-start gap-2.5 rounded-lg p-1.5 text-xs hover:bg-surface"
                         >
-                          <input
-                            type="checkbox"
+                          <Checkbox
+                            id={inputId}
                             checked={checked}
                             aria-invalid={scopesError ? true : undefined}
-                            onChange={() => toggleScope(perm)}
-                            className="h-4 w-4 rounded border-outline-variant text-primary accent-primary focus:ring-primary"
+                            onChange={() => toggleScope(item.permission)}
+                            className="mt-0.5 shrink-0"
                           />
-                          <span
-                            className={`rounded-full border border-outline-variant bg-surface px-2.5 py-0.5 font-mono text-xs ${
-                              checked ? 'text-on-surface font-medium' : 'text-on-surface-variant'
-                            }`}
-                          >
-                            {perm}
-                          </span>
-                        </label>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <label
+                                htmlFor={inputId}
+                                className={`cursor-pointer select-none ${
+                                  hasCatalogLabel
+                                    ? 'font-medium text-on-surface'
+                                    : 'font-mono text-on-surface'
+                                }`}
+                              >
+                                {item.label}
+                              </label>
+                              {hasCatalogLabel && (
+                                <code className="font-mono text-[11px] text-on-surface-variant">
+                                  {item.permission}
+                                </code>
+                              )}
+                              {item.high_risk && (
+                                <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+                                  High risk
+                                </span>
+                              )}
+                            </div>
+                            {item.description && (
+                              <p className="mt-0.5 text-[11px] text-on-surface-variant">
+                                {item.description}
+                              </p>
+                            )}
+                          </div>
+                        </div>
                       );
                     })}
                   </fieldset>

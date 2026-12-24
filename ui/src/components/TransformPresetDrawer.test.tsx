@@ -104,6 +104,43 @@ function renderHarness(props?: { initialColumnRule?: PolicyColumnRule; canPrevie
 }
 
 describe('TransformPresetDrawer', () => {
+  it('uses semantic scrim backdrop classes in light and dark mode and preserves 360px/460px drawer widths', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderHarness({ canPreview: false });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+    const backdrop = screen.getByRole('presentation');
+    expect(backdrop).toHaveClass('justify-end', 'bg-scrim/40', 'dark:bg-scrim/60');
+    expect(backdrop).not.toHaveClass('bg-slate-900/25');
+    expect(screen.getByTestId('transform-preset-drawer')).toHaveClass(
+      'max-w-[360px]',
+      'border-l',
+      'border-outline',
+    );
+
+    unmount();
+
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'payload_json',
+        action: 'json_mask',
+        classification: 'phi.direct',
+      },
+    });
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+    const wideBackdrop = screen.getByRole('presentation');
+    expect(wideBackdrop).toHaveClass('justify-end', 'bg-scrim/40', 'dark:bg-scrim/60');
+    expect(wideBackdrop).not.toHaveClass('bg-slate-900/25');
+    expect(screen.getByTestId('transform-preset-drawer')).toHaveClass(
+      'max-w-[460px]',
+      'border-l',
+      'border-outline',
+    );
+  });
+
   it('renders as an accessible modal dialog, traps Tab and Shift+Tab focus, handles two-stage Escape, and restores trigger focus', async () => {
     const user = userEvent.setup();
     renderHarness({ canPreview: false });
@@ -1945,7 +1982,7 @@ describe('TransformPresetDrawer', () => {
     expect(within(castCard).getByRole('combobox', { name: 'Leaf action' })).toBeDisabled();
   });
 
-  it('associates When condition validation errors via FormField, focuses the input, and clears error attributes on edit', async () => {
+  it('associates When condition validation errors via FormField and clears error attributes on edit', async () => {
     const user = userEvent.setup();
     const onApply = vi.fn();
     const onClose = vi.fn();
@@ -1997,16 +2034,17 @@ describe('TransformPresetDrawer', () => {
     expect(predicateInput).not.toHaveAttribute('aria-describedby');
     expect(predicateInput).toHaveClass('border-outline');
     expect(predicateInput).not.toHaveClass('border-rose-600');
+    expect(applyButton).toBeEnabled();
 
-    // Clear the predicate and attempt to apply override.
+    // Clearing the predicate disables Apply Override and associates the inline FormField error.
     await user.clear(predicateInput);
-    await user.click(applyButton);
 
+    expect(applyButton).toBeDisabled();
     expect(onApply).not.toHaveBeenCalled();
     expect(onClose).not.toHaveBeenCalled();
 
     // Input exposes aria-invalid="true", aria-describedby pointing to the role="alert" element id,
-    // rose error border, and receives focus directly.
+    // and rose error border with an aria-hidden icon beside the alert message.
     const alert = within(dialog).getByRole('alert');
     expect(alert).toHaveTextContent('Enter a row predicate expression.');
     expect(alert.id).toBeTruthy();
@@ -2015,7 +2053,6 @@ describe('TransformPresetDrawer', () => {
     expect(predicateInput).toHaveAttribute('aria-invalid', 'true');
     expect(predicateInput).toHaveAttribute('aria-describedby', alert.id);
     expect(predicateInput).toHaveClass('border-rose-600');
-    expect(predicateInput).toHaveFocus();
 
     // Typing a new predicate clears aria-invalid, aria-describedby, the error border, and the alert.
     await user.paste("diagnosis_code LIKE 'Z%'");
@@ -2025,109 +2062,307 @@ describe('TransformPresetDrawer', () => {
     expect(predicateInput).not.toHaveClass('border-rose-600');
     expect(predicateInput).toHaveClass('border-outline');
     expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    expect(applyButton).toBeEnabled();
   });
 
-  it('reports invalid link group via FormErrorSummary and focuses Link group without marking When condition invalid', async () => {
+  it('renders mutually exclusive compiler status badges for passed, warning, and failed conditional previews and blocks Apply Override on errors', async () => {
     const user = userEvent.setup();
     const onApply = vi.fn();
     const onClose = vi.fn();
+    let previewMode: 'warning' | 'error' | 'pass' = 'warning';
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () => {
+        if (previewMode === 'error') {
+          return HttpResponse.json(
+            { error: { code: 'invalid_argument', message: 'Invalid SQL predicate syntax.' } },
+            { status: 422 },
+          );
+        }
+        return HttpResponse.json({
+          columns: [
+            {
+              column: 'mrn',
+              action: 'redact',
+              dropped: false,
+              samples: [{ input: 'MRN-1001', output: '****1001' }],
+              warnings:
+                previewMode === 'warning'
+                  ? ['HIPAA Safe Harbor recommends full redaction for direct PHI.']
+                  : [],
+            },
+          ],
+        });
+      }),
+    );
+
     const queryClient = createQueryClient();
-    const session = issueMockSession('alex.steward');
-    const fakeColumnRule: PolicyColumnRule = {
-      column: 'email',
-      action: 'fake',
-      classification: 'phi.direct',
-      key_name: 'patient-token-key',
-      transform_params: { kind: 'email' },
+    const session = issueMockSession('casey.admin');
+    const overrideTableRule: PolicyTableRule = {
+      ...SAMPLE_TABLE_RULE,
+      rows: [
+        {
+          when: "region = 'EU'",
+          column_overrides: {
+            mrn: { action: 'redact', transform_params: { mask_char: '*', keep_last: 4 } },
+          },
+        },
+      ],
     };
 
     render(
       <QueryClientProvider client={queryClient}>
-        <LiveAnnouncerProvider>
-          <SessionProvider initialSession={session}>
-            <TransformPresetDrawer
-              policyId={POLICY_CLINICAL}
-              snapshotId={SNAP_CLINICAL_FULL}
-              environment="lower-env"
-              tableRule={{
-                ...SAMPLE_TABLE_RULE,
-                columns: [fakeColumnRule],
-                rows: [
-                  {
-                    when: "diagnosis_code LIKE 'F%'",
-                    column_overrides: {
-                      email: {
-                        action: 'fake',
-                        key_name: 'patient-token-key',
-                        transform_params: { kind: 'email' },
-                      },
-                    },
-                  },
-                ],
-              }}
-              columnRule={fakeColumnRule}
-              presets={SAMPLE_PRESETS}
-              editable
-              canAuthor
-              canPreview={false}
-              onUpdateColumn={vi.fn()}
-              onClose={onClose}
-              conditionalOverride={{
-                rowRuleIndex: 0,
-                predicate: "diagnosis_code LIKE 'F%'",
-                override: {
-                  action: 'fake',
-                  key_name: 'patient-token-key',
-                  transform_params: { kind: 'email' },
-                },
-                onApply,
-              }}
-            />
-          </SessionProvider>
-        </LiveAnnouncerProvider>
+        <SessionProvider initialSession={session}>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={overrideTableRule}
+            columnRule={SAMPLE_COLUMN_RULE}
+            presets={SAMPLE_PRESETS}
+            editable
+            canAuthor
+            canPreview
+            onUpdateColumn={vi.fn()}
+            onClose={onClose}
+            conditionalOverride={{
+              rowRuleIndex: 0,
+              predicate: "region = 'EU'",
+              override: { action: 'redact', transform_params: { mask_char: '*', keep_last: 4 } },
+              onApply,
+            }}
+          />
+        </SessionProvider>
       </QueryClientProvider>,
     );
 
-    const dialog = screen.getByRole('dialog');
-    const predicateInput = within(dialog).getByLabelText('When condition');
-    const linkGroupInput = within(dialog).getByLabelText('Link group');
-    const applyButton = within(dialog).getByTestId('apply-override-button');
+    const dialog = screen.getByRole('dialog', { name: /configure conditional override/i });
 
-    // Enter an invalid link group while keeping When condition valid.
-    await user.click(linkGroupInput);
-    await user.paste('bad group!');
-    await user.click(applyButton);
+    // 1. Warning state: amber badge shown, green Compiler check passed never shown, Apply Override enabled.
+    const warningBadge = await within(dialog).findByTestId('compiler-check-warning-badge');
+    expect(warningBadge).toHaveTextContent('Passed with 1 warning');
+    expect(within(dialog).queryByTestId('compiler-check-passed-badge')).not.toBeInTheDocument();
+    expect(within(dialog).queryByTestId('compiler-check-failed-badge')).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('apply-override-button')).toBeEnabled();
 
-    expect(onApply).not.toHaveBeenCalled();
+    // 2. Error state: red failed badge shown, Apply Override disabled.
+    previewMode = 'error';
+    const predicateInput = within(dialog).getByLabelText(/when condition/i);
+    await user.clear(predicateInput);
+    await user.click(predicateInput);
+    await user.paste('region === INVALID');
 
-    // When condition must remain valid (no aria-invalid, no aria-describedby, valid border).
-    expect(predicateInput).not.toHaveAttribute('aria-invalid');
-    expect(predicateInput).not.toHaveAttribute('aria-describedby');
-    expect(predicateInput).toHaveClass('border-outline');
-    expect(predicateInput).not.toHaveClass('border-rose-600');
+    const failedBadge = await within(dialog).findByTestId('compiler-check-failed-badge');
+    expect(failedBadge).toHaveTextContent('Compiler check failed');
+    expect(within(dialog).queryByTestId('compiler-check-passed-badge')).not.toBeInTheDocument();
+    expect(within(dialog).queryByTestId('compiler-check-warning-badge')).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('apply-override-button')).toBeDisabled();
 
-    // Focus moves to the invalid Link group input and FormErrorSummary explains the blocker.
-    expect(linkGroupInput).toHaveAttribute('aria-invalid', 'true');
-    expect(linkGroupInput).toHaveFocus();
-    expect(
-      within(dialog).getByText('Fix the invalid link group before applying this override.'),
-    ).toBeInTheDocument();
+    // 3. Passed with 0 warnings: green Compiler check passed badge shown and Apply Override enabled.
+    previewMode = 'pass';
+    await user.clear(predicateInput);
+    await user.click(predicateInput);
+    await user.paste("region = 'US'");
 
-    // Fixing the link group clears the override error summary and allows applying the override.
-    await user.clear(linkGroupInput);
-    await user.paste('patient_identity');
+    const passedBadge = await within(dialog).findByTestId('compiler-check-passed-badge');
+    expect(passedBadge).toHaveTextContent('Compiler check passed');
+    expect(within(dialog).queryByTestId('compiler-check-warning-badge')).not.toBeInTheDocument();
+    expect(within(dialog).queryByTestId('compiler-check-failed-badge')).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('apply-override-button')).toBeEnabled();
 
-    expect(
-      within(dialog).queryByText('Fix the invalid link group before applying this override.'),
-    ).not.toBeInTheDocument();
-
-    await user.click(applyButton);
+    await user.click(within(dialog).getByTestId('apply-override-button'));
     expect(onApply).toHaveBeenCalledTimes(1);
-    expect(onApply).toHaveBeenCalledWith("diagnosis_code LIKE 'F%'", {
-      action: 'fake',
-      key_name: 'patient-token-key',
-      transform_params: { kind: 'email', link_group: 'patient_identity' },
-    });
     expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps link-group validation errors on Link group, blocks Apply Override without polluting When condition, and allows Apply when canPreview is false', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('casey.admin');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={SAMPLE_TABLE_RULE}
+            columnRule={SAMPLE_COLUMN_RULE}
+            presets={SAMPLE_PRESETS}
+            editable
+            canAuthor
+            canPreview={false}
+            onUpdateColumn={vi.fn()}
+            onClose={onClose}
+            conditionalOverride={{
+              rowRuleIndex: 0,
+              predicate: "region = 'EU'",
+              override: { action: 'fake', transform_params: { kind: 'first_name' } },
+              onApply,
+            }}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /configure conditional override/i });
+    const applyBtn = within(dialog).getByTestId('apply-override-button');
+    // Allowed when canPreview is false and fields are valid.
+    expect(applyBtn).toBeEnabled();
+
+    // Enter invalid link group.
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    await user.click(linkGroupInput);
+    await user.paste('invalid group!');
+
+    expect(
+      within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+    expect(applyBtn).toBeDisabled();
+
+    // Editing When condition must not clear the Link group error or pollute When condition.
+    const predicateInput = within(dialog).getByLabelText(/when condition/i);
+    await user.clear(predicateInput);
+    await user.click(predicateInput);
+    await user.paste("region = 'APAC'");
+    expect(
+      within(dialog).getByText(/ascii letters, numbers, underscores, and hyphens/i),
+    ).toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(/fix the invalid link group before applying/i),
+    ).not.toBeInTheDocument();
+    expect(applyBtn).toBeDisabled();
+
+    // Clearing the invalid link group re-enables Apply Override.
+    await user.click(within(dialog).getByRole('button', { name: /clear link group/i }));
+    expect(applyBtn).toBeEnabled();
+
+    // Empty predicate disables Apply Override.
+    await user.clear(predicateInput);
+    expect(applyBtn).toBeDisabled();
+
+    await user.click(predicateInput);
+    await user.paste("region = 'APAC'");
+    expect(applyBtn).toBeEnabled();
+    await user.click(applyBtn);
+    expect(onApply).toHaveBeenCalledWith("region = 'APAC'", {
+      action: 'fake',
+      transform_params: { kind: 'first_name' },
+    });
+  });
+
+  it('guards dirty conditional override edits with an inline discard confirmation bar on close, Cancel, backdrop click, and Escape', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('casey.admin');
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={SAMPLE_TABLE_RULE}
+            columnRule={SAMPLE_COLUMN_RULE}
+            presets={SAMPLE_PRESETS}
+            editable
+            canAuthor
+            canPreview={false}
+            onUpdateColumn={vi.fn()}
+            onClose={onClose}
+            conditionalOverride={{
+              rowRuleIndex: 0,
+              predicate: "region = 'EU'",
+              override: { action: 'redact', transform_params: { mask_char: '*', keep_last: 4 } },
+              siblingColumns: ['dob', 'ssn'],
+              onApply: vi.fn(),
+            }}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /configure conditional override/i });
+
+    // Shared-predicate notice lists all sibling columns.
+    const notice = within(dialog).getByTestId('shared-predicate-notice');
+    expect(notice).toHaveTextContent(
+      /shared condition: editing this predicate also updates sibling overrides dob and ssn\./i,
+    );
+
+    // Clean drawer closes immediately without confirmation.
+    await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    onClose.mockClear();
+
+    // Make the drawer dirty by editing the predicate.
+    const predicateInput = within(dialog).getByLabelText(/when condition/i);
+    await user.clear(predicateInput);
+    await user.click(predicateInput);
+    await user.paste("region = 'US'");
+
+    // 1. Cancel shows inline discard bar; Keep editing preserves edits.
+    await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+    expect(onClose).not.toHaveBeenCalled();
+    const confirmBar = within(dialog).getByTestId('override-discard-confirm-bar');
+    expect(within(confirmBar).getByRole('button', { name: /keep editing/i })).toHaveFocus();
+    await user.click(within(confirmBar).getByRole('button', { name: /keep editing/i }));
+    expect(within(dialog).queryByTestId('override-discard-confirm-bar')).not.toBeInTheDocument();
+    expect(predicateInput).toHaveValue("region = 'US'");
+
+    // 2. Header close button shows inline discard bar; Escape dismisses the bar back to editing.
+    await user.click(
+      within(dialog).getByRole('button', { name: /close conditional override panel/i }),
+    );
+    expect(within(dialog).getByTestId('override-discard-confirm-bar')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(within(dialog).queryByTestId('override-discard-confirm-bar')).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 3. Escape while dirty shows inline discard bar.
+    await user.keyboard('{Escape}');
+    expect(within(dialog).getByTestId('override-discard-confirm-bar')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: /keep editing/i }));
+
+    // 4. Backdrop click while dirty shows inline discard bar; Discard changes closes the drawer.
+    const backdrop = dialog.parentElement;
+    expect(backdrop).not.toBeNull();
+    fireEvent.mouseDown(backdrop!);
+    expect(within(dialog).getByTestId('override-discard-confirm-bar')).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: /discard changes/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // Rerender without siblingColumns to confirm notice is omitted.
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={SAMPLE_TABLE_RULE}
+            columnRule={SAMPLE_COLUMN_RULE}
+            presets={SAMPLE_PRESETS}
+            editable
+            canAuthor
+            canPreview={false}
+            onUpdateColumn={vi.fn()}
+            onClose={onClose}
+            conditionalOverride={{
+              rowRuleIndex: 0,
+              predicate: "region = 'EU'",
+              override: { action: 'redact', transform_params: { mask_char: '*', keep_last: 4 } },
+              onApply: vi.fn(),
+            }}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+    expect(within(dialog).queryByTestId('shared-predicate-notice')).not.toBeInTheDocument();
   });
 });

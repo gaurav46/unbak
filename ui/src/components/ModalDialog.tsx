@@ -10,6 +10,12 @@ import { ScrollableRegion } from './ScrollableRegion';
 const FOCUSABLE_SELECTOR =
   'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
 
+const openDialogStack: symbol[] = [];
+
+function isTopmostDialog(id: symbol): boolean {
+  return openDialogStack.length > 0 && openDialogStack[openDialogStack.length - 1] === id;
+}
+
 function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
   if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
     return false;
@@ -45,6 +51,8 @@ export interface ModalDialogProps {
   /** Optional fallback element to focus on close when the original trigger has unmounted. */
   returnFocusRef?: RefObject<HTMLElement | null>;
   preventClose?: boolean;
+  /** Optional callback invoked when Escape or a backdrop click is blocked by `preventClose`. */
+  onPreventedClose?: () => void;
   restoreFocusRef?: RefObject<boolean>;
   backdropClassName?: string;
   className?: string;
@@ -98,6 +106,7 @@ export function ModalDialog({
   initialFocusRef,
   returnFocusRef,
   preventClose = false,
+  onPreventedClose,
   restoreFocusRef,
   backdropClassName = DEFAULT_BACKDROP_CLASS,
   className = DEFAULT_DIALOG_CLASS,
@@ -112,8 +121,10 @@ export function ModalDialog({
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const bodyScrollRef = useRef<HTMLDivElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const dialogIdRef = useRef<symbol | null>(null);
   const onCloseRef = useRef(onClose);
   const preventCloseRef = useRef(preventClose);
+  const onPreventedCloseRef = useRef(onPreventedClose);
   const initialFocusRefRef = useRef(initialFocusRef);
   const returnFocusRefRef = useRef(returnFocusRef);
   const restoreFocusRefRef = useRef(restoreFocusRef);
@@ -121,13 +132,18 @@ export function ModalDialog({
   useEffect(() => {
     onCloseRef.current = onClose;
     preventCloseRef.current = preventClose;
+    onPreventedCloseRef.current = onPreventedClose;
     initialFocusRefRef.current = initialFocusRef;
     returnFocusRefRef.current = returnFocusRef;
     restoreFocusRefRef.current = restoreFocusRef;
-  }, [onClose, preventClose, initialFocusRef, returnFocusRef, restoreFocusRef]);
+  }, [onClose, preventClose, onPreventedClose, initialFocusRef, returnFocusRef, restoreFocusRef]);
 
   useEffect(() => {
     if (!open) return;
+
+    const dialogId = Symbol('ModalDialog');
+    dialogIdRef.current = dialogId;
+    openDialogStack.push(dialogId);
 
     const active = document.activeElement;
     previousFocusRef.current =
@@ -151,13 +167,22 @@ export function ModalDialog({
     }
 
     const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isTopmostDialog(dialogId)) {
+        return;
+      }
+
       if (event.key === 'Escape') {
-        if (!event.defaultPrevented && !preventCloseRef.current) {
-          event.preventDefault();
-          if (restoreFocusRefRef.current) {
-            restoreFocusRefRef.current.current = true;
+        if (!event.defaultPrevented) {
+          if (!preventCloseRef.current) {
+            event.preventDefault();
+            if (restoreFocusRefRef.current) {
+              restoreFocusRefRef.current.current = true;
+            }
+            onCloseRef.current();
+          } else if (onPreventedCloseRef.current) {
+            event.preventDefault();
+            onPreventedCloseRef.current();
           }
-          onCloseRef.current();
         }
         return;
       }
@@ -193,6 +218,13 @@ export function ModalDialog({
     document.addEventListener('keydown', handleKeyDown);
     return () => {
       document.removeEventListener('keydown', handleKeyDown);
+      const stackIdx = openDialogStack.lastIndexOf(dialogId);
+      if (stackIdx !== -1) {
+        openDialogStack.splice(stackIdx, 1);
+      }
+      if (dialogIdRef.current === dialogId) {
+        dialogIdRef.current = null;
+      }
       const shouldRestore = restoreFocusRefRef.current ? restoreFocusRefRef.current.current : true;
       if (shouldRestore) {
         const prev = previousFocusRef.current;
@@ -257,11 +289,19 @@ export function ModalDialog({
       className={backdropClassName}
       role="presentation"
       onMouseDown={(e) => {
-        if (e.target === e.currentTarget && !preventClose) {
-          if (restoreFocusRef) {
-            restoreFocusRef.current = true;
+        if (
+          e.target === e.currentTarget &&
+          dialogIdRef.current !== null &&
+          isTopmostDialog(dialogIdRef.current)
+        ) {
+          if (!preventClose) {
+            if (restoreFocusRef) {
+              restoreFocusRef.current = true;
+            }
+            onClose();
+          } else {
+            onPreventedClose?.();
           }
-          onClose();
         }
       }}
     >

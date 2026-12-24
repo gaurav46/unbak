@@ -1,16 +1,26 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Loader2,
   Server,
   Terminal,
 } from 'lucide-react';
 import { useSystemStatus, useSystemWorkers } from '../api/hooks';
 import type { WorkerHealthStatus, WorkerStatus } from '../api/types';
+import {
+  deriveSystemStatusDisplay,
+  statusDotClass,
+  statusPillClasses,
+  statusTextClass,
+} from '../lib/systemStatusDisplay';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import type { AppRoute } from '../lib/router';
+import { QueryErrorBanner } from './QueryErrorBanner';
+import { ScrollableRegion } from './ScrollableRegion';
 
 export function formatWorkerUptime(uptimeSecs: number): string {
   if (!Number.isFinite(uptimeSecs) || uptimeSecs <= 0) return '0s';
@@ -93,8 +103,11 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
 
-  const systemStatusQuery = useSystemStatus();
-  const workersQuery = useSystemWorkers({ enabled: open });
+  const systemStatusQuery = useSystemStatus({ active: open });
+  const workersQuery = useSystemWorkers({ enabled: open, active: open });
+
+  const hasError = systemStatusQuery.isError || workersQuery.isError;
+  const isWorkerAgingPaused = workersQuery.isError;
 
   useDismissiblePopover({
     open,
@@ -104,32 +117,30 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
   });
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || isWorkerAgingPaused) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 5_000);
     return () => window.clearInterval(timer);
-  }, [open]);
+  }, [open, isWorkerAgingPaused]);
 
-  const status = systemStatusQuery.data;
-  const activeCount = status?.active_workers_count ?? 0;
-  const staleCount = status?.stale_workers_count ?? 0;
-  const fleetStatus = status?.fleet_status ?? 'offline';
-  const isEphemeral = status?.ephemeral ?? false;
-  const isHealthy = fleetStatus === 'healthy' && activeCount > 0;
-  const isDegraded = fleetStatus === 'degraded';
+  const display = deriveSystemStatusDisplay({
+    status: systemStatusQuery.data,
+    isLoading: systemStatusQuery.isLoading,
+    isError: systemStatusQuery.isError,
+    workersError: workersQuery.isError,
+  });
 
-  const pillLabel = status
-    ? activeCount > 0
-      ? `Workers: ${activeCount} online`
-      : '0 workers online'
-    : 'Workers: …';
-
-  const pillClass = isHealthy
-    ? 'bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100'
-    : isDegraded
-      ? 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
-      : 'bg-amber-50 text-amber-950 border-amber-300 hover:bg-amber-100';
+  const workerEffectiveNowMs = isWorkerAgingPaused
+    ? workersQuery.dataUpdatedAt || nowMs
+    : Math.max(nowMs, workersQuery.dataUpdatedAt);
 
   const workers = workersQuery.data ?? [];
+  const isRetrying = systemStatusQuery.isFetching || workersQuery.isFetching;
+
+  const handleRetry = () => {
+    setNowMs(Date.now());
+    void systemStatusQuery.refetch();
+    void workersQuery.refetch();
+  };
 
   const handleOpenSystemStatusTab = () => {
     setOpen(false);
@@ -142,7 +153,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
         ref={triggerRef}
         type="button"
         data-testid="worker-fleet-header-pill"
-        aria-label={pillLabel}
+        aria-label={display.pill.label}
         aria-expanded={open}
         aria-haspopup="dialog"
         aria-controls={open ? 'system-status-popover' : undefined}
@@ -150,18 +161,30 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
           setNowMs(Date.now());
           setOpen((prev) => !prev);
         }}
-        className={`inline-flex items-center gap-1 sm:gap-1.5 rounded-full border px-2 py-1 sm:px-3 sm:py-1.5 text-xs font-semibold transition-colors ${pillClass} ${
+        className={`inline-flex items-center gap-1 sm:gap-1.5 rounded-full border px-2 py-1 sm:px-3 sm:py-1.5 text-xs font-semibold transition-colors ${statusPillClasses(display.pill.tone)} ${
           open ? 'ring-2 ring-primary/30' : ''
         }`}
       >
-        {isHealthy ? (
+        {display.pill.icon === 'healthy' ? (
           <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
+        ) : display.pill.icon === 'error' ? (
+          <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-700" aria-hidden="true" />
+        ) : display.pill.icon === 'loading' ? (
+          <Loader2
+            className="h-3.5 w-3.5 shrink-0 animate-spin text-on-surface-variant"
+            aria-hidden="true"
+          />
         ) : (
-          <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+          <AlertTriangle
+            className={`h-3.5 w-3.5 shrink-0 ${
+              display.pill.tone === 'error' ? 'text-rose-700' : 'text-amber-700'
+            }`}
+            aria-hidden="true"
+          />
         )}
-        <span className="hidden sm:inline whitespace-nowrap">{pillLabel}</span>
+        <span className="hidden sm:inline whitespace-nowrap">{display.pill.label}</span>
         <span className="sm:hidden whitespace-nowrap" aria-hidden="true">
-          {status ? activeCount : '…'}
+          {display.pill.compactLabel}
         </span>
         {open ? (
           <ChevronUp
@@ -199,47 +222,74 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
 
           <div className="my-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-surface-container-low px-3 py-2.5 text-xs">
             <div className="flex items-center gap-2">
-              <span className="h-2 w-2 rounded-full bg-emerald-600" aria-hidden="true" />
+              <span
+                className={`h-2 w-2 rounded-full ${statusDotClass(display.api.tone)}`}
+                aria-hidden="true"
+              />
               <span className="text-on-surface">
-                Control Plane API: <span className="font-semibold text-emerald-700">Healthy</span>
+                Control Plane API:{' '}
+                <span
+                  data-testid="popover-api-status"
+                  className={`font-semibold ${statusTextClass(display.api.tone)}`}
+                >
+                  {display.api.label}
+                </span>
               </span>
             </div>
             <div className="flex items-center gap-2">
               <span
-                className={`h-2 w-2 rounded-full ${isEphemeral ? 'bg-rose-600' : 'bg-emerald-600'}`}
+                className={`h-2 w-2 rounded-full ${statusDotClass(display.storage.tone)}`}
                 aria-hidden="true"
               />
               <span className="text-on-surface">
                 Storage:{' '}
                 <span
-                  className={`font-semibold ${isEphemeral ? 'text-rose-700' : 'text-emerald-700'}`}
+                  data-testid="popover-storage-status"
+                  className={`font-semibold ${statusTextClass(display.storage.tone)}`}
                 >
-                  {isEphemeral ? 'In-memory' : (status?.storage_mode ?? 'Unknown')}
+                  {display.storage.badgeLabel}
                 </span>
               </span>
             </div>
           </div>
 
-          {workersQuery.isLoading ? (
+          {hasError && (
+            <QueryErrorBanner
+              error={systemStatusQuery.error ?? workersQuery.error}
+              title="Unable to load system status"
+              onRetry={handleRetry}
+              isRetrying={isRetrying}
+              className="px-3 py-2.5"
+              testId="system-status-popover-error"
+            />
+          )}
+
+          {!hasError && workersQuery.isLoading ? (
             <p className="py-4 text-center text-xs text-on-surface-variant">
               Loading worker fleet status…
             </p>
           ) : workers.length === 0 ? (
-            <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-950">
-              <div className="flex items-start gap-2">
-                <Server className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-                <div className="space-y-1">
-                  <p className="font-semibold">No active unbak-worker instances detected</p>
-                  <p className="text-amber-900">
-                    Start an <code className="font-mono font-semibold">unbak-worker</code> process
-                    pointing at this control plane. It will appear here automatically on its first
-                    poll.
-                  </p>
+            !hasError && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3 text-xs text-amber-950">
+                <div className="flex items-start gap-2">
+                  <Server className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                  <div className="space-y-1">
+                    <p className="font-semibold">No active unbak-worker instances detected</p>
+                    <p className="text-amber-900">
+                      Start an <code className="font-mono font-semibold">unbak-worker</code> process
+                      pointing at this control plane. It will appear here automatically on its first
+                      poll.
+                    </p>
+                  </div>
                 </div>
               </div>
-            </div>
+            )
           ) : (
-            <div className="divide-y divide-slate-200 max-h-72 overflow-y-auto">
+            <ScrollableRegion
+              axis="y"
+              ariaLabel="Tracked unbak-worker instances"
+              className={`divide-y divide-slate-200 max-h-72 ${hasError ? 'mt-3' : ''}`}
+            >
               {workers.map((worker) => {
                 const badge = workerHealthBadgeMeta(worker.status);
                 const activityLabel = formatWorkerActivity(worker);
@@ -261,12 +311,14 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
                         </span>
                       </div>
                       <span className="shrink-0 font-mono text-[11px] tabular-nums text-on-surface-variant">
-                        Last seen {formatWorkerLastSeen(worker.last_seen_at, nowMs)}
+                        Last seen {formatWorkerLastSeen(worker.last_seen_at, workerEffectiveNowMs)}
+                        {isWorkerAgingPaused ? ' (stale)' : ''}
                       </span>
                     </div>
                     <div className="flex items-center justify-between gap-2 text-xs text-on-surface-variant">
                       <span className="font-mono text-[11px] tabular-nums">
-                        Uptime {formatWorkerUptime(worker.uptime_secs)}
+                        Uptime{' '}
+                        {worker.status === 'offline' ? '—' : formatWorkerUptime(worker.uptime_secs)}
                       </span>
                       <span
                         className={`truncate ${
@@ -281,13 +333,14 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
                   </div>
                 );
               })}
-            </div>
+            </ScrollableRegion>
           )}
 
-          {staleCount > 0 && (
+          {!systemStatusQuery.isError && display.fleet.staleCount > 0 && (
             <p className="mt-2 border-t border-slate-200 pt-2 text-[11px] text-amber-800">
-              {staleCount} worker{staleCount === 1 ? ' has' : 's have'} not sent a heartbeat in over
-              15 seconds.
+              {display.fleet.staleCount} worker
+              {display.fleet.staleCount === 1 ? ' has' : 's have'} not sent a heartbeat in over 15
+              seconds.
             </p>
           )}
         </div>
@@ -336,7 +389,7 @@ export function WorkerOfflineBanner({
         <button
           type="button"
           onClick={onOpenSystemStatus}
-          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400 bg-white px-3 py-1 text-xs font-semibold text-amber-950 hover:bg-amber-100 transition-colors:bg-amber-900"
+          className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-amber-400 bg-white px-3 py-1 text-xs font-semibold text-amber-950 hover:bg-amber-100 transition-colors"
         >
           <Terminal className="h-3.5 w-3.5" aria-hidden="true" />
           Open System Status
