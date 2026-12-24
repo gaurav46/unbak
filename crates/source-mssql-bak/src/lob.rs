@@ -918,18 +918,18 @@ impl LobScratch {
     }
 
     fn clear(&mut self) {
-        self.permits.clear();
         self.out.clear();
         self.stack.clear();
         self.visited.clear();
+        self.permits.clear();
     }
 }
 
 /// Borrowed view of a reassembled LOB / row-overflow column value backed by [`LobScratch`].
 ///
-/// Dropping this guard immediately releases all acquired [`BudgetPermit`] reservations back to
-/// [`ByteBudget`] and shrinks [`LobScratch::out`] back to a bounded retention cap if an oversized
-/// cell expanded the buffer.
+/// Dropping this guard clears and shrinks [`LobScratch::out`] back to a bounded retention cap if
+/// an oversized cell expanded the buffer before releasing all acquired [`BudgetPermit`]
+/// reservations back to [`ByteBudget`].
 #[derive(Debug)]
 pub(crate) struct ReassembledLobRef<'a> {
     scratch: &'a mut LobScratch,
@@ -954,13 +954,15 @@ impl ReassembledLobRef<'_> {
 
 impl Drop for ReassembledLobRef<'_> {
     fn drop(&mut self) {
-        self.scratch.permits.clear();
+        // Clear and shrink oversized heap capacity before releasing BudgetPermits so
+        // memory is freed before bytes are returned to ByteBudget.
         self.scratch.out.clear();
         if self.scratch.out.capacity() > self.retain_cap {
             self.scratch.out.shrink_to(self.retain_cap);
         }
         self.scratch.stack.clear();
         self.scratch.visited.clear();
+        self.scratch.permits.clear();
     }
 }
 
