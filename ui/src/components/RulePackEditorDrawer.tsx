@@ -18,7 +18,7 @@ import {
   TextInput,
   focusFieldById,
 } from './FormControls';
-import { ModalDialog } from './ModalDialog';
+import { SlideOverDrawer } from './SlideOverDrawer';
 
 const SENSITIVITY_LABELS: readonly ClassificationLabel[] = [
   'phi.direct',
@@ -327,14 +327,13 @@ function RulePackEditorDrawerContent({
   const displayError = localError ?? serverError;
 
   return (
-    <ModalDialog
+    <SlideOverDrawer
       open
       onClose={onClose}
       labelledBy={titleId}
       initialFocusRef={nameInputRef}
       preventClose={saving}
-      backdropClassName="fixed inset-0 z-50 flex justify-end bg-scrim/40 dark:bg-scrim/60"
-      className="flex h-full w-full max-w-[460px] flex-col border-l border-outline bg-white shadow-2xl"
+      widthClassName="max-w-[460px]"
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-6 py-4">
           <div className="min-w-0">
@@ -733,6 +732,6 @@ function RulePackEditorDrawerContent({
           })}
         </div>
       </div>
-    </ModalDialog>
+    </SlideOverDrawer>
   );
 }

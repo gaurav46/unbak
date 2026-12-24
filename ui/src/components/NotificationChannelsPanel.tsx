@@ -400,7 +400,23 @@ export function NotificationChannelsPanel({
     [channels, effectiveDeliveryChannelFilter],
   );
 
+  const activeEmailChannelCount = useMemo(
+    () => channels.filter((ch) => ch.kind === 'email' && ch.enabled).length,
+    [channels],
+  );
+  const totalEmailChannelCount = useMemo(
+    () => channels.filter((ch) => ch.kind === 'email').length,
+    [channels],
+  );
+  const hasBoundSmtpSecret = Boolean(smtpSettings?.secret_id);
+  const isSmtpEndpointLocked = !canManageKeys && hasBoundSmtpSecret;
+  const isSmtpSecretLocked = !canManageKeys;
+  const isSmtpQuerySuccess = smtpQuery.isSuccess;
+
   const openSmtpDialog = useCallback(() => {
+    if (!isSmtpQuerySuccess) {
+      return;
+    }
     setSmtpHost(smtpSettings?.host ?? '');
     setSmtpPort(String(smtpSettings?.port ?? 587));
     setSmtpTlsMode(smtpSettings?.tls_mode ?? 'starttls');
@@ -410,7 +426,7 @@ export function NotificationChannelsPanel({
     setSmtpFieldErrors({});
     setSmtpDialogError(null);
     setSmtpDialogOpen(true);
-  }, [smtpSettings]);
+  }, [isSmtpQuerySuccess, smtpSettings]);
 
   const handleSaveSmtpSettings = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
@@ -470,20 +486,22 @@ export function NotificationChannelsPanel({
   };
 
   const commitRecipientDraft = useCallback(
-    (rawDraft: string): { next: string[]; error?: string } => {
+    (rawDraft: string): { next: string[]; remainingDraft: string; error?: string } => {
       const tokens = rawDraft
         .split(/[\s,;]+/)
         .map((token) => token.trim())
         .filter(Boolean);
       if (tokens.length === 0) {
-        return { next: recipients };
+        return { next: recipients, remainingDraft: '' };
       }
       const next = [...recipients];
       const seen = new Set(next.map((email) => email.toLowerCase()));
-      for (const token of tokens) {
+      for (let i = 0; i < tokens.length; i += 1) {
+        const token = tokens[i]!;
         if (!isValidEmailAddress(token)) {
           return {
             next,
+            remainingDraft: tokens.slice(i).join(', '),
             error: `"${token}" is not a valid email address.`,
           };
         }
@@ -494,13 +512,14 @@ export function NotificationChannelsPanel({
         if (next.length >= MAX_EMAIL_RECIPIENTS) {
           return {
             next,
+            remainingDraft: tokens.slice(i).join(', '),
             error: `At most ${MAX_EMAIL_RECIPIENTS} recipient email addresses are allowed per channel.`,
           };
         }
         seen.add(lower);
         next.push(token);
       }
-      return { next };
+      return { next, remainingDraft: '' };
     },
     [recipients],
   );
@@ -509,12 +528,12 @@ export function NotificationChannelsPanel({
     if (ev.key === 'Enter' || ev.key === ',' || ev.key === ';') {
       ev.preventDefault();
       if (!recipientDraft.trim()) return;
-      const { next, error } = commitRecipientDraft(recipientDraft);
+      const { next, remainingDraft, error } = commitRecipientDraft(recipientDraft);
       setRecipients(next);
+      setRecipientDraft(remainingDraft);
       if (error) {
         setFieldErrors((prev) => ({ ...prev, recipients: error }));
       } else {
-        setRecipientDraft('');
         setFieldErrors((prev) => (prev.recipients ? { ...prev, recipients: undefined } : prev));
       }
     } else if (ev.key === 'Backspace' && recipientDraft === '' && recipients.length > 0) {
@@ -525,12 +544,12 @@ export function NotificationChannelsPanel({
 
   const handleRecipientBlur = () => {
     if (!recipientDraft.trim()) return;
-    const { next, error } = commitRecipientDraft(recipientDraft);
+    const { next, remainingDraft, error } = commitRecipientDraft(recipientDraft);
     setRecipients(next);
+    setRecipientDraft(remainingDraft);
     if (error) {
       setFieldErrors((prev) => ({ ...prev, recipients: error }));
     } else {
-      setRecipientDraft('');
       setFieldErrors((prev) => (prev.recipients ? { ...prev, recipients: undefined } : prev));
     }
   };
@@ -689,15 +708,13 @@ export function NotificationChannelsPanel({
       if (committed.next.length !== recipients.length) {
         setRecipients(committed.next);
       }
+      if (committed.remainingDraft !== recipientDraft) {
+        setRecipientDraft(committed.remainingDraft);
+      }
       if (committed.error) {
         nextFieldErrors.recipients = committed.error;
-      } else {
-        if (recipientDraft.trim()) {
-          setRecipientDraft('');
-        }
-        if (effectiveRecipients.length === 0) {
-          nextFieldErrors.recipients = 'Add at least one valid recipient email address.';
-        }
+      } else if (effectiveRecipients.length === 0) {
+        nextFieldErrors.recipients = 'Add at least one valid recipient email address.';
       }
     } else if (!trimmedUrl.startsWith('https://')) {
       nextFieldErrors.url =
@@ -975,6 +992,21 @@ export function NotificationChannelsPanel({
               <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
                 Checking…
               </span>
+            ) : smtpQuery.isError ? (
+              <div role="alert" className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-800">
+                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                  Could not load SMTP relay
+                </span>
+                <button
+                  type="button"
+                  disabled={smtpQuery.isFetching}
+                  onClick={() => void smtpQuery.refetch()}
+                  className="shrink-0 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100/60 disabled:opacity-50"
+                >
+                  {smtpQuery.isFetching ? 'Retrying…' : 'Retry'}
+                </button>
+              </div>
             ) : smtpSettings?.configured ? (
               <>
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800">
@@ -1000,7 +1032,15 @@ export function NotificationChannelsPanel({
           </div>
           <OutlinedButton
             onClick={openSmtpDialog}
-            className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold"
+            disabled={smtpQuery.isLoading || smtpQuery.isError}
+            title={
+              smtpQuery.isError
+                ? 'Retry loading workspace SMTP relay settings before configuring'
+                : smtpQuery.isLoading
+                  ? 'Waiting for workspace SMTP relay settings to load'
+                  : undefined
+            }
+            className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
           >
             Configure SMTP
           </OutlinedButton>
@@ -1063,7 +1103,7 @@ export function NotificationChannelsPanel({
               <EmptyState
                 icon={Bell}
                 title="No alert channels yet"
-                description="Add a Slack incoming webhook or HMAC-signed HTTPS endpoint on the right to receive real-time run failure, schema drift, and approval alerts."
+                description="Add an email alert channel, Slack incoming webhook, or HMAC-signed HTTPS endpoint on the right to receive real-time run failure, schema drift, and approval alerts."
                 surface="plain"
                 compact
               />
@@ -2081,13 +2121,34 @@ export function NotificationChannelsPanel({
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-slate-50/70 px-5 py-3.5">
             <div>
               {smtpSettings?.configured && (
-                <OutlinedButton
-                  disabled={clearSmtpSettings.isPending || updateSmtpSettings.isPending}
-                  onClick={() => void handleClearSmtpSettings()}
-                  className="rounded-lg px-3 py-1.5 text-xs text-rose-700 border-rose-200 hover:bg-rose-50"
-                >
-                  {clearSmtpSettings.isPending ? 'Clearing…' : 'Clear SMTP'}
-                </OutlinedButton>
+                <InlineConfirmAction
+                  triggerLabel="Clear SMTP"
+                  triggerDisabled={clearSmtpSettings.isPending || updateSmtpSettings.isPending}
+                  confirmLabel="Confirm clear"
+                  confirmPendingLabel="Clearing…"
+                  cancelLabel="Cancel"
+                  confirmGroupLabel="Confirm clear workspace SMTP relay"
+                  confirmSummary={
+                    activeEmailChannelCount > 0 ? (
+                      <span className="text-xs font-medium text-amber-800">
+                        Affects {activeEmailChannelCount} active email{' '}
+                        {activeEmailChannelCount === 1 ? 'channel' : 'channels'}
+                      </span>
+                    ) : totalEmailChannelCount > 0 ? (
+                      <span className="text-xs font-medium text-amber-800">
+                        Affects {totalEmailChannelCount} email{' '}
+                        {totalEmailChannelCount === 1 ? 'channel' : 'channels'}
+                      </span>
+                    ) : undefined
+                  }
+                  pending={clearSmtpSettings.isPending}
+                  onConfirm={handleClearSmtpSettings}
+                  triggerClassName="inline-flex items-center gap-1 rounded-lg border border-rose-600 bg-white px-3 py-1.5 text-xs font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-50"
+                  confirmClassName="rounded-lg bg-rose-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-rose-700 disabled:opacity-50"
+                  cancelClassName="rounded-lg border border-outline bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  confirmGroupClassName="flex flex-wrap items-center gap-2"
+                  confirmActionsClassName="inline-flex items-center gap-1.5 shrink-0"
+                />
               )}
             </div>
             <div className="flex items-center gap-2">
@@ -2109,57 +2170,92 @@ export function NotificationChannelsPanel({
         }
       >
         <div className="space-y-4 p-5">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <FormField
-              id="smtp-relay-host"
-              label="SMTP Host"
-              labelClassName="block text-xs font-semibold text-slate-700"
-              error={smtpFieldErrors.host}
-              className="sm:col-span-2 space-y-1.5"
-            >
-              {(controlProps) => (
-                <TextInput
-                  ref={smtpHostInputRef}
-                  {...controlProps}
-                  value={smtpHost}
-                  onChange={(ev) => {
-                    setSmtpHost(ev.target.value);
-                    if (smtpFieldErrors.host) {
-                      setSmtpFieldErrors((prev) => ({ ...prev, host: undefined }));
-                    }
-                  }}
-                  placeholder="smtp.corp.example.com"
-                  className="w-full rounded-lg px-3 py-2 text-xs font-mono"
-                  required
-                />
-              )}
-            </FormField>
+          <div className="space-y-1.5">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <FormField
+                id="smtp-relay-host"
+                label="SMTP Host"
+                labelClassName="block text-xs font-semibold text-slate-700"
+                error={smtpFieldErrors.host}
+                className="sm:col-span-2 space-y-1.5"
+              >
+                {(controlProps) => (
+                  <div className="relative">
+                    <TextInput
+                      ref={smtpHostInputRef}
+                      {...controlProps}
+                      disabled={isSmtpEndpointLocked}
+                      value={smtpHost}
+                      onChange={(ev) => {
+                        setSmtpHost(ev.target.value);
+                        if (smtpFieldErrors.host) {
+                          setSmtpFieldErrors((prev) => ({ ...prev, host: undefined }));
+                        }
+                      }}
+                      placeholder="smtp.corp.example.com"
+                      className={`w-full rounded-lg px-3 py-2 text-xs font-mono ${
+                        isSmtpEndpointLocked
+                          ? 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed'
+                          : ''
+                      }`}
+                      required
+                    />
+                    {isSmtpEndpointLocked && (
+                      <Lock
+                        className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </div>
+                )}
+              </FormField>
 
-            <FormField
-              id="smtp-relay-port"
-              label="Port"
-              labelClassName="block text-xs font-semibold text-slate-700"
-              error={smtpFieldErrors.port}
-              className="space-y-1.5"
-            >
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  type="number"
-                  min={1}
-                  max={65535}
-                  value={smtpPort}
-                  onChange={(ev) => {
-                    setSmtpPort(ev.target.value);
-                    if (smtpFieldErrors.port) {
-                      setSmtpFieldErrors((prev) => ({ ...prev, port: undefined }));
-                    }
-                  }}
-                  className="w-full rounded-lg px-3 py-2 text-xs font-mono"
-                  required
-                />
-              )}
-            </FormField>
+              <FormField
+                id="smtp-relay-port"
+                label="Port"
+                labelClassName="block text-xs font-semibold text-slate-700"
+                error={smtpFieldErrors.port}
+                className="space-y-1.5"
+              >
+                {(controlProps) => (
+                  <div className="relative">
+                    <TextInput
+                      {...controlProps}
+                      disabled={isSmtpEndpointLocked}
+                      type="number"
+                      min={1}
+                      max={65535}
+                      value={smtpPort}
+                      onChange={(ev) => {
+                        setSmtpPort(ev.target.value);
+                        if (smtpFieldErrors.port) {
+                          setSmtpFieldErrors((prev) => ({ ...prev, port: undefined }));
+                        }
+                      }}
+                      className={`w-full rounded-lg px-3 py-2 text-xs font-mono ${
+                        isSmtpEndpointLocked
+                          ? 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed'
+                          : ''
+                      }`}
+                      required
+                    />
+                    {isSmtpEndpointLocked && (
+                      <Lock
+                        className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </div>
+                )}
+              </FormField>
+            </div>
+            {isSmtpEndpointLocked && (
+              <p className="text-[11px] text-slate-600">
+                Host, port, and password secret require{' '}
+                <code className="font-mono">keys:manage</code> (Admin role) while a credential
+                secret is bound.
+              </p>
+            )}
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -2176,8 +2272,10 @@ export function NotificationChannelsPanel({
                 onChange={(ev) => {
                   const nextMode = ev.target.value as SmtpTlsMode;
                   setSmtpTlsMode(nextMode);
-                  if (nextMode === 'tls' && smtpPort === '587') setSmtpPort('465');
-                  if (nextMode === 'starttls' && smtpPort === '465') setSmtpPort('587');
+                  if (!isSmtpEndpointLocked) {
+                    if (nextMode === 'tls' && smtpPort === '587') setSmtpPort('465');
+                    if (nextMode === 'starttls' && smtpPort === '465') setSmtpPort('587');
+                  }
                 }}
                 className="w-full rounded-lg px-3 py-2 text-xs"
               >
@@ -2251,30 +2349,66 @@ export function NotificationChannelsPanel({
                   + New Secret
                 </OutlinedButton>
               </div>
-              <Select
-                id="smtp-relay-secret"
-                value={smtpSecretId}
-                onChange={(ev) => setSmtpSecretId(ev.target.value)}
-                className="w-full rounded-lg px-3 py-2 text-xs"
-              >
-                <option value="">None (unauthenticated relay)</option>
-                {smtpCredentialSecrets.map((sec) => (
-                  <option key={sec.id} value={sec.id}>
-                    {sec.name} (v{sec.version})
-                  </option>
-                ))}
-                {!hasSelectedSmtpSecretInList && (
-                  <option value={trimmedSmtpSecretId}>
-                    {legacySelectedSmtpSecret
-                      ? `${legacySelectedSmtpSecret.name} (${legacySelectedSmtpSecret.purpose})`
-                      : trimmedSmtpSecretId}
-                  </option>
-                )}
-              </Select>
+              {keysQuery.isLoading ? (
+                <LoadingStatus className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                  Loading SMTP credential secrets…
+                </LoadingStatus>
+              ) : keysQuery.isError ? (
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2"
+                >
+                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    Could not load SMTP credential secrets
+                  </span>
+                  <button
+                    type="button"
+                    disabled={keysQuery.isFetching}
+                    onClick={() => void keysQuery.refetch()}
+                    className="shrink-0 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100/60 disabled:opacity-50"
+                  >
+                    {keysQuery.isFetching ? 'Retrying…' : 'Retry'}
+                  </button>
+                </div>
+              ) : (
+                <Select
+                  id="smtp-relay-secret"
+                  disabled={isSmtpSecretLocked}
+                  value={smtpSecretId}
+                  onChange={(ev) => setSmtpSecretId(ev.target.value)}
+                  className={`w-full rounded-lg px-3 py-2 text-xs ${
+                    isSmtpSecretLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+                  }`}
+                >
+                  <option value="">None (unauthenticated relay)</option>
+                  {smtpCredentialSecrets.map((sec) => (
+                    <option key={sec.id} value={sec.id}>
+                      {sec.name} (v{sec.version})
+                    </option>
+                  ))}
+                  {!hasSelectedSmtpSecretInList && (
+                    <option value={trimmedSmtpSecretId}>
+                      {legacySelectedSmtpSecret
+                        ? `${legacySelectedSmtpSecret.name} (${legacySelectedSmtpSecret.purpose})`
+                        : trimmedSmtpSecretId}
+                    </option>
+                  )}
+                </Select>
+              )}
               <p className="text-[11px] text-slate-500">
-                Select an <code className="font-mono">smtp_credential</code> secret in{' '}
-                <code className="font-mono">unbak-keys</code>. Passwords are unwrapped in memory
-                only during delivery and never logged.
+                {isSmtpSecretLocked ? (
+                  <>
+                    Attaching or changing an SMTP credential secret requires{' '}
+                    <code className="font-mono">keys:manage</code> (Admin role).
+                  </>
+                ) : (
+                  <>
+                    Select an <code className="font-mono">smtp_credential</code> secret in{' '}
+                    <code className="font-mono">unbak-keys</code>. Passwords are unwrapped in memory
+                    only during delivery and never logged.
+                  </>
+                )}
               </p>
             </div>
           ) : (
@@ -2282,16 +2416,19 @@ export function NotificationChannelsPanel({
               id="smtp-relay-secret"
               label="SMTP Password Secret ID (optional UUID)"
               labelClassName="block text-xs font-semibold text-slate-700"
-              hint="Requires keys:manage to bind an smtp_credential secret."
+              hint="Attaching or changing an smtp_credential secret requires keys:manage (Admin role)."
               className="space-y-1.5"
             >
               {(controlProps) => (
                 <TextInput
                   {...controlProps}
+                  disabled={isSmtpSecretLocked}
                   value={smtpSecretId}
                   onChange={(ev) => setSmtpSecretId(ev.target.value)}
                   placeholder="Optional smtp_credential secret UUID"
-                  className="w-full rounded-lg px-3 py-2 text-xs font-mono"
+                  className={`w-full rounded-lg px-3 py-2 text-xs font-mono ${
+                    isSmtpSecretLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+                  }`}
                 />
               )}
             </FormField>

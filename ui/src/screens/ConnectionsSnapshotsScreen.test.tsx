@@ -4186,6 +4186,465 @@ describe('ConnectionsSnapshotsScreen', () => {
       ).not.toBeInTheDocument();
       expect(within(onboarding).getByText(/load or remove sample data/i)).toBeInTheDocument();
     });
+
+    it('shows the persistent Sample Dataset bar after dismissing Getting Started and lets an Operator reload or remove sample data', async () => {
+      const user = userEvent.setup();
+      let seeded = true;
+      let readinessFetches = 0;
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () => {
+          readinessFetches += 1;
+          return HttpResponse.json({
+            has_connections: seeded,
+            has_snapshots: seeded,
+            has_approver: false,
+          });
+        }),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    connection: {
+                      id: '5a000000-0000-4000-8000-000000000001',
+                      name: 'sample-clinical-bak',
+                      kind: 'mssql-bak',
+                      config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+                      secret_id: null,
+                      created_at: '2026-12-01T00:00:00Z',
+                      latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+                      is_sample: true,
+                    },
+                    snapshots: [
+                      {
+                        id: '5a000000-0000-4000-8000-000000000003',
+                        connection_id: '5a000000-0000-4000-8000-000000000001',
+                        snapshot_key: 'ClinicalDW_full_20261201.bak',
+                        database_name: 'ClinicalDW',
+                        discovered_at: '2026-12-01T00:00:00Z',
+                        is_sample: true,
+                      },
+                    ],
+                    discovery_jobs: [],
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    id: '5a000000-0000-4000-8000-000000000001',
+                    name: 'sample-clinical-bak',
+                    kind: 'mssql-bak',
+                    config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+                    secret_id: null,
+                    created_at: '2026-12-01T00:00:00Z',
+                    latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+                    is_sample: true,
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/connections/5a000000-0000-4000-8000-000000000001/snapshots`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    id: '5a000000-0000-4000-8000-000000000003',
+                    connection_id: '5a000000-0000-4000-8000-000000000001',
+                    snapshot_key: 'ClinicalDW_full_20261201.bak',
+                    database_name: 'ClinicalDW',
+                    discovered_at: '2026-12-01T00:00:00Z',
+                    is_sample: true,
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/sinks`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    id: '5a000000-0000-4000-8000-000000000002',
+                    name: 'sample-clickhouse-sandbox',
+                    kind: 'clickhouse',
+                    object_store_url: null,
+                    config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+                    secret_id: null,
+                    created_at: '2026-12-01T00:00:00Z',
+                    is_sample: true,
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, () => {
+          seeded = false;
+          return HttpResponse.json({
+            deleted: true,
+            connections_deleted: 1,
+            sinks_deleted: 1,
+            snapshots_deleted: 1,
+          });
+        }),
+      );
+
+      renderAppAs('riley.operator', 'connections');
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+
+      // While Getting Started is visible, the persistent bar must not duplicate controls.
+      expect(screen.queryByTestId('sample-dataset-bar')).not.toBeInTheDocument();
+
+      // Dismiss Getting Started -> persistent Sample Dataset Active bar appears.
+      await user.click(
+        within(onboarding).getByRole('button', { name: /dismiss getting started/i }),
+      );
+      const sampleBar = await screen.findByTestId('sample-dataset-bar');
+      expect(sampleBar).toHaveTextContent(/sample dataset active/i);
+      expect(sampleBar).toHaveTextContent(/1 source, 1 sink, 1 snapshot/i);
+      expect(
+        within(sampleBar).getByRole('button', { name: /reload sample dataset/i }),
+      ).toBeInTheDocument();
+
+      const fetchesBeforeDelete = readinessFetches;
+      await user.click(within(sampleBar).getByRole('button', { name: /remove sample data/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('sample-dataset-bar')).not.toBeInTheDocument();
+      });
+      await waitFor(() => {
+        expect(readinessFetches).toBeGreaterThan(fetchesBeforeDelete);
+      });
+      expect(screen.getByRole('button', { name: /open catalog/i })).toBeDisabled();
+    });
+
+    it('shows the persistent Sample Dataset bar when all five onboarding steps are complete and displays RBAC note for Viewers', async () => {
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: true,
+            has_snapshots: true,
+            has_approver: true,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json([
+            {
+              connection: {
+                id: '5a000000-0000-4000-8000-000000000001',
+                name: 'sample-clinical-bak',
+                kind: 'mssql-bak',
+                config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+                secret_id: null,
+                created_at: '2026-12-01T00:00:00Z',
+                latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+                is_sample: true,
+              },
+              snapshots: [
+                {
+                  id: '5a000000-0000-4000-8000-000000000003',
+                  connection_id: '5a000000-0000-4000-8000-000000000001',
+                  snapshot_key: 'ClinicalDW_full_20261201.bak',
+                  database_name: 'ClinicalDW',
+                  discovered_at: '2026-12-01T00:00:00Z',
+                  is_sample: true,
+                },
+              ],
+              discovery_jobs: [],
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json([
+            {
+              id: '5a000000-0000-4000-8000-000000000001',
+              name: 'sample-clinical-bak',
+              kind: 'mssql-bak',
+              config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+              secret_id: null,
+              created_at: '2026-12-01T00:00:00Z',
+              latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+              is_sample: true,
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/connections/5a000000-0000-4000-8000-000000000001/snapshots`, () =>
+          HttpResponse.json([
+            {
+              id: '5a000000-0000-4000-8000-000000000003',
+              connection_id: '5a000000-0000-4000-8000-000000000001',
+              snapshot_key: 'ClinicalDW_full_20261201.bak',
+              database_name: 'ClinicalDW',
+              discovered_at: '2026-12-01T00:00:00Z',
+              is_sample: true,
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/sinks`, () =>
+          HttpResponse.json([
+            {
+              id: '5a000000-0000-4000-8000-000000000002',
+              name: 'sample-clickhouse-sandbox',
+              kind: 'clickhouse',
+              object_store_url: null,
+              config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+              secret_id: null,
+              created_at: '2026-12-01T00:00:00Z',
+              is_sample: true,
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/policies`, () =>
+          HttpResponse.json([
+            {
+              id: '00000000-0000-4000-8008-000000000001',
+              name: 'clinical-policy',
+              description: null,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/pipelines`, () =>
+          HttpResponse.json([
+            {
+              id: '00000000-0000-4000-800a-000000000001',
+              name: 'clinical-pipeline',
+              connection_id: '5a000000-0000-4000-8000-000000000001',
+              sink_id: '5a000000-0000-4000-8000-000000000002',
+              policy_id: '00000000-0000-4000-8008-000000000001',
+              schedule: null,
+              enabled: true,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+          ]),
+        ),
+      );
+
+      renderAppAs('pat.viewer', 'connections');
+
+      const sampleBar = await screen.findByTestId('sample-dataset-bar');
+      expect(screen.queryByRole('region', { name: /getting started/i })).not.toBeInTheDocument();
+      expect(
+        within(sampleBar).queryByRole('button', { name: /reload sample dataset/i }),
+      ).not.toBeInTheDocument();
+      expect(
+        within(sampleBar).queryByRole('button', { name: /remove sample data/i }),
+      ).not.toBeInTheDocument();
+      expect(within(sampleBar).getByText(/load or remove sample data/i)).toBeInTheDocument();
+    });
+
+    it('renders a visible and dismissible alert when empty-state Load Sample Dataset fails after Getting Started is dismissed', async () => {
+      const user = userEvent.setup();
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: false,
+            has_snapshots: false,
+            has_approver: false,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.post(`${API_BASE}/onboarding/sample-dataset`, () =>
+          HttpResponse.json(
+            { error: { code: 'internal', message: 'Sample fixture storage is unavailable.' } },
+            { status: 500 },
+          ),
+        ),
+      );
+
+      renderAppAs('riley.operator', 'connections');
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      await user.click(
+        within(onboarding).getByRole('button', { name: /dismiss getting started/i }),
+      );
+
+      const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+      await user.click(
+        within(sourcesSection).getByRole('button', { name: /load sample dataset/i }),
+      );
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(/sample fixture storage is unavailable/i);
+
+      await user.click(
+        within(alert).getByRole('button', { name: /dismiss sample dataset error/i }),
+      );
+      expect(screen.queryByText(/sample fixture storage is unavailable/i)).not.toBeInTheDocument();
+    });
+
+    it('disables row and edit-form Test buttons with an explanatory reason for synthetic sample connectors', async () => {
+      const user = userEvent.setup();
+      let testRequests = 0;
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: true,
+            has_snapshots: true,
+            has_approver: false,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json([
+            {
+              connection: {
+                id: '5a000000-0000-4000-8000-000000000001',
+                name: 'sample-clinical-bak',
+                kind: 'mssql-bak',
+                config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+                secret_id: null,
+                created_at: '2026-12-01T00:00:00Z',
+                latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+                is_sample: true,
+              },
+              snapshots: [
+                {
+                  id: '5a000000-0000-4000-8000-000000000003',
+                  connection_id: '5a000000-0000-4000-8000-000000000001',
+                  snapshot_key: 'ClinicalDW_full_20261201.bak',
+                  database_name: 'ClinicalDW',
+                  discovered_at: '2026-12-01T00:00:00Z',
+                  is_sample: true,
+                },
+              ],
+              discovery_jobs: [],
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json([
+            {
+              id: '5a000000-0000-4000-8000-000000000001',
+              name: 'sample-clinical-bak',
+              kind: 'mssql-bak',
+              config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+              secret_id: null,
+              created_at: '2026-12-01T00:00:00Z',
+              latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+              is_sample: true,
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/connections/5a000000-0000-4000-8000-000000000001/snapshots`, () =>
+          HttpResponse.json([
+            {
+              id: '5a000000-0000-4000-8000-000000000003',
+              connection_id: '5a000000-0000-4000-8000-000000000001',
+              snapshot_key: 'ClinicalDW_full_20261201.bak',
+              database_name: 'ClinicalDW',
+              discovered_at: '2026-12-01T00:00:00Z',
+              is_sample: true,
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/sinks`, () =>
+          HttpResponse.json([
+            {
+              id: '5a000000-0000-4000-8000-000000000002',
+              name: 'sample-clickhouse-sandbox',
+              kind: 'clickhouse',
+              object_store_url: null,
+              config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+              secret_id: null,
+              created_at: '2026-12-01T00:00:00Z',
+              is_sample: true,
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.post(`${API_BASE}/connections/:id/test`, () => {
+          testRequests += 1;
+          return HttpResponse.json({ ok: true });
+        }),
+        http.post(`${API_BASE}/connections/test`, () => {
+          testRequests += 1;
+          return HttpResponse.json({ ok: true });
+        }),
+        http.post(`${API_BASE}/sinks/:id/test`, () => {
+          testRequests += 1;
+          return HttpResponse.json({ ok: true });
+        }),
+        http.post(`${API_BASE}/sinks/test`, () => {
+          testRequests += 1;
+          return HttpResponse.json({ ok: true });
+        }),
+      );
+
+      renderAppAs('riley.operator', 'connections');
+      const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+      const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+
+      await within(sourcesSection).findByText('sample-clinical-bak');
+      await within(sinksSection).findByText('sample-clickhouse-sandbox');
+
+      const sourceRowTestBtn = within(sourcesSection).getByRole('button', {
+        name: /test sample-clinical-bak/i,
+      });
+      expect(sourceRowTestBtn).toBeDisabled();
+      expect(sourceRowTestBtn).toHaveAttribute(
+        'title',
+        'Synthetic sample connectors use local fixtures and cannot run live probes.',
+      );
+      expect(sourceRowTestBtn).toHaveAccessibleDescription(/synthetic sample connectors/i);
+
+      const sinkRowTestBtn = within(sinksSection).getByRole('button', {
+        name: /test sample-clickhouse-sandbox/i,
+      });
+      expect(sinkRowTestBtn).toBeDisabled();
+      expect(sinkRowTestBtn).toHaveAttribute(
+        'title',
+        'Synthetic sample connectors use local fixtures and cannot run live probes.',
+      );
+      expect(sinkRowTestBtn).toHaveAccessibleDescription(/synthetic sample connectors/i);
+
+      // Open both edit forms and confirm their Test buttons are also disabled with disabledReason.
+      await user.click(
+        within(sourcesSection).getByRole('button', { name: /edit sample-clinical-bak/i }),
+      );
+      const sourceEditForm = within(sourcesSection).getByRole('form', {
+        name: /edit source connection sample-clinical-bak/i,
+      });
+      const sourceEditTestBtn = within(sourceEditForm).getByRole('button', {
+        name: /test connection/i,
+      });
+      expect(sourceEditTestBtn).toBeDisabled();
+      expect(sourceEditTestBtn).toHaveAttribute(
+        'title',
+        'Synthetic sample connectors use local fixtures and cannot run live probes.',
+      );
+      expect(sourceEditTestBtn).toHaveAccessibleDescription(/synthetic sample connectors/i);
+
+      await user.click(
+        within(sinksSection).getByRole('button', { name: /edit sample-clickhouse-sandbox/i }),
+      );
+      const sinkEditForm = within(sinksSection).getByRole('form', {
+        name: /edit target sink sample-clickhouse-sandbox/i,
+      });
+      const sinkEditTestBtn = within(sinkEditForm).getByRole('button', {
+        name: /test sink/i,
+      });
+      expect(sinkEditTestBtn).toBeDisabled();
+      expect(sinkEditTestBtn).toHaveAttribute(
+        'title',
+        'Synthetic sample connectors use local fixtures and cannot run live probes.',
+      );
+      expect(sinkEditTestBtn).toHaveAccessibleDescription(/synthetic sample connectors/i);
+
+      expect(testRequests).toBe(0);
+    });
   });
 
   it('conditionally renders PostgreSQL CA PEM input and optional mTLS disclosure for verify-ca/verify-full with PEM validation and PEM summary', async () => {
@@ -4358,5 +4817,195 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(
       screen.getByText(/discovery scan queued — waiting for an active unbak-worker…/i),
     ).toBeInTheDocument();
+  });
+
+  describe('guided SSH tunnel setup', () => {
+    it('shows upfront ssh-keyscan helper command with copy button, omits internal jargon, and defaults inline CreateSecretDialog to Bastion Password mode', async () => {
+      const user = userEvent.setup();
+      const writeText = vi.fn().mockResolvedValue(undefined);
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText },
+        configurable: true,
+      });
+
+      renderAppAs('casey.admin', 'connections');
+      const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+      await within(sourcesSection).findByText('claims-postgres');
+
+      await user.click(within(sourcesSection).getByRole('button', { name: /add source/i }));
+      const addForm = within(sourcesSection).getByRole('form', {
+        name: /register source connection/i,
+      });
+
+      await user.selectOptions(within(addForm).getByLabelText(/source kind/i), 'postgres');
+      await user.selectOptions(within(addForm).getByLabelText(/ssh tunnel method/i), 'password');
+
+      // Upfront ssh-keyscan command updates dynamically with entered host and port before submission.
+      const hostInput = within(addForm).getByLabelText(/tunnel host/i);
+      const portInput = within(addForm).getByLabelText(/tunnel port/i);
+      await user.click(hostInput);
+      await user.paste('bastion.prod.example.com');
+      await user.clear(portInput);
+      await user.paste('2222');
+
+      const expectedCommand = 'ssh-keyscan -p 2222 bastion.prod.example.com | ssh-keygen -lf -';
+      expect(within(addForm).getByText(expectedCommand)).toBeInTheDocument();
+
+      // Copy button writes the dynamic ssh-keyscan command to the clipboard.
+      await user.click(within(addForm).getByRole('button', { name: /copy ssh-keyscan command/i }));
+      expect(writeText).toHaveBeenCalledWith(expectedCommand);
+
+      // SSH tunnel helper text omits internal ADR 0008 and unbak-worker jargon.
+      const sshSection = within(addForm)
+        .getByLabelText(/ssh tunnel method/i)
+        .closest('div.rounded-lg');
+      expect(sshSection).not.toBeNull();
+      expect(sshSection).not.toHaveTextContent(/ADR 0008/i);
+      expect(sshSection).not.toHaveTextContent(/unbak-worker/i);
+
+      // Clicking + New Secret inside SSH Tunnel opens CreateSecretDialog defaulting to Bastion Password mode.
+      const newSecretBtns = within(addForm).getAllByRole('button', { name: /\+ new secret/i });
+      await user.click(newSecretBtns[0]!);
+      const secretDialog = await screen.findByRole('dialog');
+      expect(
+        within(secretDialog).getByRole('button', { name: /bastion password/i }),
+      ).toHaveAttribute('aria-pressed', 'true');
+      expect(
+        within(secretDialog).getByLabelText(/bastion password \(write-only\)/i),
+      ).toHaveAttribute('type', 'password');
+    });
+
+    it('restores keyboard focus after sample dataset actions without stealing focus from Getting Started', async () => {
+      const user = userEvent.setup();
+      let seeded = false;
+      const sampleConnection = {
+        id: '5a000000-0000-4000-8000-000000000001',
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: '5a000000-0000-4000-8000-000000000003',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: '5a000000-0000-4000-8000-000000000003',
+        connection_id: sampleConnection.id,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: '5a000000-0000-4000-8000-000000000002',
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: seeded,
+            has_snapshots: seeded,
+            has_approver: false,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    connection: sampleConnection,
+                    snapshots: [sampleSnapshot],
+                    discovery_jobs: [],
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json(seeded ? [sampleConnection] : []),
+        ),
+        http.get(`${API_BASE}/connections/${sampleConnection.id}/snapshots`, () =>
+          HttpResponse.json(seeded ? [sampleSnapshot] : []),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.post(`${API_BASE}/onboarding/sample-dataset`, () => {
+          seeded = true;
+          return HttpResponse.json({
+            created: true,
+            connection: sampleConnection,
+            sink: sampleSink,
+            snapshot: sampleSnapshot,
+            tables_count: 4,
+            suggestions_count: 5,
+          });
+        }),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, () => {
+          seeded = false;
+          return HttpResponse.json({
+            deleted: true,
+            connections_deleted: 1,
+            sinks_deleted: 1,
+            snapshots_deleted: 1,
+          });
+        }),
+      );
+
+      renderAppAs('riley.operator', 'connections');
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+      const sourcesHeading = screen.getByRole('heading', {
+        level: 2,
+        name: /source connections/i,
+      });
+
+      // 1. Load Sample Dataset from Source Connections EmptyState via Enter moves focus to #connections-heading.
+      const emptyStateLoadBtn = within(sourcesSection).getByRole('button', {
+        name: /load sample dataset/i,
+      });
+      emptyStateLoadBtn.focus();
+      await user.keyboard('{Enter}');
+
+      expect(await within(sourcesSection).findByText('sample-clinical-bak')).toBeInTheDocument();
+      await waitFor(() => {
+        expect(document.activeElement).not.toBe(document.body);
+        expect(sourcesHeading).toHaveFocus();
+      });
+
+      // 2. Remove Sample Data from Getting Started via Space moves focus to Load Sample Dataset in Getting Started.
+      const removeBtn = within(onboarding).getByRole('button', { name: /remove sample data/i });
+      removeBtn.focus();
+      await user.keyboard(' ');
+
+      await waitFor(() => {
+        expect(within(sourcesSection).queryByText('sample-clinical-bak')).not.toBeInTheDocument();
+      });
+      const gettingStartedLoadBtn = within(onboarding).getByRole('button', {
+        name: /load sample dataset/i,
+      });
+      await waitFor(() => {
+        expect(document.activeElement).not.toBe(document.body);
+        expect(gettingStartedLoadBtn).toHaveFocus();
+      });
+
+      // 3. Load Sample Dataset from Getting Started via Enter stays mounted and does not jump to #connections-heading.
+      gettingStartedLoadBtn.focus();
+      await user.keyboard('{Enter}');
+
+      expect(await within(sourcesSection).findByText('sample-clinical-bak')).toBeInTheDocument();
+      const reloadBtn = await within(onboarding).findByRole('button', {
+        name: /reload sample dataset/i,
+      });
+      expect(sourcesHeading).not.toHaveFocus();
+      expect(reloadBtn).toHaveFocus();
+    });
   });
 });
