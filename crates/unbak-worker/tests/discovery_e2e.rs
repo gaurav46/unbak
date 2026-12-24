@@ -1021,7 +1021,6 @@ struct RecordingDiscoveryClient {
     failed: std::sync::Mutex<Option<String>>,
 }
 
-#[async_trait::async_trait]
 impl DiscoveryLeaseClient for RecordingDiscoveryClient {
     async fn lease_next_discovery(
         &self,
