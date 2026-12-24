@@ -64,7 +64,7 @@ pub fn null_array(array: &dyn Array) -> ArrayRef {
     new_null_array(array.data_type(), array.len())
 }
 
-fn redact_str_into(value: &str, mask_char: char, keep_last: usize, out: &mut String) {
+pub(crate) fn redact_str_into(value: &str, mask_char: char, keep_last: usize, out: &mut String) {
     out.clear();
     let char_count = value.chars().count();
     let keep = if char_count <= keep_last {
