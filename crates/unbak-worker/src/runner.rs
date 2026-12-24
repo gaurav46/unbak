@@ -14,6 +14,10 @@ use jiff::Timestamp;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
+use unbak_core::channel::{
+    RecvOutcome, ReserveOutcome, SendOutcome, recv_cancellable, reserve_cancellable,
+    send_cancellable_blocking,
+};
 use unbak_core::{
     BudgetPermit, ByteBudget, CommitInfo, Ctx, Error, Partition, SendableBatchStream, Sink, Source,
     StageHandle, Transform,
@@ -165,76 +169,6 @@ impl<T> std::future::Future for CancelAndAbortOnDrop<T> {
     }
 }
 
-enum ReserveOutcome<'a, T> {
-    Permit(mpsc::Permit<'a, T>),
-    Closed,
-    Cancelled,
-}
-
-async fn reserve_cancellable<'a, T>(
-    tx: &'a mpsc::Sender<T>,
-    cancel: &CancellationToken,
-) -> ReserveOutcome<'a, T> {
-    if cancel.is_cancelled() {
-        return ReserveOutcome::Cancelled;
-    }
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => ReserveOutcome::Cancelled,
-        res = tx.reserve() => match res {
-            Ok(permit) => ReserveOutcome::Permit(permit),
-            Err(_) => ReserveOutcome::Closed,
-        }
-    }
-}
-
-enum RecvOutcome<T> {
-    Item(T),
-    Closed,
-    Cancelled,
-}
-
-async fn recv_cancellable<T>(
-    rx: &mut mpsc::Receiver<T>,
-    cancel: &CancellationToken,
-) -> RecvOutcome<T> {
-    if cancel.is_cancelled() {
-        return RecvOutcome::Cancelled;
-    }
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => RecvOutcome::Cancelled,
-        item = rx.recv() => match item {
-            Some(value) => RecvOutcome::Item(value),
-            None => RecvOutcome::Closed,
-        }
-    }
-}
-
-enum SendOutcome {
-    Sent,
-    Closed,
-    Cancelled,
-}
-
-async fn send_cancellable<T>(
-    tx: &mpsc::Sender<T>,
-    item: T,
-    cancel: &CancellationToken,
-) -> SendOutcome {
-    if cancel.is_cancelled() {
-        return SendOutcome::Cancelled;
-    }
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => SendOutcome::Cancelled,
-        res = tx.send(item) => match res {
-            Ok(()) => SendOutcome::Sent,
-            Err(_) => SendOutcome::Closed,
-        }
-    }
-}
-
 async fn send_error_cancellable(
     tx: &mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
     err: Error,
@@ -319,14 +253,15 @@ fn run_blocking_transform_worker(
             .rows_out
             .saturating_add(u64::try_from(current.num_rows()).unwrap_or(0));
 
-        match handle.block_on(send_cancellable(
+        match send_cancellable_blocking(
+            handle,
             tx,
+            worker_cancel,
             Ok(BudgetedBatch {
                 batch: current,
                 _permit: permit,
             }),
-            worker_cancel,
-        )) {
+        ) {
             SendOutcome::Sent => {}
             SendOutcome::Closed => {
                 return Err(WorkerError::Core(Error::transient(

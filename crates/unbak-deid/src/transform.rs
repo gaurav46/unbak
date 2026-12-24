@@ -834,7 +834,7 @@ mod tests {
     use super::*;
     use crate::date_shift::date_shift_array;
     use crate::entity::extract_entity_keys;
-    use crate::fake::fake_array;
+    use crate::fake::fake_array_with_link_group;
 
     fn col_meta(ordinal: u32, name: &str, logical_type: LogicalType, nullable: bool) -> ColumnMeta {
         ColumnMeta {
@@ -1177,21 +1177,23 @@ mod tests {
         let shift_key = keys.get_key("k-shift").await.expect("shift key");
         let extracted = extract_entity_keys(&batch, "patient_id").expect("keys");
 
-        let base_names = fake_array(
+        let base_names = fake_array_with_link_group(
             "name",
             batch.column(2).as_ref(),
             FakeKind::FirstName,
             &EntityType::Patient,
             &extracted,
+            None,
             &fake_key,
         )
         .expect("base names");
-        let vip_names = fake_array(
+        let vip_names = fake_array_with_link_group(
             "name",
             batch.column(2).as_ref(),
             FakeKind::LastName,
             &EntityType::Patient,
             &extracted,
+            None,
             &fake_key,
         )
         .expect("vip names");

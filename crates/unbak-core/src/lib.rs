@@ -11,12 +11,16 @@
 //! - Canonical governance classification labels: [`ClassificationLabel`].
 //! - Proleptic Gregorian civil calendar helpers: [`days_from_civil`], [`civil_from_days`], and
 //!   [`civil_from_unix_days`].
+//! - Cancellable bounded `mpsc` channel helpers: [`SendOutcome`], [`ReserveOutcome`],
+//!   [`RecvOutcome`], [`send_cancellable`], [`send_cancellable_blocking`],
+//!   [`reserve_cancellable`], and [`recv_cancellable`].
 
 #![forbid(unsafe_code)]
 
 pub mod budget;
 pub mod calendar;
 pub mod catalog;
+pub mod channel;
 pub mod classification;
 pub mod ctx;
 pub mod error;
@@ -30,6 +34,10 @@ pub mod traits;
 pub use budget::{BudgetPermit, BudgetStats, ByteBudget, MAX_BUDGET_CAPACITY};
 pub use calendar::{civil_from_days, civil_from_unix_days, days_from_civil};
 pub use catalog::{Catalog, ColumnMeta, ForeignKeyMeta, SourceCaps, TableId, TableMeta};
+pub use channel::{
+    RecvOutcome, ReserveOutcome, SendOutcome, recv_cancellable, reserve_cancellable,
+    send_cancellable, send_cancellable_blocking,
+};
 pub use classification::{ClassificationLabel, ParseClassificationLabelError};
 pub use ctx::{Ctx, KeyProvider, RunId};
 pub use error::{Error, ErrorKind, Result};

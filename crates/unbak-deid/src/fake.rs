@@ -13,9 +13,11 @@ use unbak_policy::{EntityType, FakeKind};
 use zeroize::Zeroizing;
 
 use crate::downcast;
+#[cfg(any(test, feature = "test-support"))]
+use crate::entity::hmac_sha256_framed;
 use crate::entity::{
     DOMAIN_FAKE, DOMAIN_FAKE_LINKED, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
-    EntityKeyColumn, FramedHmacPrefix, hmac_sha256_framed,
+    EntityKeyColumn, FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
 
@@ -189,6 +191,7 @@ const COMPANIES: [&str; 16] = [
 
 /// Generate a deterministic synthetic fake string seeded by length-prefixed, domain-separated
 /// `HMAC-SHA256(key, DOMAIN_FAKE, [entity_type, 0x01, entity_key, column_name])`.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn generate_fake(
     kind: FakeKind,
@@ -207,6 +210,7 @@ pub fn generate_fake(
 /// When `link_group` is `Some(group)`, derives the HMAC-SHA256 seed using [`DOMAIN_FAKE_LINKED`]
 /// and the trimmed group name instead of `column_name`, and aligns `FakeKind::LastName` with
 /// `FakeKind::FullName` / `FakeKind::Email` so linked columns describe the same synthetic person.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn generate_fake_opt(
     kind: FakeKind,
@@ -309,24 +313,6 @@ pub(crate) fn format_fake_into(
     }
 }
 
-/// Apply entity-consistent fake generation to an Arrow `Utf8` or `LargeUtf8` array.
-///
-/// Preserves `NULL` cells.
-///
-/// # Errors
-/// Returns [`DeidError::LengthMismatch`] if `entity_keys.len() != array.len()`, or
-/// [`DeidError::UnsupportedType`] for non-UTF-8 columns.
-pub fn fake_array(
-    column: &str,
-    array: &dyn Array,
-    kind: FakeKind,
-    entity_type: &EntityType,
-    entity_keys: &[Option<Sensitive<String>>],
-    key: &SecretBytes,
-) -> Result<ArrayRef> {
-    fake_array_with_link_group(column, array, kind, entity_type, entity_keys, None, key)
-}
-
 /// Apply entity-consistent fake generation with an optional `link_group` to an Arrow `Utf8` or
 /// `LargeUtf8` array.
 ///
@@ -347,7 +333,7 @@ pub fn fake_array_with_link_group(
     key: &SecretBytes,
 ) -> Result<ArrayRef> {
     let keys = EntityKeyColumn::from_slice(entity_keys);
-    fake_array_with_keys(
+    fake_array_with_cache(
         column,
         array,
         kind,
@@ -356,6 +342,9 @@ pub fn fake_array_with_link_group(
         None,
         link_group,
         key,
+        None,
+        #[cfg(test)]
+        None,
     )
 }
 
@@ -487,34 +476,6 @@ impl FakeSeedLookup<'_> {
         }
         self.absent_val.as_deref().unwrap_or("")
     }
-}
-
-/// Apply entity-consistent fake generation using a borrowed [`EntityKeyColumn`] view and optional
-/// sparse `row_indices` mapping each element of `array` to its original row in `entity_keys`.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn fake_array_with_keys(
-    column: &str,
-    array: &dyn Array,
-    kind: FakeKind,
-    entity_type: &EntityType,
-    entity_keys: &EntityKeyColumn<'_>,
-    row_indices: Option<&[usize]>,
-    link_group: Option<&str>,
-    key: &SecretBytes,
-) -> Result<ArrayRef> {
-    fake_array_with_cache(
-        column,
-        array,
-        kind,
-        entity_type,
-        entity_keys,
-        row_indices,
-        link_group,
-        key,
-        None,
-        #[cfg(test)]
-        None,
-    )
 }
 
 /// Apply entity-consistent fake generation with an optional per-batch [`LinkedFakeSeedCache`].
