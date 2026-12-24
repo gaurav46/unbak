@@ -64,7 +64,7 @@ pub fn null_array(array: &dyn Array) -> ArrayRef {
     new_null_array(array.data_type(), array.len())
 }
 
-fn redact_str_into(value: &str, mask_char: char, keep_last: usize, out: &mut String) {
+pub(crate) fn redact_str_into(value: &str, mask_char: char, keep_last: usize, out: &mut String) {
     out.clear();
     let char_count = value.chars().count();
     let keep = if char_count <= keep_last {
@@ -148,7 +148,7 @@ fn redact_utf8_array<O: OffsetSizeTrait>(
 
 /// Extract up to 3 ASCII digits into a stack buffer and apply HIPAA Safe Harbor low-population
 /// ZIP3 generalization without heap allocation.
-fn generalize_zip3_bytes(value: &str) -> [u8; 3] {
+pub(crate) fn generalize_zip3_bytes(value: &str) -> [u8; 3] {
     let mut digits = [0_u8; 3];
     let mut count = 0_usize;
     for b in value.bytes() {

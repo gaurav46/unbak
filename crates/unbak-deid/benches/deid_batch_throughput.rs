@@ -23,8 +23,8 @@ use unbak_deid::DeidTransform;
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
     ClassificationLabel, ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag,
-    FakeKind, GeneralizeMode, ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec,
-    PolicyState, RowPredicate, RowRule, TablePolicy,
+    FakeKind, GeneralizeMode, NoMatchFallback, ParseErrorFallback, PathMaskRule, PolicyCompiler,
+    PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -523,6 +523,251 @@ async fn build_semi_structured_transform(
     DeidTransform::from_plan(plan, keys)
         .await
         .expect("build semi-structured transform")
+}
+
+fn build_leaf_rules_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "leaf_rules_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Utf8, false),
+            col_meta(1, "payload_json", LogicalType::Utf8, false),
+            col_meta(2, "payload_xml", LogicalType::Utf8, false),
+            col_meta(3, "composite_ref", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("payload_json", DataType::Utf8, false),
+        Field::new("payload_xml", DataType::Utf8, false),
+        Field::new("composite_ref", DataType::Utf8, false),
+    ]));
+
+    let patient_ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:08}")).collect();
+    let json_docs: Vec<String> = (0..rows)
+        .map(|i| {
+            let zip = if i % 20 == 0 {
+                format!("036{:02}", i % 100)
+            } else {
+                format!("{:05}", 10_000 + (i % 89_000))
+            };
+            let year = 1950 + (i % 50);
+            let day = 1 + (i % 28);
+            let score = 20 + (i % 80);
+            let active = if i % 2 == 0 { "YES" } else { "NO" };
+            format!(
+                r#"{{"patient":{{"ssn":"900-{:02}-{:04}","zip":"{zip}","birth_date":"{year:04}-05-{day:02}","score":"{score}","active":"{active}","code":"REF-{i:06}-AB"}}}}"#,
+                10 + (i % 89),
+                i % 10_000
+            )
+        })
+        .collect();
+    let xml_docs: Vec<String> = (0..rows)
+        .map(|i| {
+            let zip = if i % 20 == 0 {
+                format!("036{:02}", i % 100)
+            } else {
+                format!("{:05}", 10_000 + (i % 89_000))
+            };
+            let year = 1950 + (i % 50);
+            let day = 1 + (i % 28);
+            let score = 20 + (i % 80);
+            let active = if i % 2 == 0 { "YES" } else { "NO" };
+            format!(
+                r#"<?xml version="1.0"?><record><patient ssn="900-{:02}-{:04}" zip="{zip}"><birth_date>{year:04}-05-{day:02}</birth_date><score>{score}</score><active>{active}</active><code>REF-{i:06}-AB</code></patient></record>"#,
+                10 + (i % 89),
+                i % 10_000
+            )
+        })
+        .collect();
+    let regex_refs: Vec<String> = (0..rows)
+        .map(|i| {
+            let zip = if i % 20 == 0 {
+                format!("036{:02}", i % 100)
+            } else {
+                format!("{:05}", 10_000 + (i % 89_000))
+            };
+            let active = if i % 2 == 0 { "YES" } else { "NO" };
+            format!(
+                "SSN=900-{:02}-{:04};ZIP={zip};ACTIVE={active};CODE=REF-{i:06}-AB",
+                10 + (i % 89),
+                i % 10_000
+            )
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(patient_ids)),
+            Arc::new(StringArray::from(json_docs)),
+            Arc::new(StringArray::from(xml_docs)),
+            Arc::new(StringArray::from(regex_refs)),
+        ],
+    )
+    .expect("leaf rules bench batch");
+
+    (meta, batch)
+}
+
+async fn build_leaf_rules_transform(meta: &TableMeta, keys: &EnvelopeKeyProvider) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-leaf-rules".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id.clone(),
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Drop),
+                ColumnPolicy::new(
+                    "payload_json",
+                    ColumnRule::JsonMask {
+                        path_rules: vec![
+                            PathMaskRule {
+                                path: "$.patient.ssn".to_owned(),
+                                rule: Box::new(ColumnRule::Redact {
+                                    mask_char: '*',
+                                    keep_last: 4,
+                                }),
+                            },
+                            PathMaskRule {
+                                path: "$.patient.zip".to_owned(),
+                                rule: Box::new(ColumnRule::Generalize {
+                                    mode: GeneralizeMode::Zip3SafeHarbor,
+                                }),
+                            },
+                            PathMaskRule {
+                                path: "$.patient.birth_date".to_owned(),
+                                rule: Box::new(ColumnRule::Generalize {
+                                    mode: GeneralizeMode::YearOnly,
+                                }),
+                            },
+                            PathMaskRule {
+                                path: "$.patient.score".to_owned(),
+                                rule: Box::new(ColumnRule::Generalize {
+                                    mode: GeneralizeMode::Bucket(10),
+                                }),
+                            },
+                            PathMaskRule {
+                                path: "$.patient.active".to_owned(),
+                                rule: Box::new(ColumnRule::Cast(LogicalType::Boolean)),
+                            },
+                            PathMaskRule {
+                                path: "$.patient.code".to_owned(),
+                                rule: Box::new(ColumnRule::CharacterScramble {
+                                    preserve_case: true,
+                                    consistent: true,
+                                    key_ref: Some(KEY_TOKENIZE.to_owned()),
+                                }),
+                            },
+                        ],
+                        on_parse_error: ParseErrorFallback::FailRun,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "payload_xml",
+                    ColumnRule::XmlMask {
+                        path_rules: vec![
+                            PathMaskRule {
+                                path: "//patient/@ssn".to_owned(),
+                                rule: Box::new(ColumnRule::Redact {
+                                    mask_char: '*',
+                                    keep_last: 4,
+                                }),
+                            },
+                            PathMaskRule {
+                                path: "//patient/@zip".to_owned(),
+                                rule: Box::new(ColumnRule::Generalize {
+                                    mode: GeneralizeMode::Zip3SafeHarbor,
+                                }),
+                            },
+                            PathMaskRule {
+                                path: "//patient/birth_date".to_owned(),
+                                rule: Box::new(ColumnRule::Generalize {
+                                    mode: GeneralizeMode::YearOnly,
+                                }),
+                            },
+                            PathMaskRule {
+                                path: "//patient/score".to_owned(),
+                                rule: Box::new(ColumnRule::Generalize {
+                                    mode: GeneralizeMode::Bucket(10),
+                                }),
+                            },
+                            PathMaskRule {
+                                path: "//patient/active".to_owned(),
+                                rule: Box::new(ColumnRule::Cast(LogicalType::Boolean)),
+                            },
+                            PathMaskRule {
+                                path: "//patient/code".to_owned(),
+                                rule: Box::new(ColumnRule::CharacterScramble {
+                                    preserve_case: true,
+                                    consistent: true,
+                                    key_ref: Some(KEY_TOKENIZE.to_owned()),
+                                }),
+                            },
+                        ],
+                        on_parse_error: ParseErrorFallback::FailRun,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "composite_ref",
+                    ColumnRule::RegexMask {
+                        regex_rules: vec![RegexMaskRule {
+                            pattern:
+                                r"SSN=([0-9-]+);ZIP=([0-9]{5});ACTIVE=(YES|NO);CODE=([A-Z0-9-]+)"
+                                    .to_owned(),
+                            group_rules: vec![
+                                ColumnRule::Redact {
+                                    mask_char: '*',
+                                    keep_last: 4,
+                                },
+                                ColumnRule::Generalize {
+                                    mode: GeneralizeMode::Zip3SafeHarbor,
+                                },
+                                ColumnRule::Cast(LogicalType::Boolean),
+                                ColumnRule::CharacterScramble {
+                                    preserve_case: true,
+                                    consistent: true,
+                                    key_ref: Some(KEY_TOKENIZE.to_owned()),
+                                },
+                            ],
+                        }],
+                        replace_all: false,
+                        on_no_match: NoMatchFallback::FailRun,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: table_id,
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+        ("payload_json".to_owned(), ClassificationLabel::Public),
+        ("payload_xml".to_owned(), ClassificationLabel::Public),
+        ("composite_ref".to_owned(), ClassificationLabel::Public),
+    ]);
+
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build leaf rules transform")
 }
 
 fn build_json_wildcard_array_batch(rows: usize) -> (TableMeta, RecordBatch) {
@@ -1032,6 +1277,10 @@ fn main() {
 
         let t_xml = build_semi_structured_transform(&meta_semi, &keys, false, true).await;
         bench_scenario("semi_structured_xml_multi_leaf", &t_xml, &batch_semi);
+
+        let (meta_leaf, batch_leaf) = build_leaf_rules_batch(SEMI_STRUCTURED_ROWS_PER_BATCH);
+        let t_leaf = build_leaf_rules_transform(&meta_leaf, &keys).await;
+        bench_scenario("leaf_rules_json_xml_regex", &t_leaf, &batch_leaf);
 
         let (meta_wc_json, batch_wc_json) =
             build_json_wildcard_array_batch(SEMI_STRUCTURED_ROWS_PER_BATCH);

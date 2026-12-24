@@ -364,11 +364,11 @@ fn apply_ordered_regex_rules<'a>(
                     LeafActionResult::ReplaceFpeBuf => {
                         out.push_str(ctx.scratch.fpe.out.as_str());
                     }
-                    LeafActionResult::ReplaceStr(s) => out.push_str(s),
-                    LeafActionResult::ReplaceOwned(mut owned) => {
-                        out.push_str(owned.as_str());
-                        owned.zeroize();
+                    LeafActionResult::ReplaceScrambleBuf => {
+                        out.push_str(ctx.scratch.scramble.as_str());
+                        ctx.scratch.scramble.clear_output_and_zeroize();
                     }
+                    LeafActionResult::ReplaceStr(s) => out.push_str(s),
                 }
                 inner_cursor = group_match.end();
             }
@@ -561,5 +561,111 @@ mod tests {
             err,
             Err(DeidError::RegexNoMatch { row_index: 2, .. })
         ));
+    }
+
+    #[test]
+    fn regex_mask_leaf_rules_reuse_scratch_and_zeroize_buffers() {
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".to_owned(), random_test_key());
+        keys.insert("k-shift".to_owned(), random_test_key());
+
+        let rules = vec![RegexMaskRule {
+            pattern:
+                r"^SSN=([0-9-]+);ZIP=([0-9]{5});FLAG=([A-Za-z]+);CODE=([A-Z0-9-]+);DT=([^;]+)$"
+                    .to_owned(),
+            group_rules: vec![
+                ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                },
+                ColumnRule::Generalize {
+                    mode: unbak_policy::GeneralizeMode::Zip3SafeHarbor,
+                },
+                ColumnRule::Cast(unbak_types::LogicalType::Boolean),
+                ColumnRule::CharacterScramble {
+                    preserve_case: true,
+                    consistent: true,
+                    key_ref: Some("k1".to_owned()),
+                },
+                ColumnRule::DateShift {
+                    key_ref: "k-shift".to_owned(),
+                    max_days: 30,
+                    entity_type: None,
+                    generalize_over_89: false,
+                },
+            ],
+        }];
+
+        let compiled = CompiledRegexMaskPlan::compile("ref", &rules, &EntityType::Patient, &keys)
+            .expect("compile plan");
+        let mut scratch = SemiStructuredScratch::default();
+        scratch.out_buf.reserve(64);
+        let initial_cap = scratch.out_buf.capacity();
+        let initial_ptr = scratch.out_buf.as_ptr();
+
+        let mut ctx = RowTransformCtx {
+            column: "ref",
+            entity_key_column: None,
+            key_row: 0,
+            batch_rows: 2,
+            entity_key: Some("PAT-1"),
+            date_ref: crate::date_shift::DateShiftRef::from_reference_date_days(
+                DEFAULT_REFERENCE_DATE_DAYS,
+            ),
+            entity_links: None,
+            date_offsets: None,
+            linked_fake_seeds: None,
+            scratch: &mut scratch,
+            date_shift_stats: None,
+            fake_seed_stats: None,
+        };
+
+        let mut out1 = String::new();
+        let matched1 = apply_ordered_regex_rules(
+            "SSN=900-00-1234;ZIP=03601;FLAG=YeS;CODE=REF-1234;DT=not-a-date",
+            &compiled,
+            false,
+            &mut ctx,
+            &mut out1,
+        )
+        .expect("apply row 1");
+        assert!(matched1);
+        assert!(out1.starts_with("SSN=***-**-1234;ZIP=000;FLAG=true;CODE="));
+        assert!(out1.ends_with(";DT=***-*-****"));
+        assert_eq!(ctx.scratch.out_buf, "");
+        assert_eq!(ctx.scratch.scramble.as_str(), "");
+
+        let mut out2 = String::new();
+        let matched2 = apply_ordered_regex_rules(
+            "SSN=900-00-5678;ZIP=90210;FLAG=maybe;CODE=REF-1234;DT=2024-99-99",
+            &compiled,
+            false,
+            &mut ctx,
+            &mut out2,
+        )
+        .expect("apply row 2");
+        assert!(matched2);
+        assert!(out2.starts_with("SSN=***-**-5678;ZIP=902;FLAG=maybe;CODE="));
+        assert!(out2.ends_with(";DT=****-**-**"));
+        assert_eq!(ctx.scratch.out_buf, "");
+        assert_eq!(ctx.scratch.scramble.as_str(), "");
+
+        // Consistent scramble produces the same CODE across both rows.
+        let code1 = out1
+            .split(";CODE=")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .expect("code1");
+        let code2 = out2
+            .split(";CODE=")
+            .nth(1)
+            .and_then(|s| s.split(';').next())
+            .expect("code2");
+        assert_eq!(code1, code2);
+        assert_eq!(code1.len(), "REF-1234".len());
+
+        // out_buf capacity and allocation pointer remained unchanged across repeated calls.
+        assert_eq!(ctx.scratch.out_buf.capacity(), initial_cap);
+        assert_eq!(ctx.scratch.out_buf.as_ptr(), initial_ptr);
     }
 }
