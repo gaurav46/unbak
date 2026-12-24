@@ -248,11 +248,13 @@ describe('WorkerFleetStatus and System Status', () => {
       within(popover).queryByText(/no active unbak-worker instances detected/i),
     ).not.toBeInTheDocument();
 
-    // Recover and click Retry in the popover
+    // Wait for any in-flight retry to settle so the Retry button is enabled before recovering and clicking
+    const errorBanner = within(popover).getByTestId('system-status-popover-error');
+    const retryButton = await within(errorBanner).findByRole('button', { name: 'Retry' });
+    await waitFor(() => {
+      expect(retryButton).toBeEnabled();
+    });
     failStatus = false;
-    const retryButton = within(
-      within(popover).getByTestId('system-status-popover-error'),
-    ).getByRole('button', { name: /retry/i });
     await user.click(retryButton);
 
     await waitFor(() => {
@@ -297,8 +299,12 @@ describe('WorkerFleetStatus and System Status', () => {
       within(popover).queryByText(/no active unbak-worker instances detected/i),
     ).not.toBeInTheDocument();
 
+    const retryButton = await within(errorBanner).findByRole('button', { name: 'Retry' });
+    await waitFor(() => {
+      expect(retryButton).toBeEnabled();
+    });
     failWorkers = false;
-    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+    await user.click(retryButton);
 
     expect(await within(popover).findByText('worker-prod-east-1')).toBeInTheDocument();
     expect(within(popover).queryByTestId('system-status-popover-error')).not.toBeInTheDocument();
