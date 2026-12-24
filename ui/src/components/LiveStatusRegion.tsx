@@ -198,21 +198,35 @@ export interface LoadingStatusProps {
   children: ReactNode;
   className?: string;
   as?: 'div' | 'p';
+  /** Optional `data-testid` for targeted testing. */
+  testId?: string;
 }
 
 /**
  * Shared accessible loading status message exposing `role="status"` (`aria-live="polite"`).
  */
-export function LoadingStatus({ children, className, as = 'div' }: LoadingStatusProps) {
+export function LoadingStatus({ children, className, as = 'div', testId }: LoadingStatusProps) {
   if (as === 'p') {
     return (
-      <p role="status" aria-live="polite" aria-atomic="true" className={className}>
+      <p
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid={testId}
+        className={className}
+      >
         {children}
       </p>
     );
   }
   return (
-    <div role="status" aria-live="polite" aria-atomic="true" className={className}>
+    <div
+      role="status"
+      aria-live="polite"
+      aria-atomic="true"
+      data-testid={testId}
+      className={className}
+    >
       {children}
     </div>
   );

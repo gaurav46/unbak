@@ -1,9 +1,9 @@
-import { useState, type KeyboardEvent } from 'react';
-import { Activity, AlertTriangle, RefreshCw } from 'lucide-react';
-import { errorMessage } from '../api/client';
+import { useId, useState, type KeyboardEvent } from 'react';
+import { Activity, RefreshCw } from 'lucide-react';
 import { usePipelineSyncSummary } from '../api/hooks';
 import type { PipelineSyncRunPoint, PipelineTableFreshness, TableSyncStatus } from '../api/types';
-import { OutlinedButton } from './FormControls';
+import { LoadingStatus } from './LiveStatusRegion';
+import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 
 export interface PipelineSyncStatusPanelProps {
@@ -150,41 +150,31 @@ export function PipelineSyncStatusPanel({
   const summaryQuery = usePipelineSyncSummary(pipelineId, { enabled: true, limit: 8 });
   const [hoveredStreamsIndex, setHoveredStreamsIndex] = useState<number | null>(null);
   const [hoveredRowsIndex, setHoveredRowsIndex] = useState<number | null>(null);
+  const patternBaseId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const failedHatchPatternId = `rows-failed-hatch-${patternBaseId}`;
 
   if (summaryQuery.isPending) {
     return (
-      <div
-        data-testid={`pipeline-sync-summary-loading-${pipelineId}`}
+      <LoadingStatus
+        testId={`pipeline-sync-summary-loading-${pipelineId}`}
         className="border-t border-slate-200 pt-4 text-xs text-slate-600 flex items-center gap-2"
       >
         <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-700" aria-hidden="true" />
         <span>Loading sync summary for {pipelineName}…</span>
-      </div>
+      </LoadingStatus>
     );
   }
 
   if (summaryQuery.isError) {
     return (
-      <div
-        data-testid={`pipeline-sync-summary-error-${pipelineId}`}
-        className="border-t border-slate-200 pt-4"
-      >
-        <div className="rounded-lg border border-rose-200 bg-rose-50/70 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-start gap-2 text-xs text-rose-900">
-            <AlertTriangle className="h-4 w-4 text-rose-700 shrink-0 mt-0.5" aria-hidden="true" />
-            <div>
-              <p className="font-semibold">Unable to load sync summary.</p>
-              <p className="text-rose-800/90 mt-0.5">{errorMessage(summaryQuery.error)}</p>
-            </div>
-          </div>
-          <OutlinedButton
-            onClick={() => void summaryQuery.refetch()}
-            disabled={summaryQuery.isFetching}
-            className="shrink-0 rounded-full px-3 py-1 text-xs font-semibold"
-          >
-            {summaryQuery.isFetching ? 'Retrying…' : 'Retry'}
-          </OutlinedButton>
-        </div>
+      <div className="border-t border-slate-200 pt-4">
+        <QueryErrorBanner
+          title="Unable to load sync summary."
+          error={summaryQuery.error}
+          onRetry={() => void summaryQuery.refetch()}
+          isRetrying={summaryQuery.isFetching}
+          testId={`pipeline-sync-summary-error-${pipelineId}`}
+        />
       </div>
     );
   }
@@ -274,7 +264,7 @@ export function PipelineSyncStatusPanel({
               <span aria-hidden="true">·</span>
               <span>{formatDurationCompact(activeStreamsRun.duration_secs)}</span>
               <span aria-hidden="true">·</span>
-              <span className="text-indigo-300">Click to open</span>
+              <span className="text-primary-container">Click to open</span>
             </div>
           )}
 
@@ -315,6 +305,7 @@ export function PipelineSyncStatusPanel({
                   key={run.run_id}
                   role="button"
                   tabIndex={0}
+                  aria-pressed={isSelected}
                   aria-label={ariaLabel}
                   data-testid={`streams-bar-${run.run_id}`}
                   className="cursor-pointer focus-ring-visible"
@@ -355,7 +346,7 @@ export function PipelineSyncStatusPanel({
                           width={barWidth}
                           height={otherHeight}
                           rx={3}
-                          className="fill-slate-300"
+                          className="fill-outline"
                         />
                       )}
                       {failedHeight > 0 && (
@@ -402,9 +393,35 @@ export function PipelineSyncStatusPanel({
             <h4 className="text-sm font-semibold text-slate-900">
               Rows loaded (last {summary.limit} syncs)
             </h4>
-            <span className="font-mono text-[11px] text-slate-600 tabular-nums">
-              {formatRowsRange(runs)}
-            </span>
+            <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-600">
+              <div
+                data-testid={`rows-chart-legend-${pipelineId}`}
+                className="flex items-center gap-3"
+              >
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2.5 w-2.5 rounded-xs bg-indigo-600" aria-hidden="true" />
+                  Synced
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <svg
+                    viewBox="0 0 10 10"
+                    className="h-2.5 w-2.5 rounded-xs shrink-0"
+                    aria-hidden="true"
+                  >
+                    <rect width="10" height="10" className="fill-rose-800" />
+                    <path
+                      d="M-2 8 L8 -2 M0 12 L12 0 M6 12 L12 6"
+                      className="stroke-white/80"
+                      strokeWidth={1.6}
+                    />
+                  </svg>
+                  Failed
+                </span>
+              </div>
+              <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+                {formatRowsRange(runs)}
+              </span>
+            </div>
           </div>
 
           {activeRowsRun && (
@@ -415,10 +432,16 @@ export function PipelineSyncStatusPanel({
               <span>{formatShortRunId(activeRowsRun.run_id)}</span>
               <span aria-hidden="true">·</span>
               <span className="tabular-nums">{activeRowsRun.rows_out.toLocaleString()} rows</span>
+              {activeRowsRun.status === 'failed' && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-rose-300">Failed</span>
+                </>
+              )}
               <span aria-hidden="true">·</span>
               <span>{formatDurationCompact(activeRowsRun.duration_secs)}</span>
               <span aria-hidden="true">·</span>
-              <span className="text-indigo-300">Click to open</span>
+              <span className="text-primary-container">Click to open</span>
             </div>
           )}
 
@@ -428,6 +451,17 @@ export function PipelineSyncStatusPanel({
             role="group"
             aria-label={`Rows loaded across last ${runs.length} syncs for ${pipelineName}`}
           >
+            <defs>
+              <pattern
+                id={failedHatchPatternId}
+                width={5}
+                height={5}
+                patternUnits="userSpaceOnUse"
+                patternTransform="rotate(45)"
+              >
+                <line x1={0} y1={0} x2={0} y2={5} className="stroke-white/75" strokeWidth={1.75} />
+              </pattern>
+            </defs>
             <line
               x1={8}
               y1={plotBottom}
@@ -441,17 +475,19 @@ export function PipelineSyncStatusPanel({
               const x = cx - barWidth / 2;
               const isSelected = selectedRunId === run.run_id;
               const isHovered = hoveredRowsIndex === idx;
+              const isFailed = run.status === 'failed';
               const ratio = maxRows > 0 ? run.rows_out / maxRows : 0;
               const barHeight = Math.max(6, Math.round(ratio * plotHeight));
               const y = plotBottom - barHeight;
 
-              const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.rows_out.toLocaleString()} rows loaded, ${formatDurationCompact(run.duration_secs)}. Click to open run details.`;
+              const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.rows_out.toLocaleString()} rows loaded, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`;
 
               return (
                 <g
                   key={run.run_id}
                   role="button"
                   tabIndex={0}
+                  aria-pressed={isSelected}
                   aria-label={ariaLabel}
                   data-testid={`rows-bar-${run.run_id}`}
                   className="cursor-pointer focus-ring-visible"
@@ -481,13 +517,38 @@ export function PipelineSyncStatusPanel({
                     height={barHeight}
                     rx={3}
                     className={
-                      isHovered || isSelected
-                        ? 'fill-indigo-700'
-                        : run.status === 'failed'
-                          ? 'fill-rose-800'
+                      isFailed
+                        ? isHovered || isSelected
+                          ? 'fill-rose-900'
+                          : 'fill-rose-800'
+                        : isHovered || isSelected
+                          ? 'fill-indigo-700'
                           : 'fill-indigo-600'
                     }
                   />
+                  {isFailed && (
+                    <rect
+                      x={x}
+                      y={y}
+                      width={barWidth}
+                      height={barHeight}
+                      rx={3}
+                      fill={`url(#${failedHatchPatternId})`}
+                      pointerEvents="none"
+                      aria-hidden="true"
+                    />
+                  )}
+                  {isFailed && barHeight <= 12 && (
+                    <text
+                      x={cx}
+                      y={y - 5}
+                      textAnchor="middle"
+                      aria-hidden="true"
+                      className="fill-rose-800 font-mono text-[9px] font-bold"
+                    >
+                      !
+                    </text>
+                  )}
                   <text
                     x={cx}
                     y={plotBottom + 18}

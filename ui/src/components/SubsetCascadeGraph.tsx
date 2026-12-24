@@ -652,33 +652,46 @@ export function SubsetCascadeGraph({
                     width: `${node.width}px`,
                     height: `${node.height}px`,
                   }}
-                  className={`absolute flex flex-col justify-between rounded-xl bg-white p-2.5 text-left transition-all focus-ring-visible ${
+                  className={`absolute flex flex-col justify-between rounded-xl ${
+                    isDimmed ? 'bg-slate-100' : 'bg-white'
+                  } p-2.5 text-left transition-all focus-ring-visible ${
                     isSelected
                       ? 'border-2 border-indigo-600 ring-2 ring-indigo-200 z-20'
                       : isSearchMatch
                         ? 'border-2 border-indigo-400 z-10'
-                        : 'border border-slate-300 hover:border-slate-500 z-10'
-                  } ${isDimmed ? 'opacity-45' : 'opacity-100'}`}
+                        : isDimmed
+                          ? 'border border-dashed border-slate-300 hover:border-slate-500 z-10'
+                          : 'border border-slate-300 hover:border-slate-500 z-10'
+                  }`}
                 >
                   <div className="flex items-center justify-between gap-1.5 w-full min-w-0">
                     <span
                       title={node.id}
                       className={`font-mono text-xs font-semibold truncate ${
-                        isSelected ? 'text-indigo-800' : 'text-slate-900'
+                        isSelected
+                          ? 'text-indigo-800'
+                          : isDimmed
+                            ? 'text-slate-600'
+                            : 'text-slate-900'
                       }`}
                     >
                       {node.id}
                     </span>
                     <span
-                      className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold leading-tight ${roleBadgeClass(
-                        node.step.role,
-                        node.step.isUnionTarget,
-                      )}`}
+                      className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold leading-tight ${
+                        isDimmed
+                          ? 'bg-slate-50 text-slate-600 border-slate-300'
+                          : roleBadgeClass(node.step.role, node.step.isUnionTarget)
+                      }`}
                     >
                       {roleLabel(node.step.role, node.step.samplePercent, node.step.isUnionTarget)}
                     </span>
                   </div>
-                  <div className="font-mono text-[11px] tabular-nums text-slate-600 truncate w-full">
+                  <div
+                    className={`font-mono text-[11px] tabular-nums truncate w-full ${
+                      isDimmed ? 'text-slate-500' : 'text-slate-600'
+                    }`}
+                  >
                     {est
                       ? formatTableRowFlow(est)
                       : `Wave ${node.waveIndex + 1} · ${node.step.incomingEdges.length} in`}
