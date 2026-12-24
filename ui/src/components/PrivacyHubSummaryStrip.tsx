@@ -1,6 +1,6 @@
-import { CheckCircle2, Lightbulb, ShieldAlert } from 'lucide-react';
+import { CheckCircle2, Download, Lightbulb, ShieldAlert } from 'lucide-react';
 import type { PolicyPrivacySummaryResponse } from '../api/types';
-import { ActionButton } from './FormControls';
+import { ActionButton, OutlinedButton } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 
@@ -13,6 +13,8 @@ export interface PrivacyHubSummaryStripProps {
   atRiskOnly: boolean;
   onToggleAtRiskOnly: () => void;
   onOpenRecommendations: () => void;
+  onExportCsv: () => void;
+  onExportJson: () => void;
   canAuthor: boolean;
 }
 
@@ -25,6 +27,8 @@ export function PrivacyHubSummaryStrip({
   atRiskOnly,
   onToggleAtRiskOnly,
   onOpenRecommendations,
+  onExportCsv,
+  onExportJson,
   canAuthor,
 }: PrivacyHubSummaryStripProps) {
   if (error) {
@@ -60,6 +64,7 @@ export function PrivacyHubSummaryStrip({
   const protectedPct = Math.round(summary.protected_pct);
   const notSensitivePct = Math.round(summary.not_sensitive_pct);
   const hasRecommendations = summary.total_recommendations > 0;
+  const exportDisabled = isLoading || summary.total_columns === 0;
 
   return (
     <section
@@ -107,20 +112,42 @@ export function PrivacyHubSummaryStrip({
           </div>
         </div>
 
-        <button
-          type="button"
-          aria-pressed={atRiskOnly}
-          data-testid="privacy-hub-at-risk-filter"
-          onClick={onToggleAtRiskOnly}
-          className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
-            atRiskOnly
-              ? 'border-rose-700 bg-rose-50 text-rose-800'
-              : 'border-outline bg-slate-50 text-slate-700 hover:bg-slate-100 hover:text-slate-900'
-          }`}
-        >
-          <span className="h-2 w-2 rounded-full bg-rose-600 shrink-0" aria-hidden="true" />
-          <span>At-Risk Only</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            aria-pressed={atRiskOnly}
+            data-testid="privacy-hub-at-risk-filter"
+            onClick={onToggleAtRiskOnly}
+            className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition-colors ${
+              atRiskOnly
+                ? 'border-rose-700 bg-rose-50 text-rose-800'
+                : 'border-outline bg-slate-50 text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+            }`}
+          >
+            <span className="h-2 w-2 rounded-full bg-rose-600 shrink-0" aria-hidden="true" />
+            <span>At-Risk Only</span>
+          </button>
+          <OutlinedButton
+            onClick={onExportCsv}
+            disabled={exportDisabled}
+            aria-label="Export CSV privacy report"
+            data-testid="privacy-hub-export-csv"
+            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            Export CSV
+          </OutlinedButton>
+          <OutlinedButton
+            onClick={onExportJson}
+            disabled={exportDisabled}
+            aria-label="Export JSON privacy report"
+            data-testid="privacy-hub-export-json"
+            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+          >
+            <Download className="h-3.5 w-3.5" aria-hidden="true" />
+            Export JSON
+          </OutlinedButton>
+        </div>
       </div>
 
       {/* Segmented horizontal progress bar */}

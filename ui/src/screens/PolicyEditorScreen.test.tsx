@@ -1112,7 +1112,7 @@ describe('PolicyEditorScreen', () => {
       await screen.findByText('v3');
 
       // Export clean v3 bundle.
-      await user.click(screen.getByRole('button', { name: /export json/i }));
+      await user.click(screen.getByRole('button', { name: /^export json$/i }));
       expect(downloadedBlobs).toHaveLength(1);
       const cleanExport = JSON.parse(await downloadedBlobs[0]!.text()) as PolicyExport;
       expect(cleanExport.export_version).toBe('1');
@@ -1132,7 +1132,7 @@ describe('PolicyEditorScreen', () => {
       await user.clear(entityType);
       await user.type(entityType, 'clinical_member');
 
-      await user.click(screen.getByRole('button', { name: /export json/i }));
+      await user.click(screen.getByRole('button', { name: /^export json$/i }));
       expect(downloadedBlobs).toHaveLength(2);
       const dirtyExport = JSON.parse(await downloadedBlobs[1]!.text()) as PolicyExport;
       const patientsTable = dirtyExport.version.definition.tables.find(
@@ -1243,7 +1243,7 @@ describe('PolicyEditorScreen', () => {
     renderAppAs('pat.viewer', 'policies');
     await screen.findByText('v3');
 
-    expect(screen.getByRole('button', { name: /export json/i })).toBeEnabled();
+    expect(screen.getByRole('button', { name: /^export json$/i })).toBeEnabled();
     const importBtn = screen.getByRole('button', { name: /import json/i });
     expect(importBtn).toBeDisabled();
     expect(importBtn).toHaveAccessibleDescription(
@@ -3607,6 +3607,7 @@ describe('PolicyEditorScreen', () => {
       not_sensitive_pct: 25,
       total_recommendations: 1,
       tables: [],
+      columns: [],
       recommendation_groups: [],
     });
 
@@ -3820,6 +3821,7 @@ describe('PolicyEditorScreen', () => {
       not_sensitive_pct: 0,
       total_recommendations: 0,
       tables: [],
+      columns: [],
       recommendation_groups: [],
     });
 

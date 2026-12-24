@@ -100,6 +100,7 @@ export type ColumnPreviewResult = Schemas['ColumnPreviewResult'];
 export type PolicyPreviewResponse = Schemas['PolicyPreviewResponse'];
 export type PolicyPrivacySummaryRequest = Schemas['PolicyPrivacySummaryRequest'];
 export type TablePrivacySummary = Schemas['TablePrivacySummary'];
+export type ColumnPrivacyStatus = Schemas['ColumnPrivacyStatus'];
 export type RecommendedColumnRule = Schemas['RecommendedColumnRule'];
 export type SensitivityRecommendationGroup = Schemas['SensitivityRecommendationGroup'];
 export type PolicyPrivacySummaryResponse = Schemas['PolicyPrivacySummaryResponse'];

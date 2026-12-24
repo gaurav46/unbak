@@ -1234,6 +1234,7 @@ describe('usePolicyPrivacySummary', () => {
       not_sensitive_pct: 0,
       total_recommendations: atRiskColumns,
       tables: [],
+      columns: [],
       recommendation_groups: [],
     };
   }

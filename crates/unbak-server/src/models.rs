@@ -3232,6 +3232,51 @@ pub struct SensitivityRecommendationGroup {
     pub items: Vec<RecommendedColumnRule>,
 }
 
+/// Privacy coverage status assigned to an evaluated catalog column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrivacyStatus {
+    /// Sensitive column in an included table with action `keep` or missing rule.
+    AtRisk,
+    /// Sensitive column protected by a non-`keep` action or excluded table.
+    Protected,
+    /// Public or unclassified column.
+    NotSensitive,
+}
+
+/// Per-column protection inventory entry returned by `POST /api/policies/{id}/privacy-summary`.
+///
+/// Never contains raw or unmasked sample cell values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ColumnPrivacyStatus {
+    /// Source schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Schema-qualified table reference (`"schema.table"`).
+    pub table_ref: String,
+    /// Column name.
+    pub column_name: String,
+    /// Canonical `unbak-types` logical type string.
+    pub logical_type: String,
+    /// Whether the column's table is currently included in the policy allow-list.
+    pub table_included: bool,
+    /// Evaluated privacy coverage status (`at_risk`, `protected`, or `not_sensitive`).
+    pub status: PrivacyStatus,
+    /// Effective sensitivity classification label, if classified.
+    pub label: Option<ClassificationLabel>,
+    /// Provenance of the effective label (`"approved"`, `"suggested"`, `"policy"`, or `"none"`).
+    pub label_source: String,
+    /// Current active policy action (`None` if table is excluded or column rule is missing).
+    pub current_action: Option<ColumnAction>,
+    /// Concrete recommended [`ColumnAction`] when the column is `at_risk`; `None` otherwise.
+    pub recommended_action: Option<ColumnAction>,
+    /// Detector or profiler identifier when backed by a classification suggestion.
+    pub detector: Option<String>,
+    /// Detector confidence score in `[0.0, 1.0]`, if backed by a classification suggestion.
+    pub confidence_score: Option<f64>,
+}
+
 /// Policy-wide Privacy Hub coverage summary and grouped rule recommendations returned by
 /// `POST /api/policies/{id}/privacy-summary`.
 ///
@@ -3260,6 +3305,8 @@ pub struct PolicyPrivacySummaryResponse {
     pub not_sensitive_pct: f64,
     /// Per-table protection coverage breakdown.
     pub tables: Vec<TablePrivacySummary>,
+    /// Complete per-column protection inventory sorted deterministically by `(table_ref, column_name)`.
+    pub columns: Vec<ColumnPrivacyStatus>,
     /// Unprotected sensitive column recommendations grouped by sensitivity label.
     pub recommendation_groups: Vec<SensitivityRecommendationGroup>,
     /// Total count of recommended column rules across all groups.
