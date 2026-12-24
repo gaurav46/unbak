@@ -1,5 +1,14 @@
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, Loader2, ShieldCheck, X } from 'lucide-react';
+import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Loader2,
+  ShieldCheck,
+  X,
+} from 'lucide-react';
 import { ApiClientError } from '../api/client';
 import type {
   Connection,
@@ -22,6 +31,7 @@ import {
 } from './FormControls';
 import { StepStatusIndicator } from './StepStatusIndicator';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 const SOURCE_KINDS = [
@@ -883,6 +893,11 @@ function SshTunnelSection({
   onCreateSshTunnelSecret?: () => void;
 }) {
   const isEnabled = value.sshTunnelMethod !== 'none';
+  const scanHost = value.sshTunnelHost.trim() || '<host>';
+  const scanPort = value.sshTunnelPort.trim() || '22';
+  const sshKeyscanCommand = `ssh-keyscan -p ${scanPort} ${scanHost} | ssh-keygen -lf -`;
+  const { status: copyCommandStatus, copy: copyKeyscanCommand } = useCopyFeedback();
+  const fingerprintHelperId = `${idPrefix}-ssh-tunnel-fingerprint-helper`;
 
   return (
     <div className="rounded-lg border border-slate-200 bg-white/80 p-3.5 space-y-3">
@@ -915,7 +930,7 @@ function SshTunnelSection({
 
       {isEnabled && (
         <div className="space-y-3 pt-1">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <FormField
               id={`${idPrefix}-ssh-tunnel-host`}
               label="Tunnel Host"
@@ -967,10 +982,14 @@ function SshTunnelSection({
                 />
               )}
             </FormField>
+          </div>
+
+          <div>
             <FormField
               id={`${idPrefix}-ssh-tunnel-fingerprint`}
               label="Host Key Fingerprint"
               error={fieldErrors.sshTunnelHostKeyFingerprint}
+              extraDescribedBy={fingerprintHelperId}
             >
               {(controlProps) => (
                 <TextInput
@@ -984,6 +1003,34 @@ function SshTunnelSection({
                 />
               )}
             </FormField>
+            <div
+              id={fingerprintHelperId}
+              className="mt-1.5 flex items-center justify-between gap-2 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] text-slate-600"
+            >
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <div className="text-slate-500">Fetch SHA256 fingerprint:</div>
+                <code className="block font-mono text-slate-800 wrap-break-word">
+                  {sshKeyscanCommand}
+                </code>
+              </div>
+              <button
+                type="button"
+                onClick={() => void copyKeyscanCommand(sshKeyscanCommand)}
+                aria-label={
+                  copyCommandStatus === 'copied'
+                    ? 'Copied ssh-keyscan command'
+                    : 'Copy ssh-keyscan command'
+                }
+                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-outline bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50"
+              >
+                {copyCommandStatus === 'copied' ? (
+                  <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                ) : (
+                  <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
+                )}
+                <span>{copyCommandStatus === 'copied' ? 'Copied' : 'Copy'}</span>
+              </button>
+            </div>
           </div>
 
           <SecretKeyField
@@ -999,7 +1046,7 @@ function SshTunnelSection({
             label="SSH Tunnel Secret"
             fallbackLabel="SSH Tunnel Secret ID (UUID)"
             noneLabel="Select an SSH tunnel secret…"
-            hintText="SSH private keys and bastion passwords are envelope-encrypted (ADR 0008) and unwrapped only on unbak-worker."
+            hintText="SSH private keys and bastion passwords are encrypted before storage and unwrapped only on worker nodes when opening the tunnel."
           />
         </div>
       )}

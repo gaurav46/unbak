@@ -3,16 +3,20 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import * as secretEnvelope from '../lib/secretEnvelope';
 import { server } from '../mocks/server';
 import { CreateSecretDialog, type SecretPurposeValue } from './CreateSecretDialog';
+import type { SshCredentialMode } from './SshCredentialFields';
 
 function CreateSecretHarness({
   defaultPurpose = 'tokenization',
+  defaultSshCredentialMode,
   allowedPurposes,
 }: {
   defaultPurpose?: SecretPurposeValue;
+  defaultSshCredentialMode?: SshCredentialMode;
   allowedPurposes?: readonly SecretPurposeValue[];
 }) {
   const [open, setOpen] = useState(false);
@@ -32,6 +36,7 @@ function CreateSecretHarness({
       <CreateSecretDialog
         open={open}
         defaultPurpose={defaultPurpose}
+        defaultSshCredentialMode={defaultSshCredentialMode}
         allowedPurposes={allowedPurposes}
         title="Create Envelope-Encrypted Key or Secret"
         onClose={() => setOpen(false)}
@@ -565,5 +570,135 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
     expect(capturedBodies[0]?.name).toBe('siem-hmac-key');
     expect(capturedBodies[0]?.purpose).toBe('webhook_signing');
     expect(capturedBodies[0]?.pqc_encrypted_secret).toBeTruthy();
+  });
+
+  describe('ssh_tunnel_credential structured editor', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('defaults to Bastion Password masked input when defaultSshCredentialMode is password and omits ADR 0008 jargon', async () => {
+      const user = userEvent.setup();
+      const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpload');
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+        ),
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            {
+              id: 'sec-ssh-pass-1',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: 'dev-kek-01',
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(
+        <CreateSecretHarness
+          defaultPurpose="ssh_tunnel_credential"
+          defaultSshCredentialMode="password"
+          allowedPurposes={['ssh_tunnel_credential']}
+        />,
+      );
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      expect(dialog).not.toHaveTextContent(/ADR 0008/i);
+      expect(within(dialog).getByRole('button', { name: /bastion password/i })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+      const passwordInput = within(dialog).getByLabelText(/bastion password \(write-only\)/i);
+      expect(passwordInput.tagName).toBe('INPUT');
+      expect(passwordInput).toHaveAttribute('type', 'password');
+
+      await user.click(within(dialog).getByLabelText(/secret name/i));
+      await user.paste('prod-bastion-pass');
+      await user.click(passwordInput);
+      await user.paste('synthetic-bastion-secret');
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(sealSpy).toHaveBeenCalledTimes(1);
+      expect(sealSpy.mock.calls[0]?.[4]).toBe('synthetic-bastion-secret');
+    });
+
+    it('validates PEM markers and serializes JSON payload when a key passphrase is provided', async () => {
+      const user = userEvent.setup();
+      const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpload');
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+        ),
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            {
+              id: 'sec-ssh-key-1',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: 'dev-kek-01',
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="ssh_tunnel_credential" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      await user.click(within(dialog).getByLabelText(/secret name/i));
+      await user.paste('prod-bastion-ssh-key');
+
+      const keyArea = within(dialog).getByLabelText(/ssh private key \(write-only\)/i);
+      expect(keyArea.tagName).toBe('TEXTAREA');
+      await user.click(keyArea);
+      await user.paste('not-a-valid-pem-key');
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(
+        /valid multi-line pem private key/i,
+      );
+      expect(sealSpy).not.toHaveBeenCalled();
+
+      const validPem =
+        '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----';
+      await user.clear(keyArea);
+      await user.paste(validPem);
+      const passphraseInput = within(dialog).getByLabelText(/key passphrase/i);
+      expect(passphraseInput).toHaveAttribute('type', 'password');
+      await user.click(passphraseInput);
+      await user.paste('synthetic-passphrase-1');
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(sealSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(sealSpy.mock.calls[0]![4])).toEqual({
+        private_key: validPem,
+        passphrase: 'synthetic-passphrase-1',
+      });
+    });
   });
 });

@@ -450,9 +450,9 @@ describe('AppShell sticky header offset', () => {
     expect(usersLink).toHaveAttribute('data-restricted', 'true');
     expect(within(usersLink).getByTestId('nav-restricted-lock-users')).toBeInTheDocument();
 
-    const securityLink = within(nav).getByRole('link', { name: 'Security & Audit (restricted)' });
-    expect(securityLink).toHaveAttribute('data-restricted', 'true');
-    expect(within(securityLink).getByTestId('nav-restricted-lock-security')).toBeInTheDocument();
+    const securityLink = within(nav).getByRole('link', { name: /security & audit/i });
+    expect(securityLink).not.toHaveAttribute('data-restricted');
+    expect(screen.queryByTestId('nav-restricted-lock-security')).not.toBeInTheDocument();
   });
 
   it('renders header h1 without truncate so long page titles can wrap on narrow viewports', async () => {

@@ -8,7 +8,6 @@ import {
   type ReactNode,
   type SubmitEvent,
 } from 'react';
-import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertCircle,
   AlertTriangle,
@@ -122,7 +121,6 @@ import { PolicyStateBadge } from '../components/StatusBadge';
 import { SubsettingPanel } from '../components/SubsettingPanel';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
-import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
@@ -167,7 +165,6 @@ import {
   applyRuleActionChange,
   compactRowOverride,
   defaultPathRulesForAction,
-  formatRowOverrideSummary,
   normalizeRowOverride,
   summarizeColumnParams,
 } from '../lib/transformParams';
@@ -1331,12 +1328,21 @@ function PolicyVersionEditor({
     tableKeyToUpdate: string,
     nextRule: PolicyTableRule,
     ruleLabel: string,
+    deletedRowIndex: number,
   ) => {
     const snapshot = dirty && editState ? structuredClone(editState) : null;
     updateDraftState((current) => ({
       ...current,
       tables: current.tables.map((t) => (tableKey(t) === tableKeyToUpdate ? nextRule : t)),
     }));
+    setOverrideTarget((prev) => {
+      if (!prev || prev.tableKey !== tableKeyToUpdate) return prev;
+      if (prev.rowRuleIndex === deletedRowIndex) return null;
+      if (deletedRowIndex < prev.rowRuleIndex) {
+        return { ...prev, rowRuleIndex: prev.rowRuleIndex - 1 };
+      }
+      return prev;
+    });
     setMessage(null);
     setPendingUndo({
       kind: 'row-rule',
@@ -2579,13 +2585,26 @@ function PolicyVersionEditor({
             />
           ) : (
             <PolicyDiffTable
+              key={`${policy.id}:${latestApprovedVersion?.id ?? 'initial'}:${
+                isViewingHistory
+                  ? `v${selectedVersionNumber}`
+                  : dirty
+                    ? `draft-v${policy.latest_version}`
+                    : `v${policy.latest_version}`
+              }`}
               entries={baselineDiff}
               ariaLabel={
                 latestApprovedVersion
                   ? `${policy.name} diff against approved v${latestApprovedVersion.version}`
                   : `${policy.name} initial version diff`
               }
-              keyPrefix={`${policy.id}-baseline`}
+              keyPrefix={`${policy.id}:${latestApprovedVersion?.id ?? 'initial'}:${
+                isViewingHistory
+                  ? `v${selectedVersionNumber}`
+                  : dirty
+                    ? `draft-v${policy.latest_version}`
+                    : `v${policy.latest_version}`
+              }`}
               beforeLabel={
                 latestApprovedVersion ? `Approved v${latestApprovedVersion.version}` : 'Baseline'
               }
@@ -3019,8 +3038,8 @@ function PolicyVersionEditor({
               onConfigureColumn={handleConfigureColumn}
               onConfigureRowOverride={handleConfigureRowOverride}
               onOpenKeys={onOpenKeys}
-              onDeleteRowRule={(nextRule, ruleLabel) =>
-                deleteRowRule(activeKey, nextRule, ruleLabel)
+              onDeleteRowRule={(nextRule, ruleLabel, deletedRowIndex) =>
+                deleteRowRule(activeKey, nextRule, ruleLabel, deletedRowIndex)
               }
               onChange={(next) =>
                 update((tables) => tables.map((t) => (tableKey(t) === activeKey ? next : t)))
@@ -3102,6 +3121,9 @@ function PolicyVersionEditor({
               rowRuleIndex: overrideTarget.rowRuleIndex,
               predicate: activeOverrideRowRule.when ?? '',
               override: activeOverrideSpec,
+              siblingColumns: Object.keys(activeOverrideRowRule.column_overrides ?? {}).filter(
+                (col) => col !== overrideTarget.column,
+              ),
               onApply: (nextPredicate: string, nextOverride: RowColumnOverrideSpec) => {
                 const targetTableKey = tableKey(overrideRule);
                 const targetRowIdx = overrideTarget.rowRuleIndex;
@@ -3199,7 +3221,7 @@ interface TableRuleEditorProps {
     trigger?: HTMLButtonElement | null,
   ) => void;
   onOpenKeys?: (secretId?: string) => void;
-  onDeleteRowRule?: (next: PolicyTableRule, ruleLabel: string) => void;
+  onDeleteRowRule?: (next: PolicyTableRule, ruleLabel: string, deletedRowIndex: number) => void;
   onChange: (next: PolicyTableRule) => void;
 }
 
@@ -3334,6 +3356,9 @@ function resolveActiveSecretId(
   return undefined;
 }
 
+const TABLE_GRID_INITIAL_RECT = { width: 800, height: 420 };
+const ALL_COLUMNS_GRID_INITIAL_RECT = { width: 920, height: 460 };
+
 function TableRuleEditor({
   rule,
   catalog,
@@ -3357,7 +3382,7 @@ function TableRuleEditor({
   const announce = useLiveAnnounce();
   const { hasPermission } = useSession();
   const keysQuery = useKeys(hasPermission('keys:read'));
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
@@ -3499,19 +3524,6 @@ function TableRuleEditor({
   const toggleSelectAllVisible = () => {
     setSelectedColumns(allVisibleSelected ? new Set() : new Set(visible.map((r) => r.name)));
   };
-
-  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
-  const rowVirtualizer = useVirtualizer({
-    count: visible.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => 48,
-    overscan: 8,
-    initialRect: { width: 800, height: 420 },
-    observeElementRect: observeElementRectWithFallback,
-  });
-
-  const virtualRows = rowVirtualizer.getVirtualItems();
-  const totalHeight = rowVirtualizer.getTotalSize();
 
   const catalogLabelByName = useMemo(() => {
     const map = new Map<string, string | null>();
@@ -3892,6 +3904,7 @@ function TableRuleEditor({
           <PolicyColumnFilterBar
             leadingControls={
               <TextInput
+                ref={filterInputRef}
                 type="search"
                 aria-label="Filter columns"
                 value={filter}
@@ -3926,6 +3939,7 @@ function TableRuleEditor({
             }}
             hasActiveFilters={hasActiveFilters}
             onClearFilters={clearFilters}
+            clearFocusReturnRef={filterInputRef}
             onOpenKeys={
               onOpenKeys
                 ? () => {
@@ -3986,14 +4000,13 @@ function TableRuleEditor({
 
         {/* Virtualized column table */}
         <PolicyColumnGrid
-          scrollContainerRef={scrollContainerRef}
           scrollContainerTestId="policy-column-grid"
           scrollContainerAriaLabel="Virtualized column allow-list"
           scrollContainerClassName="h-[420px] sm:h-[460px] scroll-pt-12"
           tableAriaLabelledBy="column-rules-heading"
           rowCount={visible.length}
-          virtualRows={virtualRows}
-          totalHeight={totalHeight}
+          estimateRowHeight={48}
+          initialRect={TABLE_GRID_INITIAL_RECT}
           getRow={(index): PolicyColumnGridRow | undefined => {
             const item = visible[index];
             if (!item) return undefined;
@@ -4065,16 +4078,12 @@ function TableRuleEditor({
           )}
           {(rule.rows ?? []).map((rr, idx) => {
             const overrideEntries = Object.entries(rr.column_overrides ?? {});
-            const overridesSummary = overrideEntries
-              .map(([c, ov]) => `${c} → ${formatRowOverrideSummary(ov)}`)
-              .join(', ');
-            const text = rr.exclude_when
-              ? `exclude when ${rr.exclude_when}`
-              : `when ${rr.when ?? '?'}: ${overridesSummary || '(no column overrides)'}`;
+            const predicateLabel = `when ${rr.when ?? '?'}`;
+            const ruleLabel = rr.exclude_when ? `exclude when ${rr.exclude_when}` : predicateLabel;
             const isRuleActive = activeOverrideTarget?.rowRuleIndex === idx;
             return (
               <li
-                key={`${idx}-${text}`}
+                key={`${idx}-${ruleLabel}`}
                 className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors ${
                   isRuleActive
                     ? 'border-indigo-500 bg-indigo-50/40 ring-1 ring-indigo-500/25'
@@ -4097,7 +4106,7 @@ function TableRuleEditor({
                         OVERRIDE
                       </span>
                       <span className="font-mono text-slate-800 break-all sm:break-normal">
-                        {text}
+                        {predicateLabel}: (no column overrides)
                       </span>
                     </>
                   ) : (
@@ -4106,20 +4115,31 @@ function TableRuleEditor({
                         OVERRIDE
                       </span>
                       <span className="font-mono text-slate-800 break-all sm:break-normal">
-                        {text}
+                        {predicateLabel}
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
                         {overrideEntries.map(([colName, ov]) => {
                           const isColActive =
                             isRuleActive && activeOverrideTarget?.column === colName;
+                          const actionVerb = editable ? 'Edit' : 'View';
+                          const visibleLabel =
+                            overrideEntries.length > 1 ? `${actionVerb} ${colName}` : actionVerb;
                           const spec = normalizeRowOverride(ov);
-                          const paramSummary = summarizeColumnParams({
+                          const rawParamSummary = summarizeColumnParams({
                             column: colName,
                             action: spec.action,
                             transform_params: spec.transform_params ?? null,
                           });
+                          const paramSummary =
+                            rawParamSummary && rawParamSummary !== '—' ? rawParamSummary : null;
                           return (
-                            <span key={colName} className="inline-flex items-center gap-1.5">
+                            <span
+                              key={colName}
+                              className="inline-flex flex-wrap items-center gap-1.5"
+                            >
+                              <span className="inline-flex items-center rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-800">
+                                {colName} → {spec.action}
+                              </span>
                               {spec.key_name && (
                                 <span className="inline-flex items-center rounded border border-amber-200 bg-amber-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-amber-800">
                                   key: {spec.key_name}
@@ -4133,7 +4153,8 @@ function TableRuleEditor({
                               {onConfigureRowOverride && (
                                 <button
                                   type="button"
-                                  aria-label={`Configure override for ${colName} in row rule ${idx + 1}`}
+                                  aria-label={`${actionVerb} ${colName} override in row rule ${idx + 1}`}
+                                  aria-pressed={isColActive}
                                   onClick={(e) =>
                                     onConfigureRowOverride(idx, colName, e.currentTarget)
                                   }
@@ -4144,13 +4165,7 @@ function TableRuleEditor({
                                   }`}
                                 >
                                   <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
-                                  <span>
-                                    {overrideEntries.length > 1
-                                      ? `${editable ? 'Edit' : 'View'} ${colName}`
-                                      : editable
-                                        ? 'Edit'
-                                        : 'View'}
-                                  </span>
+                                  <span>{visibleLabel}</span>
                                 </button>
                               )}
                             </span>
@@ -4163,7 +4178,7 @@ function TableRuleEditor({
                 <button
                   ref={getRowRuleDeleteBtnRef(idx)}
                   type="button"
-                  aria-label={`Delete row rule ${text}`}
+                  aria-label={`Delete row rule ${ruleLabel}`}
                   disabled={!rulesEditable}
                   onClick={() => {
                     armRowRuleRemovalFocus(idx);
@@ -4172,7 +4187,7 @@ function TableRuleEditor({
                       rows: (rule.rows ?? []).filter((_, i) => i !== idx),
                     };
                     if (onDeleteRowRule) {
-                      onDeleteRowRule(nextRule, text);
+                      onDeleteRowRule(nextRule, ruleLabel, idx);
                     } else {
                       onChange(nextRule);
                     }
@@ -4371,7 +4386,7 @@ function AllColumnsRuleEditor({
   onUpdateTables,
 }: AllColumnsRuleEditorProps) {
   const announce = useLiveAnnounce();
-  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
@@ -4548,19 +4563,6 @@ function AllColumnsRuleEditor({
   const toggleSelectAllVisible = () => {
     setSelectedRowKeys(allVisibleSelected ? new Set() : new Set(visible.map((r) => r.rowKey)));
   };
-
-  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
-  const rowVirtualizer = useVirtualizer({
-    count: visible.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => 50,
-    overscan: 8,
-    initialRect: { width: 920, height: 460 },
-    observeElementRect: observeElementRectWithFallback,
-  });
-
-  const virtualRows = rowVirtualizer.getVirtualItems();
-  const totalHeight = rowVirtualizer.getTotalSize();
 
   const setColumnForTable = (tKey: string, colName: string, next: PolicyColumnRule | null) => {
     const nextTables = tables.map((t) => {
@@ -4871,6 +4873,7 @@ function AllColumnsRuleEditor({
           leadingControls={
             <>
               <TextInput
+                ref={filterInputRef}
                 type="search"
                 aria-label="Filter columns"
                 value={filter}
@@ -4968,6 +4971,7 @@ function AllColumnsRuleEditor({
           }
           hasActiveFilters={hasActiveFilters}
           onClearFilters={clearFilters}
+          clearFocusReturnRef={filterInputRef}
           onOpenKeys={
             onOpenKeys
               ? () => {
@@ -5028,14 +5032,13 @@ function AllColumnsRuleEditor({
 
       {/* Virtualized cross-table column grid */}
       <PolicyColumnGrid
-        scrollContainerRef={scrollContainerRef}
         scrollContainerTestId="policy-all-columns-grid"
         scrollContainerAriaLabel="Virtualized cross-table column allow-list"
         scrollContainerClassName="h-[460px] sm:h-[520px] scroll-pt-12"
         tableAriaLabelledBy="all-columns-rules-heading"
         rowCount={visible.length}
-        virtualRows={virtualRows}
-        totalHeight={totalHeight}
+        estimateRowHeight={50}
+        initialRect={ALL_COLUMNS_GRID_INITIAL_RECT}
         getRow={(index): PolicyColumnGridRow | undefined => {
           const item = visible[index];
           if (!item) return undefined;

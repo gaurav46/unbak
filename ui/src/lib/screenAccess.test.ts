@@ -43,6 +43,8 @@ describe('screenAccess registry', () => {
     expect(canAccessScreen('keys', ['keys:read'])).toBe(true);
     expect(canAccessScreen('users', ['roles:manage'])).toBe(true);
     expect(canAccessScreen('security', ['notifications:manage'])).toBe(true);
+    expect(canAccessScreen('security', ['catalog:read'])).toBe(true);
+    expect(canAccessScreen('security', [])).toBe(true);
     expect(canAccessScreen('account', [])).toBe(true);
   });
 

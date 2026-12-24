@@ -1,4 +1,4 @@
-import { memo, useRef, type ReactNode } from 'react';
+import { memo, useMemo, useRef, type ReactNode } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { MinusCircle, PlusCircle, RefreshCw } from 'lucide-react';
 import type { ChangeType, PolicyDiffEntry } from '../lib/policyDiff';
@@ -65,7 +65,6 @@ interface PolicyDiffRowProps {
   entry: PolicyDiffEntry;
   rowIndex: number;
   start: number;
-  size: number;
   gridCols: string;
   cellPad: string;
   isActivePreview: boolean;
@@ -77,7 +76,6 @@ const PolicyDiffRow = memo(function PolicyDiffRow({
   entry,
   rowIndex,
   start,
-  size,
   gridCols,
   cellPad,
   isActivePreview,
@@ -95,7 +93,6 @@ const PolicyDiffRow = memo(function PolicyDiffRow({
         top: 0,
         left: 0,
         width: '100%',
-        minHeight: `${size}px`,
         transform: `translateY(${start}px)`,
       }}
       className={`grid ${gridCols} items-stretch border-b border-slate-100 bg-white`}
@@ -171,6 +168,16 @@ function PolicyDiffTableVirtualized({
   const estimatedRowHeight = compact ? COMPACT_ROW_ESTIMATE_PX : STANDARD_ROW_ESTIMATE_PX;
   const hasPreview = Boolean(renderPreviewAction);
 
+  const entryKeys = useMemo(() => {
+    const seen = new Map<string, number>();
+    return entries.map((entry) => {
+      const baseKey = `${keyPrefix ? `${keyPrefix}:` : ''}${entry.table}\0${entry.target}\0${entry.changeType}\0${entry.before ?? ''}\0${entry.after ?? ''}`;
+      const occurrence = (seen.get(baseKey) ?? 0) + 1;
+      seen.set(baseKey, occurrence);
+      return occurrence === 1 ? baseKey : `${baseKey}\0#${occurrence}`;
+    });
+  }, [entries, keyPrefix]);
+
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({
     count: entries.length,
@@ -178,6 +185,7 @@ function PolicyDiffTableVirtualized({
     estimateSize: () => estimatedRowHeight,
     overscan: 6,
     initialRect: compact ? COMPACT_INITIAL_RECT : STANDARD_INITIAL_RECT,
+    getItemKey: (index) => entryKeys[index] ?? index,
     measureElement: (element) => {
       const height = element.getBoundingClientRect().height;
       return height > 0 ? height : estimatedRowHeight;
@@ -260,15 +268,10 @@ function PolicyDiffTableVirtualized({
               getPreviewKey(entry) === activePreviewKey;
             return (
               <PolicyDiffRow
-                key={
-                  keyPrefix
-                    ? `${keyPrefix}-diff-${virtualRow.index}`
-                    : `${entry.table}-${entry.target}-${entry.changeType}-${virtualRow.index}`
-                }
+                key={entryKeys[virtualRow.index] ?? virtualRow.index}
                 entry={entry}
                 rowIndex={virtualRow.index}
                 start={virtualRow.start}
-                size={virtualRow.size}
                 gridCols={gridCols}
                 cellPad={cellPad}
                 isActivePreview={isActivePreview}

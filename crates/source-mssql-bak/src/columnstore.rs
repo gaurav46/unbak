@@ -561,7 +561,6 @@ impl<'a> ColumnstoreSegment<'a> {
     /// # Errors
     /// Returns [`BakError::InvalidColumnstore`], [`BakError::UnsupportedFeature`], or
     /// [`BakError::Core`] (`BudgetExceeded`).
-    #[allow(clippy::too_many_lines)]
     pub fn decode_slice_to_arrow(
         &self,
         logical_type: &LogicalType,
@@ -569,6 +568,27 @@ impl<'a> ColumnstoreSegment<'a> {
         start_row: usize,
         slice_rows: usize,
         budget: &ByteBudget,
+    ) -> BakResult<(ArrayRef, BudgetPermit)> {
+        self.decode_slice_to_arrow_internal(
+            logical_type,
+            start_row,
+            slice_rows,
+            budget,
+            SliceDecodeOptions {
+                dictionary,
+                max_var_len: compute_dict_max_var_len(logical_type, dictionary),
+                rle_cursor: None,
+            },
+        )
+    }
+
+    fn decode_slice_to_arrow_internal(
+        &self,
+        logical_type: &LogicalType,
+        start_row: usize,
+        slice_rows: usize,
+        budget: &ByteBudget,
+        options: SliceDecodeOptions<'_>,
     ) -> BakResult<(ArrayRef, BudgetPermit)> {
         let total_rows =
             usize::try_from(self.header.row_count).map_err(|_| BakError::Overflow {
@@ -589,7 +609,11 @@ impl<'a> ColumnstoreSegment<'a> {
         let code_bytes = slice_rows.checked_mul(8).ok_or(BakError::Overflow {
             context: "columnstore_codes_bytes",
         })?;
-        let est_array_bytes = estimate_arrow_slice_bytes(logical_type, slice_rows, dictionary)?;
+        let est_array_bytes = estimate_arrow_slice_bytes_with_max_var_len(
+            logical_type,
+            slice_rows,
+            options.max_var_len,
+        )?;
         let reserve_total = code_bytes
             .checked_add(est_array_bytes)
             .ok_or(BakError::Overflow {
@@ -609,7 +633,17 @@ impl<'a> ColumnstoreSegment<'a> {
                 unpack_bitpacked_slice(self.payload, bit_width, start_row, slice_rows, &mut codes)?;
             }
             ColumnstoreEncoding::ValueRle { .. } | ColumnstoreEncoding::DictionaryRle => {
-                unpack_rle_slice(self.payload, total_rows, start_row, slice_rows, &mut codes)?;
+                if let Some(cursor) = options.rle_cursor {
+                    unpack_rle_slice_with_cursor(
+                        self.payload,
+                        cursor,
+                        start_row,
+                        slice_rows,
+                        &mut codes,
+                    )?;
+                } else {
+                    unpack_rle_slice(self.payload, total_rows, start_row, slice_rows, &mut codes)?;
+                }
             }
         }
 
@@ -620,7 +654,7 @@ impl<'a> ColumnstoreSegment<'a> {
             }
             ColumnstoreEncoding::DictionaryBitPacked { .. }
             | ColumnstoreEncoding::DictionaryRle => {
-                let dict = dictionary.ok_or(BakError::InvalidColumnstore {
+                let dict = options.dictionary.ok_or(BakError::InvalidColumnstore {
                     detail: "dictionary-encoded segment requires a ColumnstoreDictionary",
                 })?;
                 build_dict_arrow_array(logical_type, self, start_row, &codes, dict)?
@@ -635,6 +669,37 @@ impl<'a> ColumnstoreSegment<'a> {
 
         Ok((array, permit))
     }
+}
+
+/// Zero-allocation incremental cursor tracking position across RLE runs during sequential
+/// rowgroup slice streaming.
+#[derive(Debug, Clone, Copy)]
+struct RleSliceCursor {
+    run_count: usize,
+    next_run_idx: usize,
+    next_pos: usize,
+    row_cursor: usize,
+    current_code: u64,
+    remaining_in_run: usize,
+}
+
+impl RleSliceCursor {
+    const fn new(run_count: usize) -> Self {
+        Self {
+            run_count,
+            next_run_idx: 0,
+            next_pos: 4,
+            row_cursor: 0,
+            current_code: 0,
+            remaining_in_run: 0,
+        }
+    }
+}
+
+struct SliceDecodeOptions<'a> {
+    dictionary: Option<&'a ColumnstoreDictionary>,
+    max_var_len: Option<usize>,
+    rle_cursor: Option<&'a mut RleSliceCursor>,
 }
 
 fn read_var_dict_entry(body: &[u8], off: usize) -> BakResult<(&[u8], usize)> {
@@ -659,31 +724,47 @@ fn read_var_dict_entry(body: &[u8], off: usize) -> BakResult<(&[u8], usize)> {
     Ok((val_bytes, val_end))
 }
 
+fn compute_dict_max_var_len(
+    logical_type: &LogicalType,
+    dictionary: Option<&ColumnstoreDictionary>,
+) -> Option<usize> {
+    match (logical_type, dictionary) {
+        (LogicalType::Utf8, Some(ColumnstoreDictionary::Utf8(entries))) if !entries.is_empty() => {
+            entries.iter().map(String::len).max()
+        }
+        (LogicalType::Binary, Some(ColumnstoreDictionary::Binary(entries)))
+            if !entries.is_empty() =>
+        {
+            entries.iter().map(Vec::len).max()
+        }
+        _ => None,
+    }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 fn estimate_arrow_slice_bytes(
     logical_type: &LogicalType,
     slice_rows: usize,
     dictionary: Option<&ColumnstoreDictionary>,
 ) -> BakResult<usize> {
+    estimate_arrow_slice_bytes_with_max_var_len(
+        logical_type,
+        slice_rows,
+        compute_dict_max_var_len(logical_type, dictionary),
+    )
+}
+
+fn estimate_arrow_slice_bytes_with_max_var_len(
+    logical_type: &LogicalType,
+    slice_rows: usize,
+    max_var_len: Option<usize>,
+) -> BakResult<usize> {
     let (per_row, is_var_i32_offset): (usize, bool) = match logical_type {
         LogicalType::Boolean => (1, false),
         LogicalType::Int32 | LogicalType::Date32 => (4, false),
         LogicalType::Int64 | LogicalType::Float64 | LogicalType::TimestampMicrosecond => (8, false),
-        LogicalType::Utf8 => {
-            let max_len = match dictionary {
-                Some(ColumnstoreDictionary::Utf8(entries)) if !entries.is_empty() => {
-                    entries.iter().map(String::len).max().unwrap_or(16)
-                }
-                _ => 28,
-            };
-            (max_len.saturating_add(4), true)
-        }
-        LogicalType::Binary => {
-            let max_len = match dictionary {
-                Some(ColumnstoreDictionary::Binary(entries)) if !entries.is_empty() => {
-                    entries.iter().map(Vec::len).max().unwrap_or(16)
-                }
-                _ => 28,
-            };
+        LogicalType::Utf8 | LogicalType::Binary => {
+            let max_len = max_var_len.unwrap_or(28);
             (max_len.saturating_add(4), true)
         }
         _ => (16, false),
@@ -744,6 +825,132 @@ fn unpack_bitpacked_slice(
             bits_read += take;
         }
         out.push(val);
+    }
+
+    Ok(())
+}
+
+fn validate_rle_payload(payload: &[u8], expected_total_rows: usize) -> BakResult<usize> {
+    let rc_raw = payload.get(0..4).ok_or(BakError::InvalidColumnstore {
+        detail: "RLE payload missing run_count",
+    })?;
+    let run_count = usize::try_from(u32::from_le_bytes([
+        rc_raw[0], rc_raw[1], rc_raw[2], rc_raw[3],
+    ]))
+    .map_err(|_| BakError::Overflow {
+        context: "rle_run_count",
+    })?;
+
+    let mut pos = 4usize;
+    let mut row_cursor = 0usize;
+
+    for _ in 0..run_count {
+        let entry_end = pos.checked_add(12).ok_or(BakError::Overflow {
+            context: "rle_entry_end",
+        })?;
+        let entry = payload
+            .get(pos..entry_end)
+            .ok_or(BakError::InvalidColumnstore {
+                detail: "RLE run entry truncated",
+            })?;
+        let run_len = usize::try_from(u32::from_le_bytes([
+            entry[8], entry[9], entry[10], entry[11],
+        ]))
+        .map_err(|_| BakError::Overflow {
+            context: "rle_run_len",
+        })?;
+        if run_len == 0 {
+            return Err(BakError::InvalidColumnstore {
+                detail: "RLE run has zero length",
+            });
+        }
+        let next_cursor = row_cursor.checked_add(run_len).ok_or(BakError::Overflow {
+            context: "rle_row_cursor",
+        })?;
+        if next_cursor > expected_total_rows {
+            return Err(BakError::InvalidColumnstore {
+                detail: "RLE run lengths exceed segment row_count",
+            });
+        }
+        row_cursor = next_cursor;
+        pos = entry_end;
+    }
+
+    if row_cursor != expected_total_rows {
+        return Err(BakError::InvalidColumnstore {
+            detail: "RLE total run lengths do not equal segment row_count",
+        });
+    }
+
+    Ok(run_count)
+}
+
+fn unpack_rle_slice_with_cursor(
+    payload: &[u8],
+    cursor: &mut RleSliceCursor,
+    start_row: usize,
+    slice_rows: usize,
+    out: &mut Vec<u64>,
+) -> BakResult<()> {
+    if cursor.row_cursor != start_row {
+        return Err(BakError::InvalidColumnstore {
+            detail: "RLE cursor position out of sync with requested slice",
+        });
+    }
+
+    let mut needed = slice_rows;
+    while needed > 0 {
+        if cursor.remaining_in_run == 0 {
+            if cursor.next_run_idx >= cursor.run_count {
+                return Err(BakError::InvalidColumnstore {
+                    detail: "RLE decoded slice row count mismatch",
+                });
+            }
+            let entry_end = cursor.next_pos.checked_add(12).ok_or(BakError::Overflow {
+                context: "rle_entry_end",
+            })?;
+            let entry =
+                payload
+                    .get(cursor.next_pos..entry_end)
+                    .ok_or(BakError::InvalidColumnstore {
+                        detail: "RLE run entry truncated",
+                    })?;
+            let code = u64::from_le_bytes([
+                entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
+            ]);
+            let run_len = usize::try_from(u32::from_le_bytes([
+                entry[8], entry[9], entry[10], entry[11],
+            ]))
+            .map_err(|_| BakError::Overflow {
+                context: "rle_run_len",
+            })?;
+            if run_len == 0 {
+                return Err(BakError::InvalidColumnstore {
+                    detail: "RLE run has zero length",
+                });
+            }
+            cursor.current_code = code;
+            cursor.remaining_in_run = run_len;
+            cursor.next_pos = entry_end;
+            cursor.next_run_idx += 1;
+        }
+
+        let take = needed.min(cursor.remaining_in_run);
+        out.extend(std::iter::repeat_n(cursor.current_code, take));
+        cursor.remaining_in_run -= take;
+        cursor.row_cursor = cursor
+            .row_cursor
+            .checked_add(take)
+            .ok_or(BakError::Overflow {
+                context: "rle_row_cursor",
+            })?;
+        needed -= take;
+    }
+
+    if out.len() != slice_rows {
+        return Err(BakError::InvalidColumnstore {
+            detail: "RLE decoded slice row count mismatch",
+        });
     }
 
     Ok(())
@@ -979,6 +1186,24 @@ fn build_value_arrow_array(
     }
 }
 
+fn sum_dict_var_bytes<T>(
+    seg: &ColumnstoreSegment<'_>,
+    start_row: usize,
+    codes: &[u64],
+    entries: &[T],
+    entry_len: fn(&T) -> usize,
+    overflow_context: &'static str,
+) -> BakResult<usize> {
+    let mut total_bytes = 0usize;
+    for_each_dict_row(seg, start_row, codes, entries, |entry| {
+        if let Some(v) = entry {
+            check_arrow_byte_offset(&mut total_bytes, entry_len(v), overflow_context)?;
+        }
+        Ok(())
+    })?;
+    Ok(total_bytes)
+}
+
 fn build_dict_arrow_array(
     logical_type: &LogicalType,
     seg: &ColumnstoreSegment<'_>,
@@ -1016,37 +1241,33 @@ fn build_dict_arrow_array(
             Ok(Arc::new(b.finish()))
         }
         (LogicalType::Utf8, ColumnstoreDictionary::Utf8(entries)) => {
-            let mut b = StringBuilder::new();
-            let mut total_bytes = 0usize;
+            let total_bytes = sum_dict_var_bytes(
+                seg,
+                start_row,
+                codes,
+                entries,
+                String::len,
+                "columnstore_utf8_offset_bytes",
+            )?;
+            let mut b = StringBuilder::with_capacity(codes.len(), total_bytes);
             for_each_dict_row(seg, start_row, codes, entries, |entry| {
-                if let Some(v) = entry {
-                    check_arrow_byte_offset(
-                        &mut total_bytes,
-                        v.len(),
-                        "columnstore_utf8_offset_bytes",
-                    )?;
-                    b.append_value(v);
-                } else {
-                    b.append_null();
-                }
+                b.append_option(entry);
                 Ok(())
             })?;
             Ok(Arc::new(b.finish()))
         }
         (LogicalType::Binary, ColumnstoreDictionary::Binary(entries)) => {
-            let mut b = BinaryBuilder::new();
-            let mut total_bytes = 0usize;
+            let total_bytes = sum_dict_var_bytes(
+                seg,
+                start_row,
+                codes,
+                entries,
+                Vec::len,
+                "columnstore_binary_offset_bytes",
+            )?;
+            let mut b = BinaryBuilder::with_capacity(codes.len(), total_bytes);
             for_each_dict_row(seg, start_row, codes, entries, |entry| {
-                if let Some(v) = entry {
-                    check_arrow_byte_offset(
-                        &mut total_bytes,
-                        v.len(),
-                        "columnstore_binary_offset_bytes",
-                    )?;
-                    b.append_value(v);
-                } else {
-                    b.append_null();
-                }
+                b.append_option(entry);
                 Ok(())
             })?;
             Ok(Arc::new(b.finish()))
@@ -1084,9 +1305,61 @@ struct ParsedProjectedColumn<'a> {
     logical_type: &'a LogicalType,
     segment: ColumnstoreSegment<'a>,
     dictionary: Option<(ColumnstoreDictionary, BudgetPermit)>,
+    max_var_len: Option<usize>,
+    rle_cursor: Option<RleSliceCursor>,
 }
 
 impl ColumnstoreRowgroup {
+    fn parse_projected_columns<'a>(
+        &'a self,
+        projection: &Projection,
+        total_rows: usize,
+        budget: &ByteBudget,
+    ) -> BakResult<Vec<ParsedProjectedColumn<'a>>> {
+        // Parse ONLY projected segments & dictionaries (ADR 0006).
+        let mut parsed_cols: Vec<ParsedProjectedColumn<'a>> = Vec::with_capacity(projection.len());
+
+        for col_name in projection.columns() {
+            let col_data = self.columns.get(col_name).ok_or_else(|| {
+                BakError::Core(CoreError::UnknownColumn {
+                    table: format!("rowgroup_{}", self.rowgroup_id),
+                    column: col_name.clone(),
+                })
+            })?;
+            let segment = ColumnstoreSegment::parse(&col_data.segment_bytes)?;
+            if segment.header().row_count != self.row_count {
+                return Err(BakError::InvalidColumnstore {
+                    detail: "column segment row_count disagrees with rowgroup row_count",
+                });
+            }
+            let rle_cursor = match segment.header().encoding {
+                ColumnstoreEncoding::ValueRle { .. } | ColumnstoreEncoding::DictionaryRle => {
+                    let run_count = validate_rle_payload(segment.payload, total_rows)?;
+                    Some(RleSliceCursor::new(run_count))
+                }
+                ColumnstoreEncoding::ValueBitPacked { .. }
+                | ColumnstoreEncoding::DictionaryBitPacked { .. } => None,
+            };
+            let dictionary = match col_data.dictionary_bytes.as_deref() {
+                Some(raw_dict) => Some(ColumnstoreDictionary::parse_budgeted(raw_dict, budget)?),
+                None => None,
+            };
+            let max_var_len = compute_dict_max_var_len(
+                &col_data.logical_type,
+                dictionary.as_ref().map(|(d, _)| d),
+            );
+            parsed_cols.push(ParsedProjectedColumn {
+                logical_type: &col_data.logical_type,
+                segment,
+                dictionary,
+                max_var_len,
+                rle_cursor,
+            });
+        }
+
+        Ok(parsed_cols)
+    }
+
     /// Stream projected columns in bounded slices of at most `slice_rows` rows, invoking
     /// `on_slice(batch, permits)` once per slice so each slice's [`BudgetPermit`]s can be dropped
     /// before decoding the next slice (flat memory even for 1,048,576-row rowgroups).
@@ -1126,32 +1399,7 @@ impl ColumnstoreRowgroup {
             });
         }
 
-        // Parse ONLY projected segments & dictionaries (ADR 0006).
-        let mut parsed_cols: Vec<ParsedProjectedColumn<'_>> = Vec::with_capacity(projection.len());
-
-        for col_name in projection.columns() {
-            let col_data = self.columns.get(col_name).ok_or_else(|| {
-                BakError::Core(CoreError::UnknownColumn {
-                    table: format!("rowgroup_{}", self.rowgroup_id),
-                    column: col_name.clone(),
-                })
-            })?;
-            let segment = ColumnstoreSegment::parse(&col_data.segment_bytes)?;
-            if segment.header().row_count != self.row_count {
-                return Err(BakError::InvalidColumnstore {
-                    detail: "column segment row_count disagrees with rowgroup row_count",
-                });
-            }
-            let dictionary = match col_data.dictionary_bytes.as_deref() {
-                Some(raw_dict) => Some(ColumnstoreDictionary::parse_budgeted(raw_dict, budget)?),
-                None => None,
-            };
-            parsed_cols.push(ParsedProjectedColumn {
-                logical_type: &col_data.logical_type,
-                segment,
-                dictionary,
-            });
-        }
+        let mut parsed_cols = self.parse_projected_columns(projection, total_rows, budget)?;
 
         let mut emitted = 0usize;
         let mut start = 0usize;
@@ -1163,14 +1411,18 @@ impl ColumnstoreRowgroup {
             let mut arrays = Vec::with_capacity(parsed_cols.len());
             let mut slice_permits = Vec::with_capacity(parsed_cols.len());
 
-            for col in &parsed_cols {
+            for col in &mut parsed_cols {
                 let dict_ref = col.dictionary.as_ref().map(|(d, _)| d);
-                let (arr, permit) = col.segment.decode_slice_to_arrow(
+                let (arr, permit) = col.segment.decode_slice_to_arrow_internal(
                     col.logical_type,
-                    dict_ref,
                     start,
                     count,
                     budget,
+                    SliceDecodeOptions {
+                        dictionary: dict_ref,
+                        max_var_len: col.max_var_len,
+                        rle_cursor: col.rle_cursor.as_mut(),
+                    },
                 )?;
                 arrays.push(arr);
                 slice_permits.push(permit);
@@ -2058,5 +2310,207 @@ mod tests {
                 context: "columnstore_binary_offset_bytes",
             })
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn rle_cursor_produces_identical_arrays_across_slice_sizes_with_nulls_and_var_dicts() {
+        // Multi-run ValueRle + DictionaryRle (Utf8 and Binary) with irregular run lengths and nulls.
+        let val_runs: &[(u64, u32)] = &[
+            (0, 1),
+            (5, 3),
+            (10, 17),
+            (25, 64),
+            (40, 2),
+            (100, 113),
+            (7, 50),
+        ];
+        let utf8_runs: &[(u64, u32)] = &[(0, 13), (1, 1), (2, 70), (3, 19), (0, 97), (2, 50)];
+        let bin_runs: &[(u64, u32)] = &[(1, 5), (0, 88), (2, 33), (1, 124)];
+        let total_rows = 250usize;
+
+        let val_valid: Vec<bool> = (0..total_rows).map(|i| i % 11 != 0).collect();
+        let utf8_valid: Vec<bool> = (0..total_rows).map(|i| i % 9 != 0).collect();
+        let bin_valid: Vec<bool> = (0..total_rows).map(|i| i % 13 != 0).collect();
+
+        let utf8_dict = ColumnstoreDictionary::Utf8(vec![
+            String::new(),
+            "A".to_owned(),
+            "MEDIUM_DEPARTMENT_NAME".to_owned(),
+            "L".repeat(96),
+        ]);
+        let bin_dict = ColumnstoreDictionary::Binary(vec![
+            Vec::new(),
+            vec![0xDE, 0xAD, 0xBE, 0xEF],
+            vec![0x42; 48],
+        ]);
+
+        let mut columns = BTreeMap::new();
+        columns.insert(
+            "val".to_owned(),
+            ColumnstoreColumnData {
+                logical_type: LogicalType::Int64,
+                segment_bytes: encode_rle_segment(1, 1, 0, false, -100, val_runs, Some(&val_valid))
+                    .expect("val rle"),
+                dictionary_bytes: None,
+            },
+        );
+        columns.insert(
+            "utf8_col".to_owned(),
+            ColumnstoreColumnData {
+                logical_type: LogicalType::Utf8,
+                segment_bytes: encode_rle_segment(2, 2, 0, true, 0, utf8_runs, Some(&utf8_valid))
+                    .expect("utf8 rle"),
+                dictionary_bytes: Some(utf8_dict.to_bytes().expect("utf8 dict")),
+            },
+        );
+        columns.insert(
+            "bin_col".to_owned(),
+            ColumnstoreColumnData {
+                logical_type: LogicalType::Binary,
+                segment_bytes: encode_rle_segment(3, 3, 0, true, 0, bin_runs, Some(&bin_valid))
+                    .expect("bin rle"),
+                dictionary_bytes: Some(bin_dict.to_bytes().expect("bin dict")),
+            },
+        );
+
+        let rg = ColumnstoreRowgroup {
+            rowgroup_id: 0,
+            row_count: u32::try_from(total_rows).expect("rows fit u32"),
+            columns,
+        };
+        let proj = Projection::new(vec![
+            "val".to_owned(),
+            "utf8_col".to_owned(),
+            "bin_col".to_owned(),
+        ])
+        .expect("proj");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("val", DataType::Int64, true),
+            Field::new("utf8_col", DataType::Utf8, true),
+            Field::new("bin_col", DataType::Binary, true),
+        ]));
+        let budget = ByteBudget::new(1024 * 1024).expect("budget");
+        let cancel = CancellationToken::new();
+
+        let decode_all = |slice_rows: usize| {
+            let mut vals: Vec<Option<i64>> = Vec::with_capacity(total_rows);
+            let mut strs: Vec<Option<String>> = Vec::with_capacity(total_rows);
+            let mut bins: Vec<Option<Vec<u8>>> = Vec::with_capacity(total_rows);
+            let emitted = rg
+                .for_each_projected_slice(
+                    &schema,
+                    &proj,
+                    slice_rows,
+                    &budget,
+                    &cancel,
+                    |batch, permits| {
+                        let v_arr = batch
+                            .column(0)
+                            .as_any()
+                            .downcast_ref::<Int64Array>()
+                            .expect("i64");
+                        let s_arr = batch
+                            .column(1)
+                            .as_any()
+                            .downcast_ref::<StringArray>()
+                            .expect("utf8");
+                        let b_arr = batch
+                            .column(2)
+                            .as_any()
+                            .downcast_ref::<BinaryArray>()
+                            .expect("bin");
+                        for r in 0..batch.num_rows() {
+                            vals.push((!v_arr.is_null(r)).then(|| v_arr.value(r)));
+                            strs.push((!s_arr.is_null(r)).then(|| s_arr.value(r).to_owned()));
+                            bins.push((!b_arr.is_null(r)).then(|| b_arr.value(r).to_vec()));
+                        }
+                        drop(permits);
+                        Ok(())
+                    },
+                )
+                .expect("decode rowgroup");
+            assert_eq!(emitted, total_rows.div_ceil(slice_rows));
+            assert_eq!(budget.stats().in_use, 0);
+            (vals, strs, bins)
+        };
+
+        let baseline = decode_all(1024);
+        assert_eq!(baseline.0.len(), total_rows);
+        for slice_rows in [1usize, 7, 64, 1024] {
+            let decoded = decode_all(slice_rows);
+            assert_eq!(
+                decoded, baseline,
+                "decoded rows diverged for slice_rows={slice_rows}"
+            );
+        }
+    }
+
+    #[test]
+    fn for_each_projected_slice_rejects_malformed_rle_before_first_slice() {
+        // Two runs totaling 10 rows; mutate the SECOND run (after slice 0 of 2 rows) so any
+        // deferred validation would have already emitted slice 0.
+        let valid_rle = encode_rle_segment(1, 1, 0, false, 0, &[(1, 4), (2, 6)], None)
+            .expect("encode valid rle");
+        let second_run_len_offset = SEGMENT_HEADER_SIZE + 4 + 12 + 8;
+
+        let cases: &[(&str, u32, &str)] = &[
+            ("zero-length run", 0, "RLE run has zero length"),
+            (
+                "over-length run",
+                20,
+                "RLE run lengths exceed segment row_count",
+            ),
+            (
+                "under-length run",
+                3,
+                "RLE total run lengths do not equal segment row_count",
+            ),
+        ];
+
+        let proj = Projection::new(vec!["col".to_owned()]).expect("proj");
+        let schema = Arc::new(Schema::new(vec![Field::new("col", DataType::Int64, false)]));
+        let budget = ByteBudget::new(64 * 1024).expect("budget");
+        let cancel = CancellationToken::new();
+
+        for &(label, mutated_len, expected_detail) in cases {
+            let mut mutated = valid_rle.clone();
+            mutated[second_run_len_offset..second_run_len_offset + 4]
+                .copy_from_slice(&mutated_len.to_le_bytes());
+
+            let mut columns = BTreeMap::new();
+            columns.insert(
+                "col".to_owned(),
+                ColumnstoreColumnData {
+                    logical_type: LogicalType::Int64,
+                    segment_bytes: mutated,
+                    dictionary_bytes: None,
+                },
+            );
+            let rg = ColumnstoreRowgroup {
+                rowgroup_id: 0,
+                row_count: 10,
+                columns,
+            };
+
+            let mut callback_calls = 0usize;
+            let err = rg
+                .for_each_projected_slice(&schema, &proj, 2, &budget, &cancel, |_batch, permits| {
+                    callback_calls += 1;
+                    drop(permits);
+                    Ok(())
+                })
+                .expect_err(label);
+
+            assert_eq!(
+                callback_calls, 0,
+                "{label}: malformed RLE must fail before emitting any slice"
+            );
+            assert!(
+                matches!(err, BakError::InvalidColumnstore { detail } if detail == expected_detail),
+                "{label}: unexpected error {err:?}"
+            );
+            assert_eq!(budget.stats().in_use, 0);
+        }
     }
 }
