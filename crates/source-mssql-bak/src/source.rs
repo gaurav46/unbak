@@ -2355,7 +2355,7 @@ fn try_acquire_reused_v2_window_permit(
     scratch: &mut SelectiveDecompressScratch,
     plan: &SelectiveV2Plan,
     lob_ready: bool,
-    ctx: &DecodeContext,
+    budget: &ByteBudget,
 ) -> BakResult<Option<BudgetPermit>> {
     if !lob_ready {
         return Ok(None);
@@ -2381,18 +2381,25 @@ fn try_acquire_reused_v2_window_permit(
         return Ok(scratch.take_scratch_permit());
     }
     let delta = needed_peak - held_scratch;
-    if delta > ctx.budget.capacity() {
+    if delta > budget.capacity() {
         return Ok(None);
     }
-    match ctx.budget.try_acquire(delta).map_err(BakError::Core)? {
-        Some(extra) => {
+    match budget.try_acquire(delta) {
+        Ok(Some(extra)) => {
             let Some(mut permit) = scratch.take_scratch_permit() else {
                 return Ok(None);
             };
-            permit.merge(extra).map_err(BakError::Core)?;
+            if let Err(err) = permit.merge(extra) {
+                scratch.release_scratch_buffers();
+                return Err(BakError::Core(err));
+            }
             Ok(Some(permit))
         }
-        None => Ok(None),
+        Ok(None) => Ok(None),
+        Err(err) => {
+            scratch.release_scratch_buffers();
+            Err(BakError::Core(err))
+        }
     }
 }
 
@@ -2447,30 +2454,31 @@ fn acquire_and_decompress_v2_plan(
         None => true,
         Some(lob) => lob.cfg.lob_cache_bytes == 0 || lob.resolver.is_some(),
     };
-    let mut combined_permit =
-        if let Some(permit) = try_acquire_reused_v2_window_permit(scratch, plan, lob_ready, ctx)? {
-            permit
-        } else {
-            // Release retained scratch buffers and permit before any blocking `acquire_cancellable`
-            // to prevent hold-and-wait deadlock under ByteBudget contention.
-            scratch.release_scratch_buffers();
-            match persistent_lob {
-                Some(lob) => acquire_streaming_window_permit(
-                    lob.resolver,
-                    lob.stats,
-                    &lob.cfg,
-                    plan.combined_peak,
-                    ctx,
-                )?,
-                None => ctx
-                    .rt_handle
-                    .block_on(
-                        ctx.budget
-                            .acquire_cancellable(plan.combined_peak, &ctx.cancel),
-                    )
-                    .map_err(BakError::Core)?,
-            }
-        };
+    let mut combined_permit = if let Some(permit) =
+        try_acquire_reused_v2_window_permit(scratch, plan, lob_ready, &ctx.budget)?
+    {
+        permit
+    } else {
+        // Release retained scratch buffers and permit before any blocking `acquire_cancellable`
+        // to prevent hold-and-wait deadlock under ByteBudget contention.
+        scratch.release_scratch_buffers();
+        match persistent_lob {
+            Some(lob) => acquire_streaming_window_permit(
+                lob.resolver,
+                lob.stats,
+                &lob.cfg,
+                plan.combined_peak,
+                ctx,
+            )?,
+            None => ctx
+                .rt_handle
+                .block_on(
+                    ctx.budget
+                        .acquire_cancellable(plan.combined_peak, &ctx.cancel),
+                )
+                .map_err(BakError::Core)?,
+        }
+    };
     let (runs, stats) = match decompress_selected_chunks_with_permit(
         reader,
         container,
@@ -8888,5 +8896,62 @@ mod tests {
             );
             assert_eq!(budget.stats().in_use, 0);
         }
+    }
+
+    #[test]
+    fn try_acquire_reused_v2_window_permit_releases_scratch_on_error() {
+        let plan = SelectiveV2Plan {
+            plan: SelectedChunksPlan {
+                runs: vec![(0, 1)],
+                unique_count: 1,
+                total_uncomp: 8_192,
+                comp_scratch_bytes: 1_024,
+                max_chunk_uncomp: 4_096,
+                scratch_bytes: 5_120,
+                total_compressed_bytes: 1_024,
+            },
+            lob_persistent_bytes: 0,
+            lob_scratch_bytes: 0,
+            batch_reserve_bytes: 0,
+            combined_peak: 13_312,
+        };
+
+        // Case 1: `budget.try_acquire(delta)` returns `Err` (closed budget).
+        let closed_budget = ByteBudget::new(64 * 1024).expect("closed_budget");
+        let mut scratch = SelectiveDecompressScratch::new();
+        scratch.ensure_capacity(1_024, 4_096);
+        let permit = closed_budget
+            .try_acquire(scratch.scratch_capacity_bytes())
+            .expect("initial permit")
+            .expect("permit available");
+        scratch.set_scratch_permit(permit);
+        closed_budget.close();
+
+        let err = try_acquire_reused_v2_window_permit(&mut scratch, &plan, true, &closed_budget)
+            .expect_err("closed budget must error");
+        assert!(matches!(err, BakError::Core(CoreError::BudgetClosed)));
+        assert_eq!(scratch.comp_scratch_capacity(), 0);
+        assert_eq!(scratch.uncomp_scratch_capacity(), 0);
+        assert_eq!(scratch.permit_bytes(), 0);
+        assert_eq!(closed_budget.stats().in_use, 0);
+
+        // Case 2: `permit.merge(extra)` returns `Err` (mismatched ByteBudget instances).
+        let budget_a = ByteBudget::new(64 * 1024).expect("budget_a");
+        let budget_b = ByteBudget::new(64 * 1024).expect("budget_b");
+        scratch.ensure_capacity(1_024, 4_096);
+        let permit_a = budget_a
+            .try_acquire(scratch.scratch_capacity_bytes())
+            .expect("permit_a")
+            .expect("permit_a available");
+        scratch.set_scratch_permit(permit_a);
+
+        let err = try_acquire_reused_v2_window_permit(&mut scratch, &plan, true, &budget_b)
+            .expect_err("mismatched budget merge must error");
+        assert!(matches!(err, BakError::Core(_)));
+        assert_eq!(scratch.comp_scratch_capacity(), 0);
+        assert_eq!(scratch.uncomp_scratch_capacity(), 0);
+        assert_eq!(scratch.permit_bytes(), 0);
+        assert_eq!(budget_a.stats().in_use, 0);
+        assert_eq!(budget_b.stats().in_use, 0);
     }
 }
