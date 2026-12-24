@@ -1719,7 +1719,7 @@ impl PreparedTableCompilerInput {
         };
 
         let mut classifications = BTreeMap::new();
-        let mut policy_columns = Vec::with_capacity(table_rule.columns.len());
+        let mut policy_columns = Vec::new();
         let mut included_policy_cols = BTreeSet::new();
         let mut col_rule_by_name: BTreeMap<&str, &PolicyColumnRule> = BTreeMap::new();
 
@@ -1765,7 +1765,7 @@ impl PreparedTableCompilerInput {
             .and_then(|raw| EntityType::custom(raw).ok())
             .unwrap_or(EntityType::Patient);
 
-        let mut row_rules = Vec::with_capacity(table_rule.rows.len());
+        let mut row_rules = Vec::new();
         for (idx, rr) in table_rule.rows.iter().enumerate() {
             let is_selected_row = row_rule_index == Some(idx);
             let mut exclude_when_rule = None;
