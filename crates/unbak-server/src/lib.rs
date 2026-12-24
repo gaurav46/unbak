@@ -50,12 +50,13 @@ pub use auth::{
 pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES};
 pub use error::{ApiJson, ApiPath, ApiQuery, ErrorBody, ErrorEnvelope, Result, ServerError};
 pub use events::{
-    BroadcastEvent, DEFAULT_MAX_WS_CONNECTIONS, DEFAULT_MAX_WS_CONNECTIONS_PER_USER,
-    DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS, DEFAULT_WS_AUTH_RECHECK_INTERVAL, EventHub, EventSeverity,
-    RealtimeEvent, RealtimeEventDraft, RealtimeEventKind, RealtimeEventRouteContext,
-    WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY, WS_CLOSE_INTERNAL_ERROR, WS_CLOSE_TRY_AGAIN_LATER,
-    WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame,
-    can_receive_event,
+    AtomicNotificationSubscriptionMask, BroadcastEvent, DEFAULT_MAX_WS_CONNECTIONS,
+    DEFAULT_MAX_WS_CONNECTIONS_PER_USER, DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS,
+    DEFAULT_WS_AUTH_RECHECK_INTERVAL, EventHub, EventSeverity, NotificationSubscriptionFilter,
+    NotificationSubscriptionMask, RealtimeEvent, RealtimeEventDraft, RealtimeEventKind,
+    RealtimeEventRouteContext, WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY, WS_CLOSE_INTERNAL_ERROR,
+    WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE,
+    WsClientFrame, WsServerFrame, can_receive_event,
 };
 pub use openapi::{build_openapi_spec, openapi_json_pretty};
 pub use probes::ProbePolicy;
@@ -71,8 +72,9 @@ pub use store::{
     DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
     MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_ERROR_DETAIL_CHARS,
     MAX_NOTIFICATION_EMAIL_RECIPIENTS, MAX_RUNS_PAGE_LIMIT, MAX_SCHEMA_CHANGES_PAGE_LIMIT,
-    MetadataStore, NewUser, ParsedSshTunnelConfig, RunListParams, SecretTargetBinding,
-    SshTunnelMethod, allowed_credential_secret_purposes_for_target, connector_supports_ssh_tunnel,
+    MetadataStore, NewUser, NotificationRoutingSnapshot, NotificationRoutingSubscription,
+    ParsedSshTunnelConfig, RunListParams, SecretTargetBinding, SshTunnelMethod,
+    allowed_credential_secret_purposes_for_target, connector_supports_ssh_tunnel,
     extract_secret_target_binding, extract_tls_client_secret_id, has_full_admin_permissions,
     hash_policy_definition, is_allowed_credential_secret_purpose,
     is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,

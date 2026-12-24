@@ -3,12 +3,14 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD as B64_NO_PAD};
 use jiff::Timestamp;
 use sha2::{Digest, Sha256};
+use tokio::sync::watch;
 use unbak_core::SecretBytes;
 use unbak_policy::{
     MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, SemiStructuredFormat,
@@ -21,7 +23,10 @@ use uuid::Uuid;
 use crate::audit::AuditEvent;
 use crate::auth::{Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret};
 use crate::error::{Result, ServerError};
-use crate::events::RealtimeEventRouteContext;
+use crate::events::{
+    NotificationSubscriptionFilter, NotificationSubscriptionMask, RealtimeEventKind,
+    RealtimeEventRouteContext,
+};
 use crate::models::{
     AbortRunRequest, ActiveSessionSummary, AffectedPolicyRef, ApiTokenSummary,
     ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry, AuditListResponse,
@@ -924,6 +929,125 @@ pub struct PasswordChangeRevocations {
 
 /// Maximum number of outbound notification channels persisted per control-plane instance.
 pub const MAX_NOTIFICATION_CHANNELS: usize = 128;
+
+/// Immutable, pre-indexed snapshot of enabled outbound notification channels published by a
+/// [`MetadataStore`] whenever channel configuration changes.
+///
+/// Channels within each [`RealtimeEventKind`] bucket are pre-sorted in `(created_at, id)` order so
+/// the notification dispatcher can route events without acquiring the global store lock or
+/// re-sorting channels per event.
+#[derive(Debug, Clone)]
+pub struct NotificationRoutingSnapshot {
+    subscription_mask: NotificationSubscriptionMask,
+    channels_by_kind: [Vec<NotificationChannel>; RealtimeEventKind::COUNT],
+}
+
+impl Default for NotificationRoutingSnapshot {
+    fn default() -> Self {
+        Self::empty()
+    }
+}
+
+impl NotificationRoutingSnapshot {
+    /// Construct an empty routing snapshot with no enabled subscribers.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            subscription_mask: NotificationSubscriptionMask::EMPTY,
+            channels_by_kind: std::array::from_fn(|_| Vec::new()),
+        }
+    }
+
+    /// Build a routing snapshot from all configured channels, retaining only enabled channels and
+    /// indexing them by [`RealtimeEventKind`] in deterministic `(created_at, id)` order.
+    #[must_use]
+    pub fn from_channels<'a>(channels: impl IntoIterator<Item = &'a NotificationChannel>) -> Self {
+        let mut enabled: Vec<&NotificationChannel> =
+            channels.into_iter().filter(|c| c.enabled).collect();
+        enabled.sort_by_key(|c| (c.created_at, c.id));
+
+        let mut subscription_mask = NotificationSubscriptionMask::EMPTY;
+        let mut channels_by_kind: [Vec<NotificationChannel>; RealtimeEventKind::COUNT] =
+            std::array::from_fn(|_| Vec::new());
+
+        for channel in enabled {
+            for &kind in &channel.events {
+                let bucket = &mut channels_by_kind[kind.index()];
+                if bucket.last().is_none_or(|prev| prev.id != channel.id) {
+                    subscription_mask.insert(kind);
+                    bucket.push(channel.clone());
+                }
+            }
+        }
+
+        Self {
+            subscription_mask,
+            channels_by_kind,
+        }
+    }
+
+    /// Return the compact bitmask of [`RealtimeEventKind`] variants with at least one enabled
+    /// subscriber in this snapshot.
+    #[must_use]
+    pub const fn subscription_mask(&self) -> NotificationSubscriptionMask {
+        self.subscription_mask
+    }
+
+    /// Return `true` if at least one enabled channel in this snapshot subscribes to `kind`.
+    #[must_use]
+    pub const fn is_subscribed(&self, kind: RealtimeEventKind) -> bool {
+        self.subscription_mask.contains(kind)
+    }
+
+    /// Return the pre-sorted slice of enabled channels subscribed to `kind` in `(created_at, id)`
+    /// order.
+    #[must_use]
+    pub fn channels_for(&self, kind: RealtimeEventKind) -> &[NotificationChannel] {
+        &self.channels_by_kind[kind.index()]
+    }
+}
+
+/// Read-only subscription to a store's live [`NotificationRoutingSnapshot`] stream and paired
+/// lock-free [`NotificationSubscriptionFilter`].
+#[derive(Debug, Clone)]
+pub struct NotificationRoutingSubscription {
+    snapshot_rx: watch::Receiver<Arc<NotificationRoutingSnapshot>>,
+    filter: NotificationSubscriptionFilter,
+}
+
+impl NotificationRoutingSubscription {
+    /// Construct a subscription from a store-owned watch receiver and atomic subscription filter.
+    #[must_use]
+    pub fn new(
+        snapshot_rx: watch::Receiver<Arc<NotificationRoutingSnapshot>>,
+        filter: NotificationSubscriptionFilter,
+    ) -> Self {
+        Self {
+            snapshot_rx,
+            filter,
+        }
+    }
+
+    /// Return the latest immutable [`NotificationRoutingSnapshot`] without locking `StoreInner`.
+    #[must_use]
+    pub fn current_snapshot(&self) -> Arc<NotificationRoutingSnapshot> {
+        Arc::clone(&*self.snapshot_rx.borrow())
+    }
+
+    /// Return `true` if at least one enabled channel currently subscribes to `kind` via an O(1)
+    /// atomic bitmask check.
+    #[must_use]
+    pub fn is_subscribed(&self, kind: RealtimeEventKind) -> bool {
+        self.filter.is_subscribed(kind)
+    }
+
+    /// Clone the lightweight [`NotificationSubscriptionFilter`] handle for attachment to an
+    /// [`crate::events::EventHub`].
+    #[must_use]
+    pub fn filter(&self) -> NotificationSubscriptionFilter {
+        self.filter.clone()
+    }
+}
 
 /// Maximum number of recent outbound notification deliveries retained in memory.
 pub const MAX_NOTIFICATION_DELIVERIES: usize = 500;
@@ -2693,6 +2817,10 @@ pub trait MetadataStore: Send + Sync {
 
     /// List all configured outbound notification channels ordered by creation timestamp.
     async fn list_notification_channels(&self) -> Result<Vec<NotificationChannel>>;
+
+    /// Subscribe to store-owned immutable [`NotificationRoutingSnapshot`] updates and the paired
+    /// lock-free [`NotificationSubscriptionFilter`] without acquiring the primary store lock.
+    fn subscribe_notification_routing(&self) -> NotificationRoutingSubscription;
 
     /// Fetch a single outbound notification channel by ID.
     async fn get_notification_channel(&self, channel_id: Uuid) -> Result<NotificationChannel>;
