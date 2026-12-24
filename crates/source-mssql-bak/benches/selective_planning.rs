@@ -12,12 +12,14 @@
 
 use std::collections::BTreeMap;
 use std::hint::black_box;
+use std::io;
 use std::time::Instant;
 
+use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use source_mssql_bak::{
-    AllocationIndex, BakContainer, CompressedChunkDesc, CompressionAlgorithm, ContainerFormat,
-    ExtentRange, PAGE_SIZE, PageId, PfsMap, SeekIndexEntry, container::ChunkKind,
-    locate_chunk_via_seek_index,
+    AllocationIndex, BakContainer, BakReadAt, CompressedChunkDesc, CompressionAlgorithm,
+    ContainerFormat, ExtentRange, PAGE_SIZE, PageId, PfsMap, SeekIndexEntry, container::ChunkKind,
+    locate_chunk_via_seek_index, selective::bench_plan_and_decompress_windows,
 };
 
 const NUM_SEEK_ENTRIES: usize = 50_000;
@@ -26,6 +28,159 @@ const CHUNK_UNCOMP_LEN: usize = 65_536;
 const CHUNK_PAYLOAD_LEN: usize = 4_096;
 const PAGES_PER_EXTENT: usize = 8;
 const EXTENTS_PER_PARTITION: u64 = 16;
+
+const MULTI_WINDOW_CHUNKS: usize = 100_000;
+const MULTI_WINDOW_COUNT: usize = 50;
+const CHUNKS_PER_WINDOW: usize = 8;
+const TIGHT_BUDGET_SHRINK_STEPS: usize = 6;
+const BENCH_ITERATIONS: usize = 5;
+
+/// Safe Linux minor page fault counter (`minflt`, field 10 of `/proc/self/stat`) as an indicator
+/// of large `mmap`/`munmap` buffer churn.
+fn read_minor_page_faults() -> Option<u64> {
+    let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+    let after_comm = stat.rsplit_once(") ")?.1;
+    after_comm.split_whitespace().nth(7)?.parse().ok()
+}
+
+/// Build a valid `[MS-XCA]` XPRESS Huffman payload decoding to `len` zero bytes.
+fn build_xpress_zero_payload(len: usize) -> Vec<u8> {
+    let mut table = [0u8; 256];
+    table[0] = 1;
+    let mut payload = table.to_vec();
+    payload.resize(table.len() + (len / 8) + 4, 0);
+    payload
+}
+
+/// Virtual `BakReadAt` backed by a single repeated chunk payload so 100,000-chunk containers
+/// require only a few KiB of fixture memory.
+#[derive(Debug)]
+struct RepeatingChunkReader {
+    payload: Vec<u8>,
+    total_len: u64,
+}
+
+impl RepeatingChunkReader {
+    fn new(payload: Vec<u8>, num_chunks: usize) -> Self {
+        let total_len = u64::try_from(payload.len())
+            .expect("u64")
+            .saturating_mul(u64::try_from(num_chunks).expect("u64"));
+        Self { payload, total_len }
+    }
+}
+
+impl BakReadAt for RepeatingChunkReader {
+    fn len(&self) -> u64 {
+        self.total_len
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let plen = self.payload.len();
+        if plen == 0 {
+            return Ok(());
+        }
+        let mut cursor = usize::try_from(offset % u64::try_from(plen).expect("u64")).expect("rem");
+        let mut dst_off = 0usize;
+        while dst_off < buf.len() {
+            let take = (buf.len() - dst_off).min(plen - cursor);
+            buf[dst_off..dst_off + take].copy_from_slice(&self.payload[cursor..cursor + take]);
+            dst_off += take;
+            cursor = (cursor + take) % plen;
+        }
+        Ok(())
+    }
+}
+
+fn build_multi_window_fixture(
+    algorithm: CompressionAlgorithm,
+) -> (BakContainer, RepeatingChunkReader, Vec<Vec<usize>>) {
+    let payload = match algorithm {
+        CompressionAlgorithm::Xpress => build_xpress_zero_payload(CHUNK_UNCOMP_LEN),
+        CompressionAlgorithm::Zstd => {
+            let zeros = vec![0u8; CHUNK_UNCOMP_LEN];
+            compress_to_vec(zeros.as_slice(), CompressionLevel::Fastest)
+        }
+    };
+    let payload_len = payload.len();
+    let chunks: Vec<CompressedChunkDesc> = (0..MULTI_WINDOW_CHUNKS)
+        .map(|i| CompressedChunkDesc {
+            index: i,
+            kind: ChunkKind::Compressed,
+            payload_offset: i * payload_len,
+            payload_len,
+            uncompressed_offset: (i as u64) * (CHUNK_UNCOMP_LEN as u64),
+            uncompressed_len: CHUNK_UNCOMP_LEN,
+        })
+        .collect();
+    let container = BakContainer {
+        format: ContainerFormat::MssqlBakV2 {
+            version: 2,
+            algorithm,
+        },
+        chunks,
+        seek_index: Vec::new(),
+        total_uncompressed_bytes: (MULTI_WINDOW_CHUNKS as u64) * (CHUNK_UNCOMP_LEN as u64),
+    };
+    let reader = RepeatingChunkReader::new(payload, MULTI_WINDOW_CHUNKS);
+    let stride = MULTI_WINDOW_CHUNKS / MULTI_WINDOW_COUNT;
+    let windows: Vec<Vec<usize>> = (0..MULTI_WINDOW_COUNT)
+        .map(|w| {
+            let base = w * stride;
+            (0..CHUNKS_PER_WINDOW).map(|k| base + k).collect()
+        })
+        .collect();
+    (container, reader, windows)
+}
+
+fn bench_multi_window_v2(
+    label: &str,
+    algorithm: CompressionAlgorithm,
+    budget_capacity: Option<usize>,
+    shrink_steps_per_window: usize,
+) {
+    let (container, reader, windows) = build_multi_window_fixture(algorithm);
+    let max_output_bytes = CHUNKS_PER_WINDOW * CHUNK_UNCOMP_LEN;
+
+    let mut durations_ms = Vec::with_capacity(BENCH_ITERATIONS);
+    let mut minflt_deltas = Vec::with_capacity(BENCH_ITERATIONS);
+    let mut last_metrics = None;
+
+    for _ in 0..BENCH_ITERATIONS {
+        let faults_before = read_minor_page_faults();
+        let t0 = Instant::now();
+        let metrics = bench_plan_and_decompress_windows(
+            black_box(&reader),
+            black_box(&container),
+            black_box(&windows),
+            max_output_bytes,
+            budget_capacity,
+            shrink_steps_per_window,
+        )
+        .expect("bench_plan_and_decompress_windows");
+        let elapsed = t0.elapsed();
+        let faults_after = read_minor_page_faults();
+        durations_ms.push(elapsed.as_secs_f64() * 1_000.0);
+        if let (Some(b), Some(a)) = (faults_before, faults_after) {
+            minflt_deltas.push(a.saturating_sub(b));
+        }
+        last_metrics = Some(metrics);
+    }
+
+    durations_ms.sort_by(f64::total_cmp);
+    minflt_deltas.sort_unstable();
+    let median_ms = durations_ms[durations_ms.len() / 2];
+    let median_minflt = minflt_deltas
+        .get(minflt_deltas.len() / 2)
+        .copied()
+        .unwrap_or(0);
+    let metrics = last_metrics.expect("at least one iteration");
+    println!(
+        "{label:<36} median={median_ms:7.3} ms ({:6.2} us/win)  scratch_allocs={:<4}  chunks={}  median_minflt={median_minflt}",
+        (median_ms * 1_000.0) / (MULTI_WINDOW_COUNT as f64),
+        metrics.scratch_allocations,
+        metrics.chunks_decompressed,
+    );
+}
 
 fn build_synthetic_fixture() -> (BakContainer, AllocationIndex, Vec<ExtentRange>) {
     let total_uncomp_bytes = (NUM_PAGES as u64) * (PAGE_SIZE as u64);
@@ -135,5 +290,24 @@ fn main() {
         "chunks_for_extent_range_cancellable ({} ranges, 10,000 pages): {:.3} ms ({total_chunk_refs} chunk refs)",
         extent_ranges.len(),
         plan_elapsed.as_secs_f64() * 1_000.0,
+    );
+
+    println!();
+    println!(
+        "=== selective_v2 multi-window benchmark ({MULTI_WINDOW_CHUNKS} chunks, {MULTI_WINDOW_COUNT} windows, {CHUNKS_PER_WINDOW} chunks/window) ==="
+    );
+    bench_multi_window_v2("xpress_50_windows", CompressionAlgorithm::Xpress, None, 0);
+    bench_multi_window_v2("zstd_50_windows", CompressionAlgorithm::Zstd, None, 0);
+    bench_multi_window_v2(
+        "xpress_50_windows_tight_shrink",
+        CompressionAlgorithm::Xpress,
+        Some(512 * 1024),
+        TIGHT_BUDGET_SHRINK_STEPS,
+    );
+    bench_multi_window_v2(
+        "zstd_50_windows_tight_shrink",
+        CompressionAlgorithm::Zstd,
+        Some(512 * 1024),
+        TIGHT_BUDGET_SHRINK_STEPS,
     );
 }
