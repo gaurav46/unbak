@@ -102,6 +102,7 @@ async fn run_benchmark() {
             StartRunRequest {
                 snapshot_id: None,
                 partition_count: Some(16),
+                selected_tables: None,
             },
         )
         .await

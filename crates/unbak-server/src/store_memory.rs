@@ -38843,6 +38843,8 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
         }
     }
 
