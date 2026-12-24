@@ -3478,3 +3478,213 @@ async fn mssql_bak_object_store_uri_rejects_query_fragment_and_invalid_buckets()
         "expected zero outbound TCP connections for rejected object-store URIs"
     );
 }
+
+#[tokio::test]
+async fn postgres_ca_pem_validation_and_mtls_client_secret_lifecycle() {
+    let h = setup_with(|state| {
+        state
+            .with_probe_policy(unbak_server::ProbePolicy::allow_loopback_for_tests())
+            .with_probe_long_poll_timeout(std::time::Duration::from_millis(50))
+    })
+    .await;
+
+    // Minimal valid ASN.1 SEQUENCE (0x30 0x03 0x02 0x01 0x01) encoded in PEM for schema/PEM checks.
+    let valid_pem_one = "-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----";
+    let valid_pem_bundle = format!("{valid_pem_one}\n{valid_pem_one}");
+    let private_key_pem = "-----BEGIN PRIVATE KEY-----\nMAMCAQE=\n-----END PRIVATE KEY-----";
+
+    // 1. POST /api/connections/test with sslmode=verify-full and missing ca_certificate fails preflight.
+    let (st, missing_ca_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "claims",
+                "sslmode": "verify-full"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{missing_ca_val}");
+    let missing_ca: ConnectionTestResponse =
+        serde_json::from_value(missing_ca_val).expect("parse missing_ca");
+    assert!(!missing_ca.ok);
+    assert_eq!(missing_ca.steps[0].status, ProbeStepStatus::Fatal);
+    assert!(
+        missing_ca.steps[0].message.contains("ca_certificate"),
+        "expected ca_certificate error, got: {}",
+        missing_ca.steps[0].message
+    );
+
+    // 2. POST /api/connections/test with PRIVATE KEY inside ca_certificate is rejected (ADR 0008).
+    let (st, pk_probe_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections/test",
+        Some(&h.operator_token),
+        Some(json!({
+            "kind": "postgres",
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "claims",
+                "sslmode": "verify-ca",
+                "ca_certificate": private_key_pem
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pk_probe_val}");
+    let pk_probe: ConnectionTestResponse =
+        serde_json::from_value(pk_probe_val).expect("parse pk_probe");
+    assert!(!pk_probe.ok);
+    assert_eq!(pk_probe.steps[0].status, ProbeStepStatus::Fatal);
+
+    // 3. POST /api/connections with PRIVATE KEY inside ca_certificate returns 422 Unprocessable Entity.
+    let (st, pk_create_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "pg-bad-key-in-ca",
+            "kind": "postgres",
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "claims",
+                "sslmode": "verify-full",
+                "ca_certificate": private_key_pem
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{pk_create_val}");
+
+    // 4. Create a connection_credential secret and a tls_client_cert secret.
+    let (st, cred_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "pg-claims-cred",
+            "purpose": "connection_credential",
+            "kek_id": "kek-synthetic-01"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{cred_val}");
+    let cred_id = cred_val["id"].as_str().expect("cred id").to_owned();
+
+    let (st, tls_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/keys",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "pg-claims-mtls-client",
+            "purpose": "tls_client_cert",
+            "kek_id": "kek-synthetic-01"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{tls_val}");
+    let tls_secret_id = tls_val["id"].as_str().expect("tls secret id").to_owned();
+
+    // 5. Reject a non-tls_client_cert secret in config.tls_client_secret_id.
+    let (st, wrong_purpose_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "pg-wrong-tls-purpose",
+            "kind": "postgres",
+            "secret_id": cred_id,
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "claims",
+                "sslmode": "verify-full",
+                "ca_certificate": valid_pem_bundle,
+                "tls_client_secret_id": cred_id
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{wrong_purpose_val}");
+
+    // 6. Create PostgreSQL connection with multi-cert CA bundle and tls_client_secret_id.
+    let (st, created_conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.admin_token),
+        Some(json!({
+            "name": "pg-mtls-prod",
+            "kind": "postgres",
+            "secret_id": cred_id,
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "claims",
+                "sslmode": "verify-full",
+                "ca_certificate": valid_pem_bundle,
+                "tls_client_secret_id": tls_secret_id
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_conn}");
+    let conn_id = created_conn["id"].as_str().expect("conn id").to_owned();
+
+    // 7. Deleting the in-use tls_client_cert secret must be blocked with 409 Conflict.
+    let (st, del_err) = send_json(
+        &h.app,
+        Method::DELETE,
+        &format!("/api/keys/{tls_secret_id}"),
+        Some(&h.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{del_err}");
+
+    // 8. Enqueue a probe for this connection and verify worker lease includes wrapped_tls_secret.
+    let (st, probe_val) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/test"),
+        Some(&h.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{probe_val}");
+    let probe: ConnectionTestResponse = serde_json::from_value(probe_val).expect("parse probe");
+    assert!(
+        probe.job_id.is_some(),
+        "expected worker probe job to be queued: {probe:?}"
+    );
+
+    let (st, leased_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/probes/lease",
+        Some(&h.operator_token),
+        Some(json!({ "worker_id": "worker-mtls-lease-test", "lease_ttl_secs": 30 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{leased_val}");
+    let leased: unbak_server::models::LeaseProbeJobResponse =
+        serde_json::from_value(leased_val).expect("parse lease response");
+    let lease = leased.lease.expect("expected leased probe job");
+    let leased_tls = lease
+        .wrapped_tls_secret
+        .expect("expected wrapped_tls_secret in leased probe job");
+    assert_eq!(leased_tls.purpose, "tls_client_cert");
+}

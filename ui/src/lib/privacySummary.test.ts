@@ -9,12 +9,16 @@ describe('privacySummary helpers', () => {
   it('projects PolicyDefinition to only privacy-relevant fields', () => {
     const fullDef: PolicyDefinition = {
       subsetting: {
-        target_schema: 'dbo',
-        target_table: 'Patients',
-        sample_percent: 10,
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: 'active = 1',
+          },
+        ],
         seed_ref: 'seed-1',
         lookup_mode: 'full',
-        root_predicate: 'active = 1',
       },
       tables: [
         {

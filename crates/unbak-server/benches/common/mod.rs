@@ -136,6 +136,8 @@ pub async fn setup_bench_pipeline(
                 policy_version: pv.version,
                 target_mode: TargetMode::Lake,
                 drift_policy: None,
+                pre_run_freshness_check_enabled: None,
+                pre_run_freshness_limit_secs: None,
                 schedule_cron: None,
                 schedule_timezone: None,
                 post_job_scripts: Vec::new(),
@@ -143,6 +145,9 @@ pub async fn setup_bench_pipeline(
                 retry_initial_delay_secs: None,
                 retry_max_delay_secs: None,
                 retry_backoff_multiplier: None,
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
             },
         )
         .await

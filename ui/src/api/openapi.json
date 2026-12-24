@@ -12,6 +12,51 @@
         ],
         "type": "object"
       },
+      "ActiveSessionSummary": {
+        "properties": {
+          "client_ip": {
+            "description": "Sanitized client IP address recorded at sign-in, if available",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "device": {
+            "description": "Sanitized browser/device summary derived from the User-Agent header",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "is_current": {
+            "description": "True when this session corresponds to the caller's current bearer token",
+            "type": "boolean"
+          },
+          "last_seen_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "device",
+          "client_ip",
+          "created_at",
+          "last_seen_at",
+          "expires_at",
+          "is_current"
+        ],
+        "type": "object"
+      },
       "AffectedPolicyRef": {
         "properties": {
           "policy_id": {
@@ -877,6 +922,21 @@
             "format": "uuid",
             "type": "string"
           },
+          "destination_namespace_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_namespace_mode": {
+            "$ref": "#/components/schemas/DestinationNamespaceMode"
+          },
+          "destination_table_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
@@ -889,6 +949,14 @@
           },
           "policy_version": {
             "minimum": 1,
+            "type": "integer"
+          },
+          "pre_run_freshness_check_enabled": {
+            "type": "boolean"
+          },
+          "pre_run_freshness_limit_secs": {
+            "maximum": 86400,
+            "minimum": 60,
             "type": "integer"
           },
           "schedule_cron": {
@@ -1661,6 +1729,21 @@
             "format": "uuid",
             "type": "string"
           },
+          "destination_namespace_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_namespace_mode": {
+            "$ref": "#/components/schemas/DestinationNamespaceMode"
+          },
+          "destination_table_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
@@ -1680,6 +1763,14 @@
               "$ref": "#/components/schemas/PostJobScriptInput"
             },
             "type": "array"
+          },
+          "pre_run_freshness_check_enabled": {
+            "type": "boolean"
+          },
+          "pre_run_freshness_limit_secs": {
+            "maximum": 86400,
+            "minimum": 60,
+            "type": "integer"
           },
           "retry_backoff_multiplier": {
             "maximum": 10.0,
@@ -2127,6 +2218,14 @@
         ],
         "type": "object"
       },
+      "DestinationNamespaceMode": {
+        "enum": [
+          "destination_defined",
+          "source_defined",
+          "custom"
+        ],
+        "type": "string"
+      },
       "DiscoveryJob": {
         "properties": {
           "connection_id": {
@@ -2198,12 +2297,16 @@
           "tables_discovered": {
             "minimum": 0,
             "type": "integer"
+          },
+          "trigger_source": {
+            "$ref": "#/components/schemas/DiscoveryJobTrigger"
           }
         },
         "required": [
           "id",
           "connection_id",
           "status",
+          "trigger_source",
           "tables_discovered",
           "suggestions_registered",
           "created_at"
@@ -2217,6 +2320,13 @@
           "completed",
           "failed",
           "cancelled"
+        ],
+        "type": "string"
+      },
+      "DiscoveryJobTrigger": {
+        "enum": [
+          "manual",
+          "scheduler"
         ],
         "type": "string"
       },
@@ -2755,6 +2865,13 @@
               "object",
               "null"
             ]
+          },
+          "wrapped_tls_secret": {
+            "additionalProperties": true,
+            "type": [
+              "object",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3008,6 +3125,18 @@
           "pqc_transport",
           "token_signature_algorithm",
           "user"
+        ],
+        "type": "object"
+      },
+      "LogoutOtherSessionsResponse": {
+        "properties": {
+          "revoked_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "revoked_count"
         ],
         "type": "object"
       },
@@ -3398,6 +3527,21 @@
             "format": "uuid",
             "type": "string"
           },
+          "destination_namespace_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_namespace_mode": {
+            "$ref": "#/components/schemas/DestinationNamespaceMode"
+          },
+          "destination_table_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
@@ -3458,6 +3602,27 @@
               "null"
             ]
           },
+          "pending_freshness_discovery_job_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_freshness_scheduled_for": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pending_freshness_snapshot_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "policy_id": {
             "format": "uuid",
             "type": "string"
@@ -3471,6 +3636,14 @@
               "$ref": "#/components/schemas/PostJobScript"
             },
             "type": "array"
+          },
+          "pre_run_freshness_check_enabled": {
+            "type": "boolean"
+          },
+          "pre_run_freshness_limit_secs": {
+            "maximum": 86400,
+            "minimum": 60,
+            "type": "integer"
           },
           "retry_backoff_multiplier": {
             "maximum": 10.0,
@@ -3524,6 +3697,8 @@
           "policy_version",
           "target_mode",
           "drift_policy",
+          "pre_run_freshness_check_enabled",
+          "pre_run_freshness_limit_secs",
           "schedule_enabled",
           "consecutive_failures",
           "failure_warning_window_hours",
@@ -3533,6 +3708,7 @@
           "retry_initial_delay_secs",
           "retry_max_delay_secs",
           "retry_backoff_multiplier",
+          "destination_namespace_mode",
           "created_by",
           "created_at"
         ],
@@ -4147,17 +4323,8 @@
         ],
         "type": "object"
       },
-      "PolicySubsettingConfig": {
+      "PolicySubsetTarget": {
         "properties": {
-          "cycle_break_edges": {
-            "items": {
-              "$ref": "#/components/schemas/PolicyCycleBreakEdge"
-            },
-            "type": "array"
-          },
-          "lookup_mode": {
-            "$ref": "#/components/schemas/LookupTableMode"
-          },
           "root_predicate": {
             "type": [
               "string",
@@ -4169,14 +4336,40 @@
             "minimum": 1,
             "type": "integer"
           },
-          "seed_ref": {
-            "type": "string"
-          },
           "target_schema": {
             "type": "string"
           },
           "target_table": {
             "type": "string"
+          }
+        },
+        "required": [
+          "target_schema",
+          "target_table",
+          "sample_percent"
+        ],
+        "type": "object"
+      },
+      "PolicySubsettingConfig": {
+        "properties": {
+          "cycle_break_edges": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyCycleBreakEdge"
+            },
+            "type": "array"
+          },
+          "lookup_mode": {
+            "$ref": "#/components/schemas/LookupTableMode"
+          },
+          "seed_ref": {
+            "type": "string"
+          },
+          "targets": {
+            "items": {
+              "$ref": "#/components/schemas/PolicySubsetTarget"
+            },
+            "minItems": 1,
+            "type": "array"
           },
           "virtual_foreign_keys": {
             "items": {
@@ -4186,9 +4379,7 @@
           }
         },
         "required": [
-          "target_schema",
-          "target_table",
-          "sample_percent",
+          "targets",
           "seed_ref"
         ],
         "type": "object"
@@ -5521,6 +5712,22 @@
         ],
         "type": "object"
       },
+      "RevokeSessionResponse": {
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "revoked": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id",
+          "revoked"
+        ],
+        "type": "object"
+      },
       "RevokeSessionsResponse": {
         "properties": {
           "revoked_count": {
@@ -5716,6 +5923,34 @@
           "data_committed": {
             "type": "boolean"
           },
+          "destination_namespace_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_namespace_mode": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DestinationNamespaceMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "destination_table_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_targets": {
+            "items": {
+              "$ref": "#/components/schemas/RunDestinationTarget"
+            },
+            "type": "array"
+          },
           "finished_at": {
             "format": "date-time",
             "type": [
@@ -5821,7 +6056,31 @@
           "partitions_completed",
           "data_committed",
           "post_job_results",
+          "destination_targets",
           "partitions"
+        ],
+        "type": "object"
+      },
+      "RunDestinationTarget": {
+        "properties": {
+          "destination_namespace": {
+            "type": "string"
+          },
+          "destination_table": {
+            "type": "string"
+          },
+          "source_schema": {
+            "type": "string"
+          },
+          "source_table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "source_schema",
+          "source_table",
+          "destination_namespace",
+          "destination_table"
         ],
         "type": "object"
       },
@@ -6565,7 +6824,8 @@
           "downstream",
           "upstream_lookup",
           "full",
-          "truncate"
+          "truncate",
+          "preserve_destination"
         ],
         "type": "string"
       },
@@ -6621,7 +6881,8 @@
       "TableMode": {
         "enum": [
           "de_identify",
-          "truncate"
+          "truncate",
+          "preserve_destination"
         ],
         "type": "string"
       },
@@ -7197,6 +7458,21 @@
             "format": "uuid",
             "type": "string"
           },
+          "destination_namespace_format": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "destination_namespace_mode": {
+            "$ref": "#/components/schemas/DestinationNamespaceMode"
+          },
+          "destination_table_prefix": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
@@ -7216,6 +7492,14 @@
               "$ref": "#/components/schemas/PostJobScriptInput"
             },
             "type": "array"
+          },
+          "pre_run_freshness_check_enabled": {
+            "type": "boolean"
+          },
+          "pre_run_freshness_limit_secs": {
+            "maximum": 86400,
+            "minimum": 60,
+            "type": "integer"
           },
           "retry_backoff_multiplier": {
             "maximum": 10.0,
@@ -8715,6 +8999,85 @@
         ]
       }
     },
+    "/api/auth/logout-all": {
+      "post": {
+        "operationId": "logoutOtherSessions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LogoutOtherSessionsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Revoke all active interactive sessions owned by the caller except the current bearer token while preserving personal API tokens, and record an auth.sessions_revoked_other audit event",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/api/auth/me": {
       "get": {
         "operationId": "getMe",
@@ -8789,6 +9152,178 @@
           }
         ],
         "summary": "Return current authenticated user profile, assigned roles, and effective permissions",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/sessions": {
+      "get": {
+        "operationId": "listSessions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/ActiveSessionSummary"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List active interactive sessions owned by the authenticated user (excluding personal API tokens; raw tokens and hashes are never returned)",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/sessions/{id}": {
+      "delete": {
+        "operationId": "revokeSession",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeSessionResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Revoke a single active interactive session owned by the authenticated user without affecting other sessions or personal API tokens, and record an auth.session_revoked audit event",
         "tags": [
           "auth"
         ]

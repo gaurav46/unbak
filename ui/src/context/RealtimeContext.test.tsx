@@ -445,8 +445,9 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     const admin = userByName('casey.admin');
     renderAppAs('pat.viewer', 'security');
 
-    // Viewer starts without audit:read, so the audit log is hidden behind the permission gate.
-    expect(await screen.findByText(/security & audit permissions required/i)).toBeInTheDocument();
+    // Viewer starts without audit:read: System Status is unlocked, Audit Log stays hidden.
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+    expect(screen.getByTestId('security-tabs-permission-note')).toBeInTheDocument();
     expect(
       screen.queryByRole('region', { name: /post-quantum signed audit log/i }),
     ).not.toBeInTheDocument();

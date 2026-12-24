@@ -42,6 +42,25 @@ const CONNECTION_CRED_SECRET: SecretRef = {
   used_by: [],
 };
 
+const SSH_TUNNEL_SECRET: SecretRef = {
+  id: 'sec-ssh-tunnel-1',
+  name: 'prod-bastion-ssh-key',
+  purpose: 'ssh_tunnel_credential',
+  kek_id: 'kek-primary-2026',
+  algorithm: 'AES-256-GCM',
+  version: 2,
+  created_by: 'u-admin',
+  created_at: '2026-01-10T00:00:00Z',
+  rotated_at: '2026-02-14T00:00:00Z',
+  used_by: [
+    {
+      resource_kind: 'connection',
+      resource_id: 'conn-pg-1',
+      resource_name: 'prod-analytics-pg',
+    },
+  ],
+};
+
 function EditSecretHarness({
   initialSecret,
   onUpdated,
@@ -291,5 +310,157 @@ describe('EditSecretDialog', () => {
       'placeholder',
       'e.g. Quarterly database password rotation',
     );
+  });
+
+  it('rotates an ssh_tunnel_credential PEM key preserving newlines and serializes JSON when passphrase is provided', async () => {
+    const user = userEvent.setup();
+    const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpdate');
+    const onUpdated = vi.fn();
+
+    server.use(
+      http.patch(`${API_BASE}/keys/:id`, () =>
+        HttpResponse.json({
+          ...SSH_TUNNEL_SECRET,
+          version: 3,
+          rotated_at: new Date().toISOString(),
+        }),
+      ),
+    );
+
+    render(<EditSecretHarness initialSecret={SSH_TUNNEL_SECRET} onUpdated={onUpdated} />);
+    const dialog = screen.getByRole('dialog');
+
+    const keyModeBtn = within(dialog).getByRole('button', { name: /ssh private key/i });
+    const passModeBtn = within(dialog).getByRole('button', { name: /bastion password/i });
+    expect(keyModeBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(passModeBtn).toHaveAttribute('aria-pressed', 'false');
+
+    const keyArea = within(dialog).getByLabelText(/new ssh private key/i);
+    expect(keyArea.tagName).toBe('TEXTAREA');
+    const passphraseInput = within(dialog).getByLabelText(/key passphrase/i);
+    expect(passphraseInput).toHaveAttribute('type', 'password');
+
+    const multiLinePem =
+      '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----';
+    await user.click(keyArea);
+    await user.paste(multiLinePem);
+    await user.click(passphraseInput);
+    await user.paste('synthetic-key-passphrase');
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Quarterly bastion SSH key rotation');
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    expect(sealSpy).toHaveBeenCalledTimes(1);
+    const sealedPayload = sealSpy.mock.calls[0]?.[4];
+    expect(typeof sealedPayload).toBe('string');
+    const parsed = JSON.parse(sealedPayload!) as { private_key: string; passphrase: string };
+    expect(parsed).toEqual({
+      private_key: multiLinePem,
+      passphrase: 'synthetic-key-passphrase',
+    });
+    expect(parsed.private_key.split('\n')).toHaveLength(3);
+    expect(onUpdated).toHaveBeenCalledWith(expect.objectContaining({ version: 3 }), true);
+  });
+
+  it('rotates an ssh_tunnel_credential raw PEM key without JSON wrapper when passphrase is empty', async () => {
+    const user = userEvent.setup();
+    const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpdate');
+
+    server.use(
+      http.patch(`${API_BASE}/keys/:id`, () =>
+        HttpResponse.json({
+          ...SSH_TUNNEL_SECRET,
+          version: 3,
+          rotated_at: new Date().toISOString(),
+        }),
+      ),
+    );
+
+    render(<EditSecretHarness initialSecret={SSH_TUNNEL_SECRET} />);
+    const dialog = screen.getByRole('dialog');
+
+    const multiLinePem =
+      '-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmU=\n-----END OPENSSH PRIVATE KEY-----';
+    const keyArea = within(dialog).getByLabelText(/new ssh private key/i);
+    await user.click(keyArea);
+    await user.paste(multiLinePem);
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Rotate unencrypted key');
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    expect(sealSpy).toHaveBeenCalledTimes(1);
+    expect(sealSpy.mock.calls[0]?.[4]).toBe(multiLinePem);
+  });
+
+  it('masks bastion password input in EditSecretDialog, validates PEM markers, and clears state on close', async () => {
+    const user = userEvent.setup();
+    const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpdate');
+
+    server.use(
+      http.patch(`${API_BASE}/keys/:id`, () =>
+        HttpResponse.json({
+          ...SSH_TUNNEL_SECRET,
+          version: 3,
+          rotated_at: new Date().toISOString(),
+        }),
+      ),
+    );
+
+    render(<EditSecretHarness initialSecret={SSH_TUNNEL_SECRET} />);
+    const dialog = screen.getByRole('dialog');
+
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Rotate bastion credential');
+
+    // Reject single-line PEM before sealing.
+    const keyArea = within(dialog).getByLabelText(/new ssh private key/i);
+    await user.click(keyArea);
+    await user.paste(
+      '-----BEGIN OPENSSH PRIVATE KEY-----singleline-----END OPENSSH PRIVATE KEY-----',
+    );
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      /valid multi-line pem private key/i,
+    );
+    expect(sealSpy).not.toHaveBeenCalled();
+
+    // Switch to Bastion Password mode -> masked password input.
+    await user.click(within(dialog).getByRole('button', { name: /bastion password/i }));
+    const passwordInput = within(dialog).getByLabelText(/new bastion password/i);
+    expect(passwordInput).toHaveAttribute('type', 'password');
+    await user.click(passwordInput);
+    await user.paste('synthetic-bastion-pass');
+
+    // Cancel and reopen -> state is cleared.
+    await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /reopen edit modal/i }));
+    const reopened = screen.getByRole('dialog');
+    expect(within(reopened).getByLabelText(/new ssh private key/i)).toHaveValue('');
+    expect(within(reopened).getByLabelText(/key passphrase/i)).toHaveValue('');
+    await user.click(within(reopened).getByRole('button', { name: /bastion password/i }));
+    expect(within(reopened).getByLabelText(/new bastion password/i)).toHaveValue('');
+
+    // Submit a masked bastion password.
+    await user.click(within(reopened).getByLabelText(/new bastion password/i));
+    await user.paste('synthetic-bastion-pass-2');
+    await user.click(within(reopened).getByLabelText(/update reason/i));
+    await user.paste('Rotate bastion password');
+    await user.click(within(reopened).getByRole('button', { name: /save & encrypt/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(sealSpy).toHaveBeenCalledTimes(1);
+    expect(sealSpy.mock.calls[0]?.[4]).toBe('synthetic-bastion-pass-2');
   });
 });

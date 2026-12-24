@@ -23,8 +23,9 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
 use tokio::sync::{Mutex as AsyncMutex, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use unbak_core::{
-    PartitionId, PartitionSpec, Projection, SecretBytes, Selection, Sensitive, TableId, Zeroizing,
-    validate_post_commit_sql,
+    DestinationNamespaceMode, DestinationNamingConfig, DestinationSinkKind, PartitionId,
+    PartitionSpec, Projection, SecretBytes, Selection, Sensitive, TableId, Zeroizing,
+    resolve_destination_target, validate_destination_naming_config, validate_post_commit_sql,
 };
 use unbak_keys::{
     EnvelopeCipher, FileKekProvider, KEK_LEN, KekMaterial, KekProvider, KeyError, MlDsa65Keypair,
@@ -45,56 +46,58 @@ use crate::cron::{CronSchedule, parse_timezone};
 use crate::error::{Result, ServerError};
 use crate::events::RealtimeEventRouteContext;
 use crate::models::{
-    AbortRunRequest, ApiTokenStatus, ApiTokenSummary, ApprovalDecision, ApprovalDecisionRequest,
-    ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    BulkPipelineScheduleError, BulkPipelineScheduleRequest, BulkPipelineScheduleResponse,
-    BulkPipelineScheduleSkipped, CatalogResponse, CatalogTableDto, ClassificationLabel,
-    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
-    ClonePipelineRequest, ClonePolicyRequest, ColumnAction, CommitRunRequest,
-    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport, Connection,
-    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    AbortRunRequest, ActiveSessionSummary, ApiTokenStatus, ApiTokenSummary, ApprovalDecision,
+    ApprovalDecisionRequest, ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse,
+    AuditVerifyResponse, BulkPipelineScheduleError, BulkPipelineScheduleRequest,
+    BulkPipelineScheduleResponse, BulkPipelineScheduleSkipped, CatalogResponse, CatalogTableDto,
+    ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
+    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
+    Connection, ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
     CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
     CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
     DEFAULT_FAILURE_AUTO_DISABLE_COUNT, DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
     DEFAULT_FAILURE_WARNING_COUNT, DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
-    DEFAULT_RETRY_BACKOFF_MULTIPLIER, DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS,
-    DEFAULT_RETRY_MAX_DELAY_SECS, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS, DEFAULT_RETRY_BACKOFF_MULTIPLIER,
+    DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_RETRY_MAX_DELAY_SECS,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
     DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
-    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus, DocEntry,
-    DocObjectKind, DriftPolicy, DryRunResponse, EntityType, FailDiscoveryJobRequest,
-    FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
+    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
+    DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType,
+    FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
+    GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LeasedWork, LineageEdge, LogoutResponse, MAX_POST_JOB_SCRIPT_SQL_BYTES,
-    MAX_POST_JOB_SCRIPT_TIMEOUT_SECS, MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+    LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse, LogoutResponse,
+    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
     MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
-    MAX_RETRY_MAX_DELAY_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS,
-    MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery,
-    PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline,
-    PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode, Policy, PolicyDecisionResponse,
-    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
-    PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution,
-    PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
-    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogItem,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogsResponse,
-    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
-    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TargetMode,
-    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
-    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
-    WorkspaceSmtpSettings,
+    MAX_RETRY_MAX_DELAY_SECS, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
+    MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
+    NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
+    PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PlannedReadMode,
+    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
+    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
+    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
+    RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SecretUsageRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
+    StartRunRequest, SuggestionStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
+    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::sample_dataset::{
@@ -115,25 +118,27 @@ use crate::store::{
     MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MetadataStore, NewUser,
     PasswordChangeRevocations, PipelineListParams, RunListParams, RunLogListParams,
-    SchemaChangeListParams, SecretTargetBinding, WORKER_EVICTION_TTL_SECS,
-    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
-    allowed_credential_secret_purposes_for_target, builtin_classification_rule_packs,
-    builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
-    extract_secret_target_binding, format_schema_drift_warning, has_full_admin_permissions,
-    hash_policy_definition, is_allowed_credential_secret_purpose,
-    is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
-    is_allowed_ssh_tunnel_secret_purpose, is_allowed_webhook_secret_purpose,
+    SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SecretTargetBinding,
+    SessionClientMetadata, WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS,
+    WORKER_STALE_THRESHOLD_SECS, allowed_credential_secret_purposes_for_target,
+    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
+    connector_supports_ssh_tunnel, extract_secret_target_binding, extract_tls_client_secret_id,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
+    is_allowed_credential_secret_purpose, is_allowed_credential_secret_purpose_for_target,
+    is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
+    is_allowed_tls_client_secret_purpose, is_allowed_webhook_secret_purpose,
     is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_server_generated_secret_purpose,
     parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_error_detail, sanitize_text_bounded_bytes,
-    target_endpoint_changed, validate_api_token_request, validate_api_token_scopes,
-    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
-    validate_email_address, validate_notification_channel_name,
-    validate_notification_email_recipients, validate_notification_environments,
-    validate_notification_events, validate_notification_pipeline_ids,
-    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
-    validate_smtp_host, validate_smtp_port, validate_smtp_username, validate_username,
+    render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
+    sanitize_text_bounded_bytes, summarize_user_agent, target_endpoint_changed,
+    validate_api_token_request, validate_api_token_scopes, validate_connection_config,
+    validate_custom_rule_pack, validate_custom_transform_preset, validate_email_address,
+    validate_notification_channel_name, validate_notification_email_recipients,
+    validate_notification_environments, validate_notification_events,
+    validate_notification_pipeline_ids, validate_notification_webhook_url,
+    validate_object_store_url, validate_password_strength, validate_policy_definition,
+    validate_policy_definition_with_lookup, validate_role_slug, validate_smtp_host,
+    validate_smtp_port, validate_smtp_username, validate_username,
 };
 
 struct CredentialSecretRefCheck<'a> {
@@ -208,8 +213,9 @@ fn validate_credential_secret_reference(
         ));
     }
     let bound_to_other_connection = guard.connections.values().any(|conn| {
+        let conn_tls_secret_id = extract_tls_client_secret_id(&conn.config).ok().flatten();
         if existing_resource == Some((ProbeJobTargetKind::Connection, conn.id))
-            || conn.secret_id != Some(secret_id)
+            || (conn.secret_id != Some(secret_id) && conn_tls_secret_id != Some(secret_id))
         {
             return false;
         }
@@ -484,6 +490,81 @@ fn validate_and_record_credential_secret_binding(
     Ok(())
 }
 
+fn validate_and_record_tls_client_secret_binding(
+    guard: &mut StoreInner,
+    actor: &AuthUser,
+    target: CredentialSecretTarget<'_>,
+    existing: Option<&Connection>,
+) -> Result<()> {
+    let Some(tls_secret_id) = extract_tls_client_secret_id(target.config)? else {
+        return Ok(());
+    };
+    if target.target_kind != ProbeJobTargetKind::Connection
+        || !target
+            .connector_kind
+            .trim()
+            .eq_ignore_ascii_case("postgres")
+    {
+        return Err(ServerError::Validation(
+            "`tls_client_secret_id` is only supported on `postgres` source connections".to_owned(),
+        ));
+    }
+    let stored = guard.secrets.get(&tls_secret_id).ok_or_else(|| {
+        ServerError::Validation(
+            "tls_client_secret_id does not reference an existing key in Keys".to_owned(),
+        )
+    })?;
+    if !is_allowed_tls_client_secret_purpose(&stored.meta.purpose) {
+        let message = if actor.has_permission(Permission::KeysRead) {
+            format!(
+                "tls_client_secret_id references a secret with purpose `{}` which is not permitted for PostgreSQL mTLS; expected `tls_client_cert`",
+                stored.meta.purpose
+            )
+        } else {
+            "tls_client_secret_id references a secret whose purpose is not permitted for PostgreSQL mTLS; expected `tls_client_cert`"
+                .to_owned()
+        };
+        return Err(ServerError::Validation(message));
+    }
+    let (existing_resource, existing_tls_secret_id, target_changed) = match existing {
+        Some(prev) => {
+            let prev_tls = extract_tls_client_secret_id(&prev.config).ok().flatten();
+            let changed = target_endpoint_changed(
+                target.target_kind,
+                prev.kind.as_str(),
+                None,
+                &prev.config,
+                target.connector_kind,
+                target.object_store_url,
+                target.config,
+            );
+            (Some((target.target_kind, prev.id)), prev_tls, changed)
+        }
+        None => (None, None, false),
+    };
+    let target_binding = extract_secret_target_binding(
+        target.target_kind,
+        target.connector_kind,
+        target.object_store_url,
+        target.config,
+    );
+    validate_credential_secret_reference(
+        guard,
+        actor,
+        tls_secret_id,
+        CredentialSecretRefCheck {
+            target_kind: target.target_kind,
+            connector_kind: target.connector_kind,
+            target_binding: target_binding.as_ref(),
+            existing_resource,
+            existing_secret_id: existing_tls_secret_id,
+            target_changed,
+        },
+    )?;
+    record_secret_target_binding(guard, tls_secret_id, target_binding);
+    Ok(())
+}
+
 fn validate_notification_secret_reference(
     guard: &StoreInner,
     actor: &AuthUser,
@@ -631,9 +712,14 @@ fn compute_secrets_used_by(guard: &StoreInner, secrets: &mut [SecretRef]) {
             .collect();
 
         for conn in guard.connections.values() {
-            for secret_id in [conn.secret_id, conn.ssh_tunnel_secret_id]
-                .into_iter()
-                .flatten()
+            let tls_client_secret_id = extract_tls_client_secret_id(&conn.config).ok().flatten();
+            for secret_id in [
+                conn.secret_id,
+                conn.ssh_tunnel_secret_id,
+                tls_client_secret_id,
+            ]
+            .into_iter()
+            .flatten()
             {
                 if let Some(&idx) = index_by_id.get(&secret_id) {
                     secrets[idx].used_by.push(SecretUsageRef {
@@ -738,7 +824,9 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
         .connections
         .values()
         .filter(|conn| {
-            conn.secret_id == Some(secret_id) || conn.ssh_tunnel_secret_id == Some(secret_id)
+            conn.secret_id == Some(secret_id)
+                || conn.ssh_tunnel_secret_id == Some(secret_id)
+                || extract_tls_client_secret_id(&conn.config).ok().flatten() == Some(secret_id)
         })
         .map(|conn| SecretUsageRef {
             resource_kind: "connection".to_owned(),
@@ -793,7 +881,11 @@ fn compute_secret_used_by(guard: &StoreInner, secret_id: Uuid) -> Vec<SecretUsag
                 .values()
                 .filter(|entry| {
                     (entry.target.secret_id == Some(secret_id)
-                        || entry.target.ssh_tunnel_secret_id == Some(secret_id))
+                        || entry.target.ssh_tunnel_secret_id == Some(secret_id)
+                        || extract_tls_client_secret_id(&entry.target.config)
+                            .ok()
+                            .flatten()
+                            == Some(secret_id))
                         && matches!(
                             entry.job.status,
                             ProbeJobStatus::Pending | ProbeJobStatus::Leased
@@ -902,6 +994,95 @@ fn validate_retry_policy(
         )));
     }
     Ok(())
+}
+
+fn sink_default_namespace(sink: &SinkRecord) -> &str {
+    for key in [
+        "database",
+        "default_database",
+        "namespace",
+        "default_namespace",
+    ] {
+        if let Some(value) = sink
+            .config
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return value;
+        }
+    }
+    "default"
+}
+
+fn normalize_optional_naming_string(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())
+}
+
+fn validate_and_normalize_pipeline_naming(
+    sink: &SinkRecord,
+    pv: &PolicyVersion,
+    mode: Option<DestinationNamespaceMode>,
+    format: Option<String>,
+    prefix: Option<String>,
+) -> Result<DestinationNamingConfig> {
+    let sink_kind = DestinationSinkKind::from_kind_str(&sink.kind);
+    let namespace_mode =
+        mode.unwrap_or_else(|| DestinationNamespaceMode::default_for_sink_kind(&sink.kind));
+    let raw_format = normalize_optional_naming_string(format);
+    let namespace_format = if namespace_mode == DestinationNamespaceMode::Custom {
+        raw_format
+    } else {
+        None
+    };
+    let table_prefix = normalize_optional_naming_string(prefix);
+    let naming = DestinationNamingConfig {
+        namespace_mode,
+        namespace_format,
+        table_prefix,
+    };
+    validate_destination_naming_config(&naming)
+        .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+
+    let default_ns = sink_default_namespace(sink);
+    for table in &pv.definition.tables {
+        let source = TableId::new(table.schema_name.clone(), table.table_name.clone());
+        resolve_destination_target(&source, Some(&naming), default_ns, sink_kind)
+            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+    }
+
+    Ok(naming)
+}
+
+fn resolve_run_destination_targets(
+    sink: Option<&SinkRecord>,
+    pipeline: &Pipeline,
+    pv: &PolicyVersion,
+) -> Result<Vec<RunDestinationTarget>> {
+    let Some(sink) = sink else {
+        return Ok(Vec::new());
+    };
+    let sink_kind = DestinationSinkKind::from_kind_str(&sink.kind);
+    let default_ns = sink_default_namespace(sink);
+    let naming = DestinationNamingConfig {
+        namespace_mode: pipeline.destination_namespace_mode,
+        namespace_format: pipeline.destination_namespace_format.clone(),
+        table_prefix: pipeline.destination_table_prefix.clone(),
+    };
+    let mut targets = Vec::with_capacity(pv.definition.tables.len());
+    for table in &pv.definition.tables {
+        let source = TableId::new(table.schema_name.clone(), table.table_name.clone());
+        let resolved = resolve_destination_target(&source, Some(&naming), default_ns, sink_kind)
+            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+        targets.push(RunDestinationTarget {
+            source_schema: table.schema_name.clone(),
+            source_table: table.table_name.clone(),
+            destination_namespace: resolved.namespace,
+            destination_table: resolved.table,
+        });
+    }
+    Ok(targets)
 }
 
 /// Compute capped exponential backoff in seconds with bounded ±15% jitter.
@@ -1176,11 +1357,60 @@ impl Hash for TokenHashKey {
 }
 
 struct StoredToken {
+    /// Unique identifier for interactive login sessions (`None` for personal API tokens).
+    session_id: Option<Uuid>,
     user_id: Uuid,
+    created_at: Timestamp,
+    last_seen_at: Timestamp,
     expires_at: Timestamp,
+    /// Sanitized browser/device summary for interactive sessions.
+    device: String,
+    /// Sanitized client IP address for interactive sessions, if available.
+    client_ip: Option<String>,
     personal_token_id: Option<Uuid>,
     /// Optional immutable permission subset enforced on every authentication (`None` = inherit all).
     scopes: Option<Vec<Permission>>,
+}
+
+impl StoredToken {
+    fn new_interactive(
+        user_id: Uuid,
+        now: Timestamp,
+        expires_at: Timestamp,
+        metadata: &SessionClientMetadata,
+    ) -> Self {
+        Self {
+            session_id: Some(Uuid::new_v4()),
+            user_id,
+            created_at: now,
+            last_seen_at: now,
+            expires_at,
+            device: summarize_user_agent(metadata.user_agent.as_deref()),
+            client_ip: sanitize_client_ip(metadata.client_ip.as_deref()),
+            personal_token_id: None,
+            scopes: None,
+        }
+    }
+
+    fn new_personal(
+        user_id: Uuid,
+        created_at: Timestamp,
+        expires_at: Timestamp,
+        personal_token_id: Uuid,
+        scopes: Option<Vec<Permission>>,
+    ) -> Self {
+        Self {
+            session_id: None,
+            user_id,
+            created_at,
+            last_seen_at: created_at,
+            expires_at,
+            device: String::new(),
+            client_ip: None,
+            personal_token_id: Some(personal_token_id),
+            scopes,
+        }
+    }
 }
 
 struct StoredPersonalToken {
@@ -2264,12 +2494,16 @@ fn latest_completed_run_calibration(
         if per_table.values().any(|s| s.rows_in > 0) {
             return Some(crate::subset_estimate::RunCalibrationData {
                 run_id: run.id,
-                sample_percent: pv.definition.subsetting.as_ref().map(|s| s.sample_percent),
-                root_predicate: pv
+                sample_percent: pv
                     .definition
                     .subsetting
                     .as_ref()
-                    .and_then(|s| s.root_predicate.clone()),
+                    .and_then(|s| (s.targets.len() == 1).then(|| s.targets[0].sample_percent)),
+                root_predicate: pv.definition.subsetting.as_ref().and_then(|s| {
+                    (s.targets.len() == 1)
+                        .then(|| s.targets[0].root_predicate.clone())
+                        .flatten()
+                }),
                 per_table,
             });
         }
@@ -2290,6 +2524,22 @@ struct PlannedRunPartitions {
     partitions: Vec<RunPartition>,
 }
 
+const fn default_pre_run_freshness_enabled_for_drift(drift_policy: DriftPolicy) -> bool {
+    matches!(
+        drift_policy,
+        DriftPolicy::BlockBreaking | DriftPolicy::BlockAll
+    )
+}
+
+fn validate_pre_run_freshness_limit_secs(secs: u32) -> Result<()> {
+    if !(MIN_PRE_RUN_FRESHNESS_LIMIT_SECS..=MAX_PRE_RUN_FRESHNESS_LIMIT_SECS).contains(&secs) {
+        return Err(ServerError::Validation(format!(
+            "pre_run_freshness_limit_secs must be between {MIN_PRE_RUN_FRESHNESS_LIMIT_SECS} and {MAX_PRE_RUN_FRESHNESS_LIMIT_SECS} seconds"
+        )));
+    }
+    Ok(())
+}
+
 enum ScheduledSkipReason {
     ActiveRunOverlap {
         active_run_id: Uuid,
@@ -2299,6 +2549,16 @@ enum ScheduledSkipReason {
         blocking_schema_change_ids: Vec<Uuid>,
     },
     PolicyNotApproved,
+    FreshnessCheckTimedOut {
+        discovery_job_id: Uuid,
+    },
+    FreshnessCheckFailed {
+        discovery_job_id: Uuid,
+    },
+    FreshnessCheckCancelled {
+        discovery_job_id: Uuid,
+    },
+    DiscoveryQueueFull,
 }
 
 enum DiscoveryCompletionValidation {
@@ -3707,6 +3967,9 @@ impl StoreInner {
         let updated_pipeline = {
             let p = self.pipelines.get_mut(&pipeline_id)?;
             p.next_run_at = Some(next_slot);
+            p.pending_freshness_discovery_job_id = None;
+            p.pending_freshness_scheduled_for = None;
+            p.pending_freshness_snapshot_at = None;
             p.clone()
         };
         let (reason_label, active_run_id, metadata) = match reason {
@@ -3746,6 +4009,49 @@ impl StoreInner {
                     "next_run_at": next_slot,
                 }),
             ),
+            ScheduledSkipReason::FreshnessCheckTimedOut { discovery_job_id } => (
+                "freshness_check_timed_out",
+                None,
+                json!({
+                    "pipeline_id": pipeline_id,
+                    "reason": "freshness_check_timed_out",
+                    "discovery_job_id": discovery_job_id,
+                    "scheduled_for": scheduled_for,
+                    "next_run_at": next_slot,
+                }),
+            ),
+            ScheduledSkipReason::FreshnessCheckFailed { discovery_job_id } => (
+                "freshness_check_failed",
+                None,
+                json!({
+                    "pipeline_id": pipeline_id,
+                    "reason": "freshness_check_failed",
+                    "discovery_job_id": discovery_job_id,
+                    "scheduled_for": scheduled_for,
+                    "next_run_at": next_slot,
+                }),
+            ),
+            ScheduledSkipReason::FreshnessCheckCancelled { discovery_job_id } => (
+                "freshness_check_cancelled",
+                None,
+                json!({
+                    "pipeline_id": pipeline_id,
+                    "reason": "freshness_check_cancelled",
+                    "discovery_job_id": discovery_job_id,
+                    "scheduled_for": scheduled_for,
+                    "next_run_at": next_slot,
+                }),
+            ),
+            ScheduledSkipReason::DiscoveryQueueFull => (
+                "discovery_queue_full",
+                None,
+                json!({
+                    "pipeline_id": pipeline_id,
+                    "reason": "discovery_queue_full",
+                    "scheduled_for": scheduled_for,
+                    "next_run_at": next_slot,
+                }),
+            ),
         };
         let audit_event = AuditEvent {
             actor_id: None,
@@ -3764,6 +4070,292 @@ impl StoreInner {
             },
             audit_rx,
         ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_scheduled_run_for_pipeline(
+        &mut self,
+        pipeline_id: Uuid,
+        pipeline_snapshot: &Pipeline,
+        pv: &PolicyVersion,
+        scheduled_for: Timestamp,
+        next_slot: Timestamp,
+        now: Timestamp,
+        snapshot_id: Option<Uuid>,
+        audit_permit: ReservedAuditSlot<'_>,
+    ) -> Result<Option<(ScheduledTickOutcome, oneshot::Receiver<Result<AuditEntry>>)>> {
+        let Some(conn) = self
+            .connections
+            .get(&pipeline_snapshot.connection_id)
+            .cloned()
+        else {
+            return Ok(None);
+        };
+        let run_id = Uuid::new_v4();
+        let stage_id = format!("stage_{}", run_id.simple());
+        let planned = self.plan_and_index_run_partitions(
+            run_id,
+            &conn.kind,
+            pv,
+            4,
+            pipeline_snapshot.retry_max_attempts,
+        )?;
+
+        let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+        let sink = self.sinks.get(&pipeline_snapshot.sink_id);
+        let destination_targets = resolve_run_destination_targets(sink, pipeline_snapshot, pv)?;
+        let run = Run {
+            id: run_id,
+            pipeline_id: Some(pipeline_id),
+            pipeline_name: Some(pipeline_snapshot.name.clone()),
+            snapshot_id,
+            policy_version_id: pv.id,
+            status: RunStatus::Planned,
+            read_mode: planned.read_mode,
+            stage_id: Some(stage_id),
+            commit_id: None,
+            key_versions: planned.key_versions,
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: pipeline_snapshot.created_by,
+            started_at: now,
+            finished_at: None,
+            partitions_total,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: Vec::new(),
+            destination_namespace_mode: Some(pipeline_snapshot.destination_namespace_mode),
+            destination_namespace_format: pipeline_snapshot.destination_namespace_format.clone(),
+            destination_table_prefix: pipeline_snapshot.destination_table_prefix.clone(),
+            destination_targets,
+            partitions: planned.partitions,
+        };
+        self.insert_run(run.clone());
+
+        let updated_pipeline = {
+            let Some(p) = self.pipelines.get_mut(&pipeline_id) else {
+                return Ok(None);
+            };
+            p.last_scheduled_at = Some(now);
+            p.next_run_at = Some(next_slot);
+            p.pending_freshness_discovery_job_id = None;
+            p.pending_freshness_scheduled_for = None;
+            p.pending_freshness_snapshot_at = None;
+            p.clone()
+        };
+
+        let audit_event = AuditEvent {
+            actor_id: None,
+            actor_role: "system:scheduler".to_owned(),
+            action: "run.start".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: run_id.to_string(),
+            metadata: json!({
+                "trigger": "schedule",
+                "pipeline_id": pipeline_id,
+                "policy_version_id": pv.id,
+                "snapshot_id": snapshot_id,
+                "partition_count": run.partitions.len(),
+                "scheduled_for": scheduled_for,
+                "next_run_at": next_slot,
+            }),
+        };
+        let audit_rx = audit_permit.enqueue(audit_event);
+        Ok(Some((
+            ScheduledTickOutcome::Started {
+                pipeline: updated_pipeline,
+                run: Box::new(run),
+            },
+            audit_rx,
+        )))
+    }
+
+    fn resolve_approved_policy_version(&self, pipeline: &Pipeline) -> Option<PolicyVersion> {
+        self.policies
+            .get(&pipeline.policy_id)
+            .filter(|policy| policy.archived_at.is_none())
+            .and_then(|policy| {
+                validate_policy_bindings(
+                    policy,
+                    pipeline.connection_id,
+                    pipeline.sink_id,
+                    pipeline.target_mode,
+                )
+                .ok()?;
+                self.policy_versions
+                    .get(&(pipeline.policy_id, pipeline.policy_version))
+            })
+            .filter(|pv| pv.state == PolicyVersionState::Approved)
+            .cloned()
+    }
+
+    fn resolve_deferred_pipeline_locked(
+        &mut self,
+        pipeline_id: Uuid,
+        now: Timestamp,
+        audit_permit: ReservedAuditSlot<'_>,
+    ) -> Result<Option<(ScheduledTickOutcome, oneshot::Receiver<Result<AuditEntry>>)>> {
+        let Some(pipeline_snapshot) = self.pipelines.get(&pipeline_id).cloned() else {
+            return Ok(None);
+        };
+        let Some(job_id) = pipeline_snapshot.pending_freshness_discovery_job_id else {
+            return Ok(None);
+        };
+        if !pipeline_snapshot.schedule_enabled {
+            if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+                p.pending_freshness_discovery_job_id = None;
+                p.pending_freshness_scheduled_for = None;
+                p.pending_freshness_snapshot_at = None;
+            }
+            return Ok(None);
+        }
+
+        let job = self.discovery_jobs.get(&job_id).cloned();
+        if let Some(ref j) = job
+            && matches!(
+                j.status,
+                DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+            )
+        {
+            return Ok(None);
+        }
+
+        let Some(ref cron_expr) = pipeline_snapshot.schedule_cron else {
+            if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+                p.pending_freshness_discovery_job_id = None;
+                p.pending_freshness_scheduled_for = None;
+                p.pending_freshness_snapshot_at = None;
+            }
+            return Ok(None);
+        };
+        let parsed = match CronSchedule::parse(cron_expr) {
+            Ok(schedule) => schedule,
+            Err(_) => {
+                if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+                    p.schedule_enabled = false;
+                    p.next_run_at = None;
+                    p.pending_freshness_discovery_job_id = None;
+                    p.pending_freshness_scheduled_for = None;
+                    p.pending_freshness_snapshot_at = None;
+                }
+                return Ok(None);
+            }
+        };
+        let tz = match pipeline_snapshot.schedule_timezone.as_deref() {
+            Some(name) => match parse_timezone(name) {
+                Ok(tz) => tz,
+                Err(_) => {
+                    if let Some(p) = self.pipelines.get_mut(&pipeline_id) {
+                        p.schedule_enabled = false;
+                        p.next_run_at = None;
+                        p.pending_freshness_discovery_job_id = None;
+                        p.pending_freshness_scheduled_for = None;
+                        p.pending_freshness_snapshot_at = None;
+                    }
+                    return Ok(None);
+                }
+            },
+            None => TimeZone::UTC,
+        };
+        let scheduled_for = pipeline_snapshot
+            .pending_freshness_scheduled_for
+            .or(pipeline_snapshot.next_run_at)
+            .unwrap_or(now);
+        let next_slot = parsed
+            .next_run_after_in_tz(std::cmp::max(now, scheduled_for), &tz)
+            .map_err(|err| ServerError::Internal(err.to_string()))?;
+
+        match job {
+            Some(j) if j.status == DiscoveryJobStatus::Completed => {
+                let Some(pv) = self.resolve_approved_policy_version(&pipeline_snapshot) else {
+                    return Ok(self.skip_scheduled_pipeline(
+                        pipeline_id,
+                        scheduled_for,
+                        next_slot,
+                        ScheduledSkipReason::PolicyNotApproved,
+                        audit_permit,
+                    ));
+                };
+                if let Some(active_id) =
+                    self.find_blocking_active_run(pipeline_id).map(|run| run.id)
+                {
+                    return Ok(self.skip_scheduled_pipeline(
+                        pipeline_id,
+                        scheduled_for,
+                        next_slot,
+                        ScheduledSkipReason::ActiveRunOverlap {
+                            active_run_id: active_id,
+                        },
+                        audit_permit,
+                    ));
+                }
+                let blocking_drift_ids = self.blocking_schema_change_ids(&pipeline_snapshot, &pv);
+                if !blocking_drift_ids.is_empty() {
+                    return Ok(self.skip_scheduled_pipeline(
+                        pipeline_id,
+                        scheduled_for,
+                        next_slot,
+                        ScheduledSkipReason::SchemaDriftBlocked {
+                            drift_policy: pipeline_snapshot.drift_policy,
+                            blocking_schema_change_ids: blocking_drift_ids,
+                        },
+                        audit_permit,
+                    ));
+                }
+                self.start_scheduled_run_for_pipeline(
+                    pipeline_id,
+                    &pipeline_snapshot,
+                    &pv,
+                    scheduled_for,
+                    next_slot,
+                    now,
+                    j.snapshot_id,
+                    audit_permit,
+                )
+            }
+            Some(j) if j.status == DiscoveryJobStatus::Cancelled => Ok(self
+                .skip_scheduled_pipeline(
+                    pipeline_id,
+                    scheduled_for,
+                    next_slot,
+                    ScheduledSkipReason::FreshnessCheckCancelled {
+                        discovery_job_id: job_id,
+                    },
+                    audit_permit,
+                )),
+            Some(j) => {
+                let is_pending_timeout = j.started_at.is_none()
+                    && j.error_detail
+                        .as_deref()
+                        .is_some_and(|detail| detail.contains("expired"));
+                let reason = if is_pending_timeout {
+                    ScheduledSkipReason::FreshnessCheckTimedOut {
+                        discovery_job_id: job_id,
+                    }
+                } else {
+                    ScheduledSkipReason::FreshnessCheckFailed {
+                        discovery_job_id: job_id,
+                    }
+                };
+                Ok(self.skip_scheduled_pipeline(
+                    pipeline_id,
+                    scheduled_for,
+                    next_slot,
+                    reason,
+                    audit_permit,
+                ))
+            }
+            None => Ok(self.skip_scheduled_pipeline(
+                pipeline_id,
+                scheduled_for,
+                next_slot,
+                ScheduledSkipReason::FreshnessCheckFailed {
+                    discovery_job_id: job_id,
+                },
+                audit_permit,
+            )),
+        }
     }
 
     fn record_partition_status_transition(
@@ -3956,11 +4548,41 @@ impl StoreInner {
                 })
         });
 
+        let wrapped_tls_secret = if target.target_kind == ProbeJobTargetKind::Connection
+            && target
+                .connector_kind
+                .trim()
+                .eq_ignore_ascii_case("postgres")
+        {
+            extract_tls_client_secret_id(&target.config)
+                .ok()
+                .flatten()
+                .and_then(|tls_sid| {
+                    self.secrets
+                        .get(&tls_sid)
+                        .filter(|stored| is_allowed_tls_client_secret_purpose(&stored.meta.purpose))
+                        .and_then(|stored| match &stored.material {
+                            StoredSecretMaterial::Envelope(wrapped)
+                                if is_allowed_tls_client_secret_purpose(
+                                    &wrapped.expose_secret().purpose,
+                                ) =>
+                            {
+                                Some(wrapped.expose_secret().clone())
+                            }
+                            StoredSecretMaterial::Envelope(_)
+                            | StoredSecretMaterial::PreWrapped => None,
+                        })
+                })
+        } else {
+            None
+        };
+
         Ok(Some(LeasedProbeJob {
             job,
             target,
             wrapped_secret,
             wrapped_ssh_tunnel_secret,
+            wrapped_tls_secret,
         }))
     }
 
@@ -5463,14 +6085,15 @@ impl InMemoryStore {
                 id: user_id.to_string(),
             });
         }
+        let now = Timestamp::now();
         guard.insert_token_locked(
             token_hash,
-            StoredToken {
+            StoredToken::new_interactive(
                 user_id,
+                now,
                 expires_at,
-                personal_token_id: None,
-                scopes: None,
-            },
+                &SessionClientMetadata::default(),
+            ),
         );
         Ok(())
     }
@@ -5701,6 +6324,11 @@ impl InMemoryStore {
                 policy_version: last_version,
                 target_mode: TargetMode::Raw,
                 drift_policy: DriftPolicy::Warn,
+                pre_run_freshness_check_enabled: false,
+                pre_run_freshness_limit_secs: DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
+                pending_freshness_discovery_job_id: None,
+                pending_freshness_scheduled_for: None,
+                pending_freshness_snapshot_at: None,
                 schedule_cron: None,
                 schedule_timezone: None,
                 schedule_enabled: false,
@@ -5720,6 +6348,9 @@ impl InMemoryStore {
                 retry_initial_delay_secs: DEFAULT_RETRY_INITIAL_DELAY_SECS,
                 retry_max_delay_secs: DEFAULT_RETRY_MAX_DELAY_SECS,
                 retry_backoff_multiplier: DEFAULT_RETRY_BACKOFF_MULTIPLIER,
+                destination_namespace_mode: DestinationNamespaceMode::DestinationDefined,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
                 created_by: actor_id,
                 created_at: now,
             };
@@ -5765,6 +6396,10 @@ impl InMemoryStore {
             partitions_completed: 0,
             data_committed: false,
             post_job_results: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
             partitions: Vec::new(),
         });
 
@@ -6645,9 +7280,9 @@ impl MetadataStore for InMemoryStore {
     async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken> {
         self.token_auth_count.fetch_add(1, Ordering::Relaxed);
         let now = Timestamp::now();
-        let (authenticated, should_touch) = {
+        let key = TokenHashKey(*token_hash);
+        let (authenticated, should_touch_personal, should_touch_session) = {
             let guard = self.read()?;
-            let key = TokenHashKey(*token_hash);
             let tok = guard
                 .tokens_by_hash
                 .get(&key)
@@ -6663,7 +7298,7 @@ impl MetadataStore for InMemoryStore {
             if let Some(scopes) = &tok.scopes {
                 profile.permissions.retain(|p| scopes.contains(p));
             }
-            let should_touch = tok.personal_token_id.and_then(|pid| {
+            let should_touch_personal = tok.personal_token_id.and_then(|pid| {
                 let rec = guard.personal_tokens.get(&pid)?;
                 let needs_update = match rec.last_used_at {
                     None => true,
@@ -6673,17 +7308,20 @@ impl MetadataStore for InMemoryStore {
                 };
                 needs_update.then_some(pid)
             });
+            let should_touch_session = tok.personal_token_id.is_none()
+                && (now.as_second() - tok.last_seen_at.as_second()
+                    >= SESSION_LAST_SEEN_THROTTLE_SECS);
             let authenticated = AuthenticatedToken {
                 profile,
                 personal_token_id: tok.personal_token_id,
                 explicit_scopes: tok.scopes.clone(),
                 expires_at: tok.expires_at,
             };
-            (authenticated, should_touch)
+            (authenticated, should_touch_personal, should_touch_session)
         };
 
         // Best-effort, non-blocking throttled timestamp update: never block or fail auth.
-        if let Some(pid) = should_touch
+        if let Some(pid) = should_touch_personal
             && let Ok(mut wguard) = self.inner.try_write()
             && let Some(rec) = wguard.personal_tokens.get_mut(&pid)
         {
@@ -6698,6 +7336,15 @@ impl MetadataStore for InMemoryStore {
                 self.token_last_used_write_count
                     .fetch_add(1, Ordering::Relaxed);
             }
+        } else if should_touch_session
+            && let Ok(mut wguard) = self.inner.try_write()
+            && let Some(tok) = wguard.tokens_by_hash.get_mut(&key)
+            && tok.personal_token_id.is_none()
+            && now.as_second() - tok.last_seen_at.as_second() >= SESSION_LAST_SEEN_THROTTLE_SECS
+        {
+            tok.last_seen_at = now;
+            self.token_last_used_write_count
+                .fetch_add(1, Ordering::Relaxed);
         }
 
         Ok(authenticated)
@@ -6782,6 +7429,17 @@ impl MetadataStore for InMemoryStore {
                 actor,
                 req.secret_id,
                 req.ssh_tunnel_secret_id,
+                CredentialSecretTarget {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    connector_kind: &req.kind,
+                    object_store_url: None,
+                    config: &req.config,
+                },
+                None,
+            )?;
+            validate_and_record_tls_client_secret_binding(
+                guard,
+                actor,
                 CredentialSecretTarget {
                     target_kind: ProbeJobTargetKind::Connection,
                     connector_kind: &req.kind,
@@ -6901,6 +7559,17 @@ impl MetadataStore for InMemoryStore {
                     config: &next_config,
                 },
                 Some(ExistingCredentialTarget::Connection(&existing)),
+            )?;
+            validate_and_record_tls_client_secret_binding(
+                guard,
+                actor,
+                CredentialSecretTarget {
+                    target_kind: ProbeJobTargetKind::Connection,
+                    connector_kind: &next_kind,
+                    object_store_url: None,
+                    config: &next_config,
+                },
+                Some(&existing),
             )?;
             let updated = Connection {
                 id: existing.id,
@@ -8191,6 +8860,7 @@ impl MetadataStore for InMemoryStore {
                 id: Uuid::new_v4(),
                 connection_id,
                 status: DiscoveryJobStatus::Pending,
+                trigger_source: DiscoveryJobTrigger::Manual,
                 requested_by: Some(actor.id()),
                 lease_owner: None,
                 lease_expires_at: None,
@@ -11019,6 +11689,34 @@ impl MetadataStore for InMemoryStore {
                         DriftPolicy::Warn
                     }
                 });
+                let pre_run_freshness_check_enabled = req
+                    .pre_run_freshness_check_enabled
+                    .unwrap_or_else(|| default_pre_run_freshness_enabled_for_drift(drift_policy));
+                let pre_run_freshness_limit_secs = req
+                    .pre_run_freshness_limit_secs
+                    .unwrap_or(DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS);
+                validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
+                let sink = guard
+                    .sinks
+                    .get(&req.sink_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "sink",
+                        id: req.sink_id.to_string(),
+                    })?;
+                let pv = guard
+                    .policy_versions
+                    .get(&(req.policy_id, req.policy_version))
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{}:v{}", req.policy_id, req.policy_version),
+                    })?;
+                let naming = validate_and_normalize_pipeline_naming(
+                    sink,
+                    pv,
+                    req.destination_namespace_mode,
+                    req.destination_namespace_format,
+                    req.destination_table_prefix,
+                )?;
 
                 let pipeline = Pipeline {
                     id: Uuid::new_v4(),
@@ -11029,6 +11727,11 @@ impl MetadataStore for InMemoryStore {
                     policy_version: req.policy_version,
                     target_mode: req.target_mode,
                     drift_policy,
+                    pre_run_freshness_check_enabled,
+                    pre_run_freshness_limit_secs,
+                    pending_freshness_discovery_job_id: None,
+                    pending_freshness_scheduled_for: None,
+                    pending_freshness_snapshot_at: None,
                     schedule_cron: resolved_schedule.cron,
                     schedule_timezone: resolved_schedule.timezone,
                     schedule_enabled: resolved_schedule.enabled,
@@ -11047,6 +11750,9 @@ impl MetadataStore for InMemoryStore {
                     retry_initial_delay_secs: retry_policy.initial_delay_secs,
                     retry_max_delay_secs: retry_policy.max_delay_secs,
                     retry_backoff_multiplier: retry_policy.backoff_multiplier,
+                    destination_namespace_mode: naming.namespace_mode,
+                    destination_namespace_format: naming.namespace_format,
+                    destination_table_prefix: naming.table_prefix,
                     post_job_scripts: post_job_scripts.clone(),
                     created_by: actor.id(),
                     created_at: now,
@@ -11072,6 +11778,9 @@ impl MetadataStore for InMemoryStore {
                         "retry_initial_delay_secs": pipeline.retry_initial_delay_secs,
                         "retry_max_delay_secs": pipeline.retry_max_delay_secs,
                         "retry_backoff_multiplier": pipeline.retry_backoff_multiplier,
+                        "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
+                        "destination_namespace_format": pipeline.destination_namespace_format,
+                        "destination_table_prefix": pipeline.destination_table_prefix,
                         "post_job_script_count": pipeline.post_job_scripts.len(),
                     }),
                 };
@@ -11119,6 +11828,13 @@ impl MetadataStore for InMemoryStore {
             let policy_version = req.policy_version.unwrap_or(source.policy_version);
             let target_mode = req.target_mode.unwrap_or(source.target_mode);
             let drift_policy = req.drift_policy.unwrap_or(source.drift_policy);
+            let pre_run_freshness_check_enabled = req
+                .pre_run_freshness_check_enabled
+                .unwrap_or(source.pre_run_freshness_check_enabled);
+            let pre_run_freshness_limit_secs = req
+                .pre_run_freshness_limit_secs
+                .unwrap_or(source.pre_run_freshness_limit_secs);
+            validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
 
             guard.validate_pipeline_write_bindings(
                 connection_id,
@@ -11150,6 +11866,39 @@ impl MetadataStore for InMemoryStore {
                 )));
             }
 
+            let sink = guard
+                .sinks
+                .get(&sink_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "sink",
+                    id: sink_id.to_string(),
+                })?;
+            let pv = guard
+                .policy_versions
+                .get(&(policy_id, policy_version))
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{policy_id}:v{policy_version}"),
+                })?;
+            let next_mode = req
+                .destination_namespace_mode
+                .unwrap_or(source.destination_namespace_mode);
+            let next_format = match req.destination_namespace_format {
+                Some(override_val) => override_val,
+                None => source.destination_namespace_format.clone(),
+            };
+            let next_prefix = match req.destination_table_prefix {
+                Some(override_val) => override_val,
+                None => source.destination_table_prefix.clone(),
+            };
+            let naming = validate_and_normalize_pipeline_naming(
+                sink,
+                pv,
+                Some(next_mode),
+                next_format,
+                next_prefix,
+            )?;
+
             // Default schedule_enabled to false on clones unless explicitly enabled.
             let resolved_schedule = resolve_pipeline_schedule(
                 Some(&source),
@@ -11169,6 +11918,11 @@ impl MetadataStore for InMemoryStore {
                 policy_version,
                 target_mode,
                 drift_policy,
+                pre_run_freshness_check_enabled,
+                pre_run_freshness_limit_secs,
+                pending_freshness_discovery_job_id: None,
+                pending_freshness_scheduled_for: None,
+                pending_freshness_snapshot_at: None,
                 schedule_cron: resolved_schedule.cron,
                 schedule_timezone: resolved_schedule.timezone,
                 schedule_enabled: resolved_schedule.enabled,
@@ -11188,6 +11942,9 @@ impl MetadataStore for InMemoryStore {
                 retry_initial_delay_secs: source.retry_initial_delay_secs,
                 retry_max_delay_secs: source.retry_max_delay_secs,
                 retry_backoff_multiplier: source.retry_backoff_multiplier,
+                destination_namespace_mode: naming.namespace_mode,
+                destination_namespace_format: naming.namespace_format,
+                destination_table_prefix: naming.table_prefix,
                 created_by: actor.id(),
                 created_at: now,
             };
@@ -11209,6 +11966,9 @@ impl MetadataStore for InMemoryStore {
                     "schedule_timezone": pipeline.schedule_timezone,
                     "schedule_enabled": pipeline.schedule_enabled,
                     "next_run_at": pipeline.next_run_at,
+                    "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
+                    "destination_namespace_format": pipeline.destination_namespace_format,
+                    "destination_table_prefix": pipeline.destination_table_prefix,
                 }),
             };
             Ok((pipeline, audit_event))
@@ -11271,6 +12031,13 @@ impl MetadataStore for InMemoryStore {
                 let next_policy_version = req.policy_version.unwrap_or(existing.policy_version);
                 let next_target_mode = req.target_mode.unwrap_or(existing.target_mode);
                 let next_drift_policy = req.drift_policy.unwrap_or(existing.drift_policy);
+                let next_pre_run_freshness_check_enabled = req
+                    .pre_run_freshness_check_enabled
+                    .unwrap_or(existing.pre_run_freshness_check_enabled);
+                let next_pre_run_freshness_limit_secs = req
+                    .pre_run_freshness_limit_secs
+                    .unwrap_or(existing.pre_run_freshness_limit_secs);
+                validate_pre_run_freshness_limit_secs(next_pre_run_freshness_limit_secs)?;
                 let resolved_schedule = resolve_pipeline_schedule(
                     Some(&existing),
                     parsed_incoming_cron,
@@ -11321,6 +12088,38 @@ impl MetadataStore for InMemoryStore {
                     req.retry_backoff_multiplier,
                     Some(&existing),
                 )?;
+                let sink = guard
+                    .sinks
+                    .get(&next_sink_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "sink",
+                        id: next_sink_id.to_string(),
+                    })?;
+                let pv = guard
+                    .policy_versions
+                    .get(&(next_policy_id, next_policy_version))
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{next_policy_id}:v{next_policy_version}"),
+                    })?;
+                let next_mode = req
+                    .destination_namespace_mode
+                    .unwrap_or(existing.destination_namespace_mode);
+                let next_format = match req.destination_namespace_format {
+                    Some(override_val) => override_val,
+                    None => existing.destination_namespace_format.clone(),
+                };
+                let next_prefix = match req.destination_table_prefix {
+                    Some(override_val) => override_val,
+                    None => existing.destination_table_prefix.clone(),
+                };
+                let naming = validate_and_normalize_pipeline_naming(
+                    sink,
+                    pv,
+                    Some(next_mode),
+                    next_format,
+                    next_prefix,
+                )?;
                 let next_post_job_scripts = validated_incoming_scripts
                     .clone()
                     .unwrap_or_else(|| existing.post_job_scripts.clone());
@@ -11336,6 +12135,9 @@ impl MetadataStore for InMemoryStore {
                 };
 
                 let cleared_to_manual = resolved_schedule.cron.is_none();
+                let clear_pending_freshness = cleared_to_manual
+                    || !resolved_schedule.enabled
+                    || !next_pre_run_freshness_check_enabled;
                 let updated = Pipeline {
                     id: existing.id,
                     name: next_name,
@@ -11345,6 +12147,23 @@ impl MetadataStore for InMemoryStore {
                     policy_version: next_policy_version,
                     target_mode: next_target_mode,
                     drift_policy: next_drift_policy,
+                    pre_run_freshness_check_enabled: next_pre_run_freshness_check_enabled,
+                    pre_run_freshness_limit_secs: next_pre_run_freshness_limit_secs,
+                    pending_freshness_discovery_job_id: if clear_pending_freshness {
+                        None
+                    } else {
+                        existing.pending_freshness_discovery_job_id
+                    },
+                    pending_freshness_scheduled_for: if clear_pending_freshness {
+                        None
+                    } else {
+                        existing.pending_freshness_scheduled_for
+                    },
+                    pending_freshness_snapshot_at: if clear_pending_freshness {
+                        None
+                    } else {
+                        existing.pending_freshness_snapshot_at
+                    },
                     schedule_cron: resolved_schedule.cron,
                     schedule_timezone: resolved_schedule.timezone,
                     schedule_enabled: resolved_schedule.enabled,
@@ -11371,6 +12190,9 @@ impl MetadataStore for InMemoryStore {
                     retry_initial_delay_secs: retry_policy.initial_delay_secs,
                     retry_max_delay_secs: retry_policy.max_delay_secs,
                     retry_backoff_multiplier: retry_policy.backoff_multiplier,
+                    destination_namespace_mode: naming.namespace_mode,
+                    destination_namespace_format: naming.namespace_format,
+                    destination_table_prefix: naming.table_prefix,
                     post_job_scripts: next_post_job_scripts,
                     created_by: existing.created_by,
                     created_at: existing.created_at,
@@ -11569,6 +12391,11 @@ impl MetadataStore for InMemoryStore {
             pipeline.schedule_timezone = resolved_schedule.timezone;
             pipeline.schedule_enabled = resolved_schedule.enabled;
             pipeline.next_run_at = resolved_schedule.next_run_at;
+            if clearing_cron || !pipeline.schedule_enabled {
+                pipeline.pending_freshness_discovery_job_id = None;
+                pipeline.pending_freshness_scheduled_for = None;
+                pipeline.pending_freshness_snapshot_at = None;
+            }
             if clearing_cron {
                 pipeline.auto_disabled_at = None;
                 pipeline.auto_disable_reason = None;
@@ -11728,6 +12555,9 @@ impl MetadataStore for InMemoryStore {
                 } else {
                     pipeline.schedule_enabled = false;
                     pipeline.next_run_at = None;
+                    pipeline.pending_freshness_discovery_job_id = None;
+                    pipeline.pending_freshness_scheduled_for = None;
+                    pipeline.pending_freshness_snapshot_at = None;
                     updated.push(pipeline.clone());
                 }
             }
@@ -11772,14 +12602,40 @@ impl MetadataStore for InMemoryStore {
         &self,
         now: Timestamp,
     ) -> Result<Vec<ScheduledTickOutcome>> {
-        let due_ids: Vec<Uuid> = {
+        let (deferred_ready_ids, due_ids): (Vec<Uuid>, Vec<Uuid>) = {
             let guard = self.read()?;
+            let mut deferred_ready: Vec<(Timestamp, Uuid)> = guard
+                .pipelines
+                .values()
+                .filter_map(|p| {
+                    let job_id = p.pending_freshness_discovery_job_id?;
+                    let is_still_active = guard.discovery_jobs.get(&job_id).is_some_and(|job| {
+                        matches!(
+                            job.status,
+                            DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
+                        )
+                    });
+                    if is_still_active {
+                        None
+                    } else {
+                        Some((
+                            p.pending_freshness_scheduled_for
+                                .or(p.next_run_at)
+                                .unwrap_or(now),
+                            p.id,
+                        ))
+                    }
+                })
+                .collect();
+            deferred_ready.sort();
+
             let mut due: Vec<(Timestamp, Uuid)> = guard
                 .pipelines
                 .values()
                 .filter_map(|p| {
                     if p.schedule_enabled
                         && p.schedule_cron.is_some()
+                        && p.pending_freshness_discovery_job_id.is_none()
                         && let Some(next_run_at) = p.next_run_at
                         && next_run_at <= now
                     {
@@ -11790,10 +12646,25 @@ impl MetadataStore for InMemoryStore {
                 })
                 .collect();
             due.sort();
-            due.into_iter().map(|(_, id)| id).collect()
+            (
+                deferred_ready.into_iter().map(|(_, id)| id).collect(),
+                due.into_iter().map(|(_, id)| id).collect(),
+            )
         };
 
-        let mut outcomes = Vec::with_capacity(due_ids.len());
+        let mut outcomes = Vec::with_capacity(deferred_ready_ids.len() + due_ids.len());
+
+        for pipeline_id in deferred_ready_ids {
+            let audit_permit = self.reserve_audit_slot().await?;
+            let maybe_outcome = {
+                let mut guard = self.write()?;
+                guard.resolve_deferred_pipeline_locked(pipeline_id, now, audit_permit)?
+            };
+            if let Some((outcome, audit_rx)) = maybe_outcome {
+                await_audit_entry(audit_rx).await?;
+                outcomes.push(outcome);
+            }
+        }
 
         // Kept outside `audited_write*`: loops over due pipelines with per-iteration
         // permit reservation and delegates skip-event enqueuing to `StoreInner::skip_scheduled_pipeline`.
@@ -11804,7 +12675,11 @@ impl MetadataStore for InMemoryStore {
                 let Some(pipeline_snapshot) = guard.pipelines.get(&pipeline_id).cloned() else {
                     continue;
                 };
-                if !pipeline_snapshot.schedule_enabled {
+                if !pipeline_snapshot.schedule_enabled
+                    || pipeline_snapshot
+                        .pending_freshness_discovery_job_id
+                        .is_some()
+                {
                     continue;
                 }
                 let Some(scheduled_for) = pipeline_snapshot.next_run_at else {
@@ -11854,25 +12729,7 @@ impl MetadataStore for InMemoryStore {
                     .map_err(|err| ServerError::Internal(err.to_string()))?;
 
                 // Governance check: bound policy must be active (not archived) and version Approved.
-                let policy_approved = guard
-                    .policies
-                    .get(&pipeline_snapshot.policy_id)
-                    .filter(|policy| policy.archived_at.is_none())
-                    .and_then(|policy| {
-                        validate_policy_bindings(
-                            policy,
-                            pipeline_snapshot.connection_id,
-                            pipeline_snapshot.sink_id,
-                            pipeline_snapshot.target_mode,
-                        )
-                        .ok()?;
-                        guard.policy_versions.get(&(
-                            pipeline_snapshot.policy_id,
-                            pipeline_snapshot.policy_version,
-                        ))
-                    })
-                    .filter(|pv| pv.state == PolicyVersionState::Approved)
-                    .cloned();
+                let policy_approved = guard.resolve_approved_policy_version(&pipeline_snapshot);
 
                 if let Some(pv) = policy_approved {
                     // Overlap protection: skip if any run for this pipeline is planned/running/committing.
@@ -11891,96 +12748,170 @@ impl MetadataStore for InMemoryStore {
                             audit_permit,
                         )
                     } else {
-                        let blocking_drift_ids =
-                            guard.blocking_schema_change_ids(&pipeline_snapshot, &pv);
-                        if !blocking_drift_ids.is_empty() {
-                            guard.skip_scheduled_pipeline(
-                                pipeline_id,
-                                scheduled_for,
-                                next_slot,
-                                ScheduledSkipReason::SchemaDriftBlocked {
-                                    drift_policy: pipeline_snapshot.drift_policy,
-                                    blocking_schema_change_ids: blocking_drift_ids,
-                                },
-                                audit_permit,
-                            )
-                        } else {
-                            let Some(conn) = guard
-                                .connections
+                        let latest_snapshot = guard
+                            .latest_snapshot_id_for_connection(pipeline_snapshot.connection_id)
+                            .and_then(|sid| guard.snapshots.get(&sid))
+                            .cloned();
+
+                        let needs_freshness_discovery = pipeline_snapshot
+                            .pre_run_freshness_check_enabled
+                            && !latest_snapshot.as_ref().is_some_and(|snap| {
+                                now.duration_since(snap.discovered_at)
+                                    <= SignedDuration::from_secs(i64::from(
+                                        pipeline_snapshot.pre_run_freshness_limit_secs,
+                                    ))
+                            });
+
+                        if needs_freshness_discovery {
+                            let _ = guard.reap_expired_pending_discovery_jobs(now);
+                            let existing_active_job = guard
+                                .active_discovery_by_connection
                                 .get(&pipeline_snapshot.connection_id)
-                                .cloned()
-                            else {
-                                continue;
-                            };
-                            let run_id = Uuid::new_v4();
-                            let stage_id = format!("stage_{}", run_id.simple());
-                            let planned = guard.plan_and_index_run_partitions(
-                                run_id,
-                                &conn.kind,
-                                &pv,
-                                4,
-                                pipeline_snapshot.retry_max_attempts,
-                            )?;
+                                .copied()
+                                .and_then(|jid| guard.discovery_jobs.get(&jid).cloned());
 
-                            let partitions_total =
-                                u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
-                            let run = Run {
-                                id: run_id,
-                                pipeline_id: Some(pipeline_id),
-                                pipeline_name: Some(pipeline_snapshot.name.clone()),
-                                snapshot_id: None,
-                                policy_version_id: pv.id,
-                                status: RunStatus::Planned,
-                                read_mode: planned.read_mode,
-                                stage_id: Some(stage_id),
-                                commit_id: None,
-                                key_versions: planned.key_versions,
-                                rows_in: 0,
-                                rows_out: 0,
-                                bytes_written: 0,
-                                triggered_by: pipeline_snapshot.created_by,
-                                started_at: now,
-                                finished_at: None,
-                                partitions_total,
-                                partitions_completed: 0,
-                                data_committed: false,
-                                post_job_results: Vec::new(),
-                                partitions: planned.partitions,
-                            };
-                            guard.insert_run(run.clone());
-
-                            let updated_pipeline = {
-                                let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
-                                    continue;
+                            if let Some(existing_job) = existing_active_job {
+                                let updated_pipeline = {
+                                    let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
+                                        continue;
+                                    };
+                                    p.pending_freshness_discovery_job_id = Some(existing_job.id);
+                                    p.pending_freshness_scheduled_for = Some(scheduled_for);
+                                    p.pending_freshness_snapshot_at =
+                                        latest_snapshot.as_ref().map(|s| s.discovered_at);
+                                    p.clone()
                                 };
-                                p.last_scheduled_at = Some(now);
-                                p.next_run_at = Some(next_slot);
-                                p.clone()
-                            };
-
-                            let audit_event = AuditEvent {
-                                actor_id: None,
-                                actor_role: "system:scheduler".to_owned(),
-                                action: "run.start".to_owned(),
-                                resource_kind: "run".to_owned(),
-                                resource_id: run_id.to_string(),
-                                metadata: json!({
-                                    "trigger": "schedule",
-                                    "pipeline_id": pipeline_id,
-                                    "policy_version_id": pv.id,
-                                    "partition_count": run.partitions.len(),
-                                    "scheduled_for": scheduled_for,
-                                    "next_run_at": next_slot,
-                                }),
-                            };
-                            let audit_rx = audit_permit.enqueue(audit_event);
-                            Some((
-                                ScheduledTickOutcome::Started {
-                                    pipeline: updated_pipeline,
-                                    run: Box::new(run),
-                                },
-                                audit_rx,
-                            ))
+                                let audit_event = AuditEvent {
+                                    actor_id: None,
+                                    actor_role: "system:scheduler".to_owned(),
+                                    action: "pipeline.schedule.deferred".to_owned(),
+                                    resource_kind: "pipeline".to_owned(),
+                                    resource_id: pipeline_id.to_string(),
+                                    metadata: json!({
+                                        "pipeline_id": pipeline_id,
+                                        "connection_id": pipeline_snapshot.connection_id,
+                                        "discovery_job_id": existing_job.id,
+                                        "deduplicated": true,
+                                        "freshness_limit_secs": pipeline_snapshot.pre_run_freshness_limit_secs,
+                                        "scheduled_for": scheduled_for,
+                                    }),
+                                };
+                                let audit_rx = audit_permit.enqueue(audit_event);
+                                Some((
+                                    ScheduledTickOutcome::Deferred {
+                                        pipeline: updated_pipeline,
+                                        discovery_job: existing_job,
+                                        queued_new_job: false,
+                                    },
+                                    audit_rx,
+                                ))
+                            } else if guard.active_discovery_by_connection.len()
+                                >= MAX_ACTIVE_DISCOVERY_JOBS
+                            {
+                                guard.skip_scheduled_pipeline(
+                                    pipeline_id,
+                                    scheduled_for,
+                                    next_slot,
+                                    ScheduledSkipReason::DiscoveryQueueFull,
+                                    audit_permit,
+                                )
+                            } else {
+                                let mut capacity_ok = true;
+                                while guard.discovery_jobs.len() >= MAX_DISCOVERY_JOBS {
+                                    if !guard.evict_oldest_terminal_discovery_job() {
+                                        capacity_ok = false;
+                                        break;
+                                    }
+                                }
+                                if !capacity_ok {
+                                    guard.skip_scheduled_pipeline(
+                                        pipeline_id,
+                                        scheduled_for,
+                                        next_slot,
+                                        ScheduledSkipReason::DiscoveryQueueFull,
+                                        audit_permit,
+                                    )
+                                } else {
+                                    let job = DiscoveryJob {
+                                        id: Uuid::new_v4(),
+                                        connection_id: pipeline_snapshot.connection_id,
+                                        status: DiscoveryJobStatus::Pending,
+                                        trigger_source: DiscoveryJobTrigger::Scheduler,
+                                        requested_by: None,
+                                        lease_owner: None,
+                                        lease_expires_at: None,
+                                        snapshot_id: None,
+                                        tables_discovered: 0,
+                                        suggestions_registered: 0,
+                                        error_detail: None,
+                                        created_at: now,
+                                        started_at: None,
+                                        finished_at: None,
+                                    };
+                                    guard.insert_pending_discovery_job(job.clone());
+                                    let updated_pipeline = {
+                                        let Some(p) = guard.pipelines.get_mut(&pipeline_id) else {
+                                            continue;
+                                        };
+                                        p.pending_freshness_discovery_job_id = Some(job.id);
+                                        p.pending_freshness_scheduled_for = Some(scheduled_for);
+                                        p.pending_freshness_snapshot_at =
+                                            latest_snapshot.as_ref().map(|s| s.discovered_at);
+                                        p.clone()
+                                    };
+                                    let audit_event = AuditEvent {
+                                        actor_id: None,
+                                        actor_role: "system:scheduler".to_owned(),
+                                        action: "pipeline.schedule.deferred".to_owned(),
+                                        resource_kind: "pipeline".to_owned(),
+                                        resource_id: pipeline_id.to_string(),
+                                        metadata: json!({
+                                            "pipeline_id": pipeline_id,
+                                            "connection_id": pipeline_snapshot.connection_id,
+                                            "discovery_job_id": job.id,
+                                            "trigger_source": "scheduler",
+                                            "deduplicated": false,
+                                            "freshness_limit_secs": pipeline_snapshot.pre_run_freshness_limit_secs,
+                                            "scheduled_for": scheduled_for,
+                                        }),
+                                    };
+                                    let audit_rx = audit_permit.enqueue(audit_event);
+                                    Some((
+                                        ScheduledTickOutcome::Deferred {
+                                            pipeline: updated_pipeline,
+                                            discovery_job: job,
+                                            queued_new_job: true,
+                                        },
+                                        audit_rx,
+                                    ))
+                                }
+                            }
+                        } else {
+                            let blocking_drift_ids =
+                                guard.blocking_schema_change_ids(&pipeline_snapshot, &pv);
+                            if !blocking_drift_ids.is_empty() {
+                                guard.skip_scheduled_pipeline(
+                                    pipeline_id,
+                                    scheduled_for,
+                                    next_slot,
+                                    ScheduledSkipReason::SchemaDriftBlocked {
+                                        drift_policy: pipeline_snapshot.drift_policy,
+                                        blocking_schema_change_ids: blocking_drift_ids,
+                                    },
+                                    audit_permit,
+                                )
+                            } else {
+                                guard.start_scheduled_run_for_pipeline(
+                                    pipeline_id,
+                                    &pipeline_snapshot,
+                                    &pv,
+                                    scheduled_for,
+                                    next_slot,
+                                    now,
+                                    latest_snapshot.map(|s| s.id),
+                                    audit_permit,
+                                )?
+                            }
                         }
                     }
                 } else {
@@ -11994,6 +12925,49 @@ impl MetadataStore for InMemoryStore {
                 }
             };
 
+            if let Some((outcome, audit_rx)) = maybe_outcome {
+                await_audit_entry(audit_rx).await?;
+                outcomes.push(outcome);
+            }
+        }
+
+        Ok(outcomes)
+    }
+
+    async fn resolve_deferred_pipelines_for_discovery_job(
+        &self,
+        job_id: Uuid,
+        now: Timestamp,
+    ) -> Result<Vec<ScheduledTickOutcome>> {
+        let waiting_ids: Vec<Uuid> = {
+            let guard = self.read()?;
+            let mut waiting: Vec<(Timestamp, Uuid)> = guard
+                .pipelines
+                .values()
+                .filter_map(|p| {
+                    if p.pending_freshness_discovery_job_id == Some(job_id) {
+                        Some((
+                            p.pending_freshness_scheduled_for
+                                .or(p.next_run_at)
+                                .unwrap_or(now),
+                            p.id,
+                        ))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            waiting.sort();
+            waiting.into_iter().map(|(_, id)| id).collect()
+        };
+
+        let mut outcomes = Vec::with_capacity(waiting_ids.len());
+        for pipeline_id in waiting_ids {
+            let audit_permit = self.reserve_audit_slot().await?;
+            let maybe_outcome = {
+                let mut guard = self.write()?;
+                guard.resolve_deferred_pipeline_locked(pipeline_id, now, audit_permit)?
+            };
             if let Some((outcome, audit_rx)) = maybe_outcome {
                 await_audit_entry(audit_rx).await?;
                 outcomes.push(outcome);
@@ -12143,6 +13117,8 @@ impl MetadataStore for InMemoryStore {
                 )?;
 
                 let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+                let sink = guard.sinks.get(&pipeline.sink_id);
+                let destination_targets = resolve_run_destination_targets(sink, &pipeline, &pv)?;
                 let mut run = Run {
                     id: run_id,
                     pipeline_id: Some(pipeline_id),
@@ -12164,6 +13140,10 @@ impl MetadataStore for InMemoryStore {
                     partitions_completed: 0,
                     data_committed: false,
                     post_job_results: Vec::new(),
+                    destination_namespace_mode: Some(pipeline.destination_namespace_mode),
+                    destination_namespace_format: pipeline.destination_namespace_format.clone(),
+                    destination_table_prefix: pipeline.destination_table_prefix.clone(),
+                    destination_targets: destination_targets.clone(),
                     partitions: Vec::new(),
                 };
                 guard.insert_run(run.clone());
@@ -12177,7 +13157,11 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({
                         "pipeline_id": pipeline_id,
                         "policy_version_id": pv.id,
-                        "partition_count": run.partitions.len()
+                        "partition_count": run.partitions.len(),
+                        "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
+                        "destination_namespace_format": pipeline.destination_namespace_format,
+                        "destination_table_prefix": pipeline.destination_table_prefix,
+                        "destination_targets": destination_targets,
                     }),
                 };
                 Ok((run, audit_event))
@@ -14004,11 +14988,12 @@ impl MetadataStore for InMemoryStore {
         Ok(secret)
     }
 
-    async fn mint_pqc_session_token(
+    async fn mint_pqc_session_token_with_metadata(
         &self,
         user_id: Uuid,
         _name: &str,
         expires_at: Timestamp,
+        metadata: SessionClientMetadata,
     ) -> Result<ZeroizingSecret> {
         {
             let guard = self.read()?;
@@ -14035,6 +15020,7 @@ impl MetadataStore for InMemoryStore {
         .map_err(|e| ServerError::Internal(format!("PQC token signing task failed: {e}")))??;
 
         let token_hash = hash_bearer_token(&token);
+        let now = Timestamp::now();
         {
             let mut guard = self.write()?;
             let user = guard.users.get(&user_id).ok_or(ServerError::NotFound {
@@ -14048,15 +15034,156 @@ impl MetadataStore for InMemoryStore {
             }
             guard.insert_token_locked(
                 token_hash,
-                StoredToken {
-                    user_id,
-                    expires_at,
-                    personal_token_id: None,
-                    scopes: None,
-                },
+                StoredToken::new_interactive(user_id, now, expires_at, &metadata),
             );
         }
         Ok(token)
+    }
+
+    async fn list_user_sessions(
+        &self,
+        user_id: Uuid,
+        current_token_hash: &[u8; 32],
+    ) -> Result<Vec<ActiveSessionSummary>> {
+        let now = Timestamp::now();
+        let guard = self.read()?;
+        let mut sessions = Vec::new();
+        if let Some(hashes) = guard.user_tokens.get(&user_id) {
+            for key in hashes {
+                let Some(tok) = guard.tokens_by_hash.get(key) else {
+                    continue;
+                };
+                if tok.personal_token_id.is_some() || tok.expires_at <= now {
+                    continue;
+                }
+                let Some(session_id) = tok.session_id else {
+                    continue;
+                };
+                sessions.push(ActiveSessionSummary {
+                    id: session_id,
+                    device: tok.device.clone(),
+                    client_ip: tok.client_ip.clone(),
+                    created_at: tok.created_at,
+                    last_seen_at: tok.last_seen_at,
+                    expires_at: tok.expires_at,
+                    is_current: token_hashes_equal(&key.0, current_token_hash),
+                });
+            }
+        }
+        sessions.sort_by(|a, b| {
+            b.is_current
+                .cmp(&a.is_current)
+                .then_with(|| b.last_seen_at.cmp(&a.last_seen_at))
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(sessions)
+    }
+
+    async fn revoke_user_session(
+        &self,
+        actor: &AuthUser,
+        session_id: Uuid,
+    ) -> Result<RevokeSessionResponse> {
+        let user_id = actor.id();
+        self.audited_write(|guard| {
+            let now = Timestamp::now();
+            guard.prune_expired_tokens_locked(now);
+
+            let matched = guard.user_tokens.get(&user_id).and_then(|hashes| {
+                hashes.iter().find_map(|key| {
+                    let tok = guard.tokens_by_hash.get(key)?;
+                    if tok.personal_token_id.is_none()
+                        && tok.expires_at > now
+                        && tok.session_id == Some(session_id)
+                    {
+                        Some((key.0, tok.device.clone()))
+                    } else {
+                        None
+                    }
+                })
+            });
+
+            let Some((token_hash, device)) = matched else {
+                return Err(ServerError::NotFound {
+                    resource: "session",
+                    id: session_id.to_string(),
+                });
+            };
+
+            guard.revoke_single_token_locked(token_hash);
+            let audit_event = AuditEvent {
+                actor_id: Some(user_id),
+                actor_role: actor.primary_role_label(),
+                action: "auth.session_revoked".to_owned(),
+                resource_kind: "session".to_owned(),
+                resource_id: session_id.to_string(),
+                metadata: json!({
+                    "username": actor.profile.username,
+                    "session_id": session_id,
+                    "device": device
+                }),
+            };
+            Ok((
+                RevokeSessionResponse {
+                    id: session_id,
+                    revoked: true,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn logout_other_sessions(
+        &self,
+        actor: &AuthUser,
+        current_token_hash: &[u8; 32],
+    ) -> Result<LogoutOtherSessionsResponse> {
+        let user_id = actor.id();
+        self.audited_write(|guard| {
+            let now = Timestamp::now();
+            guard.prune_expired_tokens_locked(now);
+
+            let mut to_revoke: Vec<[u8; 32]> = Vec::new();
+            if let Some(hashes) = guard.user_tokens.get(&user_id) {
+                for key in hashes {
+                    let Some(tok) = guard.tokens_by_hash.get(key) else {
+                        continue;
+                    };
+                    if tok.personal_token_id.is_some() {
+                        continue;
+                    }
+                    if token_hashes_equal(&key.0, current_token_hash) {
+                        continue;
+                    }
+                    if tok.expires_at > now {
+                        to_revoke.push(key.0);
+                    }
+                }
+            }
+
+            let mut revoked_count: u32 = 0;
+            for hash in to_revoke {
+                if guard.revoke_single_token_locked(hash) {
+                    revoked_count = revoked_count.saturating_add(1);
+                }
+            }
+
+            let audit_event = AuditEvent {
+                actor_id: Some(user_id),
+                actor_role: actor.primary_role_label(),
+                action: "auth.sessions_revoked_other".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "username": actor.profile.username,
+                    "revoked_count": revoked_count
+                }),
+            };
+            Ok((LogoutOtherSessionsResponse { revoked_count }, audit_event))
+        })
+        .await
     }
 
     async fn create_personal_api_token(
@@ -14158,12 +15285,13 @@ impl MetadataStore for InMemoryStore {
 
             guard.insert_token_locked(
                 token_hash,
-                StoredToken {
+                StoredToken::new_personal(
                     user_id,
+                    created_at,
                     expires_at,
-                    personal_token_id: Some(token_id),
-                    scopes: validated_scopes.clone(),
-                },
+                    token_id,
+                    validated_scopes.clone(),
+                ),
             );
             let stored = StoredPersonalToken {
                 id: token_id,
@@ -16568,6 +17696,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Lake,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -16575,6 +17705,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -18339,6 +19472,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -18346,6 +19481,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -18410,6 +19548,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -18417,6 +19557,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -19036,12 +20179,12 @@ mod tests {
                 let exp = past - SignedDuration::from_secs(i64::try_from(i % 60).unwrap_or(0));
                 guard.tokens_by_hash.insert(
                     key,
-                    StoredToken {
-                        user_id: revoked_user.id(),
-                        expires_at: exp,
-                        personal_token_id: None,
-                        scopes: None,
-                    },
+                    StoredToken::new_interactive(
+                        revoked_user.id(),
+                        exp,
+                        exp,
+                        &SessionClientMetadata::default(),
+                    ),
                 );
                 guard
                     .user_tokens
@@ -19059,12 +20202,12 @@ mod tests {
             let active_key = TokenHashKey(active_hash);
             guard.tokens_by_hash.insert(
                 active_key,
-                StoredToken {
-                    user_id: active_user.id(),
-                    expires_at: future,
-                    personal_token_id: None,
-                    scopes: None,
-                },
+                StoredToken::new_interactive(
+                    active_user.id(),
+                    Timestamp::now(),
+                    future,
+                    &SessionClientMetadata::default(),
+                ),
             );
             guard
                 .user_tokens
@@ -19078,12 +20221,12 @@ mod tests {
                 let k = TokenHashKey(h);
                 guard.tokens_by_hash.insert(
                     k,
-                    StoredToken {
-                        user_id: *uid,
-                        expires_at: future,
-                        personal_token_id: None,
-                        scopes: None,
-                    },
+                    StoredToken::new_interactive(
+                        *uid,
+                        Timestamp::now(),
+                        future,
+                        &SessionClientMetadata::default(),
+                    ),
                 );
                 guard.user_tokens.entry(*uid).or_default().insert(k);
                 guard.token_expiries.insert((future, h));
@@ -19554,6 +20697,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Lake,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -19561,6 +20706,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -20713,6 +21861,10 @@ mod tests {
                     data_committed: true,
                     post_job_results: Vec::new(),
                     partitions: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                 });
             }
             assert!(guard.partitions.len() >= 10_244);
@@ -21677,6 +22829,10 @@ mod tests {
             data_committed: false,
             post_job_results: Vec::new(),
             partitions: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
         };
 
         store
@@ -22041,6 +23197,10 @@ mod tests {
                     data_committed: false,
                     post_job_results: Vec::new(),
                     partitions: vec![part],
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                 });
             }
             assert!(
@@ -22229,6 +23389,10 @@ mod tests {
                     data_committed: true,
                     post_job_results: Vec::new(),
                     partitions: stale_parts,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                 });
                 expected_newest_first.push(hist_run_id);
             }
@@ -22315,6 +23479,10 @@ mod tests {
                     data_committed: false,
                     post_job_results: Vec::new(),
                     partitions: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                 });
                 expected_all_newest_first.push(run_id);
                 if pipe_id == pipeline.id {
@@ -22453,6 +23621,10 @@ mod tests {
                     data_committed: false,
                     post_job_results: Vec::new(),
                     partitions: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                 });
             }
         }
@@ -22870,6 +24042,7 @@ mod tests {
                     id,
                     connection_id,
                     status: DiscoveryJobStatus::Pending,
+                    trigger_source: DiscoveryJobTrigger::Manual,
                     requested_by: Some(op.id()),
                     lease_owner: None,
                     lease_expires_at: None,
@@ -22890,6 +24063,7 @@ mod tests {
                     id: id_conn_a_term,
                     connection_id: conn_a.id,
                     status: DiscoveryJobStatus::Failed,
+                    trigger_source: DiscoveryJobTrigger::Manual,
                     requested_by: Some(op.id()),
                     lease_owner: Some("w0".to_owned()),
                     lease_expires_at: None,
@@ -23101,6 +24275,7 @@ mod tests {
                     id: job_id,
                     connection_id: conn_id,
                     status: DiscoveryJobStatus::Pending,
+                    trigger_source: DiscoveryJobTrigger::Manual,
                     requested_by: Some(op.id()),
                     lease_owner: None,
                     lease_expires_at: None,
@@ -23153,6 +24328,7 @@ mod tests {
                         id: job_id,
                         connection_id: conn_id,
                         status: DiscoveryJobStatus::Completed,
+                        trigger_source: DiscoveryJobTrigger::Manual,
                         requested_by: Some(op.id()),
                         lease_owner: Some("w-seed".to_owned()),
                         lease_expires_at: None,
@@ -24501,6 +25677,8 @@ mod tests {
                     sink_id: sink.id,
                     target_mode: TargetMode::Raw,
                     drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: Vec::new(),
@@ -24508,6 +25686,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -27231,11 +28412,16 @@ mod tests {
                     schedule_cron: None,
                     schedule_timezone: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -30584,6 +31770,7 @@ mod tests {
                         id: job_id,
                         connection_id: conn_id,
                         status: DiscoveryJobStatus::Completed,
+                        trigger_source: DiscoveryJobTrigger::Manual,
                         requested_by: None,
                         lease_owner: Some("worker-bench-01".to_owned()),
                         lease_expires_at: None,
@@ -30692,6 +31879,10 @@ mod tests {
             data_committed: false,
             post_job_results: Vec::new(),
             partitions: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
         };
 
         // Insert active Planned run on (pipe_a, pv_a, t1).
@@ -31174,6 +32365,10 @@ mod tests {
             data_committed: false,
             post_job_results: Vec::new(),
             partitions: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
         };
 
         // Seed terminal runs with even smaller UUIDs to confirm they are ignored.
@@ -31694,6 +32889,8 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     retry_max_attempts: None,
@@ -31718,6 +32915,9 @@ mod tests {
                             on_failure: PostJobFailurePolicy::WarnContinue,
                         },
                     ],
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -31738,6 +32938,8 @@ mod tests {
                     policy_version: None,
                     target_mode: None,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     retry_max_attempts: None,
@@ -31752,6 +32954,9 @@ mod tests {
                         timeout_secs: 180,
                         on_failure: PostJobFailurePolicy::FailRun,
                     }]),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -31828,6 +33033,8 @@ mod tests {
                     policy_version: None,
                     target_mode: None,
                     drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     post_job_scripts: None,
@@ -31835,6 +33042,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await;
@@ -32029,12 +33239,17 @@ mod tests {
                         policy_version: pv.version,
                         target_mode: TargetMode::Raw,
                         drift_policy: Some(DriftPolicy::Warn),
+                        pre_run_freshness_check_enabled: None,
+                        pre_run_freshness_limit_secs: None,
                         schedule_cron: None,
                         schedule_timezone: None,
                         retry_max_attempts: None,
                         retry_initial_delay_secs: None,
                         retry_max_delay_secs: None,
                         retry_backoff_multiplier: None,
+                        destination_namespace_mode: None,
+                        destination_namespace_format: None,
+                        destination_table_prefix: None,
                         post_job_scripts: vec![PostJobScriptInput {
                             id: None,
                             name: "Bad Script".to_owned(),
@@ -32069,12 +33284,17 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                     post_job_scripts: Vec::new(),
                 },
             )
@@ -32976,11 +34196,16 @@ mod tests {
                         schedule_cron: None,
                         schedule_timezone: None,
                         drift_policy: Some(drift_policy),
+                        pre_run_freshness_check_enabled: None,
+                        pre_run_freshness_limit_secs: None,
                         post_job_scripts: Vec::new(),
                         retry_max_attempts: None,
                         retry_initial_delay_secs: None,
                         retry_max_delay_secs: None,
                         retry_backoff_multiplier: None,
+                        destination_namespace_mode: None,
+                        destination_namespace_format: None,
+                        destination_table_prefix: None,
                     },
                 )
                 .await
@@ -33094,11 +34319,16 @@ mod tests {
                     schedule_cron: None,
                     schedule_timezone: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -33351,11 +34581,16 @@ mod tests {
                     schedule_cron: None,
                     schedule_timezone: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -33373,11 +34608,16 @@ mod tests {
                     schedule_cron: None,
                     schedule_timezone: None,
                     drift_policy: Some(DriftPolicy::BlockBreaking),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                 },
             )
             .await
@@ -33632,12 +34872,16 @@ mod tests {
             if per_table.values().any(|s| s.rows_in > 0) {
                 return Some(crate::subset_estimate::RunCalibrationData {
                     run_id: run.id,
-                    sample_percent: pv.definition.subsetting.as_ref().map(|s| s.sample_percent),
-                    root_predicate: pv
+                    sample_percent: pv
                         .definition
                         .subsetting
                         .as_ref()
-                        .and_then(|s| s.root_predicate.clone()),
+                        .and_then(|s| (s.targets.len() == 1).then(|| s.targets[0].sample_percent)),
+                    root_predicate: pv.definition.subsetting.as_ref().and_then(|s| {
+                        (s.targets.len() == 1)
+                            .then(|| s.targets[0].root_predicate.clone())
+                            .flatten()
+                    }),
                     per_table,
                 });
             }
@@ -33676,6 +34920,10 @@ mod tests {
             partitions_completed: 0,
             data_committed,
             post_job_results: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
             partitions: Vec::new(),
         };
 
@@ -33825,10 +35073,12 @@ mod tests {
                 ColumnAction::Keep,
             );
             def.subsetting = Some(PolicySubsettingConfig {
-                target_schema: "dbo".to_owned(),
-                target_table: "orders".to_owned(),
-                sample_percent,
-                root_predicate: None,
+                targets: vec![crate::models::PolicySubsetTarget {
+                    target_schema: "dbo".to_owned(),
+                    target_table: "orders".to_owned(),
+                    sample_percent,
+                    root_predicate: None,
+                }],
                 seed_ref: "seed-calib".to_owned(),
                 lookup_mode: LookupTableMode::Full,
                 cycle_break_edges: Vec::new(),
@@ -33949,6 +35199,10 @@ mod tests {
                 partitions_completed: 1,
                 data_committed,
                 post_job_results: Vec::new(),
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
+                destination_targets: Vec::new(),
                 partitions: Vec::new(),
             });
             guard.partitions.insert(
@@ -34066,12 +35320,17 @@ mod tests {
                     policy_version: pv3.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                     post_job_scripts: vec![PostJobScriptInput {
                         id: None,
                         name: "Post-job check".to_owned(),
@@ -34359,10 +35618,12 @@ mod tests {
             ColumnAction::Keep,
         );
         def.subsetting = Some(PolicySubsettingConfig {
-            target_schema: "dbo".to_owned(),
-            target_table: "orders".to_owned(),
-            sample_percent: 25,
-            root_predicate: None,
+            targets: vec![crate::models::PolicySubsetTarget {
+                target_schema: "dbo".to_owned(),
+                target_table: "orders".to_owned(),
+                sample_percent: 25,
+                root_predicate: None,
+            }],
             seed_ref: "seed-dry".to_owned(),
             lookup_mode: LookupTableMode::Full,
             cycle_break_edges: Vec::new(),
@@ -34402,12 +35663,17 @@ mod tests {
                     policy_version: pv.version,
                     target_mode: TargetMode::Raw,
                     drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
                     post_job_scripts: Vec::new(),
                 },
             )
@@ -34596,6 +35862,10 @@ mod tests {
                 partitions_completed: 1,
                 data_committed: true,
                 post_job_results: Vec::new(),
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
+                destination_targets: Vec::new(),
                 partitions: Vec::new(),
             });
             guard.partitions.insert(
@@ -34657,6 +35927,10 @@ mod tests {
                     partitions_completed: 0,
                     data_committed: true,
                     post_job_results: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                     partitions: Vec::new(),
                 });
             }
@@ -34716,6 +35990,82 @@ mod tests {
         assert!(
             indexed_miss_p95 < legacy_miss_p95,
             "expected indexed miss p95 ({indexed_miss_p95:?}) to beat legacy full scan ({legacy_miss_p95:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_session_last_seen_at_updates_are_throttled() {
+        let store = InMemoryStore::new();
+        let user = mk_fast_user(&store, "session-throttle-user", vec![Role::Viewer]).await;
+        let user_id = user.id();
+
+        let meta = SessionClientMetadata {
+            user_agent: Some(
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                    .to_owned(),
+            ),
+            client_ip: Some("198.51.100.14".to_owned()),
+        };
+        let expires_at =
+            Timestamp::from_second(Timestamp::now().as_second() + 3600).expect("expires_at");
+        let token = store
+            .mint_pqc_session_token_with_metadata(user_id, "login", expires_at, meta)
+            .await
+            .expect("mint interactive session");
+        let token_hash = crate::auth::hash_bearer_token(&token);
+
+        let initial_sessions = store
+            .list_user_sessions(user_id, &token_hash)
+            .await
+            .expect("list sessions");
+        assert_eq!(initial_sessions.len(), 1);
+        assert_eq!(initial_sessions[0].device, "Chrome 131 on macOS");
+        assert_eq!(
+            initial_sessions[0].client_ip.as_deref(),
+            Some("198.51.100.14")
+        );
+        let initial_last_seen = initial_sessions[0].last_seen_at;
+
+        // Immediately authenticating within the 300s throttle window must not bump last_seen_at.
+        let authed = store
+            .authenticate_token(&token_hash)
+            .await
+            .expect("authenticate within throttle window");
+        assert_eq!(authed.profile.id, user_id);
+        let after_fast_auth = store
+            .list_user_sessions(user_id, &token_hash)
+            .await
+            .expect("list sessions");
+        assert_eq!(after_fast_auth[0].last_seen_at, initial_last_seen);
+
+        // Backdate last_seen_at beyond SESSION_LAST_SEEN_THROTTLE_SECS and re-authenticate.
+        let stale_ts = Timestamp::from_second(
+            initial_last_seen.as_second() - SESSION_LAST_SEEN_THROTTLE_SECS - 10,
+        )
+        .expect("stale timestamp");
+        {
+            let mut guard = store.write().expect("write lock");
+            let stored = guard
+                .tokens_by_hash
+                .get_mut(&TokenHashKey(token_hash))
+                .expect("stored session");
+            stored.last_seen_at = stale_ts;
+        }
+
+        let authed_stale = store
+            .authenticate_token(&token_hash)
+            .await
+            .expect("authenticate after throttle window");
+        assert_eq!(authed_stale.profile.id, user_id);
+        let refreshed = store
+            .list_user_sessions(user_id, &token_hash)
+            .await
+            .expect("list refreshed sessions");
+        assert!(
+            refreshed[0].last_seen_at > stale_ts,
+            "expected last_seen_at ({:?}) to advance past stale timestamp ({:?})",
+            refreshed[0].last_seen_at,
+            stale_ts
         );
     }
 }
