@@ -2417,6 +2417,37 @@ impl PolicyTargetIndex {
     }
 }
 
+struct CatalogHydrationSnapshot {
+    snapshot: SourceSnapshot,
+    tables_arc: Option<Arc<Vec<CatalogTableDto>>>,
+    table_doc_overrides: Vec<(usize, String)>,
+    col_doc_overrides: Vec<(usize, usize, String)>,
+    col_classification_overrides: Vec<(usize, usize, ClassificationLabel)>,
+}
+
+impl CatalogHydrationSnapshot {
+    fn into_response(self) -> CatalogResponse {
+        let mut tables = self
+            .tables_arc
+            .map(|tables_arc| (*tables_arc).clone())
+            .unwrap_or_default();
+        for (table_idx, description) in self.table_doc_overrides {
+            tables[table_idx].description = Some(description);
+        }
+        for (table_idx, col_idx, description) in self.col_doc_overrides {
+            tables[table_idx].columns[col_idx].description = Some(description);
+        }
+        for (table_idx, col_idx, label) in self.col_classification_overrides {
+            tables[table_idx].columns[col_idx].classification_label =
+                Some(label.as_str().to_owned());
+        }
+        CatalogResponse {
+            snapshot: self.snapshot,
+            tables,
+        }
+    }
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -5114,6 +5145,73 @@ impl StoreInner {
             .get(&column_id)
             .and_then(|list| list.last())
             .cloned()
+    }
+
+    fn latest_classification_label_for_column(
+        &self,
+        column_id: Uuid,
+    ) -> Option<ClassificationLabel> {
+        self.classifications
+            .get(&column_id)
+            .and_then(|list| list.last())
+            .map(|record| record.label)
+    }
+
+    fn collect_catalog_hydration(&self, snapshot_id: Uuid) -> Result<CatalogHydrationSnapshot> {
+        let snapshot = self
+            .snapshots
+            .get(&snapshot_id)
+            .cloned()
+            .ok_or(ServerError::NotFound {
+                resource: "snapshot",
+                id: snapshot_id.to_string(),
+            })?;
+        let tables_arc = self.catalog_tables.get(&snapshot_id).map(Arc::clone);
+        let mut table_doc_overrides = Vec::new();
+        let mut col_doc_overrides = Vec::new();
+        let mut col_classification_overrides = Vec::new();
+
+        if let Some(ref tables) = tables_arc {
+            if !self.doc_entries.is_empty() {
+                let mut key_buf = String::new();
+                for (table_idx, table) in tables.iter().enumerate() {
+                    key_buf.clear();
+                    key_buf.push_str(&table.schema_name);
+                    key_buf.push('.');
+                    key_buf.push_str(&table.table_name);
+                    if let Some(doc) = self.doc_entries.get(key_buf.as_str()) {
+                        table_doc_overrides.push((table_idx, doc.description.clone()));
+                    }
+                    key_buf.push('.');
+                    let prefix_len = key_buf.len();
+                    for (col_idx, col) in table.columns.iter().enumerate() {
+                        key_buf.truncate(prefix_len);
+                        key_buf.push_str(&col.name);
+                        if let Some(doc) = self.doc_entries.get(key_buf.as_str()) {
+                            col_doc_overrides.push((table_idx, col_idx, doc.description.clone()));
+                        }
+                    }
+                }
+            }
+
+            if !self.classifications.is_empty() {
+                for (table_idx, table) in tables.iter().enumerate() {
+                    for (col_idx, col) in table.columns.iter().enumerate() {
+                        if let Some(label) = self.latest_classification_label_for_column(col.id) {
+                            col_classification_overrides.push((table_idx, col_idx, label));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(CatalogHydrationSnapshot {
+            snapshot,
+            tables_arc,
+            table_doc_overrides,
+            col_doc_overrides,
+            col_classification_overrides,
+        })
     }
 
     fn upsert_latest_classification(
@@ -9564,39 +9662,11 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse> {
-        let guard = self.read()?;
-        let snapshot = guard
-            .snapshots
-            .get(&snapshot_id)
-            .cloned()
-            .ok_or(ServerError::NotFound {
-                resource: "snapshot",
-                id: snapshot_id.to_string(),
-            })?;
-        let mut tables = guard
-            .catalog_tables
-            .get(&snapshot_id)
-            .map(|t| (**t).clone())
-            .unwrap_or_default();
-
-        // Hydrate live documentation descriptions and latest approved classifications.
-        for table in &mut tables {
-            let table_ref = format!("{}.{}", table.schema_name, table.table_name);
-            if let Some(doc) = guard.doc_entries.get(&table_ref) {
-                table.description = Some(doc.description.clone());
-            }
-            for col in &mut table.columns {
-                let col_ref = format!("{table_ref}.{}", col.name);
-                if let Some(doc) = guard.doc_entries.get(&col_ref) {
-                    col.description = Some(doc.description.clone());
-                }
-                if let Some(cls) = guard.latest_classification_for_column(col.id) {
-                    col.classification_label = Some(cls.label.as_str().to_owned());
-                }
-            }
-        }
-
-        Ok(CatalogResponse { snapshot, tables })
+        let hydration = {
+            let guard = self.read()?;
+            guard.collect_catalog_hydration(snapshot_id)?
+        };
+        Ok(hydration.into_response())
     }
 
     async fn list_schema_changes(
@@ -38104,6 +38174,411 @@ mod tests {
         assert!(
             indexed_miss_p95 < legacy_miss_p95,
             "expected indexed miss p95 ({indexed_miss_p95:?}) to beat legacy full scan ({legacy_miss_p95:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_catalog_hydrates_docs_and_classifications_and_handles_edge_cases() {
+        use crate::models::{DocObjectKind, UpsertDocRequest};
+
+        let store = InMemoryStore::new();
+        let steward = mk_fast_user(&store, "steward-catalog", vec![Role::DataSteward]).await;
+
+        // Missing snapshot returns NotFound.
+        let missing_id = Uuid::new_v4();
+        let err = store
+            .get_catalog(missing_id)
+            .await
+            .expect_err("missing snapshot must return NotFound");
+        assert!(matches!(
+            err,
+            ServerError::NotFound {
+                resource: "snapshot",
+                ..
+            }
+        ));
+
+        let conn_id = Uuid::new_v4();
+
+        // Snapshot without a catalog_tables entry returns an empty tables vector.
+        let empty_snap_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write");
+            guard.snapshots.insert(
+                empty_snap_id,
+                SourceSnapshot {
+                    id: empty_snap_id,
+                    connection_id: conn_id,
+                    snapshot_key: "empty.bak".to_owned(),
+                    database_name: Some("synth_empty".to_owned()),
+                    backup_lsn: None,
+                    content_hash: None,
+                    discovered_at: Timestamp::now(),
+                    is_sample: false,
+                },
+            );
+        }
+        let empty_catalog = store
+            .get_catalog(empty_snap_id)
+            .await
+            .expect("empty catalog should succeed");
+        assert_eq!(empty_catalog.snapshot.id, empty_snap_id);
+        assert!(empty_catalog.tables.is_empty());
+
+        // Snapshot with pre-existing descriptions/labels, live docs, and multiple classification versions.
+        let snap_id = Uuid::new_v4();
+        let col_doc_and_cls = Uuid::new_v4();
+        let col_preserved = Uuid::new_v4();
+        let col_unclassified = Uuid::new_v4();
+
+        let mut t1 = mk_catalog_table(
+            "dbo",
+            "patients",
+            vec![
+                (col_doc_and_cls, "ssn", Some("public")),
+                (col_preserved, "mrn", Some("phi.quasi")),
+                (col_unclassified, "status", None),
+            ],
+        );
+        t1.description = Some("stored table desc".to_owned());
+        t1.columns[0].description = Some("stored ssn desc".to_owned());
+        t1.columns[1].description = Some("preserved mrn desc".to_owned());
+
+        let mut t2 = mk_catalog_table("dbo", "visits", vec![(Uuid::new_v4(), "visit_id", None)]);
+        t2.description = Some("preserved visits desc".to_owned());
+
+        {
+            let mut guard = store.write().expect("write");
+            guard.snapshots.insert(
+                snap_id,
+                SourceSnapshot {
+                    id: snap_id,
+                    connection_id: conn_id,
+                    snapshot_key: "populated.bak".to_owned(),
+                    database_name: Some("synth_populated".to_owned()),
+                    backup_lsn: None,
+                    content_hash: None,
+                    discovered_at: Timestamp::now(),
+                    is_sample: false,
+                },
+            );
+            guard
+                .catalog_tables
+                .insert(snap_id, Arc::new(vec![t1.clone(), t2.clone()]));
+        }
+
+        // Fast path: empty doc_entries and empty classifications preserve stored values.
+        let baseline = store
+            .get_catalog(snap_id)
+            .await
+            .expect("baseline get_catalog");
+        assert_eq!(baseline.tables.len(), 2);
+        assert_eq!(
+            baseline.tables[0].description.as_deref(),
+            Some("stored table desc")
+        );
+        assert_eq!(
+            baseline.tables[0].columns[0].description.as_deref(),
+            Some("stored ssn desc")
+        );
+        assert_eq!(
+            baseline.tables[0].columns[0]
+                .classification_label
+                .as_deref(),
+            Some("public")
+        );
+        assert_eq!(
+            baseline.tables[0].columns[1].description.as_deref(),
+            Some("preserved mrn desc")
+        );
+        assert_eq!(
+            baseline.tables[0].columns[1]
+                .classification_label
+                .as_deref(),
+            Some("phi.quasi")
+        );
+        assert_eq!(
+            baseline.tables[1].description.as_deref(),
+            Some("preserved visits desc")
+        );
+
+        // Add live table and column docs, plus two classification records for col_doc_and_cls.
+        store
+            .upsert_doc(
+                &steward,
+                UpsertDocRequest {
+                    object_kind: DocObjectKind::Table,
+                    object_ref: "dbo.patients".to_owned(),
+                    description: "live patients table doc".to_owned(),
+                    owner: None,
+                    tags: Vec::new(),
+                },
+            )
+            .await
+            .expect("upsert table doc");
+        store
+            .upsert_doc(
+                &steward,
+                UpsertDocRequest {
+                    object_kind: DocObjectKind::Column,
+                    object_ref: "dbo.patients.ssn".to_owned(),
+                    description: "live ssn column doc".to_owned(),
+                    owner: None,
+                    tags: Vec::new(),
+                },
+            )
+            .await
+            .expect("upsert column doc");
+        {
+            let mut guard = store.write().expect("write");
+            guard.classifications.insert(
+                col_doc_and_cls,
+                vec![
+                    ClassificationRecord {
+                        id: Uuid::new_v4(),
+                        column_id: col_doc_and_cls,
+                        suggestion_id: None,
+                        label: ClassificationLabel::Pii,
+                        version: 1,
+                        reviewed_by: steward.id(),
+                        rationale: Some("initial".to_owned()),
+                        created_at: Timestamp::now(),
+                    },
+                    ClassificationRecord {
+                        id: Uuid::new_v4(),
+                        column_id: col_doc_and_cls,
+                        suggestion_id: None,
+                        label: ClassificationLabel::PhiDirect,
+                        version: 2,
+                        reviewed_by: steward.id(),
+                        rationale: Some("upgraded".to_owned()),
+                        created_at: Timestamp::now(),
+                    },
+                ],
+            );
+            assert_eq!(
+                guard.latest_classification_label_for_column(col_doc_and_cls),
+                Some(ClassificationLabel::PhiDirect)
+            );
+            assert_eq!(
+                guard.latest_classification_label_for_column(col_unclassified),
+                None
+            );
+        }
+
+        let hydrated = store
+            .get_catalog(snap_id)
+            .await
+            .expect("hydrated get_catalog");
+        assert_eq!(
+            hydrated.tables[0].description.as_deref(),
+            Some("live patients table doc")
+        );
+        assert_eq!(
+            hydrated.tables[0].columns[0].description.as_deref(),
+            Some("live ssn column doc")
+        );
+        assert_eq!(
+            hydrated.tables[0].columns[0]
+                .classification_label
+                .as_deref(),
+            Some("phi.direct")
+        );
+        // Unoverridden fields remain preserved.
+        assert_eq!(
+            hydrated.tables[0].columns[1].description.as_deref(),
+            Some("preserved mrn desc")
+        );
+        assert_eq!(
+            hydrated.tables[0].columns[1]
+                .classification_label
+                .as_deref(),
+            Some("phi.quasi")
+        );
+        assert_eq!(hydrated.tables[0].columns[2].description, None);
+        assert_eq!(hydrated.tables[0].columns[2].classification_label, None);
+        assert_eq!(
+            hydrated.tables[1].description.as_deref(),
+            Some("preserved visits desc")
+        );
+    }
+
+    #[tokio::test]
+    async fn get_catalog_lock_hold_benchmark_on_large_catalog() {
+        use crate::models::{DocObjectKind, UpsertDocRequest};
+
+        const TABLE_COUNT: usize = 100;
+        const COLS_PER_TABLE: usize = 50;
+
+        let store = InMemoryStore::new();
+        let steward = mk_fast_user(&store, "steward-catalog-bench", vec![Role::DataSteward]).await;
+        let conn_id = Uuid::new_v4();
+        let snap_id = Uuid::new_v4();
+
+        let mut tables = Vec::with_capacity(TABLE_COUNT);
+        let mut classified_col_ids = Vec::new();
+        for t in 0..TABLE_COUNT {
+            let mut cols = Vec::with_capacity(COLS_PER_TABLE);
+            for c in 0..COLS_PER_TABLE {
+                let col_id = Uuid::new_v4();
+                if t % 10 == 0 && c % 10 == 0 {
+                    classified_col_ids.push(col_id);
+                }
+                cols.push((col_id, format!("col_{c:02}"), None));
+            }
+            let table_name = format!("table_{t:03}");
+            let col_refs: Vec<(Uuid, &str, Option<&str>)> = cols
+                .iter()
+                .map(|(id, name, label)| (*id, name.as_str(), *label))
+                .collect();
+            tables.push(mk_catalog_table("dbo", &table_name, col_refs));
+        }
+
+        {
+            let mut guard = store.write().expect("write");
+            guard.snapshots.insert(
+                snap_id,
+                SourceSnapshot {
+                    id: snap_id,
+                    connection_id: conn_id,
+                    snapshot_key: "large.bak".to_owned(),
+                    database_name: Some("synth_large".to_owned()),
+                    backup_lsn: None,
+                    content_hash: None,
+                    discovered_at: Timestamp::now(),
+                    is_sample: false,
+                },
+            );
+            guard.catalog_tables.insert(snap_id, Arc::new(tables));
+        }
+
+        // Legacy in-lock algorithm for direct lock-hold comparison and output parity verification.
+        fn legacy_get_catalog_under_lock(
+            guard: &StoreInner,
+            snapshot_id: Uuid,
+        ) -> Result<CatalogResponse> {
+            let snapshot =
+                guard
+                    .snapshots
+                    .get(&snapshot_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "snapshot",
+                        id: snapshot_id.to_string(),
+                    })?;
+            let mut tables = guard
+                .catalog_tables
+                .get(&snapshot_id)
+                .map(|t| (**t).clone())
+                .unwrap_or_default();
+
+            for table in &mut tables {
+                let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+                if let Some(doc) = guard.doc_entries.get(&table_ref) {
+                    table.description = Some(doc.description.clone());
+                }
+                for col in &mut table.columns {
+                    let col_ref = format!("{table_ref}.{}", col.name);
+                    if let Some(doc) = guard.doc_entries.get(&col_ref) {
+                        col.description = Some(doc.description.clone());
+                    }
+                    if let Some(cls) = guard.latest_classification_for_column(col.id) {
+                        col.classification_label = Some(cls.label.as_str().to_owned());
+                    }
+                }
+            }
+            Ok(CatalogResponse { snapshot, tables })
+        }
+
+        // Populate sparse docs and classifications (~1% of columns, 10% of tables).
+        for t in (0..TABLE_COUNT).step_by(10) {
+            store
+                .upsert_doc(
+                    &steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Table,
+                        object_ref: format!("dbo.table_{t:03}"),
+                        description: format!("Documentation for table {t}"),
+                        owner: None,
+                        tags: Vec::new(),
+                    },
+                )
+                .await
+                .expect("upsert table doc");
+            store
+                .upsert_doc(
+                    &steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Column,
+                        object_ref: format!("dbo.table_{t:03}.col_00"),
+                        description: format!("Documentation for table {t} col_00"),
+                        owner: None,
+                        tags: Vec::new(),
+                    },
+                )
+                .await
+                .expect("upsert col doc");
+        }
+        {
+            let mut guard = store.write().expect("write");
+            for col_id in classified_col_ids {
+                guard.classifications.insert(
+                    col_id,
+                    vec![ClassificationRecord {
+                        id: Uuid::new_v4(),
+                        column_id: col_id,
+                        suggestion_id: None,
+                        label: ClassificationLabel::PhiDirect,
+                        version: 1,
+                        reviewed_by: steward.id(),
+                        rationale: Some("benchmark".to_owned()),
+                        created_at: Timestamp::now(),
+                    }],
+                );
+            }
+        }
+
+        // Verify exact output parity between legacy and optimized paths.
+        let expected = {
+            let guard = store.read().expect("read");
+            legacy_get_catalog_under_lock(&guard, snap_id).expect("legacy get_catalog")
+        };
+        let actual = store
+            .get_catalog(snap_id)
+            .await
+            .expect("optimized get_catalog");
+        assert_eq!(actual, expected);
+
+        const ITERS: usize = 25;
+        let mut legacy_lock_samples = Vec::with_capacity(ITERS);
+        let mut new_lock_samples = Vec::with_capacity(ITERS);
+        {
+            let guard = store.read().expect("read");
+            for _ in 0..ITERS {
+                let t0 = std::time::Instant::now();
+                let _ = legacy_get_catalog_under_lock(&guard, snap_id).expect("legacy");
+                legacy_lock_samples.push(t0.elapsed());
+
+                let t1 = std::time::Instant::now();
+                let hydration = guard.collect_catalog_hydration(snap_id).expect("collect");
+                new_lock_samples.push(t1.elapsed());
+                let resp = hydration.into_response();
+                assert_eq!(resp.tables.len(), TABLE_COUNT);
+            }
+        }
+
+        legacy_lock_samples.sort();
+        new_lock_samples.sort();
+        let p95_idx = (ITERS * 95) / 100;
+        let legacy_p95 = legacy_lock_samples[p95_idx];
+        let new_p95 = new_lock_samples[p95_idx];
+
+        eprintln!(
+            "[get_catalog_lock_hold_benchmark] {TABLE_COUNT}_tables x {COLS_PER_TABLE}_cols: lock_hold_p95 legacy={legacy_p95:?} optimized={new_p95:?}"
+        );
+        assert!(
+            new_p95 < legacy_p95,
+            "expected optimized lock-hold p95 ({new_p95:?}) to beat legacy in-lock clone+hydrate ({legacy_p95:?})"
         );
     }
 }
