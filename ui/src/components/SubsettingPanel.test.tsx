@@ -2104,4 +2104,410 @@ describe('SubsettingPanel', () => {
     });
     expect(capturedSnapshotIds).toEqual([resolvedSnapshotId]);
   });
+
+  it('switches to Graph view, renders physical and virtual FK edges, opens the Table Inspector, and preserves selection across estimate updates', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8008-000000000101';
+    const graphCatalog: CatalogTable[] = [
+      ...CATALOG,
+      {
+        id: 't4',
+        schema_name: 'dbo',
+        table_name: 'Payments',
+        description: null,
+        estimated_rows: 1500,
+        estimated_bytes: 15000,
+        primary_key: ['payment_id'],
+        foreign_keys: [],
+        columns: [],
+      },
+    ];
+    const graphTables: PolicyTableRule[] = [
+      ...TABLES,
+      {
+        schema_name: 'dbo',
+        table_name: 'Payments',
+        mode: 'de_identify',
+        columns: [{ column: 'payment_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+    ];
+
+    let sampleResponseCount = 0;
+    server.use(
+      http.post(`${API_BASE}/policies/${policyId}/subset-estimate`, () => {
+        sampleResponseCount += 1;
+        const factor = sampleResponseCount === 1 ? 1 : 2;
+        const response: PolicySubsetEstimateResponse = {
+          policy_id: policyId,
+          snapshot_id: '00000000-0000-4000-8003-000000000001',
+          provenance: 'run_calibrated',
+          calibrated_run_id: '00000000-0000-4000-800c-000000000042',
+          subsetting_enabled: true,
+          wave_count: 3,
+          tables_with_missing_stats: 0,
+          total_source_rows: 55500,
+          total_estimated_output_rows: 550 * factor,
+          total_source_bytes: 555000,
+          total_estimated_output_bytes: 5500 * factor,
+          row_reduction_pct: 99.0,
+          byte_reduction_pct: 99.0,
+          caveats: [],
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              wave_index: 0,
+              mode: 'de_identify',
+              role: 'root',
+              source_rows: 1000,
+              estimated_output_rows: 100 * factor,
+              source_bytes: 10000,
+              estimated_output_bytes: 1000 * factor,
+              row_retention_pct: 10.0 * factor,
+              calibrated: true,
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'Encounters',
+              table_ref: 'dbo.Encounters',
+              wave_index: 1,
+              mode: 'de_identify',
+              role: 'downstream',
+              source_rows: 3000,
+              estimated_output_rows: 300 * factor,
+              source_bytes: 30000,
+              estimated_output_bytes: 3000 * factor,
+              row_retention_pct: 10.0 * factor,
+              calibrated: true,
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'Payments',
+              table_ref: 'dbo.Payments',
+              wave_index: 2,
+              mode: 'de_identify',
+              role: 'downstream',
+              source_rows: 1500,
+              estimated_output_rows: 150 * factor,
+              source_bytes: 15000,
+              estimated_output_bytes: 1500 * factor,
+              row_retention_pct: 10.0 * factor,
+              calibrated: true,
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'AuditLogs',
+              table_ref: 'dbo.AuditLogs',
+              wave_index: 0,
+              mode: 'truncate',
+              role: 'truncate',
+              source_rows: 50000,
+              estimated_output_rows: 0,
+              source_bytes: 500000,
+              estimated_output_bytes: 0,
+              row_retention_pct: 0.0,
+              calibrated: false,
+            },
+          ],
+        };
+        return HttpResponse.json(response);
+      }),
+    );
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const baseSubsetting: PolicySubsettingConfig = {
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
+      seed_ref: 'seed-graph',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_payments_encounters',
+          child_schema: 'dbo',
+          child_table: 'Payments',
+          child_columns: ['encounter_id'],
+          parent_schema: 'dbo',
+          parent_table: 'Encounters',
+          parent_columns: ['encounter_id'],
+        },
+      ],
+    };
+
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId="00000000-0000-4000-8003-000000000001"
+          tables={graphTables}
+          catalogTables={graphCatalog}
+          subsetting={baseSubsetting}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    await waitFor(() => {
+      expect(screen.getByTestId('subset-volume-summary')).toBeInTheDocument();
+    });
+
+    const graphBtn = within(preview).getByRole('button', { name: 'Graph' });
+    await user.click(graphBtn);
+    expect(graphBtn).toHaveAttribute('aria-pressed', 'true');
+
+    const graph = within(preview).getByTestId('subset-dag-graph');
+    const edges = within(graph).getAllByTestId('subset-dag-edge');
+    expect(edges.some((e) => e.getAttribute('data-edge-origin') === 'physical')).toBe(true);
+    expect(edges.some((e) => e.getAttribute('data-edge-origin') === 'virtual')).toBe(true);
+
+    // Click dbo.Encounters node and verify inspector displays role, wave, FKs, and volume metrics.
+    const encountersNode = within(graph).getByTestId('subset-graph-node-dbo.Encounters');
+    await user.click(encountersNode);
+    expect(encountersNode).toHaveAttribute('aria-pressed', 'true');
+
+    const inspector = within(graph).getByTestId('subset-table-inspector');
+    expect(inspector).toHaveTextContent('dbo.Encounters');
+    expect(inspector).toHaveTextContent('Wave 2');
+    expect(inspector).toHaveTextContent('Downstream FK');
+    expect(inspector).toHaveTextContent('3,000 → ~300 rows');
+    expect(inspector).toHaveTextContent('10.0% retention');
+    expect(inspector).toHaveTextContent('dbo.Patients');
+    expect(inspector).toHaveTextContent('dbo.Payments');
+    expect(inspector).toHaveTextContent('Virtual');
+
+    // Trigger an estimate update by changing sample_percent and verify Graph view + node selection persist.
+    rerender(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId="00000000-0000-4000-8003-000000000001"
+          tables={graphTables}
+          catalogTables={graphCatalog}
+          subsetting={{
+            ...baseSubsetting,
+            targets: [{ ...baseSubsetting.targets[0]!, sample_percent: 20 }],
+          }}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(within(graph).getByTestId('subset-table-inspector')).toHaveTextContent(
+        '3,000 → ~600 rows',
+      );
+    });
+    expect(within(preview).getByRole('button', { name: 'Graph' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(graph).getByTestId('subset-graph-node-dbo.Encounters')).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+  });
+
+  it('filters Graph nodes and Table rows via role summary chips and table search, and supports zoom and keyboard navigation', async () => {
+    const user = userEvent.setup();
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'seed-filter',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    await user.click(within(preview).getByRole('button', { name: 'Graph' }));
+
+    // All 6 role summary filter chips plus All are rendered.
+    const filterGroup = within(preview).getByRole('group', { name: 'Filter tables by role' });
+    expect(within(filterGroup).getByRole('button', { name: 'All (3)' })).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('button', { name: 'Root (1)' })).toBeInTheDocument();
+    expect(
+      within(filterGroup).getByRole('button', { name: 'Downstream FK (1)' }),
+    ).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('button', { name: 'Lookup (0)' })).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('button', { name: 'Full copy (0)' })).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('button', { name: 'Truncate (1)' })).toBeInTheDocument();
+    expect(within(filterGroup).getByRole('button', { name: 'Preserved (0)' })).toBeInTheDocument();
+
+    // Filter to Truncate (1): AuditLogs stays bright, Patients & Encounters dim.
+    await user.click(within(filterGroup).getByRole('button', { name: 'Truncate (1)' }));
+    expect(within(preview).getByTestId('subset-graph-node-dbo.AuditLogs')).not.toHaveAttribute(
+      'data-dimmed',
+    );
+    expect(within(preview).getByTestId('subset-graph-node-dbo.Patients')).toHaveAttribute(
+      'data-dimmed',
+      'true',
+    );
+
+    // Switching to Table view preserves the active Truncate role filter.
+    await user.click(within(preview).getByRole('button', { name: 'Table' }));
+    const table = within(preview).getByRole('table');
+    const bodyRows = within(table).getAllByRole('row').slice(1);
+    expect(bodyRows).toHaveLength(1);
+    expect(bodyRows[0]).toHaveTextContent('dbo.AuditLogs');
+
+    // Clear filter and switch back to Graph view to test search + Enter selection, zoom, and keyboard navigation.
+    await user.click(within(filterGroup).getByRole('button', { name: 'All (3)' }));
+    await user.click(within(preview).getByRole('button', { name: 'Graph' }));
+
+    const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+    await user.type(searchInput, 'Encounters{Enter}');
+    expect(within(preview).getByTestId('subset-table-inspector')).toHaveTextContent(
+      'dbo.Encounters',
+    );
+
+    // Zoom controls update zoom percentage and Fit to view resets.
+    expect(preview).toHaveTextContent('100%');
+    await user.click(within(preview).getByRole('button', { name: 'Zoom in' }));
+    expect(preview).toHaveTextContent('115%');
+    await user.click(within(preview).getByRole('button', { name: 'Zoom out' }));
+    expect(preview).toHaveTextContent('100%');
+    await user.click(within(preview).getByRole('button', { name: 'Fit to view' }));
+    expect(preview).toHaveTextContent('100%');
+
+    // Keyboard arrow navigation moves focus across graph nodes.
+    const auditNode = within(preview).getByTestId('subset-graph-node-dbo.AuditLogs');
+    auditNode.focus();
+    expect(auditNode).toHaveFocus();
+    await user.keyboard('{ArrowRight}');
+    expect(within(preview).getByTestId('subset-graph-node-dbo.Patients')).toHaveFocus();
+    await user.keyboard('{ArrowDown}');
+    expect(within(preview).getByTestId('subset-graph-node-dbo.Encounters')).toHaveFocus();
+  });
+
+  it('renders cyclic subgraph with red cycle edges in Graph view and allows breaking a physical edge in one click', async () => {
+    const user = userEvent.setup();
+    const cyclicCatalog: CatalogTable[] = [
+      {
+        id: 'c1',
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['order_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Orders_Invoices',
+            columns: ['invoice_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Invoices',
+            referenced_columns: ['invoice_id'],
+          },
+        ],
+        columns: [],
+      },
+      {
+        id: 'c2',
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['invoice_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Invoices_Orders',
+            columns: ['order_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Orders',
+            referenced_columns: ['order_id'],
+          },
+        ],
+        columns: [],
+      },
+    ];
+    const cyclicTables: PolicyTableRule[] = [
+      {
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        mode: 'de_identify',
+        columns: [{ column: 'order_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        mode: 'de_identify',
+        columns: [{ column: 'invoice_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+    ];
+
+    function CyclicGraphHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Orders',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
+        seed_ref: 'seed-cycle-graph',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+      });
+      return (
+        <SubsettingPanel
+          tables={cyclicTables}
+          catalogTables={cyclicCatalog}
+          subsetting={subsetting}
+          editable={true}
+          onChange={setSubsetting}
+        />
+      );
+    }
+
+    render(<CyclicGraphHarness />);
+    const preview = screen.getByTestId('fk-cascade-preview');
+    await user.click(within(preview).getByRole('button', { name: 'Graph' }));
+
+    const graph = within(preview).getByTestId('subset-dag-graph');
+    expect(within(graph).getByTestId('subset-graph-node-dbo.Orders')).toBeInTheDocument();
+    expect(within(graph).getByTestId('subset-graph-node-dbo.Invoices')).toBeInTheDocument();
+    expect(within(graph).getAllByTestId('subset-cycle-edge-path')).toHaveLength(2);
+
+    // Click a cycle edge pill on the diagram to focus it in the Cycle Inspector, then break it.
+    await user.click(within(graph).getByRole('button', { name: 'FK_Orders_Invoices' }));
+    const inspector = within(graph).getByTestId('subset-table-inspector');
+    expect(inspector).toHaveTextContent('Selected cycle edge');
+    await user.click(
+      within(inspector).getByRole('button', {
+        name: /Break physical edge \(FK_Orders_Invoices\)/i,
+      }),
+    );
+
+    // Cycle is now resolved and the valid layered DAG renders.
+    expect(within(preview).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(preview).getByText('2 execution waves')).toBeInTheDocument();
+  });
 });
