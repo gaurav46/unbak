@@ -6580,20 +6580,353 @@ describe('PipelinesRunsScreen', () => {
 
     renderAppAs('riley.operator', 'pipelines');
 
-    // By-table view: unfinished partition duration is capped at run.finished_at (40s, not days).
+    // By-table view: unfinished partition duration is capped at run.finished_at (40s, not days),
+    // table shows stopped instead of running, and backed-off partition renders plain pending without countdown.
     const detail = await screen.findByRole('article', { name: `Run ${runId}` });
     expect(within(detail).getByText('40s')).toBeInTheDocument();
+    expect(within(detail).getByText('stopped')).toBeInTheDocument();
+    expect(within(detail).getByText('pending (transient)')).toBeInTheDocument();
+    expect(within(detail).queryByText(/retrying/i)).not.toBeInTheDocument();
+    expect(within(detail).queryByText(/\d{4,}h/)).not.toBeInTheDocument();
     expect(
       within(detail).queryByRole('button', { name: /retry partition/i }),
     ).not.toBeInTheDocument();
 
-    // Switch to flat All partitions view: duration is also capped at 40s and Retry Now is suppressed.
+    // Switch to flat All partitions view: duration is also capped at 40s, no epoch countdown, and Retry is suppressed.
     await user.click(within(detail).getByRole('button', { name: /all partitions \(2\)/i }));
     const flatTable = await within(detail).findByRole('table', { name: 'Run partitions' });
     expect(within(flatTable).getByText('40s')).toBeInTheDocument();
+    expect(within(flatTable).getByText('pending (transient)')).toBeInTheDocument();
+    expect(within(flatTable).queryByText(/retrying/i)).not.toBeInTheDocument();
+    expect(within(flatTable).queryByText(/\d{4,}h/)).not.toBeInTheDocument();
     expect(
       within(flatTable).queryByRole('button', { name: /retry partition/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it('shows stopped badges without retrying countdowns on failed runs while keeping manual Retry actions', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800c-0000000003eb';
+
+    const failedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLAIMS,
+      pipeline_name: 'sqlserver_to_iceberg_prod',
+      policy_version_id: '00000000-0000-4000-8004-000000000001',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions_total: 7,
+      partitions_completed: 3,
+      data_committed: false,
+      destination_targets: [],
+      post_job_results: [],
+      rows_in: 1_240_000,
+      rows_out: 1_240_000,
+      bytes_written: 142 * 1024 * 1024,
+      key_versions: {},
+      stage_id: 'stage-failed-1',
+      commit_id: null,
+      triggered_by: '00000000-0000-4000-8001-000000000002',
+      started_at: '2026-12-20T10:00:00Z',
+      finished_at: '2026-12-20T10:01:15Z',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000301',
+          run_id: runId,
+          partition_id: 'ord-001',
+          table_schema: 'dbo',
+          table_name: 'Orders',
+          spec: {},
+          status: 'failed',
+          attempts: 5,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: 'permanent',
+          error_detail: 'schema mismatch on destination column',
+          started_at: '2026-12-20T10:00:00Z',
+          finished_at: '2026-12-20T10:00:58Z',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000302',
+          run_id: runId,
+          partition_id: 'ord-002',
+          table_schema: 'dbo',
+          table_name: 'Orders',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-20T10:00:00Z',
+          finished_at: '2026-12-20T10:00:30Z',
+          write_manifest: {
+            partition_id: 'ord-002',
+            rows_in: 420_000,
+            rows_out: 420_000,
+            bytes_written: 40 * 1024 * 1024,
+            artifact_ids: ['ord-002.parquet'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000303',
+          run_id: runId,
+          partition_id: 'pat-001',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-20T10:00:00Z',
+          finished_at: '2026-12-20T10:00:32Z',
+          write_manifest: {
+            partition_id: 'pat-001',
+            rows_in: 310_000,
+            rows_out: 310_000,
+            bytes_written: 35 * 1024 * 1024,
+            artifact_ids: ['pat-001.parquet'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000304',
+          run_id: runId,
+          partition_id: 'pat-002',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'pending',
+          attempts: 2,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: '2026-12-20T10:02:00Z',
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'connection reset',
+          started_at: '2026-12-20T10:00:00Z',
+          finished_at: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000305',
+          run_id: runId,
+          partition_id: 'pat-003',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'leased',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: 'worker-04',
+          lease_expires_at: '2026-12-20T10:02:00Z',
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-20T10:00:32Z',
+          finished_at: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000306',
+          run_id: runId,
+          partition_id: 'aud-001',
+          table_schema: 'dbo',
+          table_name: 'AuditLog',
+          spec: {},
+          status: 'pending',
+          attempts: 0,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: null,
+          finished_at: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000307',
+          run_id: runId,
+          partition_id: 'inv-001',
+          table_schema: 'dbo',
+          table_name: 'Invoices',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-20T10:00:00Z',
+          finished_at: '2026-12-20T10:00:41Z',
+          write_manifest: {
+            partition_id: 'inv-001',
+            rows_in: 510_000,
+            rows_out: 510_000,
+            bytes_written: 67 * 1024 * 1024,
+            artifact_ids: ['inv-001.parquet'],
+          },
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([failedRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(failedRun)),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    const partitionsRegion = within(detail).getByRole('region', { name: 'Run partitions table' });
+
+    // No table or partition shows running, retrying, or multi-year epoch countdowns.
+    expect(within(partitionsRegion).queryByText('running')).not.toBeInTheDocument();
+    expect(within(partitionsRegion).queryByText(/retrying/i)).not.toBeInTheDocument();
+    expect(within(partitionsRegion).queryByText(/\d{4,}h/)).not.toBeInTheDocument();
+
+    // Failed table keeps Retry table button; stopped table shows stopped badge and expanded partition states.
+    expect(
+      within(partitionsRegion).getByRole('button', { name: 'Retry table dbo.Orders' }),
+    ).toBeInTheDocument();
+    expect(within(partitionsRegion).getAllByText('stopped').length).toBeGreaterThanOrEqual(2);
+    expect(within(partitionsRegion).getByText('pending (transient)')).toBeInTheDocument();
+    expect(within(partitionsRegion).getByText('pending')).toBeInTheDocument();
+    expect(
+      within(partitionsRegion).getByRole('button', { name: 'Retry partition pat-002' }),
+    ).toHaveTextContent('Retry');
+    expect(
+      within(partitionsRegion).queryByRole('button', { name: /Retry Now/i }),
+    ).not.toBeInTheDocument();
+
+    // Switch to flat All partitions view: same invariants hold.
+    await user.click(within(detail).getByRole('button', { name: /all partitions \(7\)/i }));
+    const flatTable = await within(detail).findByRole('table', { name: 'Run partitions' });
+    expect(within(flatTable).queryByText(/retrying/i)).not.toBeInTheDocument();
+    expect(within(flatTable).queryByText(/\d{4,}h/)).not.toBeInTheDocument();
+    expect(within(flatTable).getByText('pending (transient)')).toBeInTheDocument();
+    expect(within(flatTable).getByText('stopped')).toBeInTheDocument();
+    expect(
+      within(flatTable).getByRole('button', { name: 'Retry partition pat-002' }),
+    ).toHaveTextContent('Retry');
+  });
+
+  it('never renders retrying pills or epoch countdowns on committed runs with stale next_attempt_at', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800c-0000000003ec';
+
+    const committedRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLAIMS,
+      pipeline_name: 'claims-to-iceberg-lake',
+      policy_version_id: '00000000-0000-4000-8004-000000000001',
+      snapshot_id: null,
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 2,
+      partitions_completed: 1,
+      data_committed: true,
+      destination_targets: [],
+      post_job_results: [],
+      rows_in: 10_000,
+      rows_out: 10_000,
+      bytes_written: 1_048_576,
+      key_versions: {},
+      stage_id: null,
+      commit_id: 'commit-01',
+      triggered_by: '00000000-0000-4000-8001-000000000002',
+      started_at: '2026-12-20T10:00:00Z',
+      finished_at: '2026-12-20T10:01:00Z',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000401',
+          run_id: runId,
+          partition_id: 'dbo.Claims#0',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-20T10:00:00Z',
+          finished_at: '2026-12-20T10:00:25Z',
+          write_manifest: {
+            partition_id: 'dbo.Claims#0',
+            rows_in: 10_000,
+            rows_out: 10_000,
+            bytes_written: 1_048_576,
+            artifact_ids: ['claims-0.parquet'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000402',
+          run_id: runId,
+          partition_id: 'dbo.Claims#1',
+          table_schema: 'dbo',
+          table_name: 'Claims',
+          spec: {},
+          status: 'pending',
+          attempts: 2,
+          max_attempts: 5,
+          lease_owner: null,
+          lease_expires_at: null,
+          next_attempt_at: '2026-12-20T10:01:30Z',
+          checkpoint: null,
+          error_kind: 'transient',
+          error_detail: 'stale retry timestamp',
+          started_at: '2026-12-20T10:00:20Z',
+          finished_at: null,
+          write_manifest: null,
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([committedRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(committedRun)),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    expect(within(detail).getByText('stopped')).toBeInTheDocument();
+    expect(within(detail).getByText('pending (transient)')).toBeInTheDocument();
+    expect(within(detail).queryByText(/retrying/i)).not.toBeInTheDocument();
+    expect(within(detail).queryByText(/\d{4,}h/)).not.toBeInTheDocument();
+
+    await user.click(within(detail).getByRole('button', { name: /all partitions \(2\)/i }));
+    const flatTable = await within(detail).findByRole('table', { name: 'Run partitions' });
+    expect(within(flatTable).getByText('pending (transient)')).toBeInTheDocument();
+    expect(within(flatTable).queryByText(/retrying/i)).not.toBeInTheDocument();
+    expect(within(flatTable).queryByText(/\d{4,}h/)).not.toBeInTheDocument();
   });
 
   it('isolates 1-second live-clock ticks to leaf components without re-rendering RunDetail, RunAbortControls, JobLogPanel, or recomputing static table rollups', async () => {

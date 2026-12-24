@@ -35,8 +35,8 @@ function getActiveSnapshot(): number {
   return currentTickMs;
 }
 
-function getDisabledSnapshot(): number {
-  return 0;
+function getDisabledSnapshot(): null {
+  return null;
 }
 
 /**
@@ -44,8 +44,9 @@ function getDisabledSnapshot(): number {
  * Starts a single `window.setInterval` when the first active leaf subscribes
  * and clears it when the last subscriber unmounts so all visible live clocks
  * advance in lockstep without re-rendering parent containers.
+ * Returns `null` when `enabled` is false.
  */
-export function useLiveClock(enabled: boolean): number {
+export function useLiveClock(enabled: boolean): number | null {
   return useSyncExternalStore(
     enabled ? subscribe : noopSubscribe,
     enabled ? getActiveSnapshot : getDisabledSnapshot,

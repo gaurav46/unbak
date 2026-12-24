@@ -5,7 +5,7 @@ import { useLiveClock } from './useLiveClock';
 
 function ClockProbe({ enabled, label }: { enabled: boolean; label: string }) {
   const nowMs = useLiveClock(enabled);
-  return <span data-testid={label}>{nowMs}</span>;
+  return <span data-testid={label}>{nowMs === null ? 'null' : String(nowMs)}</span>;
 }
 
 describe('useLiveClock', () => {
@@ -25,7 +25,7 @@ describe('useLiveClock', () => {
         <ClockProbe enabled={false} label="disabled" />
       </Profiler>,
     );
-    expect(screen.getByTestId('disabled')).toHaveTextContent('0');
+    expect(screen.getByTestId('disabled')).toHaveTextContent('null');
     expect(setIntervalSpy).not.toHaveBeenCalled();
     expect(onRender).toHaveBeenCalledTimes(1);
 
@@ -55,7 +55,7 @@ describe('useLiveClock', () => {
     expect(setIntervalSpy).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('a')).toHaveTextContent(String(startMs));
     expect(screen.getByTestId('b')).toHaveTextContent(String(startMs));
-    expect(screen.getByTestId('c')).toHaveTextContent('0');
+    expect(screen.getByTestId('c')).toHaveTextContent('null');
 
     act(() => {
       vi.advanceTimersByTime(3_000);
@@ -63,7 +63,7 @@ describe('useLiveClock', () => {
 
     expect(screen.getByTestId('a')).toHaveTextContent(String(startMs + 3_000));
     expect(screen.getByTestId('b')).toHaveTextContent(String(startMs + 3_000));
-    expect(screen.getByTestId('c')).toHaveTextContent('0');
+    expect(screen.getByTestId('c')).toHaveTextContent('null');
 
     // Unmount one active subscriber: interval stays running for the remaining subscriber.
     rerender(
