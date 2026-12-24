@@ -14,8 +14,8 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
 
     await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
 
-    const strip = await screen.findByTestId('privacy-hub-strip');
-    const atRiskMetric = within(strip).getByTestId('privacy-hub-at-risk-metric');
+    const atRiskMetric = await screen.findByTestId('privacy-hub-at-risk-metric');
+    const strip = screen.getByTestId('privacy-hub-strip');
     const protectedMetric = within(strip).getByTestId('privacy-hub-protected-metric');
     const notSensitiveMetric = within(strip).getByTestId('privacy-hub-not-sensitive-metric');
 
@@ -136,8 +136,8 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     renderAppAs('pat.viewer', 'policies');
 
     await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
-    const strip = await screen.findByTestId('privacy-hub-strip');
-    expect(within(strip).getByTestId('privacy-hub-at-risk-metric')).toBeInTheDocument();
+    expect(await screen.findByTestId('privacy-hub-at-risk-metric')).toBeInTheDocument();
+    const strip = screen.getByTestId('privacy-hub-strip');
 
     const reviewBtn = within(strip).getByTestId('privacy-hub-review-apply-btn');
     expect(reviewBtn).toHaveTextContent(/review recommendations/i);

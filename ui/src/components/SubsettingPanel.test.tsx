@@ -2015,4 +2015,93 @@ describe('SubsettingPanel', () => {
     await user.click(tableSortBtn);
     expect(headerByName(/^Table$/i)).toHaveAttribute('aria-sort', 'descending');
   });
+
+  it('defers subset-estimate POST until snapshotReady is true and sends a single request with the resolved snapshot_id', async () => {
+    const policyId = '00000000-0000-4000-8008-000000000098';
+    const resolvedSnapshotId = '00000000-0000-4000-8003-000000000009';
+    const capturedSnapshotIds: Array<string | null | undefined> = [];
+
+    const estimateResponse: PolicySubsetEstimateResponse = {
+      policy_id: policyId,
+      snapshot_id: resolvedSnapshotId,
+      provenance: 'catalog_heuristic',
+      calibrated_run_id: null,
+      subsetting_enabled: true,
+      wave_count: 2,
+      tables_with_missing_stats: 0,
+      total_source_rows: 4000,
+      total_estimated_output_rows: 400,
+      total_source_bytes: 40000,
+      total_estimated_output_bytes: 4000,
+      row_reduction_pct: 90,
+      byte_reduction_pct: 90,
+      caveats: [],
+      tables: [],
+    };
+
+    server.use(
+      http.post(`${API_BASE}/policies/${policyId}/subset-estimate`, async ({ request }) => {
+        const body = (await request.clone().json()) as { snapshot_id?: string | null };
+        capturedSnapshotIds.push(body.snapshot_id);
+        return HttpResponse.json(estimateResponse);
+      }),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const subsettingConfig: PolicySubsettingConfig = {
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
+      seed_ref: 'lower-env-seed-v1',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    };
+
+    const { rerender } = render(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId={null}
+          snapshotReady={false}
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={subsettingConfig}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(screen.getByTestId('fk-cascade-preview')).toBeInTheDocument();
+    expect(capturedSnapshotIds).toHaveLength(0);
+
+    // Transition snapshotReady false -> true simultaneously with snapshotId null -> resolvedSnapshotId.
+    rerender(
+      <QueryClientProvider client={qc}>
+        <SubsettingPanel
+          policyId={policyId}
+          snapshotId={resolvedSnapshotId}
+          snapshotReady={true}
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={subsettingConfig}
+          editable={true}
+          onChange={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('subset-volume-summary')).toBeInTheDocument();
+    });
+    expect(capturedSnapshotIds).toEqual([resolvedSnapshotId]);
+  });
 });
