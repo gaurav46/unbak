@@ -2282,4 +2282,110 @@ describe('TransformPresetDrawer', () => {
     );
     expect(within(dialog).queryByTestId('shared-predicate-notice')).not.toBeInTheDocument();
   });
+
+  it('wires When condition and Link group via FormField without polluting When condition on link group errors', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const fakeColumnRule: PolicyColumnRule = {
+      column: 'email',
+      action: 'fake',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+      transform_params: { kind: 'email' },
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={{
+                ...SAMPLE_TABLE_RULE,
+                columns: [fakeColumnRule],
+                rows: [
+                  {
+                    when: "diagnosis_code LIKE 'F%'",
+                    column_overrides: {
+                      email: {
+                        action: 'fake',
+                        key_name: 'patient-token-key',
+                        transform_params: { kind: 'email' },
+                      },
+                    },
+                  },
+                ],
+              }}
+              columnRule={fakeColumnRule}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={onClose}
+              conditionalOverride={{
+                rowRuleIndex: 0,
+                predicate: "diagnosis_code LIKE 'F%'",
+                override: {
+                  action: 'fake',
+                  key_name: 'patient-token-key',
+                  transform_params: { kind: 'email' },
+                },
+                onApply,
+              }}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const predicateInput = within(dialog).getByLabelText('When condition');
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    const applyButton = within(dialog).getByTestId('apply-override-button');
+
+    // Initially valid: FormField omits aria-invalid/aria-describedby and keeps outline border.
+    expect(predicateInput).toHaveAttribute('id');
+    expect(predicateInput).not.toHaveAttribute('aria-invalid');
+    expect(predicateInput).not.toHaveAttribute('aria-describedby');
+    expect(predicateInput).toHaveClass('border-outline');
+    expect(predicateInput).not.toHaveClass('border-rose-600');
+    expect(linkGroupInput).toHaveAttribute('id');
+
+    // Entering an invalid link group marks Link group invalid and disables Apply Override
+    // without polluting When condition.
+    await user.click(linkGroupInput);
+    await user.paste('bad group!');
+    expect(linkGroupInput).toHaveAttribute('aria-invalid', 'true');
+    expect(predicateInput).not.toHaveAttribute('aria-invalid');
+    expect(predicateInput).not.toHaveAttribute('aria-describedby');
+    expect(predicateInput).toHaveClass('border-outline');
+    expect(applyButton).toBeDisabled();
+
+    // Clearing the predicate keeps Apply Override disabled without leaking link-group error.
+    await user.clear(predicateInput);
+    expect(predicateInput).not.toHaveAttribute('aria-invalid');
+    expect(applyButton).toBeDisabled();
+
+    // Fixing both re-enables Apply Override and submits cleanly.
+    await user.click(predicateInput);
+    await user.paste("diagnosis_code LIKE 'Z%'");
+    await user.clear(linkGroupInput);
+    await user.paste('patient_identity');
+    expect(applyButton).toBeEnabled();
+
+    await user.click(applyButton);
+    expect(onApply).toHaveBeenCalledTimes(1);
+    expect(onApply).toHaveBeenCalledWith("diagnosis_code LIKE 'Z%'", {
+      action: 'fake',
+      key_name: 'patient-token-key',
+      transform_params: { kind: 'email', link_group: 'patient_identity' },
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
 });
