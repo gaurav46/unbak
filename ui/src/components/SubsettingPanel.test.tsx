@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
@@ -2509,5 +2509,258 @@ describe('SubsettingPanel', () => {
     // Cycle is now resolved and the valid layered DAG renders.
     expect(within(preview).queryByRole('alert')).not.toBeInTheDocument();
     expect(within(preview).getByText('2 execution waves')).toBeInTheDocument();
+  });
+
+  it('bounds rendered DOM nodes in Waves view, Table view, and a 20-target editor on a 500-table schema', async () => {
+    const user = userEvent.setup();
+    const tableCount = 500;
+    const targetCount = 20;
+
+    const largeTables: PolicyTableRule[] = [];
+    const largeCatalog: CatalogTable[] = [];
+    for (let i = 0; i < tableCount; i += 1) {
+      const tableName = `Table_${String(i).padStart(4, '0')}`;
+      const hasParent = i >= targetCount;
+      const parentName = `Table_${String(i % targetCount).padStart(4, '0')}`;
+      largeTables.push({
+        schema_name: 'dbo',
+        table_name: tableName,
+        mode: 'de_identify',
+        columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+        rows: [],
+      });
+      largeCatalog.push({
+        id: `cat-${i}`,
+        schema_name: 'dbo',
+        table_name: tableName,
+        description: null,
+        estimated_rows: 1000 + i * 10,
+        estimated_bytes: (1000 + i * 10) * 64,
+        primary_key: ['id'],
+        foreign_keys: hasParent
+          ? [
+              {
+                constraint_name: `FK_${tableName}_${parentName}`,
+                columns: ['parent_id'],
+                referenced_schema: 'dbo',
+                referenced_table: parentName,
+                referenced_columns: ['id'],
+              },
+            ]
+          : [],
+        columns: [],
+      });
+    }
+
+    const onChange = vi.fn();
+    const largeSubsetting: PolicySubsettingConfig = {
+      targets: Array.from({ length: targetCount }, (_, i) => ({
+        target_schema: 'dbo',
+        target_table: `Table_${String(i).padStart(4, '0')}`,
+        sample_percent: 10,
+        root_predicate: null,
+      })),
+      seed_ref: 'large-schema-seed-v1',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [],
+    };
+
+    render(
+      <SubsettingPanel
+        tables={largeTables}
+        catalogTables={largeCatalog}
+        subsetting={largeSubsetting}
+        editable={true}
+        onChange={onChange}
+      />,
+    );
+
+    // Waves view virtualizes flattened wave headers + steps rather than mounting all 500 rows.
+    const wavesList = screen.getByTestId('subset-waves-list');
+    const renderedWaveItems = wavesList.querySelectorAll('li');
+    expect(renderedWaveItems.length).toBeGreaterThan(0);
+    expect(renderedWaveItems.length).toBeLessThan(60);
+
+    // 20-target editor lazily mounts only the active option per unfocused row (20 total vs 10,000).
+    const targetsSection = screen.getByTestId('subset-targets-section');
+    expect(targetsSection.querySelectorAll('option')).toHaveLength(targetCount);
+
+    // Focusing the first target <Select> populates all 500 eligible options and allows selection.
+    const firstRow = screen.getByTestId('subset-target-row-0');
+    const firstSelect = within(firstRow).getByRole('combobox', { name: 'Target table' });
+    fireEvent.focus(firstSelect);
+    expect(firstSelect.querySelectorAll('option')).toHaveLength(tableCount);
+
+    fireEvent.change(firstSelect, { target: { value: 'dbo.Table_0499' } });
+    expect(onChange).toHaveBeenCalledTimes(1);
+    const updatedConfig = onChange.mock.calls[0]![0] as PolicySubsettingConfig;
+    expect(updatedConfig.targets[0]?.target_table).toBe('Table_0499');
+
+    // Blurring collapses the option list back down to O(M).
+    fireEvent.blur(firstSelect);
+    expect(targetsSection.querySelectorAll('option')).toHaveLength(targetCount);
+
+    // Table view virtualizes <tbody> rows while preserving semantic <table> and 8 <th scope="col">.
+    const preview = screen.getByTestId('fk-cascade-preview');
+    await user.click(within(preview).getByRole('button', { name: 'Table' }));
+    const table = within(preview).getByRole('table');
+    expect(within(table).getAllByRole('columnheader')).toHaveLength(8);
+    const renderedBodyRows = table.querySelectorAll('tbody tr:not([aria-hidden="true"])');
+    expect(renderedBodyRows.length).toBeGreaterThan(0);
+    expect(renderedBodyRows.length).toBeLessThan(60);
+    expect(table.querySelectorAll('tbody tr[aria-hidden="true"]').length).toBeGreaterThan(0);
+  });
+
+  it('preserves invalid target option and field error on initial render when lazy select mode is active', () => {
+    const tables: PolicyTableRule[] = Array.from({ length: 60 }, (_, i) => ({
+      schema_name: 'dbo',
+      table_name: `Table_${String(i).padStart(3, '0')}`,
+      mode: i === 0 ? 'truncate' : i === 1 ? 'preserve_destination' : 'de_identify',
+      columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+      rows: [],
+    }));
+    const catalogTables: CatalogTable[] = tables.map((t, i) => ({
+      id: `cat-${i}`,
+      schema_name: t.schema_name,
+      table_name: t.table_name,
+      description: null,
+      estimated_rows: 100,
+      estimated_bytes: 1000,
+      primary_key: ['id'],
+      foreign_keys: [],
+      columns: [],
+    }));
+
+    render(
+      <SubsettingPanel
+        tables={tables}
+        catalogTables={catalogTables}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Table_000',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+            {
+              target_schema: 'dbo',
+              target_table: 'Table_001',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+            {
+              target_schema: 'dbo',
+              target_table: 'DeletedTable',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'invalid-lazy-seed',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const row0 = screen.getByTestId('subset-target-row-0');
+    const select0 = within(row0).getByRole('combobox', { name: 'Target table' });
+    expect(select0).toHaveAttribute('aria-invalid', 'true');
+    expect(select0.querySelector('option[disabled]')).toHaveTextContent(
+      'dbo.Table_000 (invalid — truncated)',
+    );
+    expect(within(row0).getByRole('alert')).toHaveTextContent(
+      'Selected table is no longer eligible. Choose another table.',
+    );
+
+    const row1 = screen.getByTestId('subset-target-row-1');
+    const select1 = within(row1).getByRole('combobox', { name: 'Target table' });
+    expect(select1.querySelector('option[disabled]')).toHaveTextContent(
+      'dbo.Table_001 (invalid — preserved)',
+    );
+
+    const row2 = screen.getByTestId('subset-target-row-2');
+    const select2 = within(row2).getByRole('combobox', { name: 'Target table' });
+    expect(select2.querySelector('option[disabled]')).toHaveTextContent(
+      'dbo.DeletedTable (invalid — removed)',
+    );
+  });
+
+  it('debounces Waves and Table search filtering by 150ms, flushes immediately on clear, and keeps Graph Enter selection immediate', () => {
+    vi.useFakeTimers();
+    try {
+      render(
+        <SubsettingPanel
+          tables={TABLES}
+          catalogTables={CATALOG}
+          subsetting={{
+            targets: [
+              {
+                target_schema: 'dbo',
+                target_table: 'Patients',
+                sample_percent: 10,
+                root_predicate: null,
+              },
+            ],
+            seed_ref: 'debounce-seed',
+            lookup_mode: 'full',
+            cycle_break_edges: [],
+          }}
+          editable={true}
+          onChange={vi.fn()}
+        />,
+      );
+
+      const preview = screen.getByTestId('fk-cascade-preview');
+      const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+
+      // Typing in Waves view does not filter synchronously before 150ms.
+      fireEvent.change(searchInput, { target: { value: 'Encounters' } });
+      expect(within(preview).getByText('dbo.Patients')).toBeInTheDocument();
+      expect(within(preview).getByText('dbo.Encounters')).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(149);
+      });
+      expect(within(preview).getByText('dbo.Patients')).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(within(preview).queryByText('dbo.Patients')).not.toBeInTheDocument();
+      expect(within(preview).getByText('dbo.Encounters')).toBeInTheDocument();
+
+      // Clearing search flushes immediately without waiting for the debounce window.
+      fireEvent.click(within(preview).getByRole('button', { name: 'Clear table search' }));
+      expect(within(preview).getByText('dbo.Patients')).toBeInTheDocument();
+      expect(within(preview).getByText('dbo.Encounters')).toBeInTheDocument();
+
+      // Switching to Table view also debounces filtering and flushes immediately on clear.
+      fireEvent.click(within(preview).getByRole('button', { name: 'Table' }));
+      fireEvent.change(searchInput, { target: { value: 'AuditLogs' } });
+      expect(within(preview).getByText('dbo.Patients')).toBeInTheDocument();
+
+      act(() => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(within(preview).queryByText('dbo.Patients')).not.toBeInTheDocument();
+      expect(within(preview).getByText('dbo.AuditLogs')).toBeInTheDocument();
+
+      fireEvent.change(searchInput, { target: { value: '' } });
+      expect(within(preview).getByText('dbo.Patients')).toBeInTheDocument();
+
+      // In Graph view, pressing Enter selects the matching table immediately from live searchQuery.
+      fireEvent.click(within(preview).getByRole('button', { name: 'Graph' }));
+      fireEvent.change(searchInput, { target: { value: 'Encounters' } });
+      fireEvent.keyDown(searchInput, { key: 'Enter' });
+      expect(within(preview).getByTestId('subset-table-inspector')).toHaveTextContent(
+        'dbo.Encounters',
+      );
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
