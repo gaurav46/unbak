@@ -103,30 +103,30 @@ const PolicyDiffRow = memo(function PolicyDiffRow({
       <div
         role="cell"
         aria-colindex={2}
-        className={`${cellPad} flex items-center min-w-0 font-mono font-medium text-slate-900 break-words`}
+        className={`${cellPad} flex items-center min-w-0 font-mono font-medium text-slate-900 wrap-break-word`}
       >
-        <span className="min-w-0 break-words">{entry.table}</span>
+        <span className="min-w-0 wrap-break-word">{entry.table}</span>
       </div>
       <div
         role="cell"
         aria-colindex={3}
-        className={`${cellPad} flex items-center min-w-0 font-mono text-slate-700 break-words`}
+        className={`${cellPad} flex items-center min-w-0 font-mono text-slate-700 wrap-break-word`}
       >
-        <span className="min-w-0 break-words">{entry.target}</span>
+        <span className="min-w-0 wrap-break-word">{entry.target}</span>
       </div>
       <div
         role="cell"
         aria-colindex={4}
-        className={`${cellPad} flex items-center min-w-0 font-mono text-rose-800 bg-rose-50/40 break-words`}
+        className={`${cellPad} flex items-center min-w-0 font-mono text-rose-800 bg-rose-50/40 wrap-break-word`}
       >
-        <span className="min-w-0 break-words">{entry.before ?? '—'}</span>
+        <span className="min-w-0 wrap-break-word">{entry.before ?? '—'}</span>
       </div>
       <div
         role="cell"
         aria-colindex={5}
-        className={`${cellPad} flex items-center min-w-0 font-mono text-emerald-900 bg-emerald-50/40 break-words`}
+        className={`${cellPad} flex items-center min-w-0 font-mono text-emerald-900 bg-emerald-50/40 wrap-break-word`}
       >
-        <span className="min-w-0 break-words">{entry.after ?? '—'}</span>
+        <span className="min-w-0 wrap-break-word">{entry.after ?? '—'}</span>
       </div>
       {renderPreviewAction && (
         <div role="cell" aria-colindex={6} className={`${cellPad} flex items-center justify-end`}>

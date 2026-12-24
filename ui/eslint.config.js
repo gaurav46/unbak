@@ -61,11 +61,86 @@ const NO_DARK_REMAPPED_PALETTE_RULES = [
   },
 ];
 
+const CLASS_NAME_ATTR_SELECTOR =
+  'JSXAttribute[name.name=/^(?:className|[a-z][A-Za-z0-9]*ClassName)$/]';
+
+// Join legacy utility tokens at runtime so Tailwind CSS v4's static content
+// scanner does not emit deprecated utility rules from this ESLint config.
+const legacyToken = (...parts) => parts.join('-');
+
+const LEGACY_BREAK_WORDS = legacyToken('break', 'words');
+const LEGACY_OVERFLOW_WRAP_ANYWHERE = `[${legacyToken('overflow', 'wrap')}:anywhere]`;
+const LEGACY_BG_GRADIENT = legacyToken('bg', 'gradient', 'to');
+const LEGACY_FLEX_GROW = legacyToken('flex', 'grow');
+const LEGACY_FLEX_SHRINK = legacyToken('flex', 'shrink');
+const LEGACY_OVERFLOW_ELLIPSIS = legacyToken('overflow', 'ellipsis');
+const LEGACY_DECORATION_SLICE = legacyToken('decoration', 'slice');
+const LEGACY_DECORATION_CLONE = legacyToken('decoration', 'clone');
+const LEGACY_ORDER_NONE = legacyToken('order', 'none');
+
+const LEGACY_TAILWIND_V3_UTILITIES = [
+  {
+    pattern: LEGACY_BREAK_WORDS,
+    message: `Use Tailwind CSS v4 \`wrap-break-word\` (or \`wrap-anywhere\` for unbroken tokens) instead of deprecated \`${LEGACY_BREAK_WORDS}\`.`,
+  },
+  {
+    pattern: `\\[${legacyToken('overflow', 'wrap')}:anywhere\\]`,
+    message: `Use Tailwind CSS v4 \`wrap-anywhere\` instead of arbitrary \`${LEGACY_OVERFLOW_WRAP_ANYWHERE}\`.`,
+  },
+  {
+    pattern: `${LEGACY_BG_GRADIENT}-(?:t|tr|r|br|b|bl|l|tl)`,
+    message: `Use Tailwind CSS v4 \`bg-linear-to-*\` instead of deprecated \`${LEGACY_BG_GRADIENT}-*\`.`,
+  },
+  {
+    pattern: `${LEGACY_FLEX_GROW}(?:-0)?`,
+    message: `Use Tailwind CSS v4 \`grow\` / \`grow-0\` instead of deprecated \`${LEGACY_FLEX_GROW}\` / \`${LEGACY_FLEX_GROW}-0\`.`,
+  },
+  {
+    pattern: `${LEGACY_FLEX_SHRINK}(?:-0)?`,
+    message: `Use Tailwind CSS v4 \`shrink\` / \`shrink-0\` instead of deprecated \`${LEGACY_FLEX_SHRINK}\` / \`${LEGACY_FLEX_SHRINK}-0\`.`,
+  },
+  {
+    pattern: LEGACY_OVERFLOW_ELLIPSIS,
+    message: `Use Tailwind CSS v4 \`text-ellipsis\` instead of deprecated \`${LEGACY_OVERFLOW_ELLIPSIS}\`.`,
+  },
+  {
+    pattern: `${legacyToken('decoration', '(?:slice|clone)')}`,
+    message: `Use Tailwind CSS v4 \`box-decoration-slice\` / \`box-decoration-clone\` instead of deprecated \`${LEGACY_DECORATION_SLICE}\` / \`${LEGACY_DECORATION_CLONE}\`.`,
+  },
+  {
+    pattern: LEGACY_ORDER_NONE,
+    message: `Use Tailwind CSS v4 \`order-0\` instead of deprecated \`${LEGACY_ORDER_NONE}\`.`,
+  },
+];
+
+const NO_LEGACY_TAILWIND_V3_UTILITY_RULES = LEGACY_TAILWIND_V3_UTILITIES.flatMap(
+  ({ pattern, message }) => {
+    const regex = `(?:^|[\\s:])${pattern}(?=$|\\s)`;
+    return [
+      {
+        selector: `${CLASS_NAME_ATTR_SELECTOR} Literal[value=/${regex}/]`,
+        message,
+      },
+      {
+        selector: `${CLASS_NAME_ATTR_SELECTOR} TemplateElement[value.raw=/${regex}/]`,
+        message,
+      },
+    ];
+  },
+);
+
 const NO_UNCONDITIONAL_ARIA_CONTROLS_RULE = {
   selector:
     'JSXOpeningElement:has(JSXAttribute[name.name=/^(aria-expanded|aria-selected)$/]) > JSXAttribute[name.name="aria-controls"]:matches([value.type="Literal"], [value.expression.type="Identifier"], [value.expression.type="Literal"], [value.expression.type="TemplateLiteral"])',
   message:
     'Omit aria-controls when the controlled panel is unmounted (e.g. aria-controls={open ? panelId : undefined}) or use InlineDisclosure / useDisclosureFocus so assistive technologies never see a dangling ID reference (WCAG 2.2 SC 4.1.2).',
+};
+
+const NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE = {
+  selector:
+    'JSXOpeningElement:has(JSXAttribute[name.name="tabIndex"]:matches([value.type="Literal"][value.value="-1"], [value.expression.type="UnaryExpression"][value.expression.operator="-"][value.expression.argument.value=1])) > JSXAttribute[name.name="className"]:has(Literal[value=/\\bfocus:outline-none\\b/], TemplateElement[value.raw=/\\bfocus:outline-none\\b/]):not(:has(Literal[value=/\\bfocus-visible:(?:outline|ring)/], TemplateElement[value.raw=/\\bfocus-visible:(?:outline|ring)/]))',
+  message:
+    'Do not use bare focus:outline-none on a tabIndex={-1} element without a focus-visible outline or ring fallback; use the focus-ring-visible utility so keyboard programmatic focus remains visible (WCAG 2.2 SC 2.4.7).',
 };
 
 export default defineConfig(
@@ -122,8 +197,10 @@ export default defineConfig(
         ...NO_RAW_OVERFLOW_X_AUTO_RULES,
         ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
         ...NO_DARK_REMAPPED_PALETTE_RULES,
+        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
       ],
     },
   },
@@ -134,8 +211,10 @@ export default defineConfig(
         'error',
         ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
         ...NO_DARK_REMAPPED_PALETTE_RULES,
+        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
       ],
     },
   },
@@ -147,7 +226,9 @@ export default defineConfig(
         ...NO_RAW_OVERFLOW_X_AUTO_RULES,
         ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
         ...NO_DARK_REMAPPED_PALETTE_RULES,
+        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
+        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
       ],
     },
   },

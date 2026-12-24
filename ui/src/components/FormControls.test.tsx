@@ -499,6 +499,28 @@ describe('FormControls', () => {
     expect(() => focusFieldById('does-not-exist')).not.toThrow();
   });
 
+  it('focuses explicit tabIndex={-1} containers via focusFieldById and returns false for plain elements without tabindex', () => {
+    render(
+      <div>
+        <div id="list-error-target" tabIndex={-1} className="focus-ring-visible">
+          <FormErrorSummary error="Too many scripts configured." />
+        </div>
+        <div id="plain-container">Non-focusable text</div>
+      </div>,
+    );
+
+    const listErrorTarget = document.getElementById('list-error-target');
+    const plainContainer = document.getElementById('plain-container');
+    expect(listErrorTarget).not.toBeNull();
+    expect(plainContainer).not.toBeNull();
+
+    expect(focusFieldById('list-error-target')).toBe(true);
+    expect(listErrorTarget).toHaveFocus();
+
+    expect(focusFieldById('plain-container')).toBe(false);
+    expect(plainContainer).not.toHaveFocus();
+  });
+
   it('renders ClearableTextInput side-by-side clear button only when non-empty and editable, with accessible name and >= 24px target classes', () => {
     const onClear = vi.fn();
     const { rerender } = render(

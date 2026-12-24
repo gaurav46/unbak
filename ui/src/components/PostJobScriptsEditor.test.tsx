@@ -2,9 +2,11 @@ import { useState } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
+import { focusFieldById } from './FormControls';
 import {
   PostJobScriptsEditor,
   draftsToPostJobScriptInputs,
+  getPostJobListErrorId,
   postJobScriptsToDrafts,
   validatePostJobScripts,
   type PostJobScriptDraft,
@@ -196,6 +198,36 @@ describe('PostJobScriptsEditor', () => {
     expect(sqlWrapper).not.toHaveClass('overflow-hidden');
     expect(sqlWrapper?.firstElementChild).toHaveClass('rounded-l-[7px]');
     expect(sqlTextarea).toHaveClass('rounded-r-[7px]');
+  });
+
+  it('applies focus-ring-visible to the list error container and allows focusFieldById to focus it', () => {
+    const validation: PostJobScriptsValidationResult = {
+      isValid: false,
+      listError: 'At most 10 post-job scripts are allowed per pipeline.',
+      byClientKey: {},
+      firstInvalidClientKey: null,
+      firstInvalidIndex: null,
+      firstInvalidField: null,
+    };
+
+    render(
+      <PostJobScriptsEditor
+        idPrefix="test-editor"
+        scripts={[makeDraft()]}
+        onChange={vi.fn()}
+        validation={validation}
+      />,
+    );
+
+    const listErrorId = getPostJobListErrorId('test-editor');
+    const listErrorWrapper = document.getElementById(listErrorId);
+    expect(listErrorWrapper).not.toBeNull();
+    expect(listErrorWrapper).toHaveAttribute('tabindex', '-1');
+    expect(listErrorWrapper).toHaveClass('focus-ring-visible');
+    expect(listErrorWrapper).not.toHaveClass('focus:outline-none');
+
+    expect(focusFieldById(listErrorId)).toBe(true);
+    expect(listErrorWrapper).toHaveFocus();
   });
 
   it('renders per-script Switch controls with unique accessible names, matching aria-checked, and aria-hidden status labels', async () => {

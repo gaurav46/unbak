@@ -39,6 +39,7 @@ use unbak_server::models::{
 use unbak_server::probes::{
     ProbePolicy, finalize_response_with_meta, parse_http_host_port, ssrf_rejection_hint,
     validate_probe_hostname_classified, validate_probe_ip_classified,
+    validate_tunneled_target_host_classified,
 };
 use unbak_server::store::{
     ParsedSshTunnelConfig, connector_supports_ssh_tunnel, is_allowed_ssh_tunnel_secret_purpose,
@@ -47,7 +48,7 @@ use unbak_server::store::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::client::ProbeLeaseClient;
+use crate::client::{HttpLeaseClient, ProbeLeaseClient};
 use crate::error::{Result, WorkerError};
 use crate::local_path::{LocalPathError, LocalPathTarget, confine_local_path};
 use crate::ssh::{SshLoopbackForwarder, SshTunnelCredentials, SshTunnelSession};
@@ -503,13 +504,7 @@ struct HttpClientBootstrapError {
 
 impl HttpClientBootstrapError {
     fn into_fatal_step(self, step_name: &str, started: Instant) -> ProbeStepResult {
-        ProbeStepResult {
-            name: step_name.to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: self.message,
-            hint: self.hint,
-            latency_ms: Some(elapsed_ms(started)),
-        }
+        fatal_step(step_name, started, self.message, self.hint)
     }
 
     fn into_object_store_error(self) -> (String, String) {
@@ -730,7 +725,7 @@ pub async fn execute_probe_job(
     runtime: &WorkerProbeRuntime,
 ) -> ConnectionTestResponse {
     let started = Instant::now();
-    let steps = run_worker_stages(lease, runtime, None).await;
+    let steps = run_worker_stages(lease, runtime, None::<(&HttpLeaseClient, &str)>).await;
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     finalize_response_with_meta(
         steps,
@@ -740,10 +735,10 @@ pub async fn execute_probe_job(
     )
 }
 
-async fn run_worker_stages(
+async fn run_worker_stages<C: ProbeLeaseClient>(
     lease: &LeasedProbeJob,
     runtime: &WorkerProbeRuntime,
-    progress: Option<(&dyn ProbeLeaseClient, &str)>,
+    progress: Option<(&C, &str)>,
 ) -> Vec<ProbeStepResult> {
     let mut steps = lease.job.steps.clone();
     let stage2_name = read_stage_name(&lease.target.connector_kind, lease.job.target_kind);
@@ -909,105 +904,62 @@ async fn establish_ssh_tunnel(
     ) {
         (Some(w), _) => w,
         (None, Some(secret_id)) => {
-            return Err(ProbeStepResult {
-                name: "SSH Tunnel".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
+            return Err(fatal_step("SSH Tunnel", started, format!(
                     "SSH tunnel secret `{secret_id}` does not have a KEK-wrapped envelope available for worker unwrapping"
-                ),
-                hint: Some(
+                ), Some(
                     "Re-store or rotate this `ssh_tunnel_credential` secret using envelope encryption (ADR 0008)."
                         .to_owned(),
-                ),
-                latency_ms: Some(elapsed_ms(started)),
-            });
+                )));
         }
         (None, None) => {
-            return Err(ProbeStepResult {
-                name: "SSH Tunnel".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: "SSH tunneling requires an envelope-encrypted `ssh_tunnel_credential` secret"
-                    .to_owned(),
-                hint: Some(
+            return Err(fatal_step("SSH Tunnel", started, "SSH tunneling requires an envelope-encrypted `ssh_tunnel_credential` secret", Some(
                     "Attach an `ssh_tunnel_credential` secret containing the bastion private key or password."
                         .to_owned(),
-                ),
-                latency_ms: Some(elapsed_ms(started)),
-            });
+                )));
         }
     };
 
     if !is_allowed_ssh_tunnel_secret_purpose(&wrapped.purpose) {
-        return Err(ProbeStepResult {
-            name: "SSH Tunnel".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Attached SSH tunnel secret purpose is not permitted; expected `ssh_tunnel_credential`"
-                .to_owned(),
-            hint: Some(
-                "Attach a secret created with purpose `ssh_tunnel_credential`.".to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(started)),
-        });
+        return Err(fatal_step(
+            "SSH Tunnel",
+            started,
+            "Attached SSH tunnel secret purpose is not permitted; expected `ssh_tunnel_credential`",
+            Some("Attach a secret created with purpose `ssh_tunnel_credential`.".to_owned()),
+        ));
     }
 
     let Some(kek) = runtime.kek_provider.as_ref() else {
-        return Err(ProbeStepResult {
-            name: "SSH Tunnel".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Worker has no KEK provider configured to unwrap SSH tunnel credentials"
-                .to_owned(),
-            hint: Some(
+        return Err(fatal_step("SSH Tunnel", started, "Worker has no KEK provider configured to unwrap SSH tunnel credentials", Some(
                 "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file."
                     .to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(started)),
-        });
+            )));
     };
 
     let secret_bytes = unwrap_wrapped_secret(kek, wrapped).await.map_err(|err| {
-        ProbeStepResult {
-            name: "SSH Tunnel".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!("Failed to unwrap SSH tunnel credential envelope: {err}"),
-            hint: Some(
+        fatal_step("SSH Tunnel", started, format!("Failed to unwrap SSH tunnel credential envelope: {err}"), Some(
                 "Verify that unbak-server and unbak-worker share the same KEK file matching this secret's kek_id."
                     .to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(started)),
-        }
+            ))
     })?;
 
-    let ssh_creds =
-        SshTunnelCredentials::from_secret_bytes(&secret_bytes, cfg.method).map_err(|err| {
-            ProbeStepResult {
-                name: "SSH Tunnel".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: err.message,
-                hint: Some(err.hint),
-                latency_ms: Some(elapsed_ms(started)),
-            }
-        })?;
+    let ssh_creds = SshTunnelCredentials::from_secret_bytes(&secret_bytes, cfg.method)
+        .map_err(|err| fatal_step("SSH Tunnel", started, err.message, Some(err.hint)))?;
     drop(secret_bytes);
 
     let bastion_addr = resolve_and_validate(&cfg.host, cfg.port, runtime.probe_policy)
         .await
-        .map_err(|err| ProbeStepResult {
-            name: "SSH Tunnel".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!("SSH bastion {}", err.message),
-            hint: Some(err.hint),
-            latency_ms: Some(elapsed_ms(started)),
+        .map_err(|err| {
+            fatal_step(
+                "SSH Tunnel",
+                started,
+                format!("SSH bastion {}", err.message),
+                Some(err.hint),
+            )
         })?;
 
     let session = SshTunnelSession::connect(cfg, bastion_addr, &ssh_creds)
         .await
-        .map_err(|err| ProbeStepResult {
-            name: "SSH Tunnel".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: err.message,
-            hint: Some(err.hint),
-            latency_ms: Some(elapsed_ms(started)),
-        })?;
+        .map_err(|err| fatal_step("SSH Tunnel", started, err.message, Some(err.hint)))?;
     drop(ssh_creds);
 
     let step = ProbeStepResult {
@@ -1029,38 +981,31 @@ async fn start_clickhouse_forwarder(
     let started = Instant::now();
     let url = clickhouse_url(config);
     let Some((host, port)) = parse_http_host_port(url) else {
-        return Err(ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Invalid ClickHouse HTTP(S) endpoint URL".to_owned(),
-            hint: Some("Provide a valid `http://` or `https://` ClickHouse URL.".to_owned()),
-            latency_ms: Some(elapsed_ms(started)),
-        });
+        return Err(fatal_step(
+            "TLS & Credentials",
+            started,
+            "Invalid ClickHouse HTTP(S) endpoint URL",
+            Some("Provide a valid `http://` or `https://` ClickHouse URL.".to_owned()),
+        ));
     };
-    if let Err(rej) =
-        validate_probe_hostname_classified(&host, runtime.probe_policy.for_tunneled_target())
-    {
-        return Err(ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
-                "Tunneled target `{host}:{port}` is blocked by SSRF policy ({})",
-                rej.reason
-            ),
-            hint: Some(ssrf_rejection_hint(rej.kind)),
-            latency_ms: Some(elapsed_ms(started)),
-        });
-    }
+    let target_ip = match validate_tunneled_target_host_classified(&host, runtime.probe_policy) {
+        Ok(ip) => ip,
+        Err(rej) => {
+            return Err(fatal_step(
+                "TLS & Credentials",
+                started,
+                format!(
+                    "Tunneled target `{host}:{port}` is blocked by SSRF policy ({})",
+                    rej.reason
+                ),
+                Some(ssrf_rejection_hint(rej.kind)),
+            ));
+        }
+    };
     session
-        .start_loopback_forwarder(host, port, cancel.clone())
+        .start_loopback_forwarder(target_ip.to_string(), port, cancel.clone())
         .await
-        .map_err(|err| ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: err.message,
-            hint: Some(err.hint),
-            latency_ms: Some(elapsed_ms(started)),
-        })
+        .map_err(|err| fatal_step("TLS & Credentials", started, err.message, Some(err.hint)))
 }
 
 fn read_stage_name(kind: &str, target_kind: ProbeJobTargetKind) -> &'static str {
@@ -1084,6 +1029,21 @@ fn skipped_stage(name: &str) -> ProbeStepResult {
     }
 }
 
+fn fatal_step(
+    name: &str,
+    started: Instant,
+    message: impl Into<String>,
+    hint: Option<String>,
+) -> ProbeStepResult {
+    ProbeStepResult {
+        name: name.to_owned(),
+        status: ProbeStepStatus::Fatal,
+        message: message.into(),
+        hint,
+        latency_ms: Some(elapsed_ms(started)),
+    }
+}
+
 async fn unwrap_lease_credentials(
     lease: &LeasedProbeJob,
     runtime: &WorkerProbeRuntime,
@@ -1092,71 +1052,38 @@ async fn unwrap_lease_credentials(
     match (&lease.wrapped_secret, lease.target.secret_id) {
         (Some(wrapped), _) => {
             if !unbak_server::store::is_allowed_credential_secret_purpose(&wrapped.purpose) {
-                return Err(ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message:
-                        "Attached secret envelope purpose is not permitted for connection or sink probes"
-                            .to_owned(),
-                    hint: Some(
+                return Err(fatal_step("TLS & Credentials", started, "Attached secret envelope purpose is not permitted for connection or sink probes", Some(
                         "Attach a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`) rather than a de-identification or signing key."
                             .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(started)),
-                });
+                    )));
             }
             let Some(kek) = runtime.kek_provider.as_ref() else {
-                return Err(ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: "Worker has no KEK provider configured to unwrap credentials"
-                        .to_owned(),
-                    hint: Some(
+                return Err(fatal_step("TLS & Credentials", started, "Worker has no KEK provider configured to unwrap credentials", Some(
                         "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file so credentials can be unwrapped (ADR 0008)."
                             .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(started)),
-                });
+                    )));
             };
             let secret_bytes = unwrap_wrapped_secret(kek, wrapped).await.map_err(|err| {
-                ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!("Failed to unwrap KEK-protected credential envelope: {err}"),
-                    hint: Some(
+                fatal_step("TLS & Credentials", started, format!("Failed to unwrap KEK-protected credential envelope: {err}"), Some(
                         "Verify that unbak-server (UNBAK_KEK_FILE) and unbak-worker (--kek-file or UNBAK_KEK_FILE) share the same KEK file matching this secret's kek_id, and that unbak-server is not using ephemeral in-memory keys."
                             .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(started)),
-                }
+                    ))
             })?;
             let creds = ProbeCredentials::from_secret_bytes(&secret_bytes).map_err(|err| {
-                ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!("Unwrapped credential payload is invalid: {err}"),
-                    hint: Some(
+                fatal_step("TLS & Credentials", started, format!("Unwrapped credential payload is invalid: {err}"), Some(
                         "Rotate the secret value so it contains valid UTF-8 or a JSON credential object."
                             .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(started)),
-                }
+                    ))
             })?;
             drop(secret_bytes);
             Ok(Some(creds))
         }
-        (None, Some(secret_id)) => Err(ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
+        (None, Some(secret_id)) => Err(fatal_step("TLS & Credentials", started, format!(
                 "Secret `{secret_id}` does not have a KEK-wrapped envelope available for worker unwrapping"
-            ),
-            hint: Some(
+            ), Some(
                 "Re-store or rotate this secret using envelope encryption so the worker can unwrap it (ADR 0008)."
                     .to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(started)),
-        }),
+            ))),
         (None, None) => Ok(None),
     }
 }
@@ -1323,71 +1250,39 @@ async fn unwrap_lease_tls_client_auth(
     match (&lease.wrapped_tls_secret, configured_tls_secret_id) {
         (Some(wrapped), _) => {
             if !unbak_server::store::is_allowed_tls_client_secret_purpose(&wrapped.purpose) {
-                return Err(ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: "Attached mTLS secret envelope purpose is not `tls_client_cert`"
-                        .to_owned(),
-                    hint: Some(
+                return Err(fatal_step("TLS & Credentials", started, "Attached mTLS secret envelope purpose is not `tls_client_cert`", Some(
                         "Attach a secret with purpose `tls_client_cert` for PostgreSQL mTLS."
                             .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(started)),
-                });
+                    )));
             }
             let Some(kek) = runtime.kek_provider.as_ref() else {
-                return Err(ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: "Worker has no KEK provider configured to unwrap mTLS credentials"
-                        .to_owned(),
-                    hint: Some(
+                return Err(fatal_step("TLS & Credentials", started, "Worker has no KEK provider configured to unwrap mTLS credentials", Some(
                         "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file (ADR 0008)."
                             .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(started)),
-                });
+                    )));
             };
             let secret_bytes = unwrap_wrapped_secret(kek, wrapped).await.map_err(|err| {
-                ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!("Failed to unwrap KEK-protected mTLS envelope: {err}"),
-                    hint: Some(
+                fatal_step("TLS & Credentials", started, format!("Failed to unwrap KEK-protected mTLS envelope: {err}"), Some(
                         "Verify that unbak-server and unbak-worker share the same KEK file matching this mTLS secret's kek_id."
                             .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(started)),
-                }
+                    ))
             })?;
             let auth =
                 TlsClientAuthMaterial::from_secret_bytes(&secret_bytes).map_err(|err| {
-                    ProbeStepResult {
-                        name: "TLS & Credentials".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message: format!("Unwrapped mTLS client certificate payload is invalid: {err}"),
-                        hint: Some(
+                    fatal_step("TLS & Credentials", started, format!("Unwrapped mTLS client certificate payload is invalid: {err}"), Some(
                             "Paste both the PEM client certificate (`-----BEGIN CERTIFICATE-----`) and PEM private key (`-----BEGIN PRIVATE KEY-----`) into the `tls_client_cert` secret."
                                 .to_owned(),
-                        ),
-                        latency_ms: Some(elapsed_ms(started)),
-                    }
+                        ))
                 })?;
             drop(secret_bytes);
             Ok(Some(auth))
         }
-        (None, Some(tls_secret_id)) => Err(ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
+        (None, Some(tls_secret_id)) => Err(fatal_step("TLS & Credentials", started, format!(
                 "mTLS secret `{tls_secret_id}` does not have a KEK-wrapped envelope available for worker unwrapping"
-            ),
-            hint: Some(
+            ), Some(
                 "Re-store or rotate this `tls_client_cert` secret using envelope encryption so the worker can unwrap it (ADR 0008)."
                     .to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(started)),
-        }),
+            ))),
         (None, None) => Ok(None),
     }
 }
@@ -1395,6 +1290,15 @@ async fn unwrap_lease_tls_client_auth(
 struct StageOneResult {
     step: ProbeStepResult,
     pg_session: Option<PgStream>,
+}
+
+impl StageOneResult {
+    fn fatal(started: Instant, message: impl Into<String>, hint: Option<String>) -> Self {
+        Self {
+            step: fatal_step("TLS & Credentials", started, message, hint),
+            pg_session: None,
+        }
+    }
 }
 
 async fn execute_stage_one(
@@ -1767,90 +1671,54 @@ async fn probe_postgres_auth(
         .unwrap_or_else(|| "prefer".to_owned());
 
     if user.chars().any(char::is_control) || database.chars().any(char::is_control) {
-        return StageOneResult {
-            step: ProbeStepResult {
-                name: "TLS & Credentials".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: "PostgreSQL user or database contains invalid control characters"
-                    .to_owned(),
-                hint: Some(
-                    "Remove control characters from the PostgreSQL configuration.".to_owned(),
-                ),
-                latency_ms: Some(elapsed_ms(started)),
-            },
-            pg_session: None,
-        };
+        return StageOneResult::fatal(
+            started,
+            "PostgreSQL user or database contains invalid control characters",
+            Some("Remove control characters from the PostgreSQL configuration.".to_owned()),
+        );
     }
 
     let mut tcp: Box<dyn PgTransport> = if let Some(session) = ssh_session {
-        if let Err(rej) =
-            validate_probe_hostname_classified(host, runtime.probe_policy.for_tunneled_target())
-        {
-            return StageOneResult {
-                step: ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
+        let target_ip = match validate_tunneled_target_host_classified(host, runtime.probe_policy) {
+            Ok(ip) => ip,
+            Err(rej) => {
+                return StageOneResult::fatal(
+                    started,
+                    format!(
                         "Tunneled target `{host}:{port}` is blocked by SSRF policy ({})",
                         rej.reason
                     ),
-                    hint: Some(ssrf_rejection_hint(rej.kind)),
-                    latency_ms: Some(elapsed_ms(started)),
-                },
-                pg_session: None,
-            };
-        }
-        match session.open_direct_tcpip(host, port).await {
+                    Some(ssrf_rejection_hint(rej.kind)),
+                );
+            }
+        };
+        match session
+            .open_direct_tcpip(&target_ip.to_string(), port)
+            .await
+        {
             Ok(channel_stream) => Box::new(channel_stream),
             Err(err) => {
-                return StageOneResult {
-                    step: ProbeStepResult {
-                        name: "TLS & Credentials".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message: err.message,
-                        hint: Some(err.hint),
-                        latency_ms: Some(elapsed_ms(started)),
-                    },
-                    pg_session: None,
-                };
+                return StageOneResult::fatal(started, err.message, Some(err.hint));
             }
         }
     } else {
         let addr = match resolve_and_validate(host, port, runtime.probe_policy).await {
             Ok(a) => a,
             Err(err) => {
-                return StageOneResult {
-                    step: ProbeStepResult {
-                        name: "TLS & Credentials".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message: err.message,
-                        hint: Some(err.hint),
-                        latency_ms: Some(elapsed_ms(started)),
-                    },
-                    pg_session: None,
-                };
+                return StageOneResult::fatal(started, err.message, Some(err.hint));
             }
         };
 
         match TcpStream::connect(addr).await {
             Ok(s) => Box::new(s),
             Err(err) => {
-                return StageOneResult {
-                    step: ProbeStepResult {
-                        name: "TLS & Credentials".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message: format!(
+                return StageOneResult::fatal(started, format!(
                             "TCP connection to `{host}:{port}` failed: {}",
                             sanitize_error(&err.to_string())
-                        ),
-                        hint: Some(
+                        ), Some(
                             "Verify the PostgreSQL host, port, and firewall rules from the worker network."
                                 .to_owned(),
-                        ),
-                        latency_ms: Some(elapsed_ms(started)),
-                    },
-                    pg_session: None,
-                };
+                        ));
             }
         }
     };
@@ -1862,35 +1730,25 @@ async fn probe_postgres_auth(
         // PostgreSQL SSLRequest: Int32(8) + Int32(80877103)
         let ssl_req: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f];
         if let Err(err) = tcp.write_all(&ssl_req).await {
-            return StageOneResult {
-                step: ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
-                        "PostgreSQL SSLRequest failed: {}",
-                        sanitize_error(&err.to_string())
-                    ),
-                    hint: Some("Verify PostgreSQL is listening on the configured port.".to_owned()),
-                    latency_ms: Some(elapsed_ms(started)),
-                },
-                pg_session: None,
-            };
+            return StageOneResult::fatal(
+                started,
+                format!(
+                    "PostgreSQL SSLRequest failed: {}",
+                    sanitize_error(&err.to_string())
+                ),
+                Some("Verify PostgreSQL is listening on the configured port.".to_owned()),
+            );
         }
         let mut resp_byte = [0u8; 1];
         if let Err(err) = tcp.read_exact(&mut resp_byte).await {
-            return StageOneResult {
-                step: ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
-                        "PostgreSQL did not respond to SSLRequest: {}",
-                        sanitize_error(&err.to_string())
-                    ),
-                    hint: Some("Verify PostgreSQL is listening on the configured port.".to_owned()),
-                    latency_ms: Some(elapsed_ms(started)),
-                },
-                pg_session: None,
-            };
+            return StageOneResult::fatal(
+                started,
+                format!(
+                    "PostgreSQL did not respond to SSLRequest: {}",
+                    sanitize_error(&err.to_string())
+                ),
+                Some("Verify PostgreSQL is listening on the configured port.".to_owned()),
+            );
         }
         match resp_byte[0] {
             b'S' => {
@@ -1906,19 +1764,10 @@ async fn probe_postgres_auth(
                 ) {
                     Ok(c) => c,
                     Err(err) => {
-                        return StageOneResult {
-                            step: ProbeStepResult {
-                                name: "TLS & Credentials".to_owned(),
-                                status: ProbeStepStatus::Fatal,
-                                message: err,
-                                hint: Some(
+                        return StageOneResult::fatal(started, err, Some(
                                     "Verify the CA Certificate PEM bundle and optional mTLS client certificate secret."
                                         .to_owned(),
-                                ),
-                                latency_ms: Some(elapsed_ms(started)),
-                            },
-                            pg_session: None,
-                        };
+                                ));
                     }
                 };
                 let clean_host = host
@@ -1928,19 +1777,14 @@ async fn probe_postgres_auth(
                 let server_name = match ServerName::try_from(clean_host.to_owned()) {
                     Ok(sn) => sn,
                     Err(_) => {
-                        return StageOneResult {
-                            step: ProbeStepResult {
-                                name: "TLS & Credentials".to_owned(),
-                                status: ProbeStepStatus::Fatal,
-                                message: format!("Invalid TLS server name `{host}`"),
-                                hint: Some(
-                                    "Use a valid DNS hostname or IP address for TLS verification."
-                                        .to_owned(),
-                                ),
-                                latency_ms: Some(elapsed_ms(started)),
-                            },
-                            pg_session: None,
-                        };
+                        return StageOneResult::fatal(
+                            started,
+                            format!("Invalid TLS server name `{host}`"),
+                            Some(
+                                "Use a valid DNS hostname or IP address for TLS verification."
+                                    .to_owned(),
+                            ),
+                        );
                     }
                 };
                 let connector = TlsConnector::from(tls_cfg);
@@ -1950,58 +1794,41 @@ async fn probe_postgres_auth(
                         PgStream::Tls(Box::new(tls_stream))
                     }
                     Err(err) => {
-                        return StageOneResult {
-                            step: ProbeStepResult {
-                                name: "TLS & Credentials".to_owned(),
-                                status: ProbeStepStatus::Fatal,
-                                message: format!(
-                                    "TLS handshake with `{host}:{port}` failed: {}",
-                                    sanitize_error(&err.to_string())
-                                ),
-                                hint: Some(
-                                    "Check the PostgreSQL server TLS certificate chain and hostname."
-                                        .to_owned(),
-                                ),
-                                latency_ms: Some(elapsed_ms(started)),
-                            },
-                            pg_session: None,
-                        };
+                        return StageOneResult::fatal(
+                            started,
+                            format!(
+                                "TLS handshake with `{host}:{port}` failed: {}",
+                                sanitize_error(&err.to_string())
+                            ),
+                            Some(
+                                "Check the PostgreSQL server TLS certificate chain and hostname."
+                                    .to_owned(),
+                            ),
+                        );
                     }
                 }
             }
             b'N' => {
                 if sslmode == "require" || sslmode == "verify-ca" || sslmode == "verify-full" {
-                    return StageOneResult {
-                        step: ProbeStepResult {
-                            name: "TLS & Credentials".to_owned(),
-                            status: ProbeStepStatus::Fatal,
-                            message: format!(
-                                "PostgreSQL server rejected TLS, but sslmode=`{sslmode}` requires TLS"
-                            ),
-                            hint: Some(
-                                "Enable SSL on PostgreSQL or adjust `sslmode` in connection settings."
-                                    .to_owned(),
-                            ),
-                            latency_ms: Some(elapsed_ms(started)),
-                        },
-                        pg_session: None,
-                    };
+                    return StageOneResult::fatal(
+                        started,
+                        format!(
+                            "PostgreSQL server rejected TLS, but sslmode=`{sslmode}` requires TLS"
+                        ),
+                        Some(
+                            "Enable SSL on PostgreSQL or adjust `sslmode` in connection settings."
+                                .to_owned(),
+                        ),
+                    );
                 }
                 PgStream::Plain(tcp)
             }
             other => {
-                return StageOneResult {
-                    step: ProbeStepResult {
-                        name: "TLS & Credentials".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message: format!(
-                            "Unexpected PostgreSQL SSLRequest response byte (0x{other:02x})"
-                        ),
-                        hint: Some("Verify the target endpoint is a PostgreSQL server.".to_owned()),
-                        latency_ms: Some(elapsed_ms(started)),
-                    },
-                    pg_session: None,
-                };
+                return StageOneResult::fatal(
+                    started,
+                    format!("Unexpected PostgreSQL SSLRequest response byte (0x{other:02x})"),
+                    Some("Verify the target endpoint is a PostgreSQL server.".to_owned()),
+                );
             }
         }
     };
@@ -2027,35 +1854,25 @@ async fn probe_postgres_auth(
     {
         Some(n) => n,
         None => {
-            return StageOneResult {
-                step: ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: "PostgreSQL StartupMessage exceeds wire limit".to_owned(),
-                    hint: None,
-                    latency_ms: Some(elapsed_ms(started)),
-                },
-                pg_session: None,
-            };
+            return StageOneResult::fatal(
+                started,
+                "PostgreSQL StartupMessage exceeds wire limit",
+                None,
+            );
         }
     };
     let mut startup_frame = Vec::with_capacity(4 + startup_body.len());
     startup_frame.extend_from_slice(&total_len.to_be_bytes());
     startup_frame.extend_from_slice(&startup_body);
     if let Err(err) = stream.write_all(&startup_frame).await {
-        return StageOneResult {
-            step: ProbeStepResult {
-                name: "TLS & Credentials".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
-                    "Failed sending PostgreSQL StartupMessage: {}",
-                    sanitize_error(&err.to_string())
-                ),
-                hint: None,
-                latency_ms: Some(elapsed_ms(started)),
-            },
-            pg_session: None,
-        };
+        return StageOneResult::fatal(
+            started,
+            format!(
+                "Failed sending PostgreSQL StartupMessage: {}",
+                sanitize_error(&err.to_string())
+            ),
+            None,
+        );
     }
 
     let password = creds.and_then(ProbeCredentials::effective_password);
@@ -2066,51 +1883,31 @@ async fn probe_postgres_auth(
     loop {
         startup_msgs += 1;
         if startup_msgs > MAX_PG_MESSAGES {
-            return StageOneResult {
-                step: ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: "PostgreSQL startup exceeded maximum protocol message limit"
-                        .to_owned(),
-                    hint: Some(
-                        "Verify the target endpoint is a standard PostgreSQL server.".to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(started)),
-                },
-                pg_session: None,
-            };
+            return StageOneResult::fatal(
+                started,
+                "PostgreSQL startup exceeded maximum protocol message limit",
+                Some("Verify the target endpoint is a standard PostgreSQL server.".to_owned()),
+            );
         }
         let (tag, payload) = match pg_read_message(&mut stream).await {
             Ok(msg) => msg,
             Err(err) => {
-                return StageOneResult {
-                    step: ProbeStepResult {
-                        name: "TLS & Credentials".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message: err,
-                        hint: Some(
-                            "Verify PostgreSQL pg_hba.conf rules and credentials.".to_owned(),
-                        ),
-                        latency_ms: Some(elapsed_ms(started)),
-                    },
-                    pg_session: None,
-                };
+                return StageOneResult::fatal(
+                    started,
+                    err,
+                    Some("Verify PostgreSQL pg_hba.conf rules and credentials.".to_owned()),
+                );
             }
         };
 
         match tag {
             b'R' => {
                 if payload.len() < 4 {
-                    return StageOneResult {
-                        step: ProbeStepResult {
-                            name: "TLS & Credentials".to_owned(),
-                            status: ProbeStepStatus::Fatal,
-                            message: "Malformed PostgreSQL Authentication message".to_owned(),
-                            hint: None,
-                            latency_ms: Some(elapsed_ms(started)),
-                        },
-                        pg_session: None,
-                    };
+                    return StageOneResult::fatal(
+                        started,
+                        "Malformed PostgreSQL Authentication message",
+                        None,
+                    );
                 }
                 let auth_code =
                     u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
@@ -2122,35 +1919,20 @@ async fn probe_postgres_auth(
                         // CleartextPassword
                         auth_method_label = "password".to_owned();
                         let Some(pw) = password else {
-                            return StageOneResult {
-                                step: ProbeStepResult {
-                                    name: "TLS & Credentials".to_owned(),
-                                    status: ProbeStepStatus::Fatal,
-                                    message: "PostgreSQL requested password authentication, but no secret is attached"
+                            return StageOneResult::fatal(
+                                started,
+                                "PostgreSQL requested password authentication, but no secret is attached",
+                                Some(
+                                    "Attach a KEK-wrapped credential secret to this connection."
                                         .to_owned(),
-                                    hint: Some(
-                                        "Attach a KEK-wrapped credential secret to this connection."
-                                            .to_owned(),
-                                    ),
-                                    latency_ms: Some(elapsed_ms(started)),
-                                },
-                                pg_session: None,
-                            };
+                                ),
+                            );
                         };
                         let mut pw_buf = Zeroizing::new(Vec::with_capacity(pw.len() + 1));
                         pw_buf.extend_from_slice(pw.as_bytes());
                         pw_buf.push(0);
                         if let Err(err) = pg_send_message(&mut stream, b'p', &pw_buf).await {
-                            return StageOneResult {
-                                step: ProbeStepResult {
-                                    name: "TLS & Credentials".to_owned(),
-                                    status: ProbeStepStatus::Fatal,
-                                    message: err,
-                                    hint: None,
-                                    latency_ms: Some(elapsed_ms(started)),
-                                },
-                                pg_session: None,
-                            };
+                            return StageOneResult::fatal(started, err, None);
                         }
                     }
                     10 => {
@@ -2158,50 +1940,25 @@ async fn probe_postgres_auth(
                         auth_method_label = "SCRAM-SHA-256".to_owned();
                         let mechanisms = String::from_utf8_lossy(&payload[4..]);
                         if !mechanisms.split('\0').any(|m| m == "SCRAM-SHA-256") {
-                            return StageOneResult {
-                                step: ProbeStepResult {
-                                    name: "TLS & Credentials".to_owned(),
-                                    status: ProbeStepStatus::Fatal,
-                                    message: "PostgreSQL SASL authentication does not advertise SCRAM-SHA-256"
-                                        .to_owned(),
-                                    hint: Some(
+                            return StageOneResult::fatal(started, "PostgreSQL SASL authentication does not advertise SCRAM-SHA-256", Some(
                                         "Configure PostgreSQL `password_encryption` to `scram-sha-256`."
                                             .to_owned(),
-                                    ),
-                                    latency_ms: Some(elapsed_ms(started)),
-                                },
-                                pg_session: None,
-                            };
+                                    ));
                         }
                         let Some(pw) = password else {
-                            return StageOneResult {
-                                step: ProbeStepResult {
-                                    name: "TLS & Credentials".to_owned(),
-                                    status: ProbeStepStatus::Fatal,
-                                    message: "SCRAM-SHA-256 authentication requires a secret, but none is attached"
+                            return StageOneResult::fatal(
+                                started,
+                                "SCRAM-SHA-256 authentication requires a secret, but none is attached",
+                                Some(
+                                    "Attach a KEK-wrapped credential secret to this connection."
                                         .to_owned(),
-                                    hint: Some(
-                                        "Attach a KEK-wrapped credential secret to this connection."
-                                            .to_owned(),
-                                    ),
-                                    latency_ms: Some(elapsed_ms(started)),
-                                },
-                                pg_session: None,
-                            };
+                                ),
+                            );
                         };
                         let (state, client_first) = match ScramClientState::start(user, pw) {
                             Ok(v) => v,
                             Err(err) => {
-                                return StageOneResult {
-                                    step: ProbeStepResult {
-                                        name: "TLS & Credentials".to_owned(),
-                                        status: ProbeStepStatus::Fatal,
-                                        message: err,
-                                        hint: None,
-                                        latency_ms: Some(elapsed_ms(started)),
-                                    },
-                                    pg_session: None,
-                                };
+                                return StageOneResult::fatal(started, err, None);
                             }
                         };
                         scram_state = Some(state);
@@ -2213,65 +1970,32 @@ async fn probe_postgres_auth(
                         sasl_init.extend_from_slice(&resp_len.to_be_bytes());
                         sasl_init.extend_from_slice(client_first.as_bytes());
                         if let Err(err) = pg_send_message(&mut stream, b'p', &sasl_init).await {
-                            return StageOneResult {
-                                step: ProbeStepResult {
-                                    name: "TLS & Credentials".to_owned(),
-                                    status: ProbeStepStatus::Fatal,
-                                    message: err,
-                                    hint: None,
-                                    latency_ms: Some(elapsed_ms(started)),
-                                },
-                                pg_session: None,
-                            };
+                            return StageOneResult::fatal(started, err, None);
                         }
                     }
                     11 => {
                         // AuthenticationSASLContinue
                         let server_first = String::from_utf8_lossy(&payload[4..]).into_owned();
                         let Some(state) = scram_state.as_mut() else {
-                            return StageOneResult {
-                                step: ProbeStepResult {
-                                    name: "TLS & Credentials".to_owned(),
-                                    status: ProbeStepStatus::Fatal,
-                                    message: "Unexpected PostgreSQL SASLContinue message"
-                                        .to_owned(),
-                                    hint: None,
-                                    latency_ms: Some(elapsed_ms(started)),
-                                },
-                                pg_session: None,
-                            };
+                            return StageOneResult::fatal(
+                                started,
+                                "Unexpected PostgreSQL SASLContinue message",
+                                None,
+                            );
                         };
                         let client_final = match state.process_server_first(&server_first).await {
                             Ok(msg) => msg,
                             Err(err) => {
-                                return StageOneResult {
-                                    step: ProbeStepResult {
-                                        name: "TLS & Credentials".to_owned(),
-                                        status: ProbeStepStatus::Fatal,
-                                        message: format!("SCRAM-SHA-256 handshake failed: {err}"),
-                                        hint: Some(
+                                return StageOneResult::fatal(started, format!("SCRAM-SHA-256 handshake failed: {err}"), Some(
                                             "Verify the PostgreSQL role credentials stored in the attached secret."
                                                 .to_owned(),
-                                        ),
-                                        latency_ms: Some(elapsed_ms(started)),
-                                    },
-                                    pg_session: None,
-                                };
+                                        ));
                             }
                         };
                         if let Err(err) =
                             pg_send_message(&mut stream, b'p', client_final.as_bytes()).await
                         {
-                            return StageOneResult {
-                                step: ProbeStepResult {
-                                    name: "TLS & Credentials".to_owned(),
-                                    status: ProbeStepStatus::Fatal,
-                                    message: err,
-                                    hint: None,
-                                    latency_ms: Some(elapsed_ms(started)),
-                                },
-                                pg_session: None,
-                            };
+                            return StageOneResult::fatal(started, err, None);
                         }
                     }
                     12 => {
@@ -2280,39 +2004,27 @@ async fn probe_postgres_auth(
                         if let Some(state) = scram_state.as_ref()
                             && let Err(err) = state.verify_server_final(&server_final)
                         {
-                            return StageOneResult {
-                                step: ProbeStepResult {
-                                    name: "TLS & Credentials".to_owned(),
-                                    status: ProbeStepStatus::Fatal,
-                                    message: format!(
-                                        "SCRAM-SHA-256 server signature verification failed: {err}"
-                                    ),
-                                    hint: Some(
-                                        "Verify the target PostgreSQL host identity and credentials."
-                                            .to_owned(),
-                                    ),
-                                    latency_ms: Some(elapsed_ms(started)),
-                                },
-                                pg_session: None,
-                            };
+                            return StageOneResult::fatal(
+                                started,
+                                format!(
+                                    "SCRAM-SHA-256 server signature verification failed: {err}"
+                                ),
+                                Some(
+                                    "Verify the target PostgreSQL host identity and credentials."
+                                        .to_owned(),
+                                ),
+                            );
                         }
                     }
                     other => {
-                        return StageOneResult {
-                            step: ProbeStepResult {
-                                name: "TLS & Credentials".to_owned(),
-                                status: ProbeStepStatus::Fatal,
-                                message: format!(
-                                    "Unsupported PostgreSQL authentication method (code {other})"
-                                ),
-                                hint: Some(
-                                    "Configure PostgreSQL to use SCRAM-SHA-256 authentication."
-                                        .to_owned(),
-                                ),
-                                latency_ms: Some(elapsed_ms(started)),
-                            },
-                            pg_session: None,
-                        };
+                        return StageOneResult::fatal(
+                            started,
+                            format!("Unsupported PostgreSQL authentication method (code {other})"),
+                            Some(
+                                "Configure PostgreSQL to use SCRAM-SHA-256 authentication."
+                                    .to_owned(),
+                            ),
+                        );
                     }
                 }
             }
@@ -2331,18 +2043,11 @@ async fn probe_postgres_auth(
                             .to_owned(),
                     ),
                 };
-                return StageOneResult {
-                    step: ProbeStepResult {
-                        name: "TLS & Credentials".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message: format!(
-                            "Authentication failed for user `{user}` ({auth_method_label}): {msg}"
-                        ),
-                        hint,
-                        latency_ms: Some(elapsed_ms(started)),
-                    },
-                    pg_session: None,
-                };
+                return StageOneResult::fatal(
+                    started,
+                    format!("Authentication failed for user `{user}` ({auth_method_label}): {msg}"),
+                    hint,
+                );
             }
             b'Z' => {
                 // ReadyForQuery — authentication complete!
@@ -2376,16 +2081,15 @@ async fn probe_postgres_read_access(mut stream: PgStream) -> ProbeStepResult {
     let started = Instant::now();
     if let Err(err) = pg_run_simple_query(&mut stream, "SELECT 1").await {
         let _ = pg_send_message(&mut stream, b'X', &[]).await;
-        return ProbeStepResult {
-            name: "Read Access".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!("`SELECT 1` health query failed: {err}"),
-            hint: Some(
+        return fatal_step(
+            "Read Access",
+            started,
+            format!("`SELECT 1` health query failed: {err}"),
+            Some(
                 "Verify the PostgreSQL session can execute read queries on the target database."
                     .to_owned(),
             ),
-            latency_ms: Some(elapsed_ms(started)),
-        };
+        );
     }
 
     if let Err(err) = pg_run_simple_query(
@@ -2395,16 +2099,10 @@ async fn probe_postgres_read_access(mut stream: PgStream) -> ProbeStepResult {
     .await
     {
         let _ = pg_send_message(&mut stream, b'X', &[]).await;
-        return ProbeStepResult {
-            name: "Read Access".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!("Schema visibility check failed: {err}"),
-            hint: Some(
+        return fatal_step("Read Access", started, format!("Schema visibility check failed: {err}"), Some(
                 "Grant SELECT/USAGE permissions on target schemas to the configured PostgreSQL role."
                     .to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(started)),
-        };
+            ));
     }
 
     let _ = pg_send_message(&mut stream, b'X', &[]).await;
@@ -2611,13 +2309,12 @@ async fn probe_mssql_bak_stage1(
     let started = Instant::now();
     let uri = mssql_backup_uri(config);
     if uri.is_empty() {
-        return ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Missing `backup_uri` or `backup_path` for mssql-bak connection".to_owned(),
-            hint: Some("Provide a valid backup path or object-store URI.".to_owned()),
-            latency_ms: Some(elapsed_ms(started)),
-        };
+        return fatal_step(
+            "TLS & Credentials",
+            started,
+            "Missing `backup_uri` or `backup_path` for mssql-bak connection",
+            Some("Provide a valid backup path or object-store URI.".to_owned()),
+        );
     }
 
     if is_local_uri(uri) {
@@ -2636,16 +2333,10 @@ async fn probe_mssql_bak_stage1(
                 hint: None,
                 latency_ms: Some(elapsed_ms(started)),
             },
-            Err(err) => ProbeStepResult {
-                name: "TLS & Credentials".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: err,
-                hint: Some(
+            Err(err) => fatal_step("TLS & Credentials", started, err, Some(
                     "Configure unbak-worker with --allowed-backup-dir containing the target .bak file."
                         .to_owned(),
-                ),
-                latency_ms: Some(elapsed_ms(started)),
-            },
+                )),
         }
     } else {
         match probe_object_store_list(uri, config, creds, runtime).await {
@@ -2656,13 +2347,7 @@ async fn probe_mssql_bak_stage1(
                 hint: None,
                 latency_ms: Some(elapsed_ms(started)),
             },
-            Err((msg, hint)) => ProbeStepResult {
-                name: "TLS & Credentials".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: msg,
-                hint: Some(hint),
-                latency_ms: Some(elapsed_ms(started)),
-            },
+            Err((msg, hint)) => fatal_step("TLS & Credentials", started, msg, Some(hint)),
         }
     }
 }
@@ -2685,13 +2370,12 @@ async fn probe_mssql_bak_stage2(
         {
             Ok(p) => p,
             Err(err) => {
-                return ProbeStepResult {
-                    name: "Read Access".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: err,
-                    hint: Some("Verify file permissions inside --allowed-backup-dir.".to_owned()),
-                    latency_ms: Some(elapsed_ms(started)),
-                };
+                return fatal_step(
+                    "Read Access",
+                    started,
+                    err,
+                    Some("Verify file permissions inside --allowed-backup-dir.".to_owned()),
+                );
             }
         };
         let open_res = tokio::task::spawn_blocking(move || -> std::result::Result<u64, String> {
@@ -2719,23 +2403,11 @@ async fn probe_mssql_bak_stage2(
                 hint: None,
                 latency_ms: Some(elapsed_ms(started)),
             },
-            Ok(Err(msg)) => ProbeStepResult {
-                name: "Read Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: msg,
-                hint: Some(
+            Ok(Err(msg)) => fatal_step("Read Access", started, msg, Some(
                     "Verify a non-empty regular `.bak` file is readable inside --allowed-backup-dir."
                         .to_owned(),
-                ),
-                latency_ms: Some(elapsed_ms(started)),
-            },
-            Err(_) => ProbeStepResult {
-                name: "Read Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: UNIFORM_LOCAL_PROBE_ERROR.to_owned(),
-                hint: Some("Verify file permissions inside --allowed-backup-dir.".to_owned()),
-                latency_ms: Some(elapsed_ms(started)),
-            },
+                )),
+            Err(_) => fatal_step("Read Access", started, UNIFORM_LOCAL_PROBE_ERROR.to_owned(), Some("Verify file permissions inside --allowed-backup-dir.".to_owned())),
         }
     } else {
         ProbeStepResult {
@@ -3064,49 +2736,41 @@ async fn probe_clickhouse_auth(
                     latency_ms: Some(elapsed_ms(started)),
                 }
             } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
+                fatal_step("TLS & Credentials", started, format!(
                         "ClickHouse rejected credentials (HTTP {})",
                         status.as_u16()
-                    ),
-                    hint: Some(
+                    ), Some(
                         "Verify the ClickHouse username and password stored in the attached secret."
                             .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(started)),
-                }
+                    ))
             } else {
-                ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
+                fatal_step(
+                    "TLS & Credentials",
+                    started,
+                    format!(
                         "ClickHouse `SELECT 1` probe failed (HTTP {}): {}",
                         status.as_u16(),
                         sanitize_error(body.trim())
                     ),
-                    hint: Some(
+                    Some(
                         "Check ClickHouse server status and HTTP interface configuration."
                             .to_owned(),
                     ),
-                    latency_ms: Some(elapsed_ms(started)),
-                }
+                )
             }
         }
-        Err(err) => ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
+        Err(err) => fatal_step(
+            "TLS & Credentials",
+            started,
+            format!(
                 "ClickHouse request to `{host}:{port}` failed: {}",
                 sanitize_reqwest_error(err)
             ),
-            hint: Some(
+            Some(
                 "Verify ClickHouse network reachability and TLS certificates from the worker."
                     .to_owned(),
             ),
-            latency_ms: Some(elapsed_ms(started)),
-        },
+        ),
     }
 }
 
@@ -3145,16 +2809,15 @@ async fn probe_clickhouse_database(
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
     {
-        return ProbeStepResult {
-            name: "Target Database".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "ClickHouse database name contains unsupported characters".to_owned(),
-            hint: Some(
+        return fatal_step(
+            "Target Database",
+            started,
+            "ClickHouse database name contains unsupported characters",
+            Some(
                 "Use alphanumeric, `_`, `-`, or `.` characters for the target ClickHouse database."
                     .to_owned(),
             ),
-            latency_ms: Some(elapsed_ms(started)),
-        };
+        );
     }
     let escaped_db = database.replace('\\', "\\\\").replace('\'', "\\'");
     let query = format!(
@@ -3175,40 +2838,37 @@ async fn probe_clickhouse_database(
                     latency_ms: Some(elapsed_ms(started)),
                 }
             } else if status.is_success() {
-                ProbeStepResult {
-                    name: "Target Database".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
+                fatal_step(
+                    "Target Database",
+                    started,
+                    format!(
                         "Target ClickHouse database `{database}` was not found or is not visible"
                     ),
-                    hint: Some(format!(
+                    Some(format!(
                         "Create database `{database}` or grant SELECT/INSERT privileges to this user."
                     )),
-                    latency_ms: Some(elapsed_ms(started)),
-                }
+                )
             } else {
-                ProbeStepResult {
-                    name: "Target Database".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: format!(
+                fatal_step(
+                    "Target Database",
+                    started,
+                    format!(
                         "ClickHouse database visibility check failed (HTTP {})",
                         status.as_u16()
                     ),
-                    hint: Some("Verify user permissions on `system.databases`.".to_owned()),
-                    latency_ms: Some(elapsed_ms(started)),
-                }
+                    Some("Verify user permissions on `system.databases`.".to_owned()),
+                )
             }
         }
-        Err(err) => ProbeStepResult {
-            name: "Target Database".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
+        Err(err) => fatal_step(
+            "Target Database",
+            started,
+            format!(
                 "ClickHouse database check failed: {}",
                 sanitize_reqwest_error(err)
             ),
-            hint: None,
-            latency_ms: Some(elapsed_ms(started)),
-        },
+            None,
+        ),
     }
 }
 
@@ -3283,28 +2943,26 @@ async fn probe_iceberg_catalog(
                 hint: None,
                 latency_ms: Some(elapsed_ms(started)),
             },
-            Ok(resp) => ProbeStepResult {
-                name: "TLS & Credentials".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
+            Ok(resp) => fatal_step(
+                "TLS & Credentials",
+                started,
+                format!(
                     "Iceberg REST catalog rejected request (HTTP {})",
                     resp.status().as_u16()
                 ),
-                hint: Some(
+                Some(
                     "Verify the Iceberg catalog authentication token and endpoint URL.".to_owned(),
                 ),
-                latency_ms: Some(elapsed_ms(started)),
-            },
-            Err(err) => ProbeStepResult {
-                name: "TLS & Credentials".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
+            ),
+            Err(err) => fatal_step(
+                "TLS & Credentials",
+                started,
+                format!(
                     "Iceberg catalog request failed: {}",
                     sanitize_reqwest_error(err)
                 ),
-                hint: Some("Verify Iceberg catalog reachability from the worker.".to_owned()),
-                latency_ms: Some(elapsed_ms(started)),
-            },
+                Some("Verify Iceberg catalog reachability from the worker.".to_owned()),
+            ),
         }
     } else if object_store_url.is_some() {
         ProbeStepResult {
@@ -3315,13 +2973,12 @@ async fn probe_iceberg_catalog(
             latency_ms: Some(elapsed_ms(started)),
         }
     } else {
-        ProbeStepResult {
-            name: "TLS & Credentials".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Iceberg sink is missing `object_store_url`".to_owned(),
-            hint: Some("Specify `object_store_url` for the Iceberg warehouse.".to_owned()),
-            latency_ms: Some(elapsed_ms(started)),
-        }
+        fatal_step(
+            "TLS & Credentials",
+            started,
+            "Iceberg sink is missing `object_store_url`",
+            Some("Specify `object_store_url` for the Iceberg warehouse.".to_owned()),
+        )
     }
 }
 
@@ -3333,13 +2990,12 @@ async fn probe_iceberg_warehouse_write(
 ) -> ProbeStepResult {
     let started = Instant::now();
     let Some(warehouse) = object_store_url.map(str::trim).filter(|s| !s.is_empty()) else {
-        return ProbeStepResult {
-            name: "Warehouse Write Access".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Iceberg sink is missing `object_store_url`".to_owned(),
-            hint: Some("Specify `object_store_url` for the Iceberg warehouse.".to_owned()),
-            latency_ms: Some(elapsed_ms(started)),
-        };
+        return fatal_step(
+            "Warehouse Write Access",
+            started,
+            "Iceberg sink is missing `object_store_url`",
+            Some("Specify `object_store_url` for the Iceberg warehouse.".to_owned()),
+        );
     };
 
     let marker_name = format!(".unbak-probe-{}", Uuid::new_v4());
@@ -3355,16 +3011,10 @@ async fn probe_iceberg_warehouse_write(
         {
             Ok(p) => p,
             Err(err) => {
-                return ProbeStepResult {
-                        name: "Warehouse Write Access".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message: err,
-                        hint: Some(
+                return fatal_step("Warehouse Write Access", started, err, Some(
                             "Configure unbak-worker --allowed-backup-dir to include the Iceberg warehouse directory."
                                 .to_owned(),
-                        ),
-                        latency_ms: Some(elapsed_ms(started)),
-                    };
+                        ));
             }
         };
         let marker_path = dir.join(&marker_name);
@@ -3380,19 +3030,18 @@ async fn probe_iceberg_warehouse_write(
         }
         .await;
         if let Err(err) = write_res {
-            return ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
+            return fatal_step(
+                "Warehouse Write Access",
+                started,
+                format!(
                     "Failed writing non-destructive probe marker: {}",
                     sanitize_error(&err.to_string())
                 ),
-                hint: Some(
+                Some(
                     "Verify worker write permissions on the Iceberg warehouse directory."
                         .to_owned(),
                 ),
-                latency_ms: Some(elapsed_ms(started)),
-            };
+            );
         }
         let read_res = tokio::fs::read(&marker_path).await;
         let del_res = tokio::fs::remove_file(&marker_path).await;
@@ -3405,33 +3054,30 @@ async fn probe_iceberg_warehouse_write(
                 hint: None,
                 latency_ms: Some(elapsed_ms(started)),
             },
-            (Err(err), _) => ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
+            (Err(err), _) => fatal_step(
+                "Warehouse Write Access",
+                started,
+                format!(
                     "Failed reading back Iceberg probe marker: {}",
                     sanitize_error(&err.to_string())
                 ),
-                hint: Some("Check warehouse read/write permissions.".to_owned()),
-                latency_ms: Some(elapsed_ms(started)),
-            },
-            (_, Err(err)) => ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
+                Some("Check warehouse read/write permissions.".to_owned()),
+            ),
+            (_, Err(err)) => fatal_step(
+                "Warehouse Write Access",
+                started,
+                format!(
                     "Failed deleting Iceberg probe marker: {}",
                     sanitize_error(&err.to_string())
                 ),
-                hint: Some("Grant delete permissions on the Iceberg warehouse path.".to_owned()),
-                latency_ms: Some(elapsed_ms(started)),
-            },
-            _ => ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: "Iceberg probe marker content mismatch".to_owned(),
-                hint: None,
-                latency_ms: Some(elapsed_ms(started)),
-            },
+                Some("Grant delete permissions on the Iceberg warehouse path.".to_owned()),
+            ),
+            _ => fatal_step(
+                "Warehouse Write Access",
+                started,
+                "Iceberg probe marker content mismatch",
+                None,
+            ),
         };
     }
 
@@ -3450,13 +3096,12 @@ async fn probe_iceberg_warehouse_write(
         let (bucket, prefix) = match split_bucket_prefix(rest) {
             Ok(parts) => parts,
             Err(msg) => {
-                return ProbeStepResult {
-                    name: "Warehouse Write Access".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: msg,
-                    hint: Some("Use `s3://<bucket>/<prefix>`.".to_owned()),
-                    latency_ms: Some(elapsed_ms(started)),
-                };
+                return fatal_step(
+                    "Warehouse Write Access",
+                    started,
+                    msg,
+                    Some("Use `s3://<bucket>/<prefix>`.".to_owned()),
+                );
             }
         };
         let region = creds
@@ -3479,13 +3124,12 @@ async fn probe_iceberg_warehouse_write(
             let p = format!("/{obj_key}");
             let full_url = format!("https://{bucket}.s3.{region}.amazonaws.com{p}");
             if let Err(msg) = validate_s3_virtual_hosted_url(&full_url, region) {
-                return ProbeStepResult {
-                    name: "Warehouse Write Access".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message: msg,
-                    hint: Some("Check the S3 bucket and region configuration.".to_owned()),
-                    latency_ms: Some(elapsed_ms(started)),
-                };
+                return fatal_step(
+                    "Warehouse Write Access",
+                    started,
+                    msg,
+                    Some("Check the S3 bucket and region configuration.".to_owned()),
+                );
             }
             (full_url, Some((p, region.to_owned())))
         }
@@ -3504,13 +3148,7 @@ async fn probe_iceberg_warehouse_write(
                 hint: None,
                 latency_ms: Some(elapsed_ms(started)),
             },
-            Err((msg, hint)) => ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: msg,
-                hint: Some(hint),
-                latency_ms: Some(elapsed_ms(started)),
-            },
+            Err((msg, hint)) => fatal_step("Warehouse Write Access", started, msg, Some(hint)),
         };
     };
 
@@ -3556,33 +3194,31 @@ async fn probe_iceberg_warehouse_write(
     match put_req.send().await {
         Ok(resp) if resp.status().is_success() => {}
         Ok(resp) => {
-            return ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
+            return fatal_step(
+                "Warehouse Write Access",
+                started,
+                format!(
                     "Iceberg warehouse PUT marker failed (HTTP {})",
                     resp.status().as_u16()
                 ),
-                hint: Some(
+                Some(
                     "Grant PutObject/DeleteObject permissions on the Iceberg warehouse prefix."
                         .to_owned(),
                 ),
-                latency_ms: Some(elapsed_ms(started)),
-            };
+            );
         }
         Err(err) => {
-            return ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: format!(
+            return fatal_step(
+                "Warehouse Write Access",
+                started,
+                format!(
                     "Iceberg warehouse PUT request failed: {}",
                     sanitize_reqwest_error(err)
                 ),
-                hint: Some(
+                Some(
                     "Verify Iceberg object-store endpoint reachability from the worker.".to_owned(),
                 ),
-                latency_ms: Some(elapsed_ms(started)),
-            };
+            );
         }
     }
 
@@ -3622,26 +3258,24 @@ async fn probe_iceberg_warehouse_write(
                 latency_ms: Some(elapsed_ms(started)),
             }
         }
-        Ok(resp) => ProbeStepResult {
-            name: "Warehouse Write Access".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
+        Ok(resp) => fatal_step(
+            "Warehouse Write Access",
+            started,
+            format!(
                 "Iceberg warehouse DELETE marker cleanup failed (HTTP {})",
                 resp.status().as_u16()
             ),
-            hint: Some("Grant DeleteObject permission on the Iceberg warehouse prefix.".to_owned()),
-            latency_ms: Some(elapsed_ms(started)),
-        },
-        Err(err) => ProbeStepResult {
-            name: "Warehouse Write Access".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: format!(
+            Some("Grant DeleteObject permission on the Iceberg warehouse prefix.".to_owned()),
+        ),
+        Err(err) => fatal_step(
+            "Warehouse Write Access",
+            started,
+            format!(
                 "Iceberg warehouse DELETE request failed: {}",
                 sanitize_reqwest_error(err)
             ),
-            hint: None,
-            latency_ms: Some(elapsed_ms(started)),
-        },
+            None,
+        ),
     }
 }
 
@@ -4260,7 +3894,6 @@ mod tests {
         }
     }
 
-    #[async_trait]
     impl ProbeLeaseClient for MockProbeLeaseClient {
         async fn lease_next_probe(
             &self,
@@ -4413,5 +4046,58 @@ mod tests {
         assert_eq!(completed[0].0, expected_job_id);
         assert_eq!(completed[0].1.worker_id, "worker-poll");
         assert_eq!(completed[0].1.steps.len(), 3);
+    }
+
+    #[test]
+    fn fatal_step_sets_fatal_status_fields_and_elapsed_latency() {
+        let started = Instant::now();
+        let with_hint = fatal_step(
+            "Read Access",
+            started,
+            "query rejected",
+            Some("Grant SELECT on the target schema.".to_owned()),
+        );
+        assert_eq!(with_hint.name, "Read Access");
+        assert_eq!(with_hint.status, ProbeStepStatus::Fatal);
+        assert_eq!(with_hint.message, "query rejected");
+        assert_eq!(
+            with_hint.hint.as_deref(),
+            Some("Grant SELECT on the target schema.")
+        );
+        assert!(with_hint.latency_ms.is_some());
+
+        let without_hint = fatal_step("SSH Tunnel", started, format!("tunnel error: {}", 42), None);
+        assert_eq!(without_hint.name, "SSH Tunnel");
+        assert_eq!(without_hint.status, ProbeStepStatus::Fatal);
+        assert_eq!(without_hint.message, "tunnel error: 42");
+        assert!(without_hint.hint.is_none());
+        assert!(without_hint.latency_ms.is_some());
+    }
+
+    #[test]
+    fn stage_one_result_fatal_uses_tls_step_name_and_no_pg_session() {
+        let started = Instant::now();
+        let with_hint = StageOneResult::fatal(
+            started,
+            "TLS handshake failed",
+            Some("Verify the server certificate chain.".to_owned()),
+        );
+        assert_eq!(with_hint.step.name, "TLS & Credentials");
+        assert_eq!(with_hint.step.status, ProbeStepStatus::Fatal);
+        assert_eq!(with_hint.step.message, "TLS handshake failed");
+        assert_eq!(
+            with_hint.step.hint.as_deref(),
+            Some("Verify the server certificate chain.")
+        );
+        assert!(with_hint.step.latency_ms.is_some());
+        assert!(with_hint.pg_session.is_none());
+
+        let without_hint = StageOneResult::fatal(started, String::from("SCRAM error"), None);
+        assert_eq!(without_hint.step.name, "TLS & Credentials");
+        assert_eq!(without_hint.step.status, ProbeStepStatus::Fatal);
+        assert_eq!(without_hint.step.message, "SCRAM error");
+        assert!(without_hint.step.hint.is_none());
+        assert!(without_hint.step.latency_ms.is_some());
+        assert!(without_hint.pg_session.is_none());
     }
 }

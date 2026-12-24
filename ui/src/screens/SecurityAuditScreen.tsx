@@ -1000,7 +1000,7 @@ export function SecurityAuditScreen({
                           <div className="text-xs font-semibold text-slate-700">
                             Audit justification
                           </div>
-                          <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 break-words">
+                          <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-800 wrap-break-word">
                             {rotateReason.trim()}
                           </p>
                         </div>
@@ -1048,7 +1048,7 @@ export function SecurityAuditScreen({
                   <h2
                     ref={auditHeadingRef}
                     tabIndex={-1}
-                    className="text-base font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                    className="text-base font-semibold text-slate-900 focus-ring-visible"
                   >
                     Tamper-Evident Audit Log (SHA-256 Chain + ML-DSA-65)
                   </h2>
@@ -1966,7 +1966,7 @@ function AuditEventDetailDrawer({
       tabIndex={-1}
       aria-labelledby="audit-detail-drawer-title"
       data-testid="audit-event-detail-drawer"
-      className="flex flex-col lg:max-h-[calc(100dvh-var(--app-header-offset,5rem)-2rem)] rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden focus:outline-none focus-visible:outline-2 focus-visible:outline-solid focus-visible:outline-indigo-600"
+      className="flex flex-col lg:max-h-[calc(100dvh-var(--app-header-offset,5rem)-2rem)] rounded-xl border border-slate-200 bg-white shadow-sm overflow-hidden focus-ring-visible"
     >
       {/* Drawer Header */}
       <div className="shrink-0 sticky top-0 z-10 flex items-center justify-between gap-2 px-4 py-3 border-b border-slate-200 bg-slate-50/70">

@@ -18,9 +18,9 @@ use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Transfo
 use unbak_deid::{
     DEFAULT_REFERENCE_DATE_DAYS, DOMAIN_TOKENIZE, DeidError, DeidTransform, EntityLinkMap,
     MICROS_PER_DAY, NANOS_PER_DAY, cast_array, compute_entity_day_offset_opt, date_shift_array,
-    days_from_civil, extract_entity_keys, fake_array, generalize_array, generate_fake,
-    generate_fake_opt, hmac_sha256_delimited, hmac_sha256_framed, is_age_over_89, null_array,
-    redact_array, tokenize_array, tokenize_str,
+    days_from_civil, extract_entity_keys, fake_array_with_link_group, generalize_array,
+    generate_fake, generate_fake_opt, hmac_sha256_delimited, hmac_sha256_framed, is_age_over_89,
+    null_array, redact_array, tokenize_array, tokenize_str,
 };
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
@@ -321,17 +321,21 @@ fn fake_covers_all_kinds_large_utf8_nulls_and_unsupported_type() {
 
     let keys = vec![Some(Sensitive::new("p1".to_owned())), None];
     let lstr = LargeStringArray::from(vec![Some("orig"), None]);
-    let out_lstr = fake_array("name", &lstr, FakeKind::FullName, &ent, &keys, &key).unwrap();
+    let out_lstr =
+        fake_array_with_link_group("name", &lstr, FakeKind::FullName, &ent, &keys, None, &key)
+            .unwrap();
     assert!(!out_lstr.is_null(0));
     assert!(out_lstr.is_null(1));
 
     let str_arr = StringArray::from(vec![Some("orig"), None]);
-    let out_str = fake_array("addr", &str_arr, FakeKind::Address, &ent, &keys, &key).unwrap();
+    let out_str =
+        fake_array_with_link_group("addr", &str_arr, FakeKind::Address, &ent, &keys, None, &key)
+            .unwrap();
     assert!(out_str.is_null(1));
 
     let bad = Int32Array::from(vec![Some(1), None]);
     assert!(matches!(
-        fake_array("bad", &bad, FakeKind::City, &ent, &keys, &key),
+        fake_array_with_link_group("bad", &bad, FakeKind::City, &ent, &keys, None, &key),
         Err(DeidError::UnsupportedType {
             operation: "fake",
             ..
@@ -1129,8 +1133,12 @@ fn prefix_hoisted_arrays_match_hmac_sha256_framed_bit_for_bit() {
         FakeKind::City,
         FakeKind::Company,
     ] {
-        let out_u = fake_array("col", &src_utf8, kind, &ent, &entity_keys, &key).unwrap();
-        let out_l = fake_array("col", &src_lutf8, kind, &ent, &entity_keys, &key).unwrap();
+        let out_u =
+            fake_array_with_link_group("col", &src_utf8, kind, &ent, &entity_keys, None, &key)
+                .unwrap();
+        let out_l =
+            fake_array_with_link_group("col", &src_lutf8, kind, &ent, &entity_keys, None, &key)
+                .unwrap();
         let out_u_t = out_u.as_any().downcast_ref::<StringArray>().unwrap();
         let out_l_t = out_l.as_any().downcast_ref::<LargeStringArray>().unwrap();
         for (i, ek) in entity_keys.iter().enumerate() {

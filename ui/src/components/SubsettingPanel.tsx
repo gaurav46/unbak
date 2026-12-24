@@ -81,6 +81,8 @@ export interface SubsettingPanelProps {
   policyId?: string | null;
   /** Optional catalog snapshot ID passed to the subset estimator. */
   snapshotId?: string | null;
+  /** Whether the upstream snapshots query has settled (defaults to `true` for standalone callers). */
+  snapshotReady?: boolean;
 }
 
 function tableKey(t: { schema_name: string; table_name: string }): string {
@@ -810,12 +812,14 @@ interface CascadePreviewConnectedProps extends Omit<
 > {
   policyId: string;
   snapshotId: string | null;
+  snapshotReady: boolean;
   tables: readonly SubsetTableSummary[];
 }
 
 function CascadePreviewConnected({
   policyId,
   snapshotId,
+  snapshotReady,
   tables,
   preview,
   subsetting,
@@ -833,24 +837,37 @@ function CascadePreviewConnected({
   );
 
   const scopeKey = `${policyId}|${snapshotId ?? ''}`;
-  const [debouncedRequest, setDebouncedRequest] =
-    useState<PolicySubsetEstimateRequest>(immediateRequest);
+  const [debouncedState, setDebouncedState] = useState<{
+    scope: string;
+    request: PolicySubsetEstimateRequest;
+    ready: boolean;
+  }>(() => ({
+    scope: scopeKey,
+    request: immediateRequest,
+    ready: snapshotReady,
+  }));
   const timerRef = useRef<number | null>(null);
   const lastScopeRef = useRef<string>(scopeKey);
+  const wasReadyRef = useRef<boolean>(snapshotReady);
 
   useEffect(() => {
     if (timerRef.current !== null) {
       window.clearTimeout(timerRef.current);
       timerRef.current = null;
     }
-    if (lastScopeRef.current !== scopeKey) {
+    if (!snapshotReady) {
+      wasReadyRef.current = false;
+      return;
+    }
+    if (!wasReadyRef.current || lastScopeRef.current !== scopeKey) {
+      wasReadyRef.current = true;
       lastScopeRef.current = scopeKey;
-      setDebouncedRequest(immediateRequest);
+      setDebouncedState({ scope: scopeKey, request: immediateRequest, ready: true });
       return;
     }
     timerRef.current = window.setTimeout(() => {
       timerRef.current = null;
-      setDebouncedRequest(immediateRequest);
+      setDebouncedState({ scope: scopeKey, request: immediateRequest, ready: true });
     }, SUBSET_ESTIMATE_DEBOUNCE_MS);
     return () => {
       if (timerRef.current !== null) {
@@ -858,10 +875,15 @@ function CascadePreviewConnected({
         timerRef.current = null;
       }
     };
-  }, [immediateRequest, scopeKey]);
+  }, [immediateRequest, scopeKey, snapshotReady]);
 
-  const estimateQuery = usePolicySubsetEstimate(policyId, debouncedRequest, {
-    enabled: preview.valid,
+  const effectiveRequest =
+    !debouncedState.ready || debouncedState.scope !== scopeKey
+      ? immediateRequest
+      : debouncedState.request;
+
+  const estimateQuery = usePolicySubsetEstimate(policyId, effectiveRequest, {
+    enabled: preview.valid && snapshotReady,
   });
 
   return (
@@ -891,6 +913,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   onChange,
   policyId = null,
   snapshotId = null,
+  snapshotReady = true,
 }: SubsettingPanelProps) {
   const eligibleTargets = useMemo(
     () => tables.filter((t) => (t.mode ?? 'de_identify') === 'de_identify'),
@@ -1973,6 +1996,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
             <CascadePreviewConnected
               policyId={policyId}
               snapshotId={snapshotId}
+              snapshotReady={snapshotReady}
               tables={tables}
               preview={preview}
               subsetting={subsetting}

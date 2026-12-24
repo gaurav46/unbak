@@ -58,6 +58,8 @@ import {
 import {
   ActionButton,
   ClearableTextInput,
+  focusFieldById,
+  FormErrorSummary,
   FormField,
   OutlinedButton,
   Select,
@@ -104,6 +106,8 @@ export interface TransformPresetDrawerProps {
 }
 
 const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
+const INVALID_LINK_GROUP_OVERRIDE_ERROR =
+  'Fix the invalid link group before applying this override.';
 
 function cloneParams(params: TransformParams | null | undefined): TransformParams | null {
   if (!params) return null;
@@ -149,6 +153,7 @@ export function TransformPresetDrawer({
   const presetSelectId = useId();
   const actionSelectId = useId();
   const keyInputId = useId();
+  const linkGroupInputId = useId();
   const linkGroupDatalistId = useId();
 
   const [draftPredicate, setDraftPredicate] = useState(conditionalOverride?.predicate ?? '');
@@ -162,6 +167,7 @@ export function TransformPresetDrawer({
       },
   );
   const [predicateError, setPredicateError] = useState<string | null>(null);
+  const [overrideError, setOverrideError] = useState<string | null>(null);
 
   const effectiveRule: PolicyColumnRule = useMemo(
     () =>
@@ -279,6 +285,7 @@ export function TransformPresetDrawer({
   const linkGroupError =
     activeInvalidLinkGroup !== null ? validateLinkGroupName(activeInvalidLinkGroup) : null;
   const hasActiveLinkGroupError = effectiveRule.action === 'fake' && linkGroupError !== null;
+  const activeOverrideError = hasActiveLinkGroupError ? overrideError : null;
   const formPresetError = hasActiveLinkGroupError ? INVALID_LINK_GROUP_PRESET_ERROR : presetError;
 
   const initialOverridePredicate = conditionalOverride?.predicate ?? '';
@@ -441,6 +448,7 @@ export function TransformPresetDrawer({
 
   const clearInvalidLinkGroupDraft = () => {
     setInvalidLinkGroupDraft(null);
+    setOverrideError(null);
     setPresetError((prev) => (prev === INVALID_LINK_GROUP_PRESET_ERROR ? null : prev));
   };
 
@@ -497,15 +505,21 @@ export function TransformPresetDrawer({
     const trimmedPredicate = draftPredicate.trim();
     if (!trimmedPredicate) {
       setPredicateError('Enter a row predicate expression.');
+      setOverrideError(null);
+      focusFieldById(predicateInputId);
       return;
     }
     if (hasActiveLinkGroupError) {
+      setPredicateError(null);
+      setOverrideError(INVALID_LINK_GROUP_OVERRIDE_ERROR);
+      focusFieldById(linkGroupInputId);
       return;
     }
     if (canPreview && (Boolean(previewError) || isPreviewLoading)) {
       return;
     }
     setPredicateError(null);
+    setOverrideError(null);
     setIsConfirmingDiscard(false);
     const resolvedParams = resolvePendingNumericParams();
     clearNumericDrafts();
@@ -1104,7 +1118,8 @@ export function TransformPresetDrawer({
               </div>
             )}
             {isOverrideMode && (
-              <div className="border-t border-slate-200 bg-white px-5 py-3">
+              <div className="space-y-2.5 border-t border-slate-200 bg-white px-5 py-3">
+                <FormErrorSummary error={activeOverrideError} />
                 {effectiveConfirmingDiscard ? (
                   <div
                     role="group"
@@ -1165,25 +1180,26 @@ export function TransformPresetDrawer({
       {/* Conditional predicate editor (conditional-override mode) */}
       {isOverrideMode && (
         <div className="space-y-1.5">
-          <label htmlFor={predicateInputId} className="block text-xs font-medium text-slate-700">
-            When condition
-          </label>
-          <TextInput
+          <FormField
             id={predicateInputId}
-            disabled={!editable}
-            value={draftPredicate}
-            onChange={(e) => {
-              setDraftPredicate(e.target.value);
-              setPredicateError(null);
-            }}
-            placeholder="diagnosis_code LIKE 'F%'"
-            className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
-          />
-          {predicateError && (
-            <p role="alert" className="text-xs font-medium text-rose-700">
-              {predicateError}
-            </p>
-          )}
+            label="When condition"
+            error={predicateError}
+            className="space-y-1.5"
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                disabled={!editable}
+                value={draftPredicate}
+                onChange={(e) => {
+                  setDraftPredicate(e.target.value);
+                  setPredicateError(null);
+                }}
+                placeholder="diagnosis_code LIKE 'F%'"
+                className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+              />
+            )}
+          </FormField>
           {siblingOverrideColumns.length > 0 && (
             <div
               data-testid="shared-predicate-notice"
@@ -1410,7 +1426,12 @@ export function TransformPresetDrawer({
           flushRef={flushTopLevelDraftsRef}
           extraFakeContent={
             <div className="space-y-1.5">
-              <FormField label="Link group" error={linkGroupError} className="space-y-1">
+              <FormField
+                id={linkGroupInputId}
+                label="Link group"
+                error={linkGroupError}
+                className="space-y-1"
+              >
                 {(controlProps) => (
                   <ClearableTextInput
                     {...controlProps}

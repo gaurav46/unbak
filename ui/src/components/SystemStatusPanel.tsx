@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -13,9 +13,12 @@ import {
 } from 'lucide-react';
 import { useSystemStatus, useSystemWorkers } from '../api/hooks';
 import type { WorkerHealthStatus } from '../api/types';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatTimestamp } from '../lib/format';
 import { deriveSystemStatusDisplay, statusBadgeClasses } from '../lib/systemStatusDisplay';
+import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
 import { OutlinedButton, Select, TextInput } from './FormControls';
+import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 import {
@@ -25,14 +28,17 @@ import {
   workerHealthBadgeMeta,
 } from './WorkerFleetStatus';
 
+const WORKER_FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
+
 /**
  * Full System Status tab inside `SecurityAuditScreen` showing Control Plane service health,
  * a filterable table of passively tracked `unbak-worker` instances, and offline remediation steps.
  */
 export function SystemStatusPanel() {
+  const announce = useLiveAnnounce();
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<WorkerHealthStatus | 'all'>('all');
-  const [nowMs, setNowMs] = useState(() => Date.now());
+  const pendingFilterAnnouncementRef = useRef<'search' | 'select' | null>(null);
 
   const systemStatusQuery = useSystemStatus({ active: true });
   const workersQuery = useSystemWorkers({ active: true });
@@ -41,11 +47,8 @@ export function SystemStatusPanel() {
   const isWorkerAgingPaused = workersQuery.isError;
   const isStatusAgingPaused = systemStatusQuery.isError;
 
-  useEffect(() => {
-    if (isWorkerAgingPaused && isStatusAgingPaused) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 5_000);
-    return () => window.clearInterval(timer);
-  }, [isWorkerAgingPaused, isStatusAgingPaused]);
+  const liveNowMs = useLiveClock(!isWorkerAgingPaused || !isStatusAgingPaused, 5_000);
+  const nowMs = liveNowMs ?? 0;
 
   const status = systemStatusQuery.data;
   const workers = useMemo(() => workersQuery.data ?? [], [workersQuery.data]);
@@ -81,8 +84,43 @@ export function SystemStatusPanel() {
     });
   }, [workers, searchQuery, statusFilter]);
 
+  useEffect(() => {
+    const source = pendingFilterAnnouncementRef.current;
+    if (!source || workersQuery.isLoading) return;
+
+    const announceFilterResult = () => {
+      pendingFilterAnnouncementRef.current = null;
+      if (workers.length === 0) {
+        announce('No workers have polled this server yet');
+        return;
+      }
+      if (filteredWorkers.length === 0) {
+        announce('No workers match the current filter');
+        return;
+      }
+      announce(
+        `Showing ${filteredWorkers.length} of ${workers.length} ${workers.length === 1 ? 'worker' : 'workers'}`,
+      );
+    };
+
+    if (source === 'select') {
+      announceFilterResult();
+      return;
+    }
+
+    const timer = window.setTimeout(announceFilterResult, WORKER_FILTER_ANNOUNCE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [
+    announce,
+    filteredWorkers.length,
+    searchQuery,
+    statusFilter,
+    workers.length,
+    workersQuery.isLoading,
+  ]);
+
   const handleRefresh = () => {
-    setNowMs(Date.now());
+    refreshLiveClock(5_000);
     void systemStatusQuery.refetch();
     void workersQuery.refetch();
   };
@@ -257,7 +295,10 @@ export function SystemStatusPanel() {
               <TextInput
                 type="search"
                 value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
+                onChange={(e) => {
+                  pendingFilterAnnouncementRef.current = 'search';
+                  setSearchQuery(e.target.value);
+                }}
                 placeholder="Filter by worker ID or job…"
                 aria-label="Filter workers by ID or activity"
                 className="w-56 rounded-full pl-8 pr-3 py-1.5 text-xs"
@@ -266,7 +307,10 @@ export function SystemStatusPanel() {
             <Select
               aria-label="Filter workers by health status"
               value={statusFilter}
-              onChange={(e) => setStatusFilter(e.target.value as WorkerHealthStatus | 'all')}
+              onChange={(e) => {
+                pendingFilterAnnouncementRef.current = 'select';
+                setStatusFilter(e.target.value as WorkerHealthStatus | 'all');
+              }}
               className="rounded-full px-3 py-1.5 text-xs"
             >
               <option value="all">All statuses</option>
@@ -291,9 +335,9 @@ export function SystemStatusPanel() {
               </p>
             </div>
           ) : workersQuery.isLoading ? (
-            <p className="p-6 text-center text-xs text-on-surface-variant">
+            <LoadingStatus as="p" className="p-6 text-center text-xs text-on-surface-variant">
               Loading tracked workers…
-            </p>
+            </LoadingStatus>
           ) : filteredWorkers.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-2 p-8 text-center">
               <Server className="h-6 w-6 text-on-surface-variant" aria-hidden="true" />

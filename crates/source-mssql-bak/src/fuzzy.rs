@@ -2,18 +2,22 @@
 //!
 //! Because SQL Server performs online backups concurrently with active transactions, data pages
 //! copied during the backup window can carry a [`PageLsn`] greater than the backup's checkpoint
-//! LSN (`dbi_checkptLSN` on boot page `(1:9)`). [`FuzzyLsnTracker`] records the `(min_lsn, max_lsn)`
-//! span across scanned pages and flags every page modified after `checkpoint_lsn`, attributing
-//! affected tables via their allocation unit IDs so P1 compliance reports can report fuzzy-backup
-//! consistency (`docs/plan/04-phases.md` W1.1 & `docs/plan/06-testing.md` §6.1).
+//! LSN (`dbi_checkptLSN` on boot page `(1:9)`). [`StreamingFuzzyLsnAccumulator`] records the
+//! `(min_lsn, max_lsn)` span across scanned pages and flags every page modified after
+//! `checkpoint_lsn`, attributing affected tables via their allocation unit IDs so P1 compliance
+//! reports can report fuzzy-backup consistency (`docs/plan/04-phases.md` W1.1 &
+//! `docs/plan/06-testing.md` §6.1).
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use unbak_core::TableId;
 
 use crate::catalog::DiscoveredBackup;
+#[cfg(any(test, feature = "test-support"))]
 use crate::error::BakResult;
-use crate::page::{PAGE_SIZE, Page, PageHeader, PageLsn, PageType, is_zeroed_page};
+#[cfg(any(test, feature = "test-support"))]
+use crate::page::{PAGE_SIZE, Page, is_zeroed_page};
+use crate::page::{PageHeader, PageLsn, PageType};
 
 /// Summary report of page-LSN consistency observed across a SQL Server backup scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -44,6 +48,7 @@ impl FuzzyBackupReport {
 
 /// Streaming page-LSN accumulator that tracks `(min_lsn, max_lsn)` and fuzzy-page counts without
 /// retaining raw page data.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone)]
 pub struct FuzzyLsnTracker {
     checkpoint_lsn: Option<PageLsn>,
@@ -55,6 +60,7 @@ pub struct FuzzyLsnTracker {
     affected_tables: BTreeSet<TableId>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl FuzzyLsnTracker {
     /// Construct a tracker with an optional reference `checkpoint_lsn` and no table attribution.
     #[must_use]
@@ -276,6 +282,7 @@ impl StreamingFuzzyLsnAccumulator {
 ///
 /// # Errors
 /// Returns [`crate::BakError::InvalidPage`] if any non-zero 8 KiB page header is malformed.
+#[cfg(any(test, feature = "test-support"))]
 pub fn measure_fuzzy_backup(
     pages: &[&[u8]],
     discovered: &DiscoveredBackup,

@@ -1666,7 +1666,7 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
           <h2
             ref={rulePacksHeadingRef}
             tabIndex={-1}
-            className="text-lg font-bold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+            className="text-lg font-bold text-slate-900 focus-ring-visible"
           >
             Custom Sensitivity Rule Packs
           </h2>
@@ -1914,7 +1914,7 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
 
                       {packError && (
                         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-800">
-                          <span className="inline-flex items-center gap-1.5 min-w-0 break-words">
+                          <span className="inline-flex items-center gap-1.5 min-w-0 wrap-break-word">
                             <AlertCircle
                               className="h-3.5 w-3.5 shrink-0 text-rose-600"
                               aria-hidden="true"
@@ -2424,7 +2424,7 @@ const SuggestionCard = memo(function SuggestionCard({
               data-testid={`card-review-error-${sug.id}`}
               className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs text-rose-800"
             >
-              <span className="inline-flex items-center gap-1.5 min-w-0 break-words">
+              <span className="inline-flex items-center gap-1.5 min-w-0 wrap-break-word">
                 <AlertCircle className="h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
                 <span>Review failed: {reviewError.error}</span>
               </span>

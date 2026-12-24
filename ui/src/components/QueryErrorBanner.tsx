@@ -45,7 +45,7 @@ export function QueryErrorBanner({
         <div className="min-w-0">
           {title && <p className="text-[13px] font-semibold text-rose-900 leading-snug">{title}</p>}
           <p
-            className={`${title ? 'text-xs text-rose-700 mt-0.5' : 'text-sm font-medium text-rose-900'} break-words`}
+            className={`${title ? 'text-xs text-rose-700 mt-0.5' : 'text-sm font-medium text-rose-900'} wrap-break-word`}
           >
             {detail}
           </p>

@@ -52,6 +52,7 @@ import {
   useUpdateSink,
 } from '../api/hooks';
 import type { Connection, DiscoveryJob, SecretRef } from '../api/types';
+import { useLiveClock } from '../lib/useLiveClock';
 import type { ScreenId } from '../components/AppShell';
 import {
   CONNECTION_FIELD_ID_SUFFIX,
@@ -947,7 +948,7 @@ export function ConnectionsSnapshotsScreen({
           role="alert"
           className="flex items-start justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-800"
         >
-          <span className="min-w-0 break-words">{sampleActionError}</span>
+          <span className="min-w-0 wrap-break-word">{sampleActionError}</span>
           <button
             type="button"
             aria-label="Dismiss sample dataset error"
@@ -1099,7 +1100,7 @@ export function ConnectionsSnapshotsScreen({
           )}
           renderRowExtra={(sink) =>
             sink.object_store_url ? (
-              <div className="mt-1 text-xs font-mono text-slate-600 whitespace-normal break-words [overflow-wrap:anywhere]">
+              <div className="mt-1 text-xs font-mono text-slate-600 whitespace-normal wrap-anywhere">
                 {sink.object_store_url}
               </div>
             ) : null
@@ -1248,7 +1249,7 @@ export function ConnectionsSnapshotsScreen({
 
 const WORKER_PENDING_TIMEOUT_MS = 15_000;
 
-function formatRelativeTime(iso: string, nowMs: number): string {
+function formatRelativeTime(iso: string, nowMs: number = Date.now()): string {
   const diffMs = nowMs - Date.parse(iso);
   if (Number.isNaN(diffMs) || diffMs < 1_000) return 'just now';
   const secs = Math.floor(diffMs / 1_000);
@@ -1274,7 +1275,7 @@ function DiscoveryStatusStrip({
   headingRef,
 }: {
   job: DiscoveryJob;
-  nowMs: number;
+  nowMs?: number;
   pendingTimedOut: boolean;
   canScan: boolean;
   isTriggering: boolean;
@@ -1518,7 +1519,7 @@ function DiscoveryStatusStrip({
         <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
           <div className="inline-flex flex-wrap items-center gap-2 min-w-0">
             {triggerBadge}
-            <span role="alert" className="min-w-0 break-words">
+            <span role="alert" className="min-w-0 wrap-break-word">
               <strong className="font-semibold">Discovery scan failed:</strong>{' '}
               {job.error_detail ?? 'Worker reported an error while scanning this source.'}
             </span>
@@ -1599,20 +1600,15 @@ function ConnectionSnapshots({
     snapshotsQuery.isSuccess,
   ]);
 
-  const [nowMs, setNowMs] = useState(() => Date.now());
-  useEffect(() => {
-    if (!isActiveJob) return;
-    const timer = window.setInterval(() => {
-      setNowMs(Date.now());
-    }, 1_000);
-    return () => window.clearInterval(timer);
-  }, [isActiveJob, latestJob?.id]);
+  const liveNowMs = useLiveClock(isActiveJob);
+  const nowMs = liveNowMs ?? undefined;
 
   const pendingTimedOut =
     isActiveJob &&
     latestJob?.status === 'pending' &&
     !Number.isNaN(Date.parse(latestJob.created_at)) &&
-    nowMs - Date.parse(latestJob.created_at) >= WORKER_PENDING_TIMEOUT_MS;
+    liveNowMs !== null &&
+    liveNowMs - Date.parse(latestJob.created_at) >= WORKER_PENDING_TIMEOUT_MS;
 
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const scanTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -1676,7 +1672,7 @@ function ConnectionSnapshots({
           role="alert"
           className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
         >
-          <span className="min-w-0 break-words">
+          <span className="min-w-0 wrap-break-word">
             <strong className="font-semibold">Unable to check discovery scan status:</strong>{' '}
             {errorMessage(discoveryJobsQuery.error)}
           </span>

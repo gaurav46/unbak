@@ -15,7 +15,6 @@ anyhow.workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 arrow-select.workspace = true
-async-trait.workspace = true
 base64.workspace = true
 clap.workspace = true
 futures.workspace = true
@@ -48,10 +47,12 @@ zeroize.workspace = true
 
 [dev-dependencies]
 arrow-ipc.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 sink-clickhouse.workspace = true
 source-postgres.workspace = true
 unbak-deid.workspace = true
+unbak-server = { workspace = true, features = ["test-support"] }
 unbak-testkit.workspace = true
 unbak-types.workspace = true
 

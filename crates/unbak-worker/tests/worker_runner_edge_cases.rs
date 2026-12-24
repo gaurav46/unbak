@@ -544,7 +544,6 @@ fn mk_run_partition(pid: &str) -> RunPartition {
     }
 }
 
-#[async_trait]
 impl PartitionLeaseClient for MockLeaseClient {
     async fn lease_next(
         &self,
@@ -615,7 +614,6 @@ impl PartitionLeaseClient for MockLeaseClient {
 macro_rules! impl_noop_discovery_and_probe {
     ($($ty:ty),+ $(,)?) => {
         $(
-            #[async_trait]
             impl DiscoveryLeaseClient for $ty {
                 async fn lease_next_discovery(
                     &self,
@@ -652,7 +650,6 @@ macro_rules! impl_noop_discovery_and_probe {
                 }
             }
 
-            #[async_trait]
             impl unbak_worker::ProbeLeaseClient for $ty {
                 async fn lease_next_probe(
                     &self,
@@ -805,7 +802,6 @@ impl MockDiscoveryLeaseClient {
     }
 }
 
-#[async_trait]
 impl PartitionLeaseClient for MockDiscoveryLeaseClient {
     async fn lease_next(
         &self,
@@ -885,7 +881,6 @@ impl PartitionLeaseClient for MockDiscoveryLeaseClient {
     }
 }
 
-#[async_trait]
 impl DiscoveryLeaseClient for MockDiscoveryLeaseClient {
     async fn lease_next_discovery(
         &self,
@@ -927,7 +922,6 @@ impl DiscoveryLeaseClient for MockDiscoveryLeaseClient {
     }
 }
 
-#[async_trait]
 impl unbak_worker::ProbeLeaseClient for MockDiscoveryLeaseClient {
     async fn lease_next_probe(
         &self,
@@ -1099,7 +1093,6 @@ impl RecordingLogLeaseClient {
     }
 }
 
-#[async_trait]
 impl PartitionLeaseClient for RecordingLogLeaseClient {
     async fn lease_next(
         &self,

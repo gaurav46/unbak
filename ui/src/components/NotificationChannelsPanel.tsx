@@ -1066,7 +1066,7 @@ export function NotificationChannelsPanel({
               <h2
                 ref={configuredChannelsHeadingRef}
                 tabIndex={-1}
-                className="text-base font-semibold text-slate-900 focus:outline-none"
+                className="text-base font-semibold text-slate-900 focus-ring-visible"
               >
                 Configured Channels
               </h2>
@@ -1147,7 +1147,7 @@ export function NotificationChannelsPanel({
                               <Globe className="h-3.5 w-3.5" aria-hidden="true" />
                             )}
                           </span>
-                          <span className="text-sm font-semibold text-slate-900 break-words">
+                          <span className="text-sm font-semibold text-slate-900 wrap-break-word">
                             {channel.name}
                           </span>
                           <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700">
@@ -1983,7 +1983,7 @@ export function NotificationChannelsPanel({
                             {badge.label}
                           </span>
                           {delivery.error_detail && (
-                            <div className="mt-1 max-w-xs text-[11px] text-slate-500 break-words">
+                            <div className="mt-1 max-w-xs text-[11px] text-slate-500 wrap-break-word">
                               {delivery.error_detail}
                             </div>
                           )}
@@ -2056,7 +2056,7 @@ export function NotificationChannelsPanel({
                                   <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                                     Request Payload Preview (metadata-only)
                                   </div>
-                                  <pre className="max-h-56 overflow-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-slate-800 whitespace-pre-wrap break-words">
+                                  <pre className="max-h-56 overflow-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-slate-800 whitespace-pre-wrap wrap-break-word">
                                     {formatPayloadPreview(delivery.request_payload_preview)}
                                   </pre>
                                 </div>
@@ -2064,7 +2064,7 @@ export function NotificationChannelsPanel({
                                   <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                                     Receiver Response Snippet
                                   </div>
-                                  <pre className="max-h-56 overflow-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-slate-800 whitespace-pre-wrap break-words">
+                                  <pre className="max-h-56 overflow-auto rounded-lg border border-slate-200 bg-white p-3 font-mono text-[11px] text-slate-800 whitespace-pre-wrap wrap-break-word">
                                     {delivery.response_body_snippet ?? 'No response body returned.'}
                                   </pre>
                                 </div>

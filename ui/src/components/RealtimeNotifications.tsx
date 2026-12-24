@@ -518,7 +518,7 @@ export function RealtimeHeaderControls({
                         <div className="min-w-0 flex-1">
                           <div className="flex items-start justify-between gap-2">
                             <p
-                              className={`break-words ${
+                              className={`wrap-break-word ${
                                 read ? 'font-medium text-slate-800' : 'font-semibold text-slate-900'
                               }`}
                             >
@@ -660,7 +660,7 @@ export function RealtimeToastStack({ onNavigate }: RealtimeToastStackProps) {
           >
             <Icon className="h-4 w-4 shrink-0 mt-0.5" aria-hidden="true" />
             <div className="min-w-0 flex-1 space-y-1">
-              <div className="font-semibold break-words">{event.summary}</div>
+              <div className="font-semibold wrap-break-word">{event.summary}</div>
               {targetRoute && destinationLabel && (
                 <button
                   type="button"

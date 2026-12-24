@@ -335,7 +335,7 @@ export function AppShell({
             className="relative flex min-w-0 flex-1 lg:flex-none lg:w-full lg:flex-col"
           >
             {navScrollState.canScrollLeft && (
-              <div className="lg:hidden pointer-events-none absolute inset-y-0 left-0 z-10 flex items-center pl-0.5 pr-5 bg-gradient-to-r from-surface-container-low via-surface-container-low/95 to-transparent">
+              <div className="lg:hidden pointer-events-none absolute inset-y-0 left-0 z-10 flex items-center pl-0.5 pr-5 bg-linear-to-r from-surface-container-low via-surface-container-low/95 to-transparent">
                 <button
                   type="button"
                   aria-label="Scroll navigation left"
@@ -445,7 +445,7 @@ export function AppShell({
             </nav>
 
             {navScrollState.canScrollRight && (
-              <div className="lg:hidden pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center pl-5 pr-0.5 bg-gradient-to-l from-surface-container-low via-surface-container-low/95 to-transparent">
+              <div className="lg:hidden pointer-events-none absolute inset-y-0 right-0 z-10 flex items-center pl-5 pr-0.5 bg-linear-to-l from-surface-container-low via-surface-container-low/95 to-transparent">
                 <button
                   type="button"
                   aria-label="Scroll navigation right"
@@ -516,7 +516,7 @@ export function AppShell({
         >
           <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1.5 sm:gap-4">
             <div className="min-w-0 flex-1 sm:flex-initial">
-              <h1 className="text-base sm:text-[22px] leading-snug sm:leading-7 font-semibold sm:font-medium text-on-surface whitespace-normal break-words">
+              <h1 className="text-base sm:text-[22px] leading-snug sm:leading-7 font-semibold sm:font-medium text-on-surface whitespace-normal wrap-break-word">
                 {activeNav.label}
               </h1>
               <p className="hidden sm:block text-sm text-on-surface-variant">
@@ -572,7 +572,7 @@ export function AppShell({
                         aria-label="Account menu"
                         tabIndex={-1}
                         onKeyDown={handleDesktopMenuKeyDown}
-                        className="absolute right-0 top-full mt-2 z-40 w-56 rounded-xl border border-outline bg-white shadow-lg p-1.5 space-y-0.5 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                        className="absolute right-0 top-full mt-2 z-40 w-56 rounded-xl border border-outline bg-white shadow-lg p-1.5 space-y-0.5 focus-ring-visible"
                       >
                         <a
                           href={accountHref}
@@ -660,7 +660,7 @@ export function AppShell({
                     role="dialog"
                     aria-label="Account and theme menu"
                     tabIndex={-1}
-                    className="sm:hidden absolute right-0 top-full mt-2 z-40 w-64 max-w-[calc(100vw-1.75rem)] rounded-xl border border-outline bg-white shadow-lg p-3 space-y-3 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                    className="sm:hidden absolute right-0 top-full mt-2 z-40 w-64 max-w-[calc(100vw-1.75rem)] rounded-xl border border-outline bg-white shadow-lg p-3 space-y-3 focus-ring-visible"
                   >
                     <div className="space-y-2 border-b border-slate-200 pb-2.5">
                       <div className="flex items-center gap-2 text-sm text-on-surface">
@@ -741,7 +741,7 @@ export function AppShell({
           ref={mainRef}
           id="main-content"
           tabIndex={-1}
-          className="flex-1 p-4 sm:p-6 2xl:px-8 max-w-7xl 2xl:max-w-[1600px] min-[2400px]:max-w-[2000px] w-full mx-auto focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+          className="flex-1 p-4 sm:p-6 2xl:px-8 max-w-7xl 2xl:max-w-[1600px] min-[2400px]:max-w-[2000px] w-full mx-auto focus-ring-visible"
         >
           {showEphemeralBanner && (
             <section

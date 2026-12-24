@@ -1134,4 +1134,16 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it('applies focus-ring-visible to the Configured Channels programmatic focus heading', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const heading = await screen.findByRole('heading', { name: /configured channels/i, level: 2 });
+
+    expect(heading).toHaveAttribute('tabindex', '-1');
+    expect(heading).toHaveClass('focus-ring-visible');
+    expect(heading).not.toHaveClass('focus:outline-none');
+  });
 });

@@ -1,7 +1,18 @@
 import type { Run, RunPartition } from '../api/types';
 import { formatDuration, formatNumber } from './format';
 
-export type TableRollupStatus = 'failed' | 'running' | 'pending' | 'completed';
+export type TableRollupStatus = 'failed' | 'running' | 'stopped' | 'pending' | 'completed';
+
+const ACTIVE_RUN_STATUSES: readonly Run['status'][] = [
+  'planned',
+  'running',
+  'committing',
+  'post_job',
+];
+
+export function isActiveRunStatus(status: Run['status']): boolean {
+  return ACTIVE_RUN_STATUSES.includes(status);
+}
 
 export interface StaticTableRollup {
   tableKey: string;
@@ -62,8 +73,9 @@ export interface FormattedThroughput {
 const TABLE_STATUS_ORDER: Record<TableRollupStatus, number> = {
   failed: 0,
   running: 1,
-  pending: 2,
-  completed: 3,
+  stopped: 2,
+  pending: 3,
+  completed: 4,
 };
 
 const BYTES_PER_MIB = 1024 * 1024;
@@ -153,7 +165,8 @@ export function buildStaticTableRollups(
     }
   }
 
-  const isRunAborted = runContext?.runStatus === 'aborted';
+  const isRunActive =
+    runContext?.runStatus === undefined || isActiveRunStatus(runContext.runStatus);
   const runFinishedAt = runContext?.runFinishedAt ?? null;
   const runFinishedMs = parseTimestampMs(runFinishedAt);
 
@@ -211,13 +224,17 @@ export function buildStaticTableRollups(
     }
 
     const totalPartitions = groupParts.length;
+    const hasInFlightOrPartialWork =
+      leasedPartitions > 0 ||
+      retryingPartitions > 0 ||
+      (completedPartitions > 0 && pendingPartitions > 0);
     const status: TableRollupStatus =
       failedPartitions > 0
         ? 'failed'
-        : leasedPartitions > 0 ||
-            (!isRunAborted && retryingPartitions > 0) ||
-            (completedPartitions > 0 && pendingPartitions > 0)
-          ? 'running'
+        : hasInFlightOrPartialWork
+          ? isRunActive
+            ? 'running'
+            : 'stopped'
           : totalPartitions > 0 && completedPartitions === totalPartitions
             ? 'completed'
             : 'pending';

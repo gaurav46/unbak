@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
@@ -34,9 +35,11 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import { errorMessage } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -349,7 +352,7 @@ export function PolicyEditorScreen({
                   <h2
                     ref={policiesHeadingRef}
                     tabIndex={-1}
-                    className="text-sm font-semibold text-slate-900 focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+                    className="text-sm font-semibold text-slate-900 focus-ring-visible"
                   >
                     Policies
                   </h2>
@@ -767,6 +770,268 @@ function CreatePolicyForm({
   );
 }
 
+const TABLE_SIDEBAR_ROW_ESTIMATE_PX = 36;
+const TABLE_SIDEBAR_ROW_GAP_PX = 4;
+const TABLE_SIDEBAR_INITIAL_RECT = { width: 320, height: 480 } as const;
+
+interface TableDriftSummary {
+  count: number;
+  hasBreaking: boolean;
+}
+
+interface TablePrivacySummary {
+  atRisk: number;
+  atRiskColumns: ReadonlySet<string>;
+}
+
+interface PolicyTableSidebarRowProps {
+  tableKey: string;
+  rowIndex: number;
+  start: number;
+  included: boolean;
+  isTruncate: boolean;
+  isPreserved: boolean;
+  atRiskCount: number;
+  driftCount: number;
+  hasBreakingDrift: boolean;
+  isActiveTable: boolean;
+  editable: boolean;
+  onToggleTable: (key: string, include: boolean) => void;
+  onSelectTable: (key: string) => void;
+  measureRef: (node: HTMLLIElement | null) => void;
+}
+
+const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
+  tableKey: key,
+  rowIndex,
+  start,
+  included,
+  isTruncate,
+  isPreserved,
+  atRiskCount,
+  driftCount,
+  hasBreakingDrift,
+  isActiveTable,
+  editable,
+  onToggleTable,
+  onSelectTable,
+  measureRef,
+}: PolicyTableSidebarRowProps) {
+  return (
+    <li
+      ref={measureRef}
+      data-index={rowIndex}
+      style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: '100%',
+        transform: `translateY(${start}px)`,
+      }}
+      className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50"
+    >
+      <Checkbox
+        aria-label={`Include table ${key}`}
+        checked={included}
+        disabled={!editable}
+        onChange={(e) => onToggleTable(key, e.target.checked)}
+      />
+      <button
+        type="button"
+        aria-pressed={isActiveTable}
+        onClick={() => onSelectTable(key)}
+        className={`flex-1 text-left font-mono text-xs ${
+          isActiveTable ? 'font-bold text-indigo-800' : 'text-slate-700'
+        }`}
+      >
+        {key}
+      </button>
+      {isTruncate && (
+        <span className="shrink-0 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+          Truncate
+        </span>
+      )}
+      {isPreserved && (
+        <span className="shrink-0 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900">
+          Preserved
+        </span>
+      )}
+      {atRiskCount > 0 && (
+        <span
+          data-testid={`table-at-risk-badge-${key}`}
+          title={`${atRiskCount} at-risk sensitive ${atRiskCount === 1 ? 'column' : 'columns'}`}
+          className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums"
+        >
+          {atRiskCount} at risk
+        </span>
+      )}
+      {driftCount > 0 && (
+        <span
+          title={`${driftCount} unresolved schema change(s)`}
+          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
+            hasBreakingDrift ? 'bg-rose-100 text-rose-800' : 'bg-amber-100 text-amber-900'
+          }`}
+        >
+          {driftCount}
+        </span>
+      )}
+    </li>
+  );
+});
+
+/** @testOnly */
+export interface PolicyTableSidebarListProps {
+  filteredTableKeys: readonly string[];
+  tableSearch: string;
+  atRiskOnly: boolean;
+  includedTableModeByKey: ReadonlyMap<string, TableMode>;
+  unresolvedDriftSummaryByTable: ReadonlyMap<string, TableDriftSummary>;
+  tablePrivacyByRef: ReadonlyMap<string, TablePrivacySummary>;
+  activeTableKey: string | null;
+  editable: boolean;
+  onToggleTable: (key: string, include: boolean) => void;
+  onSelectTable: (key: string) => void;
+}
+
+/** @testOnly */
+export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
+  filteredTableKeys,
+  tableSearch,
+  atRiskOnly,
+  includedTableModeByKey,
+  unresolvedDriftSummaryByTable,
+  tablePrivacyByRef,
+  activeTableKey,
+  editable,
+  onToggleTable,
+  onSelectTable,
+}: PolicyTableSidebarListProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const prevFilterRef = useRef({ tableSearch, atRiskOnly });
+  const lastInternalSelectedKeyRef = useRef<string | null>(null);
+  const lastScrolledExternalKeyRef = useRef<string | null>(null);
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: filteredTableKeys.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => TABLE_SIDEBAR_ROW_ESTIMATE_PX,
+    gap: TABLE_SIDEBAR_ROW_GAP_PX,
+    overscan: 8,
+    initialRect: TABLE_SIDEBAR_INITIAL_RECT,
+    measureElement: (element) => {
+      const height = element.getBoundingClientRect().height;
+      return height > 0 ? height : TABLE_SIDEBAR_ROW_ESTIMATE_PX;
+    },
+    observeElementRect: observeElementRectWithFallback,
+  });
+
+  const handleRowSelect = useCallback(
+    (key: string) => {
+      lastInternalSelectedKeyRef.current = key;
+      onSelectTable(key);
+    },
+    [onSelectTable],
+  );
+
+  const handleRowToggle = useCallback(
+    (key: string, include: boolean) => {
+      lastInternalSelectedKeyRef.current = key;
+      onToggleTable(key, include);
+    },
+    [onToggleTable],
+  );
+
+  useEffect(() => {
+    const prev = prevFilterRef.current;
+    if (prev.tableSearch !== tableSearch || prev.atRiskOnly !== atRiskOnly) {
+      prevFilterRef.current = { tableSearch, atRiskOnly };
+      if (scrollContainerRef.current) {
+        rowVirtualizer.scrollToOffset(0);
+      }
+    }
+  }, [tableSearch, atRiskOnly, rowVirtualizer]);
+
+  useEffect(() => {
+    if (!activeTableKey) {
+      lastInternalSelectedKeyRef.current = null;
+      lastScrolledExternalKeyRef.current = null;
+      return;
+    }
+    if (lastInternalSelectedKeyRef.current === activeTableKey) {
+      lastInternalSelectedKeyRef.current = null;
+      lastScrolledExternalKeyRef.current = activeTableKey;
+      return;
+    }
+    if (lastScrolledExternalKeyRef.current === activeTableKey) {
+      return;
+    }
+    const idx = filteredTableKeys.indexOf(activeTableKey);
+    if (idx >= 0) {
+      lastScrolledExternalKeyRef.current = activeTableKey;
+      rowVirtualizer.scrollToIndex(idx, { align: 'auto' });
+    }
+  }, [activeTableKey, filteredTableKeys, rowVirtualizer]);
+
+  if (filteredTableKeys.length === 0) {
+    return (
+      <div className="px-4 py-4 text-xs text-slate-500">
+        No tables match &ldquo;{tableSearch.trim()}&rdquo;.
+      </div>
+    );
+  }
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+
+  return (
+    <ScrollableRegion
+      ref={scrollContainerRef}
+      axis="y"
+      ariaLabel="Filtered tables"
+      className="max-h-[480px] p-2"
+    >
+      <ul
+        style={{
+          height: `${totalHeight}px`,
+          position: 'relative',
+        }}
+      >
+        {virtualRows.map((virtualRow) => {
+          const key = filteredTableKeys[virtualRow.index];
+          if (key === undefined) return null;
+          const tableMode = includedTableModeByKey.get(key);
+          const included = tableMode !== undefined;
+          const isTruncate = tableMode === 'truncate';
+          const isPreserved = tableMode === 'preserve_destination';
+          const driftSummary = unresolvedDriftSummaryByTable.get(key);
+          const atRiskCount = tablePrivacyByRef.get(key)?.atRisk ?? 0;
+          const isActiveTable = activeTableKey === key;
+          return (
+            <PolicyTableSidebarRow
+              key={key}
+              tableKey={key}
+              rowIndex={virtualRow.index}
+              start={virtualRow.start}
+              included={included}
+              isTruncate={isTruncate}
+              isPreserved={isPreserved}
+              atRiskCount={atRiskCount}
+              driftCount={driftSummary?.count ?? 0}
+              hasBreakingDrift={driftSummary?.hasBreaking ?? false}
+              isActiveTable={isActiveTable}
+              editable={editable}
+              onToggleTable={handleRowToggle}
+              onSelectTable={handleRowSelect}
+              measureRef={rowVirtualizer.measureElement}
+            />
+          );
+        })}
+      </ul>
+    </ScrollableRegion>
+  );
+});
+
 interface PolicyVersionEditorProps {
   policy: Policy;
   routeTable: string | null;
@@ -869,6 +1134,16 @@ function PolicyVersionEditor({
     }
     return map;
   }, [unresolvedDriftQuery.data]);
+  const unresolvedDriftSummaryByTable = useMemo(() => {
+    const map = new Map<string, TableDriftSummary>();
+    for (const [key, changes] of unresolvedDriftByTable) {
+      map.set(key, {
+        count: changes.length,
+        hasBreaking: changes.some((d) => d.severity === 'breaking'),
+      });
+    }
+    return map;
+  }, [unresolvedDriftByTable]);
 
   const [editState, setEditState] = useState<PolicyDraftState | null>(() =>
     loadPolicyDraft(user.id, policy.id),
@@ -1054,6 +1329,12 @@ function PolicyVersionEditor({
   const latestDefinition = latest?.definition;
   const snapshotId = snapshot?.id ?? null;
 
+  const snapshotsReady = !policy.connection_id || !snapshotsQuery.isLoading;
+  const activeVersionQuery = isViewingHistory ? versionQuery : latestVersionQuery;
+  const versionReady =
+    (!isViewingHistory && dirty) || viewedVersionNumber <= 0 || !activeVersionQuery.isLoading;
+  const privacySummaryReady = snapshotsReady && versionReady;
+
   const livePrivacySummaryRequest = useMemo(() => {
     if (isViewingHistory) {
       const projected = viewedDefinition
@@ -1088,12 +1369,15 @@ function PolicyVersionEditor({
   );
   const privacySummaryImmediateScope = `${policy.id}|${isViewingHistory ? 'history' : 'live'}|${viewedVersionNumber ?? ''}|${snapshot?.id ?? ''}`;
 
-  const [debouncedPrivacySummaryRequest, setDebouncedPrivacySummaryRequest] = useState(
-    () => livePrivacySummaryRequest,
-  );
+  const [debouncedPrivacySummary, setDebouncedPrivacySummary] = useState(() => ({
+    scope: privacySummaryImmediateScope,
+    request: livePrivacySummaryRequest,
+    ready: privacySummaryReady,
+  }));
   const privacySummaryTimerRef = useRef<number | null>(null);
   const dispatchedPrivacyHashRef = useRef<string>(livePrivacySummaryHash);
   const dispatchedPrivacyScopeRef = useRef<string>(privacySummaryImmediateScope);
+  const wasPrivacySummaryReadyRef = useRef<boolean>(privacySummaryReady);
   const pendingPrivacyHashRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -1105,15 +1389,31 @@ function PolicyVersionEditor({
       pendingPrivacyHashRef.current = null;
     };
 
+    if (!privacySummaryReady) {
+      cancelTimer();
+      wasPrivacySummaryReadyRef.current = false;
+      return;
+    }
+
+    const becameReady = !wasPrivacySummaryReadyRef.current;
     const scopeChanged = dispatchedPrivacyScopeRef.current !== privacySummaryImmediateScope;
-    const shouldDispatchImmediately = scopeChanged || isViewingHistory || !dirty;
+    const shouldDispatchImmediately = becameReady || scopeChanged || isViewingHistory || !dirty;
 
     if (shouldDispatchImmediately) {
       cancelTimer();
-      if (scopeChanged || dispatchedPrivacyHashRef.current !== livePrivacySummaryHash) {
+      if (
+        becameReady ||
+        scopeChanged ||
+        dispatchedPrivacyHashRef.current !== livePrivacySummaryHash
+      ) {
+        wasPrivacySummaryReadyRef.current = true;
         dispatchedPrivacyScopeRef.current = privacySummaryImmediateScope;
         dispatchedPrivacyHashRef.current = livePrivacySummaryHash;
-        setDebouncedPrivacySummaryRequest(livePrivacySummaryRequest);
+        setDebouncedPrivacySummary({
+          scope: privacySummaryImmediateScope,
+          request: livePrivacySummaryRequest,
+          ready: true,
+        });
       }
       return;
     }
@@ -1134,9 +1434,14 @@ function PolicyVersionEditor({
     privacySummaryTimerRef.current = window.setTimeout(() => {
       privacySummaryTimerRef.current = null;
       pendingPrivacyHashRef.current = null;
+      wasPrivacySummaryReadyRef.current = true;
       dispatchedPrivacyScopeRef.current = privacySummaryImmediateScope;
       dispatchedPrivacyHashRef.current = livePrivacySummaryHash;
-      setDebouncedPrivacySummaryRequest(livePrivacySummaryRequest);
+      setDebouncedPrivacySummary({
+        scope: privacySummaryImmediateScope,
+        request: livePrivacySummaryRequest,
+        ready: true,
+      });
     }, POLICY_DRAFT_SAVE_DEBOUNCE_MS);
   }, [
     dirty,
@@ -1144,6 +1449,7 @@ function PolicyVersionEditor({
     livePrivacySummaryHash,
     livePrivacySummaryRequest,
     privacySummaryImmediateScope,
+    privacySummaryReady,
   ]);
 
   useEffect(() => {
@@ -1155,7 +1461,16 @@ function PolicyVersionEditor({
     };
   }, []);
 
-  const privacySummaryQuery = usePolicyPrivacySummary(policy.id, debouncedPrivacySummaryRequest);
+  const isDebouncedPrivacySummaryInSync =
+    debouncedPrivacySummary.ready && debouncedPrivacySummary.scope === privacySummaryImmediateScope;
+  const effectivePrivacySummaryRequest =
+    !isDebouncedPrivacySummaryInSync || isViewingHistory || !dirty
+      ? livePrivacySummaryRequest
+      : debouncedPrivacySummary.request;
+
+  const privacySummaryQuery = usePolicyPrivacySummary(policy.id, effectivePrivacySummaryRequest, {
+    enabled: privacySummaryReady,
+  });
   const privacySummary = privacySummaryQuery.data;
 
   const tablePrivacyByRef = useMemo(() => {
@@ -1216,12 +1531,22 @@ function PolicyVersionEditor({
     () => decodeSubsettingTablesKey(subsettingTablesKey),
     [subsettingTablesKey],
   );
+  const includedTableModeByKey = useMemo(() => {
+    const map = new Map<string, TableMode>();
+    for (const t of subsettingTables) {
+      const k = tableKey(t);
+      if (!map.has(k)) {
+        map.set(k, t.mode ?? 'de_identify');
+      }
+    }
+    return map;
+  }, [subsettingTables]);
 
   const allTableKeys = useMemo(() => {
     const keys = new Set(catalogTableByKey.keys());
-    for (const k of tableRuleByKey.keys()) keys.add(k);
+    for (const k of includedTableModeByKey.keys()) keys.add(k);
     return [...keys];
-  }, [catalogTableByKey, tableRuleByKey]);
+  }, [catalogTableByKey, includedTableModeByKey]);
   const visibleTableKeys = useMemo(
     () =>
       atRiskOnly
@@ -1250,14 +1575,17 @@ function PolicyVersionEditor({
     [activeKey, tablePrivacyByRef],
   );
 
-  const handleSelectTable = (key: string) => {
-    setEditorViewMode('table');
-    if (onSelectTable) {
-      onSelectTable(policy.id, key);
-    } else {
-      setLocalSelectedTable(key);
-    }
-  };
+  const handleSelectTable = useCallback(
+    (key: string) => {
+      setEditorViewMode('table');
+      if (onSelectTable) {
+        onSelectTable(policy.id, key);
+      } else {
+        setLocalSelectedTable(key);
+      }
+    },
+    [onSelectTable, policy.id],
+  );
 
   const updateDraftState = useCallback(
     (nextDraft: PolicyDefinition | ((current: PolicyDefinition) => PolicyDefinition)) => {
@@ -1291,11 +1619,14 @@ function PolicyVersionEditor({
     [policy.id, policy.name, policy.latest_version, latest],
   );
 
-  const update = (mutator: (tables: PolicyTableRule[]) => PolicyTableRule[]) => {
-    setPendingUndo(null);
-    updateDraftState((current) => ({ ...current, tables: mutator(current.tables) }));
-    setMessage(null);
-  };
+  const update = useCallback(
+    (mutator: (tables: PolicyTableRule[]) => PolicyTableRule[]) => {
+      setPendingUndo(null);
+      updateDraftState((current) => ({ ...current, tables: mutator(current.tables) }));
+      setMessage(null);
+    },
+    [updateDraftState, setMessage],
+  );
 
   const updateSubsetting = useCallback(
     (nextSubsetting: PolicySubsettingConfig | null) => {
@@ -1351,18 +1682,21 @@ function PolicyVersionEditor({
     });
   };
 
-  const toggleTable = (key: string, include: boolean) => {
-    const [schema_name = '', ...rest] = key.split('.');
-    const table_name = rest.join('.');
-    update((tables) =>
-      include
-        ? [...tables, { schema_name, table_name, columns: [], rows: [] }]
-        : tables.filter((t) => tableKey(t) !== key),
-    );
-    if (editorViewMode === 'table') {
-      handleSelectTable(key);
-    }
-  };
+  const toggleTable = useCallback(
+    (key: string, include: boolean) => {
+      const [schema_name = '', ...rest] = key.split('.');
+      const table_name = rest.join('.');
+      update((tables) =>
+        include
+          ? [...tables, { schema_name, table_name, columns: [], rows: [] }]
+          : tables.filter((t) => tableKey(t) !== key),
+      );
+      if (editorViewMode === 'table') {
+        handleSelectTable(key);
+      }
+    },
+    [editorViewMode, handleSelectTable, update],
+  );
 
   const handleApplyRecommendedRules = (rules: readonly AppliedRecommendedRule[]) => {
     if (!editable || rules.length === 0) return;
@@ -2233,7 +2567,7 @@ function PolicyVersionEditor({
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <RotateCcw className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-                <span className="break-words">{pendingUndo.message}</span>
+                <span className="wrap-break-word">{pendingUndo.message}</span>
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 <button
@@ -2798,7 +3132,7 @@ function PolicyVersionEditor({
 
       <PrivacyHubSummaryStrip
         summary={privacySummary}
-        isLoading={privacySummaryQuery.isLoading}
+        isLoading={privacySummaryQuery.isLoading || !privacySummaryReady}
         isFetching={privacySummaryQuery.isFetching}
         error={privacySummaryQuery.error}
         onRetry={() => void privacySummaryQuery.refetch()}
@@ -2812,6 +3146,7 @@ function PolicyVersionEditor({
         key={`${policy.id}:${(isViewingHistory ? viewedVersion?.id : latest?.id) ?? `v${viewedVersionNumber}`}`}
         policyId={policy.id}
         snapshotId={snapshot?.id ?? null}
+        snapshotReady={snapshotsReady}
         tables={subsettingTables}
         catalogTables={catalogTables}
         subsetting={displayedDefinition.subsetting}
@@ -2919,78 +3254,18 @@ function PolicyVersionEditor({
               </div>
             }
           >
-            {filteredTableKeys.length === 0 ? (
-              <div className="px-4 py-4 text-xs text-slate-500">
-                No tables match &ldquo;{tableSearch.trim()}&rdquo;.
-              </div>
-            ) : (
-              <ul className="p-2 space-y-1">
-                {filteredTableKeys.map((key) => {
-                  const includedRule = tableRuleByKey.get(key);
-                  const included = Boolean(includedRule);
-                  const isTruncate = includedRule?.mode === 'truncate';
-                  const isPreserved = includedRule?.mode === 'preserve_destination';
-                  const tableDrift = unresolvedDriftByTable.get(key) ?? [];
-                  const hasBreakingDrift = tableDrift.some((d) => d.severity === 'breaking');
-                  const tableAtRisk = tablePrivacyByRef.get(key)?.atRisk ?? 0;
-                  const isActiveTable = editorViewMode === 'table' && activeKey === key;
-                  return (
-                    <li
-                      key={key}
-                      className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50"
-                    >
-                      <Checkbox
-                        aria-label={`Include table ${key}`}
-                        checked={included}
-                        disabled={!editable}
-                        onChange={(e) => toggleTable(key, e.target.checked)}
-                      />
-                      <button
-                        type="button"
-                        aria-pressed={isActiveTable}
-                        onClick={() => handleSelectTable(key)}
-                        className={`flex-1 text-left font-mono text-xs ${
-                          isActiveTable ? 'font-bold text-indigo-800' : 'text-slate-700'
-                        }`}
-                      >
-                        {key}
-                      </button>
-                      {isTruncate && (
-                        <span className="shrink-0 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
-                          Truncate
-                        </span>
-                      )}
-                      {isPreserved && (
-                        <span className="shrink-0 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900">
-                          Preserved
-                        </span>
-                      )}
-                      {tableAtRisk > 0 && (
-                        <span
-                          data-testid={`table-at-risk-badge-${key}`}
-                          title={`${tableAtRisk} at-risk sensitive ${tableAtRisk === 1 ? 'column' : 'columns'}`}
-                          className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums"
-                        >
-                          {tableAtRisk} at risk
-                        </span>
-                      )}
-                      {tableDrift.length > 0 && (
-                        <span
-                          title={`${tableDrift.length} unresolved schema change(s)`}
-                          className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] font-bold ${
-                            hasBreakingDrift
-                              ? 'bg-rose-100 text-rose-800'
-                              : 'bg-amber-100 text-amber-900'
-                          }`}
-                        >
-                          {tableDrift.length}
-                        </span>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
+            <PolicyTableSidebarList
+              filteredTableKeys={filteredTableKeys}
+              tableSearch={tableSearch}
+              atRiskOnly={atRiskOnly}
+              includedTableModeByKey={includedTableModeByKey}
+              unresolvedDriftSummaryByTable={unresolvedDriftSummaryByTable}
+              tablePrivacyByRef={tablePrivacyByRef}
+              activeTableKey={editorViewMode === 'table' ? activeKey : null}
+              editable={editable}
+              onToggleTable={toggleTable}
+              onSelectTable={handleSelectTable}
+            />
           </AsyncSection>
         </section>
 

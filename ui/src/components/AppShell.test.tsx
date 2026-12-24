@@ -25,7 +25,7 @@ describe('AppShell', () => {
 
     expect(main).toHaveAttribute('id', 'main-content');
     expect(main).toHaveAttribute('tabindex', '-1');
-    expect(main).toHaveClass('focus:outline-none', 'focus-visible:outline-2');
+    expect(main).toHaveClass('focus-ring-visible');
 
     await user.tab();
     expect(document.activeElement).toBe(skipLink);
@@ -464,7 +464,12 @@ describe('AppShell sticky header offset', () => {
     });
 
     expect(heading).not.toHaveClass('truncate');
-    expect(heading).toHaveClass('whitespace-normal', 'break-words', 'leading-snug', 'sm:leading-7');
+    expect(heading).toHaveClass(
+      'whitespace-normal',
+      'wrap-break-word',
+      'leading-snug',
+      'sm:leading-7',
+    );
     expect(heading.parentElement?.parentElement).toHaveClass('flex-wrap');
   });
 

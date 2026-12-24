@@ -150,6 +150,9 @@ describe('ModalDialog', () => {
     );
 
     const dialog = screen.getByRole('dialog', { name: /busy modal/i });
+    expect(dialog).toHaveAttribute('tabindex', '-1');
+    expect(dialog).toHaveClass('focus-ring-visible');
+    expect(dialog).not.toHaveClass('focus:outline-none');
     expect(dialog).toHaveFocus();
 
     await user.keyboard('{Escape}');

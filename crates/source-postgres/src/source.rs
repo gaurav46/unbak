@@ -27,6 +27,10 @@ use async_trait::async_trait;
 use futures::{Stream, StreamExt, stream};
 use tokio::sync::{Mutex as AsyncMutex, RwLock as AsyncRwLock, mpsc};
 use tokio_util::sync::CancellationToken;
+use unbak_core::channel::{
+    RecvOutcome, ReserveOutcome, SendOutcome, recv_cancellable, reserve_cancellable,
+    send_cancellable,
+};
 use unbak_core::{
     BudgetPermit, ByteBudget, Catalog, Ctx, Error as CoreError, Partition, PartitionSpec,
     Projection, ReadMode, ReadPlan, Result as CoreResult, SampleRequest, Selection,
@@ -800,79 +804,6 @@ async fn send_decoded_batch(
     let batch_permit = budget.acquire_cancellable(batch_bytes, cancel).await?;
     slot.send(Ok((batch, batch_permit)));
     Ok(SendOutcome::Sent)
-}
-
-enum SendOutcome {
-    Sent,
-    Closed,
-    Cancelled,
-}
-
-async fn send_cancellable<T>(
-    tx: &mpsc::Sender<T>,
-    cancel: &CancellationToken,
-    item: T,
-) -> SendOutcome {
-    if cancel.is_cancelled() {
-        return SendOutcome::Cancelled;
-    }
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => SendOutcome::Cancelled,
-        res = tx.send(item) => {
-            if res.is_ok() {
-                SendOutcome::Sent
-            } else {
-                SendOutcome::Closed
-            }
-        }
-    }
-}
-
-enum ReserveOutcome<'a, T> {
-    Permit(mpsc::Permit<'a, T>),
-    Closed,
-    Cancelled,
-}
-
-async fn reserve_cancellable<'a, T>(
-    tx: &'a mpsc::Sender<T>,
-    cancel: &CancellationToken,
-) -> ReserveOutcome<'a, T> {
-    if cancel.is_cancelled() {
-        return ReserveOutcome::Cancelled;
-    }
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => ReserveOutcome::Cancelled,
-        res = tx.reserve() => match res {
-            Ok(permit) => ReserveOutcome::Permit(permit),
-            Err(_) => ReserveOutcome::Closed,
-        }
-    }
-}
-
-enum RecvOutcome<T> {
-    Item(T),
-    Closed,
-    Cancelled,
-}
-
-async fn recv_cancellable<T>(
-    rx: &mut mpsc::Receiver<T>,
-    cancel: &CancellationToken,
-) -> RecvOutcome<T> {
-    if cancel.is_cancelled() {
-        return RecvOutcome::Cancelled;
-    }
-    tokio::select! {
-        biased;
-        () = cancel.cancelled() => RecvOutcome::Cancelled,
-        item = rx.recv() => match item {
-            Some(value) => RecvOutcome::Item(value),
-            None => RecvOutcome::Closed,
-        }
-    }
 }
 
 struct WorkerSummary {

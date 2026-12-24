@@ -1486,7 +1486,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-                <span className="break-words">{sessionConfirmation}</span>
+                <span className="wrap-break-word">{sessionConfirmation}</span>
               </div>
               <button
                 type="button"
@@ -1628,7 +1628,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               id="personal-api-tokens-heading"
               ref={tokensHeadingRef}
               tabIndex={-1}
-              className="text-base font-semibold text-on-surface focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+              className="text-base font-semibold text-on-surface focus-ring-visible"
             >
               Personal API Tokens
             </h2>
@@ -1670,7 +1670,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-                <span className="break-words">{revokedConfirmation}</span>
+                <span className="wrap-break-word">{revokedConfirmation}</span>
               </div>
               <button
                 type="button"
@@ -1694,7 +1694,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             >
               <div className="flex items-center gap-2.5 min-w-0">
                 <AlertTriangle className="h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
-                <span className="break-words">{revokedRevealNotice}</span>
+                <span className="wrap-break-word">{revokedRevealNotice}</span>
               </div>
               <button
                 type="button"

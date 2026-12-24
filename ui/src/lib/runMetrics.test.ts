@@ -305,13 +305,120 @@ describe('runMetrics', () => {
     expect(activeRollups[0]!.status).toBe('running');
     expect(activeRollups[0]!.elapsedSeconds).toBe(60);
 
-    // On an aborted run, a backed-off pending partition is no longer actively running.
+    // On an aborted run, a backed-off pending partition is halted rather than running or untouched pending.
     const abortedRollups = buildTableRollups(partitions, Date.parse('2026-12-23T10:10:00Z'), {
       runStatus: 'aborted',
       runFinishedAt: '2026-12-23T10:01:15Z',
     });
-    expect(abortedRollups[0]!.status).toBe('pending');
+    expect(abortedRollups[0]!.status).toBe('stopped');
     expect(abortedRollups[0]!.elapsedSeconds).toBe(75);
+  });
+
+  it('classifies halted tables as stopped and never returns running on aborted, failed, or committed runs', () => {
+    const partitions: RunPartition[] = [
+      // Failed table (failed + completed)
+      makePartition({
+        id: 't-fail-1',
+        partition_id: 'orders-0',
+        table_schema: 'dbo',
+        table_name: 'Orders',
+        status: 'failed',
+        error_kind: 'permanent',
+      }),
+      makePartition({
+        id: 't-fail-2',
+        partition_id: 'orders-1',
+        table_schema: 'dbo',
+        table_name: 'Orders',
+        status: 'completed',
+      }),
+      // Leased table
+      makePartition({
+        id: 't-leased-1',
+        partition_id: 'patients-0',
+        table_schema: 'dbo',
+        table_name: 'Patients',
+        status: 'leased',
+        lease_owner: 'worker-04',
+      }),
+      // Retrying (backed-off pending) table
+      makePartition({
+        id: 't-retry-1',
+        partition_id: 'claims-0',
+        table_schema: 'dbo',
+        table_name: 'Claims',
+        status: 'pending',
+        next_attempt_at: '2026-12-23T10:02:00Z',
+        error_kind: 'transient',
+      }),
+      // Partial progress table (completed + untouched pending)
+      makePartition({
+        id: 't-partial-1',
+        partition_id: 'visits-0',
+        table_schema: 'dbo',
+        table_name: 'Visits',
+        status: 'completed',
+      }),
+      makePartition({
+        id: 't-partial-2',
+        partition_id: 'visits-1',
+        table_schema: 'dbo',
+        table_name: 'Visits',
+        status: 'pending',
+        next_attempt_at: null,
+      }),
+      // Untouched pending table
+      makePartition({
+        id: 't-pending-1',
+        partition_id: 'audit-0',
+        table_schema: 'dbo',
+        table_name: 'AuditLog',
+        status: 'pending',
+        next_attempt_at: null,
+      }),
+      // Completed table
+      makePartition({
+        id: 't-done-1',
+        partition_id: 'invoices-0',
+        table_schema: 'dbo',
+        table_name: 'Invoices',
+        status: 'completed',
+      }),
+    ];
+
+    for (const runStatus of ['aborted', 'failed', 'committed'] as const) {
+      const rollups = buildStaticTableRollups(partitions, {
+        runStatus,
+        runFinishedAt: '2026-12-23T10:05:00Z',
+      });
+
+      expect(rollups.some((r) => r.status === 'running')).toBe(false);
+      expect(rollups.map((r) => `${r.tableKey}:${r.status}`)).toEqual([
+        'dbo.Orders:failed',
+        'dbo.Claims:stopped',
+        'dbo.Patients:stopped',
+        'dbo.Visits:stopped',
+        'dbo.AuditLog:pending',
+        'dbo.Invoices:completed',
+      ]);
+    }
+
+    // Active runs still classify leased, retrying, and partial tables as running.
+    for (const runStatus of ['planned', 'running', 'committing', 'post_job'] as const) {
+      const rollups = buildStaticTableRollups(partitions, {
+        runStatus,
+        runFinishedAt: null,
+      });
+
+      expect(rollups.map((r) => `${r.tableKey}:${r.status}`)).toEqual([
+        'dbo.Orders:failed',
+        'dbo.Claims:running',
+        'dbo.Patients:running',
+        'dbo.Visits:running',
+        'dbo.AuditLog:pending',
+        'dbo.Invoices:completed',
+      ]);
+    }
   });
 
   it('separates static rollup aggregation from live clock evaluation with identical results to buildTableRollups', () => {
