@@ -442,7 +442,13 @@ impl AtomicNotificationSubscriptionMask {
         (self.words[word].load(Ordering::Acquire) & bit) != 0
     }
 
-    /// Load a snapshot of the current bitmask words.
+    /// Load the current bitmask words.
+    ///
+    /// Each 64-bit word is loaded independently with `Acquire` ordering, so a concurrent
+    /// [`Self::store`] may briefly produce a mixed pair of words here (single-kind checks via
+    /// [`Self::contains`] read only one word and are race-free). Callers that need a strictly
+    /// consistent multi-word mask across concurrent mutations should read
+    /// `NotificationRoutingSubscription::current_snapshot().subscription_mask()`.
     #[must_use]
     pub fn load(&self) -> NotificationSubscriptionMask {
         NotificationSubscriptionMask {
@@ -474,7 +480,8 @@ impl NotificationSubscriptionFilter {
         self.mask.contains(kind)
     }
 
-    /// Load the current [`NotificationSubscriptionMask`].
+    /// Load the current [`NotificationSubscriptionMask`] (per-word `Acquire` loads; see
+    /// [`AtomicNotificationSubscriptionMask::load`]).
     #[must_use]
     pub fn mask(&self) -> NotificationSubscriptionMask {
         self.mask.load()
