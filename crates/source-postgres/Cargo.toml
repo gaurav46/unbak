@@ -35,3 +35,7 @@ unbak-testkit.workspace = true
 [[bench]]
 name = "spawn_blocking_decode"
 harness = false
+
+[[bench]]
+name = "pgcopy_stream_decode"
+harness = false
