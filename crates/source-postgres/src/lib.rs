@@ -29,7 +29,8 @@ pub use copy_binary::{
 };
 pub use error::{PgResult, PgSourceError};
 pub use query::{
-    CopyQuery, KeyRangeFilter, ParsedPredicate, build_copy_query, quote_ident, quote_literal,
+    BoundParsedPredicate, CopyQuery, KeyRangeFilter, ParsedPredicate, build_copy_query,
+    quote_ident, quote_literal,
 };
 pub use source::{
     CopyRequest, DEFAULT_CATALOG_CACHE_TTL, DEFAULT_COPY_CHUNK_BYTES,
