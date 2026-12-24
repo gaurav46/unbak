@@ -130,6 +130,10 @@ function invalidateGovernanceReadiness(queryClient: QueryClient) {
   return queryClient.invalidateQueries({ queryKey: ['governance', 'readiness'], exact: true });
 }
 
+function invalidateRunsList(queryClient: QueryClient) {
+  return queryClient.invalidateQueries({ queryKey: ['runs', 'list'] });
+}
+
 export function useConnections(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['connections'],
@@ -1254,7 +1258,7 @@ export function useDeletePipeline() {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
       void invalidateConnectionsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['sinks'] });
-      void queryClient.invalidateQueries({ queryKey: ['runs'] });
+      void invalidateRunsList(queryClient);
     },
   });
 }
@@ -1298,7 +1302,7 @@ export function useStartRun() {
       apiCall('post', '/pipelines/{id}/runs', { path: { id: pipelineId }, body }),
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
-      void queryClient.invalidateQueries({ queryKey: ['runs'] });
+      void invalidateRunsList(queryClient);
     },
   });
 }
@@ -1370,7 +1374,8 @@ export function useAbortRun() {
       apiCall('post', '/runs/{id}/abort', { path: { id: runId }, body }),
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
-      void queryClient.invalidateQueries({ queryKey: ['runs'] });
+      void invalidateRunsList(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ['runs', run.id, 'logs'] });
     },
   });
 }
@@ -1382,7 +1387,8 @@ export function useRetryFailedPartitions() {
       apiCall('post', '/runs/{id}/retry-failed', { path: { id: runId }, body: body ?? {} }),
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
-      void queryClient.invalidateQueries({ queryKey: ['runs'] });
+      void invalidateRunsList(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ['runs', run.id, 'logs'] });
     },
   });
 }
