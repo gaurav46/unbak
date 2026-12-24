@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -15,6 +15,7 @@ import { useSystemStatus, useSystemWorkers } from '../api/hooks';
 import type { WorkerHealthStatus } from '../api/types';
 import { formatTimestamp } from '../lib/format';
 import { deriveSystemStatusDisplay, statusBadgeClasses } from '../lib/systemStatusDisplay';
+import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
 import { OutlinedButton, Select, TextInput } from './FormControls';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -32,7 +33,6 @@ import {
 export function SystemStatusPanel() {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<WorkerHealthStatus | 'all'>('all');
-  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const systemStatusQuery = useSystemStatus({ active: true });
   const workersQuery = useSystemWorkers({ active: true });
@@ -41,11 +41,8 @@ export function SystemStatusPanel() {
   const isWorkerAgingPaused = workersQuery.isError;
   const isStatusAgingPaused = systemStatusQuery.isError;
 
-  useEffect(() => {
-    if (isWorkerAgingPaused && isStatusAgingPaused) return;
-    const timer = window.setInterval(() => setNowMs(Date.now()), 5_000);
-    return () => window.clearInterval(timer);
-  }, [isWorkerAgingPaused, isStatusAgingPaused]);
+  const liveNowMs = useLiveClock(!isWorkerAgingPaused || !isStatusAgingPaused, 5_000);
+  const nowMs = liveNowMs ?? 0;
 
   const status = systemStatusQuery.data;
   const workers = useMemo(() => workersQuery.data ?? [], [workersQuery.data]);
@@ -82,7 +79,7 @@ export function SystemStatusPanel() {
   }, [workers, searchQuery, statusFilter]);
 
   const handleRefresh = () => {
-    setNowMs(Date.now());
+    refreshLiveClock(5_000);
     void systemStatusQuery.refetch();
     void workersQuery.refetch();
   };

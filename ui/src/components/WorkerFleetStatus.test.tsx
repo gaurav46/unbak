@@ -11,6 +11,7 @@ import { renderAppAs } from '../test/renderApp';
 describe('WorkerFleetStatus and System Status', () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.restoreAllMocks();
     resetMockRealtimeBus();
     resetMockState();
     window.sessionStorage.clear();
@@ -660,5 +661,59 @@ describe('WorkerFleetStatus and System Status', () => {
     expect(workerRegion).toHaveFocus();
     expect(screen.getByTestId('system-status-popover')).toBeInTheDocument();
     expect(pill).toHaveAttribute('aria-expanded', 'true');
+  });
+
+  it('shares one 5-second interval across SystemStatusPanel and WorkerFleetHeaderControl and refreshes immediately on open and Refresh', async () => {
+    const user = userEvent.setup();
+    let currentNowMs = Date.parse('2026-12-23T12:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNowMs);
+    const setIntervalSpy = vi.spyOn(window, 'setInterval');
+
+    setMockWorkers([
+      {
+        worker_id: 'worker-shared-1',
+        status: 'online',
+        first_seen_at: new Date(currentNowMs - 600_000).toISOString(),
+        last_seen_at: new Date(currentNowMs - 2_000).toISOString(),
+        uptime_secs: 600,
+        activity_kind: 'idle',
+        active_job_id: null,
+      },
+    ]);
+
+    renderAppAs('casey.admin', 'security');
+    const systemTab = await screen.findByRole('tab', { name: /system status/i });
+    await user.click(systemTab);
+
+    const panel = await screen.findByTestId('system-status-panel');
+    expect(await within(panel).findByText('worker-shared-1')).toBeInTheDocument();
+    expect(within(panel).getByText('2s ago')).toBeInTheDocument();
+
+    const fiveSecondIntervalsBeforeOpen = setIntervalSpy.mock.calls.filter(
+      ([, delay]) => delay === 5_000,
+    );
+    expect(fiveSecondIntervalsBeforeOpen).toHaveLength(1);
+
+    // Advance wall clock by 3s (below the 5s interval) and open the header popover.
+    currentNowMs += 3_000;
+    const pill = screen.getByTestId('worker-fleet-header-pill');
+    await user.click(pill);
+
+    const popover = await screen.findByTestId('system-status-popover');
+    expect(await within(popover).findByText('worker-shared-1')).toBeInTheDocument();
+    expect(within(popover).getByText('Last seen 5s ago')).toBeInTheDocument();
+    expect(within(panel).getByText('5s ago')).toBeInTheDocument();
+
+    const fiveSecondIntervalsAfterOpen = setIntervalSpy.mock.calls.filter(
+      ([, delay]) => delay === 5_000,
+    );
+    expect(fiveSecondIntervalsAfterOpen).toHaveLength(1);
+
+    // Advance wall clock by 4s more and click Refresh in SystemStatusPanel.
+    currentNowMs += 4_000;
+    const refreshButton = within(panel).getByRole('button', { name: /refresh/i });
+    await user.click(refreshButton);
+
+    expect(within(panel).getByText('9s ago')).toBeInTheDocument();
   });
 });
