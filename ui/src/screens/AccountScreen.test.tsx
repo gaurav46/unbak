@@ -1223,11 +1223,28 @@ describe('AccountScreen', () => {
     const popover = screen.getByRole('dialog', { name: /granted scopes for ci-audit-reader/i });
     expect(popover).toHaveAttribute('id', controlsId!);
     expect(within(popover).getByText('Granted scopes (4)')).toBeVisible();
-    expect(await within(popover).findByText('Read Catalog')).toBeVisible();
-    expect(within(popover).getByText('catalog:read')).toBeVisible();
-    expect(within(popover).getByText('audit:read')).toBeVisible();
-    expect(within(popover).getByText('samples:view_masked')).toBeVisible();
-    expect(within(popover).getByText('pipelines:dry_run')).toBeVisible();
+
+    const scrollRegion = within(popover).getByRole('region', {
+      name: 'Granted scopes list for ci-audit-reader',
+    });
+    expect(scrollRegion).toHaveAttribute('tabindex', '0');
+    expect(scrollRegion).toHaveClass('overflow-y-auto');
+    expect(within(scrollRegion).getByRole('list')).toBeInTheDocument();
+
+    expect(await within(scrollRegion).findByText('Read Catalog')).toBeVisible();
+    expect(within(scrollRegion).getByText('catalog:read')).toBeVisible();
+    expect(within(scrollRegion).getByText('audit:read')).toBeVisible();
+    expect(within(scrollRegion).getByText('samples:view_masked')).toBeVisible();
+    expect(within(scrollRegion).getByText('pipelines:dry_run')).toBeVisible();
+
+    // Focusing and scrolling inside the ScrollableRegion keeps the popover open.
+    scrollRegion.focus();
+    expect(scrollRegion).toHaveFocus();
+    fireEvent.scroll(scrollRegion);
+    expect(
+      screen.getByRole('dialog', { name: /granted scopes for ci-audit-reader/i }),
+    ).toBeVisible();
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
 
     // Escape closes the popover and restores focus to the trigger.
     await user.keyboard('{Escape}');

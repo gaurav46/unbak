@@ -310,25 +310,31 @@ function TokenScopesBadge({
             <div className="border-b border-outline-variant pb-1.5 text-xs font-semibold text-on-surface-variant">
               Granted scopes ({scopes.length})
             </div>
-            <ul className="mt-2 max-h-60 space-y-2 overflow-y-auto text-xs">
-              {scopes.map((scope) => {
-                const info = catalogByPermission.get(scope);
-                return (
-                  <li key={scope} className="flex items-baseline justify-between gap-3">
-                    {info ? (
-                      <>
-                        <span className="font-medium text-on-surface">{info.label}</span>
-                        <code className="shrink-0 font-mono text-[11px] text-on-surface-variant">
-                          {scope}
-                        </code>
-                      </>
-                    ) : (
-                      <code className="font-mono text-xs text-on-surface">{scope}</code>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+            <ScrollableRegion
+              axis="y"
+              ariaLabel={`Granted scopes list for ${tokenName}`}
+              className="mt-2 max-h-60"
+            >
+              <ul className="space-y-2 text-xs">
+                {scopes.map((scope) => {
+                  const info = catalogByPermission.get(scope);
+                  return (
+                    <li key={scope} className="flex items-baseline justify-between gap-3">
+                      {info ? (
+                        <>
+                          <span className="font-medium text-on-surface">{info.label}</span>
+                          <code className="shrink-0 font-mono text-[11px] text-on-surface-variant">
+                            {scope}
+                          </code>
+                        </>
+                      ) : (
+                        <code className="font-mono text-xs text-on-surface">{scope}</code>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </ScrollableRegion>
           </div>,
           document.body,
         )}
