@@ -1106,7 +1106,9 @@ test.describe('Dark-aware violet palette and Copy ID focus ring contrast in Ligh
         theme === 'Light' ? 'rgb(91, 33, 182)' : 'rgb(221, 214, 254)',
       );
 
-      const waveVirtualBadge = subsettingPanel.locator('ol').getByText('Virtual', { exact: true });
+      const waveVirtualBadge = subsettingPanel
+        .getByTestId('subset-waves-list')
+        .getByText('Virtual', { exact: true });
       await expect(waveVirtualBadge.first()).toBeVisible();
       await expect(waveVirtualBadge.first()).toHaveCSS(
         'background-color',

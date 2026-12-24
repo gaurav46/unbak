@@ -2702,6 +2702,94 @@ describe('SubsettingPanel', () => {
     );
   });
 
+  it('keeps lazy target Select expansion anchored to the focused target table when an earlier row is removed', () => {
+    const tables: PolicyTableRule[] = Array.from({ length: 60 }, (_, i) => ({
+      schema_name: 'dbo',
+      table_name: `Table_${String(i).padStart(3, '0')}`,
+      mode: 'de_identify',
+      columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+      rows: [],
+    }));
+    const catalogTables: CatalogTable[] = tables.map((t, i) => ({
+      id: `cat-${i}`,
+      schema_name: t.schema_name,
+      table_name: t.table_name,
+      description: null,
+      estimated_rows: 100,
+      estimated_bytes: 1000,
+      primary_key: ['id'],
+      foreign_keys: [],
+      columns: [],
+    }));
+
+    const initialTargets: PolicySubsettingConfig['targets'] = [
+      {
+        target_schema: 'dbo',
+        target_table: 'Table_000',
+        sample_percent: 10,
+        root_predicate: null,
+      },
+      {
+        target_schema: 'dbo',
+        target_table: 'Table_001',
+        sample_percent: 10,
+        root_predicate: null,
+      },
+      {
+        target_schema: 'dbo',
+        target_table: 'Table_002',
+        sample_percent: 10,
+        root_predicate: null,
+      },
+    ];
+
+    const baseConfig: PolicySubsettingConfig = {
+      targets: initialTargets,
+      seed_ref: 'lazy-key-seed',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    };
+
+    const { rerender } = render(
+      <SubsettingPanel
+        tables={tables}
+        catalogTables={catalogTables}
+        subsetting={baseConfig}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    // Focus the second target row (dbo.Table_001) so its options expand.
+    const row1 = screen.getByTestId('subset-target-row-1');
+    const select1 = within(row1).getByRole('combobox', { name: 'Target table' });
+    fireEvent.focus(select1);
+    expect(select1.querySelectorAll('option')).toHaveLength(60);
+
+    // Remove the earlier target row (dbo.Table_000) via props update while dbo.Table_001 stays focused.
+    rerender(
+      <SubsettingPanel
+        tables={tables}
+        catalogTables={catalogTables}
+        subsetting={{ ...baseConfig, targets: initialTargets.slice(1) }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    // Expansion stays on dbo.Table_001 (now at index 0) rather than shifting to dbo.Table_002 (now at index 1).
+    const shiftedSelect0 = within(screen.getByTestId('subset-target-row-0')).getByRole('combobox', {
+      name: 'Target table',
+    });
+    const shiftedSelect1 = within(screen.getByTestId('subset-target-row-1')).getByRole('combobox', {
+      name: 'Target table',
+    });
+    expect(shiftedSelect0).toHaveValue('dbo.Table_001');
+    expect(shiftedSelect0.querySelectorAll('option')).toHaveLength(60);
+    expect(shiftedSelect1).toHaveValue('dbo.Table_002');
+    expect(shiftedSelect1.querySelectorAll('option')).toHaveLength(1);
+  });
+
   it('debounces Waves and Table search filtering by 150ms, flushes immediately on clear, and keeps Graph Enter selection immediate', () => {
     vi.useFakeTimers();
     try {

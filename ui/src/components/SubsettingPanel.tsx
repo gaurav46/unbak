@@ -1101,8 +1101,8 @@ function CascadePreviewBody({
             <div
               data-testid="subset-volume-summary"
               data-stale={isShowingPreviousEstimate ? 'true' : undefined}
-              className={`flex min-h-9 flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-slate-200 px-3.5 py-2 text-xs transition-opacity ${
-                isShowingPreviousEstimate ? 'bg-slate-50/80 opacity-75' : 'bg-white'
+              className={`flex min-h-9 flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-slate-200 px-3.5 py-2 text-xs transition-colors ${
+                isShowingPreviousEstimate ? 'bg-slate-50' : 'bg-white'
               }`}
             >
               <div className="text-slate-600">
@@ -1147,7 +1147,7 @@ function CascadePreviewBody({
                 <span
                   role="status"
                   aria-live="polite"
-                  className="ml-auto text-[11px] font-medium text-slate-500"
+                  className="ml-auto text-[11px] font-medium text-slate-600"
                 >
                   {isShowingPreviousEstimate ? 'Updating (previous estimate)…' : 'Updating…'}
                 </span>
@@ -1469,7 +1469,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     return map;
   }, [eligibleTargets]);
 
-  const [expandedTargetRowIdx, setExpandedTargetRowIdx] = useState<number | null>(null);
+  const [expandedTargetKey, setExpandedTargetKey] = useState<string | null>(null);
 
   const preview = useMemo(
     () => buildSubsetGraphPreview(tables, catalogTables, subsetting),
@@ -1482,6 +1482,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
 
   const handleToggle = (checked: boolean) => {
     setVfkDraft(null);
+    setExpandedTargetKey(null);
     if (!checked) {
       onChange(null);
       return;
@@ -1517,6 +1518,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   const handleTargetTableChange = (index: number, key: string) => {
     const match = eligibleTargetsByKey.get(key);
     if (!match) return;
+    setExpandedTargetKey((prev) => (prev !== null ? key : prev));
     patchTarget(index, {
       target_schema: match.schema_name,
       target_table: match.table_name,
@@ -1544,7 +1546,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   const handleRemoveTarget = (index: number) => {
     if (!editable || !subsetting || targets.length <= 1) return;
     armTargetRemovalFocus(index);
-    setExpandedTargetRowIdx(null);
+    setExpandedTargetKey(null);
     setSamplePercentDrafts(null);
     patch({ targets: targets.filter((_, i) => i !== index) });
   };
@@ -1957,7 +1959,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                 const unionParents = unionParentsByTable.get(rowTargetKey) ?? [];
                 const displayedPct = getDisplayedSamplePercent(idx, target.sample_percent);
                 const shouldLazyLoadOptions = eligibleTargets.length > LAZY_TARGET_SELECT_THRESHOLD;
-                const showAllOptions = !shouldLazyLoadOptions || expandedTargetRowIdx === idx;
+                const showAllOptions = !shouldLazyLoadOptions || expandedTargetKey === rowTargetKey;
 
                 return (
                   <li
@@ -1985,15 +1987,21 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                           aria-describedby={invalidReason ? rowErrorId : undefined}
                           value={rowTargetKey}
                           onFocus={
-                            shouldLazyLoadOptions ? () => setExpandedTargetRowIdx(idx) : undefined
+                            shouldLazyLoadOptions
+                              ? () => setExpandedTargetKey(rowTargetKey)
+                              : undefined
                           }
                           onPointerDown={
-                            shouldLazyLoadOptions ? () => setExpandedTargetRowIdx(idx) : undefined
+                            shouldLazyLoadOptions
+                              ? () => setExpandedTargetKey(rowTargetKey)
+                              : undefined
                           }
                           onBlur={
                             shouldLazyLoadOptions
                               ? () =>
-                                  setExpandedTargetRowIdx((prev) => (prev === idx ? null : prev))
+                                  setExpandedTargetKey((prev) =>
+                                    prev === rowTargetKey ? null : prev,
+                                  )
                               : undefined
                           }
                           onChange={(e) => handleTargetTableChange(idx, e.target.value)}
