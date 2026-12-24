@@ -689,6 +689,40 @@ test.describe('WCAG 2.2 AA color contrast regression checks', () => {
       await expect(peerCard.getByText('Recorded decisions')).toBeVisible();
       await expectZeroContrastViolations(page, `Approvals (${theme})`);
     });
+
+    test(`Policy Editor Preserve destination mode passes color-contrast in ${theme} mode`, async ({
+      page,
+    }) => {
+      await page.goto('/');
+      await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
+      await signIn(page, 'alex.steward');
+      await setTheme(page, theme);
+
+      await page.getByRole('link', { name: /policy editor/i }).click();
+      await expect(page.getByRole('heading', { name: 'Policy Editor', level: 1 })).toBeVisible();
+
+      const modeSelect = page.getByRole('combobox', { name: /table mode for dbo\.patients/i });
+      await expect(modeSelect).toBeVisible();
+      await modeSelect.selectOption('preserve_destination');
+
+      await expect(page.getByTestId('preserve-destination-notice')).toBeVisible();
+      await expect(page.getByText(/locked in preserve destination mode/i)).toBeVisible();
+      await expect(page.locator('#main-content section.opacity-85')).toHaveCount(0);
+
+      await expectZeroContrastViolations(
+        page,
+        `Policy Editor — Preserve destination mode (${theme})`,
+      );
+
+      // Verify empty filter state inside Preserve destination mode also meets AA contrast.
+      const filterInput = page.getByLabel(/^filter columns$/i);
+      await filterInput.fill('__no_matching_column__');
+      await expect(page.getByText(/no columns match the current filter/i)).toBeVisible();
+      await expectZeroContrastViolations(
+        page,
+        `Policy Editor — Preserve destination empty filter (${theme})`,
+      );
+    });
   }
 });
 
