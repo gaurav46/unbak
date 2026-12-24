@@ -4379,6 +4379,13 @@ pub struct Run {
     /// so historical audit trails remain accurate even if the pipeline is edited later.
     #[serde(default)]
     pub destination_targets: Vec<RunDestinationTarget>,
+    /// Optional subset of qualified `schema.table` identifiers requested for a selective run
+    /// (`None` for full-pipeline runs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_tables: Option<Vec<String>>,
+    /// Total number of tables in the approved policy version snapshotted at run start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_tables_total: Option<u32>,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -4486,6 +4493,9 @@ pub struct StartRunRequest {
     pub snapshot_id: Option<Uuid>,
     /// Optional partition count override for deterministic planning (default: 4).
     pub partition_count: Option<u32>,
+    /// Optional subset of qualified `schema.table` identifiers to process (omit for all policy tables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_tables: Option<Vec<String>>,
 }
 
 /// Request body for `POST /api/runs/{id}/commit`.
