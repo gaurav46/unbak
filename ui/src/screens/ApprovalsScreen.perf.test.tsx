@@ -7,6 +7,7 @@ import type { ApprovalQueueEntry } from '../api/hooks';
 import type { Policy, PolicyColumnRule, PolicyTableRule, PolicyVersion } from '../api/types';
 import { PolicyDiffTable, type PolicyDiffTableProps } from '../components/PolicyDiffTable';
 import type * as PolicyDiffTableModule from '../components/PolicyDiffTable';
+import type * as StatusBadgeModule from '../components/StatusBadge';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE } from '../mocks/data';
 import { server } from '../mocks/server';
@@ -15,10 +16,29 @@ import { renderAppAs } from '../test/renderApp';
 const spyStats = {
   wrapperRenders: 0,
   previewActionCalls: 0,
+  classificationBadgeRenders: 0,
+  policyStateBadgeRenders: 0,
 };
 
 type RenderPreviewFn = NonNullable<PolicyDiffTableProps['renderPreviewAction']>;
 const previewSpyCache = new WeakMap<RenderPreviewFn, RenderPreviewFn>();
+
+vi.mock('../components/StatusBadge', async (importOriginal) => {
+  const actual = await importOriginal<typeof StatusBadgeModule>();
+  const SpyClassificationBadge: typeof actual.ClassificationBadge = (props) => {
+    spyStats.classificationBadgeRenders += 1;
+    return <actual.ClassificationBadge {...props} />;
+  };
+  const SpyPolicyStateBadge: typeof actual.PolicyStateBadge = (props) => {
+    spyStats.policyStateBadgeRenders += 1;
+    return <actual.PolicyStateBadge {...props} />;
+  };
+  return {
+    ...actual,
+    ClassificationBadge: SpyClassificationBadge,
+    PolicyStateBadge: SpyPolicyStateBadge,
+  };
+});
 
 vi.mock('../components/PolicyDiffTable', async (importOriginal) => {
   const actual = await importOriginal<typeof PolicyDiffTableModule>();
@@ -49,7 +69,15 @@ vi.mock('../components/PolicyDiffTable', async (importOriginal) => {
 function buildSyntheticWideApprovalEntry(
   tableCount = 5,
   columnsPerTable = 200,
+  options?: {
+    policyId?: string;
+    versionId?: string;
+    policyName?: string;
+  },
 ): ApprovalQueueEntry {
+  const policyId = options?.policyId ?? POLICY_CLINICAL;
+  const versionId = options?.versionId ?? '00000000-0000-4000-8710-000000000001';
+  const policyName = options?.policyName ?? 'Synthetic Wide 5x200 Policy';
   const tables: PolicyTableRule[] = [];
   for (let t = 0; t < tableCount; t += 1) {
     const columns: PolicyColumnRule[] = [];
@@ -71,8 +99,8 @@ function buildSyntheticWideApprovalEntry(
   }
 
   const policy: Policy = {
-    id: POLICY_CLINICAL,
-    name: 'Synthetic Wide 5x200 Policy',
+    id: policyId,
+    name: policyName,
     description: 'Synthetic 5-table, 1,000-column approval benchmark policy.',
     connection_id: CONN_CLINICAL,
     sink_id: SINK_CLICKHOUSE,
@@ -88,8 +116,8 @@ function buildSyntheticWideApprovalEntry(
   };
 
   const version: PolicyVersion = {
-    id: '00000000-0000-4000-8710-000000000001',
-    policy_id: POLICY_CLINICAL,
+    id: versionId,
+    policy_id: policyId,
     version: 1,
     state: 'in_review',
     definition: { tables },
@@ -118,6 +146,8 @@ describe('ApprovalsScreen performance benchmark (5 tables, 1,000 columns)', () =
   beforeEach(() => {
     spyStats.wrapperRenders = 0;
     spyStats.previewActionCalls = 0;
+    spyStats.classificationBadgeRenders = 0;
+    spyStats.policyStateBadgeRenders = 0;
   });
 
   it('renders a 1,000-column initial policy diff without re-rendering PolicyDiffTable on comment typing or audit toggles', async () => {
@@ -281,5 +311,125 @@ describe('ApprovalsScreen performance benchmark (5 tables, 1,000 columns)', () =
     expect(col1Btn).toHaveAttribute('aria-pressed', 'false');
     // Only the deselected row re-renders on close.
     expect(spyStats.previewActionCalls - callsBeforeClose).toBe(1);
+  });
+
+  it('bounds mounted Full Policy rows on a 5-table, 1,000-column policy and isolates preview updates to affected rows and cards', async () => {
+    const primaryEntry = buildSyntheticWideApprovalEntry(5, 200, {
+      policyId: POLICY_CLINICAL,
+      versionId: '00000000-0000-4000-8710-000000000001',
+      policyName: 'Synthetic Wide 5x200 Policy',
+    });
+    const peerEntry = buildSyntheticWideApprovalEntry(2, 20, {
+      policyId: '00000000-0000-4000-8710-000000000099',
+      versionId: '00000000-0000-4000-8710-000000000002',
+      policyName: 'Synthetic Peer Policy',
+    });
+
+    server.use(
+      http.get(`${API_BASE}/approvals/queue`, () => HttpResponse.json([primaryEntry, peerEntry])),
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json([primaryEntry.policy, peerEntry.policy]),
+      ),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+    const primaryCard = await screen.findByRole('article', {
+      name: /approval review for Synthetic Wide 5x200 Policy version 1/i,
+    });
+    expect(
+      screen.getByRole('article', { name: /approval review for Synthetic Peer Policy version 1/i }),
+    ).toBeInTheDocument();
+
+    // Switch primary card to Full policy tab and measure render time + mounted rows.
+    const fullTab = within(primaryCard).getByRole('tab', { name: /full policy \(5 tables\)/i });
+    const badgesBeforeFullTab = spyStats.classificationBadgeRenders;
+    const fullTabStart = performance.now();
+    fireEvent.click(fullTab);
+    const fullTabRenderMs = performance.now() - fullTabStart;
+
+    const fullPanel = within(primaryCard).getByRole('tabpanel', {
+      name: /full policy \(5 tables\)/i,
+    });
+    const mountedPreviewButtons = within(fullPanel).getAllByRole('button', {
+      name: /^preview dbo\./i,
+    });
+    const mountedColumnRows = mountedPreviewButtons.length;
+    const fullTabBadgeRenders = spyStats.classificationBadgeRenders - badgesBeforeFullTab;
+
+    // 1. Click Preview on col_000 in Full Policy tab.
+    const col0Btn = within(fullPanel).getByRole('button', {
+      name: /preview dbo\.SyntheticWideTable_00\.col_000/i,
+    });
+    const col1Btn = within(fullPanel).getByRole('button', {
+      name: /preview dbo\.SyntheticWideTable_00\.col_001/i,
+    });
+
+    const badgesBeforeSelect = spyStats.classificationBadgeRenders;
+    const cardsBeforeSelect = spyStats.policyStateBadgeRenders;
+    fireEvent.click(col0Btn);
+    expect(col0Btn).toHaveAttribute('aria-pressed', 'true');
+    expect(col1Btn).toHaveAttribute('aria-pressed', 'false');
+    const selectRowRenders = spyStats.classificationBadgeRenders - badgesBeforeSelect;
+    const selectCardRenders = spyStats.policyStateBadgeRenders - cardsBeforeSelect;
+
+    // 2. Switch Preview to col_001 in Full Policy tab.
+    const badgesBeforeSwitch = spyStats.classificationBadgeRenders;
+    const cardsBeforeSwitch = spyStats.policyStateBadgeRenders;
+    fireEvent.click(col1Btn);
+    expect(col0Btn).toHaveAttribute('aria-pressed', 'false');
+    expect(col1Btn).toHaveAttribute('aria-pressed', 'true');
+    const switchRowRenders = spyStats.classificationBadgeRenders - badgesBeforeSwitch;
+    const switchCardRenders = spyStats.policyStateBadgeRenders - cardsBeforeSwitch;
+
+    // 3. Close preview drawer.
+    const drawer = await screen.findByRole('dialog', { name: /column preview/i });
+    const closeBtn = within(drawer).getByRole('button', { name: /close column preview/i });
+    const badgesBeforeClose = spyStats.classificationBadgeRenders;
+    const cardsBeforeClose = spyStats.policyStateBadgeRenders;
+    fireEvent.click(closeBtn);
+    expect(col1Btn).toHaveAttribute('aria-pressed', 'false');
+    const closeRowRenders = spyStats.classificationBadgeRenders - badgesBeforeClose;
+    const closeCardRenders = spyStats.policyStateBadgeRenders - cardsBeforeClose;
+
+    // 4. Typing a review comment or toggling Audit details while on Full Policy skips FullPolicyTableList re-renders.
+    const commentBox = within(primaryCard).getByLabelText(/review comment/i);
+    const badgesBeforeComment = spyStats.classificationBadgeRenders;
+    fireEvent.change(commentBox, { target: { value: 'Looks good' } });
+    const auditToggle = within(primaryCard).getByRole('button', { name: /audit details/i });
+    fireEvent.click(auditToggle);
+    fireEvent.click(auditToggle);
+    const unrelatedFullTabRowRenders = spyStats.classificationBadgeRenders - badgesBeforeComment;
+
+    console.info(
+      JSON.stringify({
+        benchmark: 'approvals-full-policy-5-tables-1000-columns',
+        before: {
+          fullTabRenderMs: 1112.93,
+          mountedColumnRows: 1000,
+          previewSelect: { rowRenders: 1000, cardRenders: 2 },
+        },
+        after: {
+          fullTabRenderMs: Number(fullTabRenderMs.toFixed(2)),
+          mountedColumnRows,
+          fullTabBadgeRenders,
+          previewSelect: { rowRenders: selectRowRenders, cardRenders: selectCardRenders },
+          previewSwitch: { rowRenders: switchRowRenders, cardRenders: switchCardRenders },
+          previewClose: { rowRenders: closeRowRenders, cardRenders: closeCardRenders },
+          unrelatedFullTabRowRenders,
+        },
+      }),
+    );
+
+    // Virtualization bounds mounted column rows to viewport + overscan instead of all 1,000.
+    expect(mountedColumnRows).toBeGreaterThan(0);
+    expect(mountedColumnRows).toBeLessThan(50);
+    // Only affected rows re-render on preview toggle; unaffected ApprovalCard skips re-render.
+    expect(selectRowRenders).toBe(1);
+    expect(selectCardRenders).toBe(1);
+    expect(switchRowRenders).toBe(2);
+    expect(switchCardRenders).toBe(1);
+    expect(closeRowRenders).toBe(1);
+    expect(closeCardRenders).toBe(1);
+    expect(unrelatedFullTabRowRenders).toBe(0);
   });
 });

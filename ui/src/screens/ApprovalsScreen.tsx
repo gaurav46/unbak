@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   AlertCircle,
   Check,
@@ -57,6 +58,7 @@ import type { ScreenId } from '../lib/screenMeta';
 import { formatTransformParamsForDiff } from '../lib/transformParams';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
 
 interface ApprovalPreviewTarget {
   policyId: string;
@@ -206,6 +208,37 @@ export function ApprovalsScreen({
     }
   }, [previewTarget?.versionId, focusHandoff]);
 
+  const handleCopyLink = useCallback(
+    (url: string, label: string) => {
+      void copyLink(url, label);
+    },
+    [copyLink],
+  );
+
+  const handleDecisionStart = useCallback(() => {
+    setStatusMessage(null);
+    setLastDecision(null);
+  }, [setStatusMessage, setLastDecision]);
+
+  const handleDecided = useCallback(
+    (
+      versionId: string,
+      policyId: string,
+      policyName: string,
+      versionNumber: number,
+      kind: 'approve' | 'reject',
+    ) => {
+      setDecidedIds((prev) => new Set(prev).add(versionId));
+      setDecidedPolicyIds((prev) => new Set(prev).add(policyId));
+      setLastDecidedId(versionId);
+      setLastDecision({ policyId, kind });
+      const verb = kind === 'approve' ? 'Approved' : 'Rejected';
+      setStatusMessage(`${verb} ${policyName} v${versionNumber}. Audit record saved.`);
+      focusHandoff.requestFocus([versionId]);
+    },
+    [focusHandoff, setLastDecision, setStatusMessage],
+  );
+
   const handoffPolicyId =
     (lastDecision?.kind === 'approve' ? lastDecision.policyId : null) ??
     matchedEntry?.policy.id ??
@@ -349,9 +382,7 @@ export function ApprovalsScreen({
               currentUserId={user.id}
               highlighted={matchedEntry?.current.version.id === entry.current.version.id}
               copiedLinkUrl={copiedLinkUrl}
-              onCopyLink={(url, label) => {
-                void copyLink(url, label);
-              }}
+              onCopyLink={handleCopyLink}
               onOpenPolicy={onOpenPolicy}
               canPreview={canPreview}
               activePreview={
@@ -361,19 +392,8 @@ export function ApprovalsScreen({
               }
               onPreviewColumn={handlePreviewColumn}
               headingRef={focusHandoff.register(entry.current.version.id)}
-              onDecisionStart={() => {
-                setStatusMessage(null);
-                setLastDecision(null);
-              }}
-              onDecided={(id, policyName, versionNumber, kind) => {
-                setDecidedIds((prev) => new Set(prev).add(id));
-                setDecidedPolicyIds((prev) => new Set(prev).add(entry.policy.id));
-                setLastDecidedId(id);
-                setLastDecision({ policyId: entry.policy.id, kind });
-                const verb = kind === 'approve' ? 'Approved' : 'Rejected';
-                setStatusMessage(`${verb} ${policyName} v${versionNumber}. Audit record saved.`);
-                focusHandoff.requestFocus([id]);
-              }}
+              onDecisionStart={handleDecisionStart}
+              onDecided={handleDecided}
             />
           ))}
         </div>
@@ -422,13 +442,14 @@ interface ApprovalCardProps {
   onDecisionStart: () => void;
   onDecided: (
     versionId: string,
+    policyId: string,
     policyName: string,
     versionNumber: number,
     kind: 'approve' | 'reject',
   ) => void;
 }
 
-function ApprovalCard({
+const ApprovalCard = memo(function ApprovalCard({
   entry,
   currentUserId,
   highlighted = false,
@@ -906,142 +927,16 @@ function ApprovalCard({
                 No tables allowed in this policy version (deny-by-default).
               </p>
             ) : (
-              tables.map((t) => {
-                const name = tableKey(t);
-                const binding = describeEntityBinding(t);
-                const rowRules = t.rows ?? [];
-                return (
-                  <section
-                    key={name}
-                    aria-label={`Table rules for ${name}`}
-                    className="rounded-lg border border-slate-200 bg-white overflow-hidden"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono font-semibold text-slate-900">{name}</span>
-                        <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                          {t.columns.length} {t.columns.length === 1 ? 'column' : 'columns'}
-                        </span>
-                      </div>
-                      <span className="text-[11px] text-slate-600">
-                        {binding ? (
-                          <>
-                            Entity binding:{' '}
-                            <span className="font-mono text-slate-800">{binding}</span>
-                          </>
-                        ) : (
-                          'No entity binding'
-                        )}
-                      </span>
-                    </div>
-
-                    {t.columns.length === 0 ? (
-                      <p className="px-3.5 py-2.5 text-xs text-slate-600">
-                        No columns allowed in this table.
-                      </p>
-                    ) : (
-                      <ScrollableRegion
-                        ariaLabel={`${name} allowed columns`}
-                        className="border-b border-slate-100"
-                      >
-                        <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
-                          <thead className="bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
-                            <tr>
-                              <th scope="col" className="px-3.5 py-2">
-                                Column
-                              </th>
-                              <th scope="col" className="px-3.5 py-2">
-                                Action
-                              </th>
-                              <th scope="col" className="px-3.5 py-2">
-                                Classification
-                              </th>
-                              <th scope="col" className="px-3.5 py-2">
-                                Parameters / Key / Entity
-                              </th>
-                              {canPreview && (
-                                <th scope="col" className="px-3.5 py-2 text-right">
-                                  Preview
-                                </th>
-                              )}
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {t.columns.map((col) => {
-                              const metaParts = [
-                                col.key_name ? `key=${col.key_name}` : null,
-                                col.entity_type ? `entity=${col.entity_type}` : null,
-                                ...formatTransformParamsForDiff(col.transform_params),
-                              ].filter(Boolean);
-                              const isSelected =
-                                activePreview !== null &&
-                                tableKey(activePreview.tableRule) === name &&
-                                activePreview.columnRule.column === col.column;
-                              return (
-                                <tr key={col.column}>
-                                  <td className="px-3.5 py-2 font-mono font-medium text-slate-900">
-                                    {col.column}
-                                  </td>
-                                  <td className="px-3.5 py-2 font-mono text-slate-800">
-                                    {formatColumnAction(col.action)}
-                                  </td>
-                                  <td className="px-3.5 py-2">
-                                    {col.classification ? (
-                                      <ClassificationBadge label={col.classification} />
-                                    ) : (
-                                      <span className="text-slate-500">Unclassified</span>
-                                    )}
-                                  </td>
-                                  <td className="px-3.5 py-2 font-mono text-slate-700">
-                                    {metaParts.length > 0 ? metaParts.join(' · ') : '—'}
-                                  </td>
-                                  {canPreview && (
-                                    <td className="px-3.5 py-2 text-right">
-                                      <OutlinedButton
-                                        tone={isSelected ? 'primary' : 'neutral'}
-                                        aria-label={`Preview ${name}.${col.column}`}
-                                        aria-pressed={isSelected}
-                                        onClick={(e) =>
-                                          onPreviewColumn(
-                                            {
-                                              policyId: policy.id,
-                                              versionId: version.id,
-                                              tableRule: t,
-                                              columnRule: col,
-                                            },
-                                            e.currentTarget,
-                                          )
-                                        }
-                                        className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
-                                      >
-                                        <Search className="h-3 w-3 shrink-0" aria-hidden="true" />
-                                        Preview
-                                      </OutlinedButton>
-                                    </td>
-                                  )}
-                                </tr>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </ScrollableRegion>
-                    )}
-
-                    <div className="bg-slate-50/50 px-3.5 py-2 text-xs">
-                      <span className="font-semibold text-slate-700">Row rules: </span>
-                      {rowRules.length === 0 ? (
-                        <span className="text-slate-600">None (all rows included)</span>
-                      ) : (
-                        <ul className="mt-1 space-y-1 font-mono text-[11px] text-slate-800">
-                          {rowRules.map((rule, idx) => (
-                            <li key={`${name}-row-${idx}`}>{describeRowRule(rule)}</li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-                  </section>
-                );
-              })
+              <FullPolicyTableList
+                tables={tables}
+                policyId={policy.id}
+                policyName={policy.name}
+                versionId={version.id}
+                versionNumber={version.version}
+                canPreview={canPreview}
+                activePreviewKey={canPreview ? activePreviewKey : null}
+                onPreviewColumn={onPreviewColumn}
+              />
             )}
           </div>
         )}
@@ -1147,7 +1042,490 @@ function ApprovalCard({
       </div>
     </article>
   );
+});
+ApprovalCard.displayName = 'ApprovalCard';
+
+const FULL_POLICY_TABLE_HEADER_ESTIMATE_PX = 42;
+const FULL_POLICY_COLUMN_HEADER_ESTIMATE_PX = 32;
+const FULL_POLICY_EMPTY_COLUMNS_ESTIMATE_PX = 36;
+const FULL_POLICY_COLUMN_ROW_ESTIMATE_PX = 40;
+const FULL_POLICY_ROW_RULES_EMPTY_ESTIMATE_PX = 34;
+const FULL_POLICY_ROW_RULES_HEADER_ESTIMATE_PX = 28;
+const FULL_POLICY_ROW_RULE_ESTIMATE_PX = 26;
+const FULL_POLICY_INITIAL_RECT = { width: 920, height: 520 } as const;
+
+const FULL_POLICY_GRID_COLS =
+  'grid-cols-[minmax(160px,1.2fr)_minmax(110px,0.8fr)_minmax(120px,0.9fr)_minmax(220px,1.8fr)]';
+const FULL_POLICY_GRID_COLS_WITH_PREVIEW =
+  'grid-cols-[minmax(160px,1.2fr)_minmax(110px,0.8fr)_minmax(120px,0.9fr)_minmax(220px,1.8fr)_96px]';
+
+interface FullPolicyColumnItem {
+  kind: 'column';
+  key: string;
+  previewKey: string;
+  tableName: string;
+  tableRule: PolicyTableRule;
+  columnRule: PolicyColumnRule;
+  formattedAction: string;
+  metaSummary: string;
 }
+
+type FullPolicyItem =
+  | {
+      kind: 'table-header';
+      key: string;
+      tableName: string;
+      columnCount: number;
+      binding: string | null;
+      isFirst: boolean;
+    }
+  | {
+      kind: 'column-header';
+      key: string;
+      tableName: string;
+    }
+  | {
+      kind: 'empty-columns';
+      key: string;
+      tableName: string;
+    }
+  | FullPolicyColumnItem
+  | {
+      kind: 'row-rules-empty';
+      key: string;
+      tableName: string;
+    }
+  | {
+      kind: 'row-rules-header';
+      key: string;
+      tableName: string;
+    }
+  | {
+      kind: 'row-rule';
+      key: string;
+      tableName: string;
+      description: string;
+      isLast: boolean;
+    };
+
+function estimateFullPolicyItemSize(item: FullPolicyItem): number {
+  switch (item.kind) {
+    case 'table-header':
+      return FULL_POLICY_TABLE_HEADER_ESTIMATE_PX;
+    case 'column-header':
+      return FULL_POLICY_COLUMN_HEADER_ESTIMATE_PX;
+    case 'empty-columns':
+      return FULL_POLICY_EMPTY_COLUMNS_ESTIMATE_PX;
+    case 'column':
+      return FULL_POLICY_COLUMN_ROW_ESTIMATE_PX;
+    case 'row-rules-empty':
+      return FULL_POLICY_ROW_RULES_EMPTY_ESTIMATE_PX;
+    case 'row-rules-header':
+      return FULL_POLICY_ROW_RULES_HEADER_ESTIMATE_PX;
+    case 'row-rule':
+      return FULL_POLICY_ROW_RULE_ESTIMATE_PX;
+    default: {
+      const _exhaustive: never = item;
+      return _exhaustive;
+    }
+  }
+}
+
+interface FullPolicyColumnRowProps {
+  item: FullPolicyColumnItem;
+  rowIndex: number;
+  start: number;
+  gridCols: string;
+  canPreview: boolean;
+  isSelected: boolean;
+  policyId: string;
+  versionId: string;
+  onPreviewColumn: (target: ApprovalPreviewTarget, trigger: HTMLButtonElement | null) => void;
+  measureRef: (node: HTMLDivElement | null) => void;
+}
+
+const FullPolicyColumnRow = memo(function FullPolicyColumnRow({
+  item,
+  rowIndex,
+  start,
+  gridCols,
+  canPreview,
+  isSelected,
+  policyId,
+  versionId,
+  onPreviewColumn,
+  measureRef,
+}: FullPolicyColumnRowProps) {
+  const { tableName, tableRule, columnRule, formattedAction, metaSummary } = item;
+  return (
+    <div
+      ref={measureRef}
+      data-index={rowIndex}
+      style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: '100%',
+        transform: `translateY(${start}px)`,
+      }}
+      className={`grid ${gridCols} items-center border-b border-slate-100 bg-white text-xs`}
+    >
+      <div className="px-3.5 py-2 min-w-0 font-mono font-medium text-slate-900 wrap-break-word">
+        {columnRule.column}
+      </div>
+      <div className="px-3.5 py-2 min-w-0 font-mono text-slate-800 wrap-break-word">
+        {formattedAction}
+      </div>
+      <div className="px-3.5 py-2 min-w-0">
+        {columnRule.classification ? (
+          <ClassificationBadge label={columnRule.classification} />
+        ) : (
+          <span className="text-slate-500">Unclassified</span>
+        )}
+      </div>
+      <div className="px-3.5 py-2 min-w-0 font-mono text-slate-700 wrap-break-word">
+        {metaSummary}
+      </div>
+      {canPreview && (
+        <div className="px-3.5 py-2 text-right">
+          <OutlinedButton
+            tone={isSelected ? 'primary' : 'neutral'}
+            aria-label={`Preview ${tableName}.${columnRule.column}`}
+            aria-pressed={isSelected}
+            onClick={(e) =>
+              onPreviewColumn(
+                {
+                  policyId,
+                  versionId,
+                  tableRule,
+                  columnRule,
+                },
+                e.currentTarget,
+              )
+            }
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
+          >
+            <Search className="h-3 w-3 shrink-0" aria-hidden="true" />
+            Preview
+          </OutlinedButton>
+        </div>
+      )}
+    </div>
+  );
+});
+FullPolicyColumnRow.displayName = 'FullPolicyColumnRow';
+
+interface FullPolicyTableListProps {
+  tables: readonly PolicyTableRule[];
+  policyId: string;
+  policyName: string;
+  versionId: string;
+  versionNumber: number;
+  canPreview: boolean;
+  activePreviewKey: string | null;
+  onPreviewColumn: (target: ApprovalPreviewTarget, trigger: HTMLButtonElement | null) => void;
+}
+
+const FullPolicyTableList = memo(function FullPolicyTableList({
+  tables,
+  policyId,
+  policyName,
+  versionId,
+  versionNumber,
+  canPreview,
+  activePreviewKey,
+  onPreviewColumn,
+}: FullPolicyTableListProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+
+  const items = useMemo<FullPolicyItem[]>(() => {
+    const flattened: FullPolicyItem[] = [];
+    tables.forEach((t, tableIdx) => {
+      const name = tableKey(t);
+      const tableKeyPrefix = `${tableIdx}:${name}`;
+      const binding = describeEntityBinding(t);
+      const rowRules = t.rows ?? [];
+
+      flattened.push({
+        kind: 'table-header',
+        key: `${tableKeyPrefix}:header`,
+        tableName: name,
+        columnCount: t.columns.length,
+        binding,
+        isFirst: tableIdx === 0,
+      });
+
+      if (t.columns.length === 0) {
+        flattened.push({
+          kind: 'empty-columns',
+          key: `${tableKeyPrefix}:empty-columns`,
+          tableName: name,
+        });
+      } else {
+        flattened.push({
+          kind: 'column-header',
+          key: `${tableKeyPrefix}:column-header`,
+          tableName: name,
+        });
+        t.columns.forEach((col, colIdx) => {
+          const metaParts = [
+            col.key_name ? `key=${col.key_name}` : null,
+            col.entity_type ? `entity=${col.entity_type}` : null,
+            ...formatTransformParamsForDiff(col.transform_params),
+          ].filter(Boolean);
+          flattened.push({
+            kind: 'column',
+            key: `${tableKeyPrefix}:col:${colIdx}:${col.column}`,
+            previewKey: `${name}\0${col.column}`,
+            tableName: name,
+            tableRule: t,
+            columnRule: col,
+            formattedAction: formatColumnAction(col.action),
+            metaSummary: metaParts.length > 0 ? metaParts.join(' · ') : '—',
+          });
+        });
+      }
+
+      if (rowRules.length === 0) {
+        flattened.push({
+          kind: 'row-rules-empty',
+          key: `${tableKeyPrefix}:row-rules-empty`,
+          tableName: name,
+        });
+      } else {
+        flattened.push({
+          kind: 'row-rules-header',
+          key: `${tableKeyPrefix}:row-rules-header`,
+          tableName: name,
+        });
+        rowRules.forEach((rule, ruleIdx) => {
+          flattened.push({
+            kind: 'row-rule',
+            key: `${tableKeyPrefix}:row-rule:${ruleIdx}`,
+            tableName: name,
+            description: describeRowRule(rule),
+            isLast: ruleIdx === rowRules.length - 1,
+          });
+        });
+      }
+    });
+    return flattened;
+  }, [tables]);
+
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: items.length,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: (index) => {
+      const item = items[index];
+      return item ? estimateFullPolicyItemSize(item) : FULL_POLICY_COLUMN_ROW_ESTIMATE_PX;
+    },
+    overscan: 6,
+    initialRect: FULL_POLICY_INITIAL_RECT,
+    getItemKey: (index) => items[index]?.key ?? index,
+    measureElement: (element) => {
+      const height = element.getBoundingClientRect().height;
+      if (height > 0) return height;
+      const rawIndex = element.getAttribute('data-index');
+      const index = rawIndex !== null ? Number(rawIndex) : -1;
+      const item = items[index];
+      return item ? estimateFullPolicyItemSize(item) : FULL_POLICY_COLUMN_ROW_ESTIMATE_PX;
+    },
+    observeElementRect: observeElementRectWithFallback,
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+  const gridCols = canPreview ? FULL_POLICY_GRID_COLS_WITH_PREVIEW : FULL_POLICY_GRID_COLS;
+  const minWidthClass = canPreview ? 'min-w-[740px]' : 'min-w-[640px]';
+
+  return (
+    <ScrollableRegion
+      ref={scrollContainerRef}
+      axis="both"
+      ariaLabel={`${policyName} v${versionNumber} full policy rules`}
+      className="max-h-[520px] rounded-lg border border-slate-200 bg-white"
+      data-testid="full-policy-table-list"
+    >
+      <div className={`w-full ${minWidthClass} text-left text-xs`}>
+        <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
+          {virtualRows.map((virtualRow) => {
+            const item = items[virtualRow.index];
+            if (!item) return null;
+
+            switch (item.kind) {
+              case 'table-header':
+                return (
+                  <div
+                    key={item.key}
+                    ref={rowVirtualizer.measureElement}
+                    data-index={virtualRow.index}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                    className={`flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs ${
+                      item.isFirst ? '' : 'border-t'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-mono font-semibold text-slate-900">
+                        {item.tableName}
+                      </span>
+                      <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                        {item.columnCount} {item.columnCount === 1 ? 'column' : 'columns'}
+                      </span>
+                    </div>
+                    <span className="text-[11px] text-slate-600">
+                      {item.binding ? (
+                        <>
+                          Entity binding:{' '}
+                          <span className="font-mono text-slate-800">{item.binding}</span>
+                        </>
+                      ) : (
+                        'No entity binding'
+                      )}
+                    </span>
+                  </div>
+                );
+
+              case 'empty-columns':
+                return (
+                  <div
+                    key={item.key}
+                    ref={rowVirtualizer.measureElement}
+                    data-index={virtualRow.index}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                    className="border-b border-slate-100 bg-white px-3.5 py-2.5 text-xs text-slate-600"
+                  >
+                    No columns allowed in this table.
+                  </div>
+                );
+
+              case 'column-header':
+                return (
+                  <div
+                    key={item.key}
+                    ref={rowVirtualizer.measureElement}
+                    data-index={virtualRow.index}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                    className={`grid ${gridCols} items-center border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500`}
+                  >
+                    <div className="px-3.5 py-2">Column</div>
+                    <div className="px-3.5 py-2">Action</div>
+                    <div className="px-3.5 py-2">Classification</div>
+                    <div className="px-3.5 py-2">Parameters / Key / Entity</div>
+                    {canPreview && <div className="px-3.5 py-2 text-right">Preview</div>}
+                  </div>
+                );
+
+              case 'column': {
+                const isSelected =
+                  activePreviewKey !== null && item.previewKey === activePreviewKey;
+                return (
+                  <FullPolicyColumnRow
+                    key={item.key}
+                    item={item}
+                    rowIndex={virtualRow.index}
+                    start={virtualRow.start}
+                    gridCols={gridCols}
+                    canPreview={canPreview}
+                    isSelected={isSelected}
+                    policyId={policyId}
+                    versionId={versionId}
+                    onPreviewColumn={onPreviewColumn}
+                    measureRef={rowVirtualizer.measureElement}
+                  />
+                );
+              }
+
+              case 'row-rules-empty':
+                return (
+                  <div
+                    key={item.key}
+                    ref={rowVirtualizer.measureElement}
+                    data-index={virtualRow.index}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                    className="bg-slate-50/50 px-3.5 py-2 text-xs"
+                  >
+                    <span className="font-semibold text-slate-700">Row rules: </span>
+                    <span className="text-slate-600">None (all rows included)</span>
+                  </div>
+                );
+
+              case 'row-rules-header':
+                return (
+                  <div
+                    key={item.key}
+                    ref={rowVirtualizer.measureElement}
+                    data-index={virtualRow.index}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                    className="bg-slate-50/50 px-3.5 pt-2 pb-1 text-xs"
+                  >
+                    <span className="font-semibold text-slate-700">Row rules:</span>
+                  </div>
+                );
+
+              case 'row-rule':
+                return (
+                  <div
+                    key={item.key}
+                    ref={rowVirtualizer.measureElement}
+                    data-index={virtualRow.index}
+                    style={{
+                      position: 'absolute',
+                      top: 0,
+                      left: 0,
+                      width: '100%',
+                      transform: `translateY(${virtualRow.start}px)`,
+                    }}
+                    className={`bg-slate-50/50 px-3.5 font-mono text-[11px] text-slate-800 wrap-break-word ${
+                      item.isLast ? 'pt-0.5 pb-2' : 'py-0.5'
+                    }`}
+                  >
+                    {item.description}
+                  </div>
+                );
+
+              default: {
+                const _exhaustive: never = item;
+                return _exhaustive;
+              }
+            }
+          })}
+        </div>
+      </div>
+    </ScrollableRegion>
+  );
+});
+FullPolicyTableList.displayName = 'FullPolicyTableList';
 
 interface ApprovalDecisionFormProps {
   policyId: string;
@@ -1159,6 +1537,7 @@ interface ApprovalDecisionFormProps {
   onDecisionStart: () => void;
   onDecided: (
     versionId: string,
+    policyId: string,
     policyName: string,
     versionNumber: number,
     kind: 'approve' | 'reject',
@@ -1205,7 +1584,7 @@ function ApprovalDecisionForm({
       });
       setComment('');
       setConfirmingDecision(null);
-      onDecided(versionId, policyName, versionNumber, kind);
+      onDecided(versionId, policyId, policyName, versionNumber, kind);
     } catch (err) {
       setFeedback(errorMessage(err, 'Decision failed.'));
       throw err;
