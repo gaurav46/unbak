@@ -15,6 +15,7 @@ import { SystemStatusPanel } from './SystemStatusPanel';
 describe('WorkerFleetStatus and System Status', () => {
   afterEach(() => {
     vi.useRealTimers();
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     resetMockRealtimeBus();
     resetMockState();
@@ -168,8 +169,26 @@ describe('WorkerFleetStatus and System Status', () => {
     const systemTabOffline = await screen.findByRole('tab', { name: /system status/i });
     await user.click(systemTabOffline);
 
-    expect(await screen.findByTestId('worker-offline-remediation')).toBeInTheDocument();
-    expect(screen.getByText(/unbak-worker --server/i)).toBeInTheDocument();
+    const remediation = await screen.findByTestId('worker-offline-remediation');
+    expect(remediation).toBeInTheDocument();
+    expect(remediation).toHaveTextContent(buildWorkerRemediationCommand());
+    expect(remediation).not.toHaveTextContent(/--api-token-file/);
+  });
+
+  it('uses VITE_WORKER_SERVER_URL in the System Status offline remediation command when configured', async () => {
+    vi.stubEnv('VITE_WORKER_SERVER_URL', 'https://control-plane.example.com/');
+    setMockWorkers([]);
+
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    const systemTab = await screen.findByRole('tab', { name: /system status/i });
+    await user.click(systemTab);
+
+    const remediation = await screen.findByTestId('worker-offline-remediation');
+    expect(remediation).toHaveTextContent(
+      "unbak-worker --server-url 'https://control-plane.example.com' --worker-id worker-prod-1 --token-file /path/to/worker-token",
+    );
+    expect(remediation).not.toHaveTextContent(/--api-token-file/);
   });
 
   it('shows unreachable API, unavailable storage, rose pill, and working Retry when /system/status fails in both popover and System Status tab', async () => {
@@ -1010,5 +1029,69 @@ describe('WorkerFleetStatus and System Status', () => {
       /unable to load the worker list while the control plane api remains reachable/i,
     );
     expect(workersUnavailable).not.toHaveTextContent(/control plane api is unreachable/i);
+  });
+
+  it('aligns the System Status popover to the left edge when the pill sits near the left side of the viewport and updates alignment on resize', async () => {
+    const user = userEvent.setup();
+    let currentRect = new DOMRect(120, 64, 157, 32);
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(() => currentRect);
+
+    try {
+      renderAppAs('casey.admin', 'connections');
+      await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+      const pill = await screen.findByTestId('worker-fleet-header-pill');
+      await user.click(pill);
+
+      const popover = await screen.findByTestId('system-status-popover');
+      expect(popover.className).toContain('sm:left-0');
+      expect(popover.className).toContain('sm:right-auto');
+      expect(popover.className).not.toContain('sm:right-0');
+
+      // Resizing to an unwrapped desktop layout moves the pill right (>= 472px) and flips alignment back to right-0.
+      currentRect = new DOMRect(720, 16, 157, 32);
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+
+      expect(popover.className).toContain('sm:left-auto');
+      expect(popover.className).toContain('sm:right-0');
+      expect(popover.className).not.toContain('sm:left-0');
+
+      // Resizing back to a wrapped header layout (< 472px) flips alignment back to left-0.
+      currentRect = new DOMRect(120, 64, 157, 32);
+      act(() => {
+        window.dispatchEvent(new Event('resize'));
+      });
+
+      expect(popover.className).toContain('sm:left-0');
+      expect(popover.className).toContain('sm:right-auto');
+    } finally {
+      rectSpy.mockRestore();
+    }
+  });
+
+  it('keeps the System Status popover right-aligned when there is enough space on the left', async () => {
+    const user = userEvent.setup();
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockReturnValue(new DOMRect(720, 16, 157, 32));
+
+    try {
+      renderAppAs('casey.admin', 'connections');
+      await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+      const pill = await screen.findByTestId('worker-fleet-header-pill');
+      await user.click(pill);
+
+      const popover = await screen.findByTestId('system-status-popover');
+      expect(popover.className).toContain('sm:left-auto');
+      expect(popover.className).toContain('sm:right-0');
+      expect(popover.className).not.toContain('sm:left-0');
+    } finally {
+      rectSpy.mockRestore();
+    }
   });
 });

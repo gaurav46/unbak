@@ -57,6 +57,7 @@ import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import {
   escapePosixSingleQuoted,
@@ -66,7 +67,6 @@ import {
   validateServerUrl,
   type ServerUrlValidation,
 } from '../lib/workerCommand';
-import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
 import { groupPermissions } from './user-management/shared';
 
 const TTL_PRESETS = [
@@ -630,6 +630,7 @@ function CopyCurlButton({ copied, disabled, onClick }: CopyCurlButtonProps) {
 
 const PREVIEW_TOKEN_PLACEHOLDER = 'unbak_pqt_...';
 
+/** @testOnly */
 export { escapePosixSingleQuoted, isViteDevProxyUrl, resolveDefaultServerUrl, validateServerUrl };
 
 function defaultServerUrl(): string {

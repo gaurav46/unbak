@@ -1730,3 +1730,227 @@ async fn destination_naming_blocks_active_run_edits_and_snapshots_run_targets() 
     assert_eq!(hist_run.destination_targets, initial_targets);
     assert_eq!(hist_run.destination_table_prefix.as_deref(), Some("v1_"));
 }
+
+#[tokio::test]
+async fn start_run_selected_tables_filters_planning_targets_keys_and_validates() {
+    let fx = setup_fixture().await;
+
+    // Create a two-table policy where each table references a distinct encryption key.
+    let (st, policy_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/policies",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "selective-run-policy",
+            "description": "Synthetic two-table policy for selective run tests",
+            "environment": "lower-env",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create policy: {policy_body}");
+    let policy_id = policy_body["id"].as_str().expect("policy id");
+
+    let (st, ver_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "definition": {
+                "tables": [
+                    {
+                        "schema_name": "public",
+                        "table_name": "orders",
+                        "columns": [
+                            { "column": "id", "action": "keep", "classification": "public" },
+                            { "column": "customer_email", "action": "tokenize", "classification": "phi.direct", "key_name": "orders-key" }
+                        ],
+                        "row_rules": []
+                    },
+                    {
+                        "schema_name": "public",
+                        "table_name": "payments",
+                        "columns": [
+                            { "column": "id", "action": "keep", "classification": "public" },
+                            { "column": "card_token", "action": "tokenize", "classification": "phi.direct", "key_name": "payments-key" }
+                        ],
+                        "row_rules": []
+                    }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create version: {ver_body}");
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&fx.approver_tok),
+        Some(json!({ "comment": "approve for selective run test" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "selective-run-pipeline",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create pipeline: {pipe_body}");
+    let pipe: Pipeline = serde_json::from_value(pipe_body).expect("pipeline");
+
+    // 1. Reject empty selected_tables with HTTP 400.
+    let (st, empty_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "selected_tables": [] })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "empty selected_tables should return 400: {empty_body}"
+    );
+
+    // 2. Reject duplicate entries with HTTP 400.
+    let (st, dup_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "selected_tables": ["public.orders", "public.orders"] })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "duplicate selected_tables should return 400: {dup_body}"
+    );
+
+    // 3. Reject unknown table names with HTTP 400.
+    let (st, unknown_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "selected_tables": ["public.does_not_exist"] })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "unknown table in selected_tables should return 400: {unknown_body}"
+    );
+
+    // 4. Selective run plans partitions, destination targets, and key_versions only for public.orders.
+    let (st, selective_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "partition_count": 3,
+            "selected_tables": ["public.orders"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "selective run should succeed: {selective_body}"
+    );
+    let selective_run: Run = serde_json::from_value(selective_body).expect("selective run");
+    assert_eq!(
+        selective_run.selected_tables,
+        Some(vec!["public.orders".to_owned()])
+    );
+    assert_eq!(selective_run.policy_tables_total, Some(2));
+    assert_eq!(selective_run.partitions.len(), 3);
+    assert!(
+        selective_run
+            .partitions
+            .iter()
+            .all(|p| p.table_schema == "public" && p.table_name == "orders"),
+        "expected only public.orders partitions: {:?}",
+        selective_run.partitions
+    );
+    assert_eq!(selective_run.destination_targets.len(), 1);
+    assert_eq!(selective_run.destination_targets[0].source_table, "orders");
+    assert!(selective_run.key_versions.contains_key("orders-key"));
+    assert!(!selective_run.key_versions.contains_key("payments-key"));
+
+    // Verify run.start audit metadata records selected_tables and policy_tables_total.
+    let (st, audit_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!(
+            "/api/audit?action=run.start&resource_id={}",
+            selective_run.id
+        ),
+        Some(&fx.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "audit lookup: {audit_body}");
+    let audit: AuditListResponse = serde_json::from_value(audit_body).expect("audit response");
+    let start_entry = audit
+        .entries
+        .iter()
+        .find(|e| e.resource_id == selective_run.id.to_string())
+        .expect("run.start audit entry");
+    assert_eq!(
+        start_entry.metadata["selected_tables"],
+        json!(["public.orders"])
+    );
+    assert_eq!(start_entry.metadata["policy_tables_total"], json!(2));
+
+    // 5. Omitting selected_tables preserves full-pipeline execution across all tables.
+    let (st, full_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "full run should succeed: {full_body}"
+    );
+    let full_run: Run = serde_json::from_value(full_body).expect("full run");
+    assert_eq!(full_run.selected_tables, None);
+    assert_eq!(full_run.policy_tables_total, Some(2));
+    assert_eq!(full_run.partitions.len(), 4);
+    assert_eq!(full_run.destination_targets.len(), 2);
+    assert!(full_run.key_versions.contains_key("orders-key"));
+    assert!(full_run.key_versions.contains_key("payments-key"));
+}
