@@ -1,7 +1,7 @@
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { emitSimulatedRemotePacket, resetMockRealtimeBus } from '../lib/realtime/mockRealtimeBus';
 import { resetMockState, setMockWorkers } from '../mocks/handlers';
@@ -10,6 +10,7 @@ import { renderAppAs } from '../test/renderApp';
 
 describe('WorkerFleetStatus and System Status', () => {
   afterEach(() => {
+    vi.useRealTimers();
     resetMockRealtimeBus();
     resetMockState();
     window.sessionStorage.clear();
@@ -164,6 +165,501 @@ describe('WorkerFleetStatus and System Status', () => {
 
     expect(await screen.findByTestId('worker-offline-remediation')).toBeInTheDocument();
     expect(screen.getByText(/unbak-worker --server/i)).toBeInTheDocument();
+  });
+
+  it('shows unreachable API, unavailable storage, rose pill, and working Retry when /system/status fails in both popover and System Status tab', async () => {
+    let failStatus = true;
+    server.use(
+      http.get(`${API_BASE}/system/status`, () => {
+        if (failStatus) {
+          return HttpResponse.json({ message: 'control plane unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json({
+          storage_mode: 'in_memory',
+          ephemeral: true,
+          ignored_database_url: false,
+          active_workers_count: 1,
+          stale_workers_count: 0,
+          fleet_status: 'healthy',
+          last_worker_seen_at: new Date().toISOString(),
+        });
+      }),
+      http.get(`${API_BASE}/system/workers`, () => {
+        if (failStatus) {
+          return HttpResponse.json({ message: 'control plane unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([
+          {
+            worker_id: 'worker-recovered-1',
+            status: 'online',
+            first_seen_at: new Date(Date.now() - 120_000).toISOString(),
+            last_seen_at: new Date(Date.now() - 1_000).toISOString(),
+            uptime_secs: 120,
+            activity_kind: 'idle',
+            active_job_id: null,
+          },
+        ]);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    const systemTab = await screen.findByRole('tab', { name: /system status/i });
+    await user.click(systemTab);
+
+    const panel = await screen.findByTestId('system-status-panel');
+    const pill = await screen.findByTestId('worker-fleet-header-pill');
+
+    await waitFor(() => {
+      expect(pill).toHaveTextContent(/status unavailable/i);
+    });
+    expect(pill.className).toContain('bg-rose-50');
+
+    // System Status tab assertions during API error
+    expect(within(panel).getByRole('alert')).toHaveTextContent(/unable to load system status/i);
+    const apiBadge = within(panel).getByTestId('system-status-api-badge');
+    expect(apiBadge).toHaveTextContent('Unreachable');
+    expect(apiBadge.className).toContain('bg-rose-50');
+    expect(apiBadge.className).not.toContain('emerald');
+
+    const storageBadge = within(panel).getByTestId('system-status-storage-badge');
+    expect(storageBadge).toHaveTextContent('Unavailable');
+    expect(storageBadge.className).not.toContain('emerald');
+    expect(within(panel).queryByText(/persistent metadata store/i)).not.toBeInTheDocument();
+
+    expect(within(panel).getByTestId('system-status-workers-unavailable')).toHaveTextContent(
+      /worker list unavailable while control plane api is unreachable/i,
+    );
+    expect(
+      within(panel).queryByText(/no workers have polled this server yet/i),
+    ).not.toBeInTheDocument();
+
+    // Open header popover during API error
+    await user.click(pill);
+    const popover = await screen.findByTestId('system-status-popover');
+    expect(within(popover).getByTestId('popover-api-status')).toHaveTextContent('Unreachable');
+    expect(within(popover).getByTestId('popover-api-status').className).toContain('rose');
+    expect(within(popover).getByTestId('popover-storage-status')).toHaveTextContent('Unavailable');
+    expect(within(popover).getByTestId('popover-storage-status').className).not.toContain(
+      'emerald',
+    );
+    expect(within(popover).getByTestId('system-status-popover-error')).toBeInTheDocument();
+    expect(
+      within(popover).queryByText(/no active unbak-worker instances detected/i),
+    ).not.toBeInTheDocument();
+
+    // Wait for both failed queries to settle so Retry is enabled (not disabled "Retrying…")
+    const retryButton = await within(
+      within(popover).getByTestId('system-status-popover-error'),
+    ).findByRole('button', { name: 'Retry' });
+    await waitFor(() => {
+      expect(retryButton).toBeEnabled();
+    });
+    failStatus = false;
+    await user.click(retryButton);
+
+    await waitFor(() => {
+      expect(pill).toHaveTextContent(/workers:\s*1 online/i);
+    });
+    expect(await within(popover).findByText('worker-recovered-1')).toBeInTheDocument();
+    expect(within(popover).queryByTestId('system-status-popover-error')).not.toBeInTheDocument();
+  });
+
+  it('shows inline error banner with Retry in popover instead of empty notice when /system/workers fails', async () => {
+    let failWorkers = true;
+    server.use(
+      http.get(`${API_BASE}/system/workers`, () => {
+        if (failWorkers) {
+          return HttpResponse.json({ message: 'workers endpoint failed' }, { status: 500 });
+        }
+        return HttpResponse.json([
+          {
+            worker_id: 'worker-prod-east-1',
+            status: 'online',
+            first_seen_at: new Date(Date.now() - 60_000).toISOString(),
+            last_seen_at: new Date(Date.now() - 2_000).toISOString(),
+            uptime_secs: 60,
+            activity_kind: 'idle',
+            active_job_id: null,
+          },
+        ]);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const pill = await screen.findByTestId('worker-fleet-header-pill');
+    await user.click(pill);
+
+    const popover = await screen.findByTestId('system-status-popover');
+    const errorBanner = await within(popover).findByTestId('system-status-popover-error');
+    expect(errorBanner).toHaveTextContent(/unable to load system status/i);
+    expect(
+      within(popover).queryByText(/no active unbak-worker instances detected/i),
+    ).not.toBeInTheDocument();
+
+    const retryButton = await within(errorBanner).findByRole('button', { name: 'Retry' });
+    await waitFor(() => {
+      expect(retryButton).toBeEnabled();
+    });
+    failWorkers = false;
+    await user.click(retryButton);
+
+    expect(await within(popover).findByText('worker-prod-east-1')).toBeInTheDocument();
+    expect(within(popover).queryByTestId('system-status-popover-error')).not.toBeInTheDocument();
+  });
+
+  it('shows neutral checking states with zero green badges while /system/status is loading', async () => {
+    let resolveStatus!: () => void;
+    const statusGate = new Promise<void>((resolve) => {
+      resolveStatus = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/system/status`, async () => {
+        await statusGate;
+        return HttpResponse.json({
+          storage_mode: 'in_memory',
+          ephemeral: true,
+          ignored_database_url: false,
+          active_workers_count: 0,
+          stale_workers_count: 0,
+          fleet_status: 'offline',
+          last_worker_seen_at: null,
+        });
+      }),
+      http.get(`${API_BASE}/system/workers`, async () => {
+        await statusGate;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    const systemTab = await screen.findByRole('tab', { name: /system status/i });
+    await user.click(systemTab);
+
+    const panel = await screen.findByTestId('system-status-panel');
+    const apiBadge = within(panel).getByTestId('system-status-api-badge');
+    expect(apiBadge).toHaveTextContent('Checking…');
+    expect(apiBadge.className).not.toContain('emerald');
+
+    const storageBadge = within(panel).getByTestId('system-status-storage-badge');
+    expect(storageBadge).toHaveTextContent('Checking…');
+    expect(storageBadge.className).not.toContain('emerald');
+    expect(within(panel).queryByText(/persistent metadata store/i)).not.toBeInTheDocument();
+
+    const pill = screen.getByTestId('worker-fleet-header-pill');
+    expect(pill).toHaveTextContent('Workers: …');
+    expect(pill.className).not.toContain('emerald');
+
+    await user.click(pill);
+    const popover = await screen.findByTestId('system-status-popover');
+    expect(within(popover).getByTestId('popover-api-status')).toHaveTextContent('Checking…');
+    expect(within(popover).getByTestId('popover-api-status').className).not.toContain('emerald');
+    expect(within(popover).getByTestId('popover-storage-status')).toHaveTextContent('Checking…');
+    expect(within(popover).getByTestId('popover-storage-status').className).not.toContain(
+      'emerald',
+    );
+
+    resolveStatus();
+  });
+
+  it('uses amber ephemeral storage styling, rose offline header pill, and dash uptime for offline workers in both views', async () => {
+    const now = Date.now();
+    setMockWorkers([
+      {
+        worker_id: 'worker-offline-9',
+        status: 'offline',
+        first_seen_at: new Date(now - 7200_000).toISOString(),
+        last_seen_at: new Date(now - 180_000).toISOString(),
+        uptime_secs: 7200,
+        activity_kind: 'idle',
+        active_job_id: null,
+      },
+    ]);
+
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    const systemTab = await screen.findByRole('tab', { name: /system status/i });
+    await user.click(systemTab);
+
+    const panel = await screen.findByTestId('system-status-panel');
+    const pill = await screen.findByTestId('worker-fleet-header-pill');
+
+    await waitFor(() => {
+      expect(pill).toHaveTextContent(/0 workers online/i);
+    });
+    expect(pill.className).toContain('bg-rose-50');
+
+    const panelStorageBadge = within(panel).getByTestId('system-status-storage-badge');
+    expect(panelStorageBadge).toHaveTextContent('In-memory');
+    expect(panelStorageBadge.className).toContain('bg-amber-50');
+
+    expect(await within(panel).findByText('worker-offline-9')).toBeInTheDocument();
+    const row = within(panel).getByText('worker-offline-9').closest('tr');
+    expect(row).not.toBeNull();
+    expect(within(row!).getByText('—')).toBeInTheDocument();
+
+    await user.click(pill);
+    const popover = await screen.findByTestId('system-status-popover');
+    const popoverStorage = within(popover).getByTestId('popover-storage-status');
+    expect(popoverStorage).toHaveTextContent('In-memory');
+    expect(popoverStorage.className).toContain('text-amber-700');
+    expect(popoverStorage.className).not.toContain('rose');
+
+    expect(await within(popover).findByText('worker-offline-9')).toBeInTheDocument();
+    expect(within(popover).getByText('Uptime —')).toBeInTheDocument();
+  });
+
+  it('polls /system/status and /system/workers every 10s while open even when WebSocket is connected, and stops polling workers when closed', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+
+    let workersRequestCount = 0;
+    let activityKind: 'idle' | 'partition' = 'idle';
+    let activeJobId: string | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/system/workers`, () => {
+        workersRequestCount += 1;
+        return HttpResponse.json([
+          {
+            worker_id: 'worker-live-1',
+            status: 'online',
+            first_seen_at: new Date(Date.now() - 300_000).toISOString(),
+            last_seen_at: new Date(Date.now() - 1_000).toISOString(),
+            uptime_secs: 300,
+            activity_kind: activityKind,
+            active_job_id: activeJobId,
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    // With popover closed and System Status tab unmounted, /system/workers must not be polled.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(11_000);
+    });
+    expect(workersRequestCount).toBe(0);
+
+    // Open popover -> initial fetch + 10s active poll picks up updated activity_kind.
+    const pill = await screen.findByTestId('worker-fleet-header-pill');
+    await user.click(pill);
+    const popover = await screen.findByTestId('system-status-popover');
+    expect(await within(popover).findByText('Idle')).toBeInTheDocument();
+
+    const countAfterOpen = workersRequestCount;
+    activityKind = 'partition';
+    activeJobId = 'run-live-99';
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500);
+    });
+
+    await waitFor(() => {
+      expect(workersRequestCount).toBeGreaterThan(countAfterOpen);
+      expect(
+        within(popover).getByText(/leased: run partition \(run-live-99\)/i),
+      ).toBeInTheDocument();
+    });
+
+    // Close popover -> /system/workers polling stops.
+    await user.click(pill);
+    expect(screen.queryByTestId('system-status-popover')).not.toBeInTheDocument();
+    const countAfterClose = workersRequestCount;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(15_000);
+    });
+    expect(workersRequestCount).toBe(countAfterClose);
+  });
+
+  it('polls every 10s in SystemStatusPanel and pauses heartbeat aging with stale annotation when a subsequent fetch fails', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const user = userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+
+    let shouldFail = false;
+    let activityKind: 'idle' | 'discovery' = 'idle';
+    let lastSeenIso = new Date(Date.now() - 2_000).toISOString();
+
+    server.use(
+      http.get(`${API_BASE}/system/workers`, () => {
+        if (shouldFail) {
+          return HttpResponse.json({ message: 'outage' }, { status: 503 });
+        }
+        return HttpResponse.json([
+          {
+            worker_id: 'worker-panel-poll-1',
+            status: 'online',
+            first_seen_at: new Date(Date.now() - 600_000).toISOString(),
+            last_seen_at: lastSeenIso,
+            uptime_secs: 600,
+            activity_kind: activityKind,
+            active_job_id: activityKind === 'discovery' ? 'disc-77' : null,
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const systemTab = await screen.findByRole('tab', { name: /system status/i });
+    await user.click(systemTab);
+
+    const panel = await screen.findByTestId('system-status-panel');
+    expect(await within(panel).findByText('worker-panel-poll-1')).toBeInTheDocument();
+    expect(within(panel).getByText('Idle')).toBeInTheDocument();
+
+    // Update worker state and verify 10s poll refreshes it in SystemStatusPanel.
+    activityKind = 'discovery';
+    lastSeenIso = new Date(Date.now() + 9_000).toISOString();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500);
+    });
+
+    await waitFor(() => {
+      expect(within(panel).getByText(/leased: discovery scan \(disc-77\)/i)).toBeInTheDocument();
+    });
+
+    // Trigger failure on the next 10s poll and verify heartbeat aging freezes with (stale) annotation.
+    shouldFail = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500);
+    });
+
+    await waitFor(() => {
+      expect(within(panel).getByRole('alert')).toHaveTextContent(/unable to load system status/i);
+    });
+    const row = within(panel).getByText('worker-panel-poll-1').closest('tr');
+    expect(row).not.toBeNull();
+    expect(within(row!).getByText('(stale)')).toBeInTheDocument();
+    const frozenHeartbeatText = row!.cells[3]?.textContent;
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(20_000);
+    });
+    expect(row!.cells[3]?.textContent).toBe(frozenHeartbeatText);
+  });
+
+  it('lets Data Steward open System Status from WorkerOfflineBanner and WorkerFleetHeaderControl without permission errors', async () => {
+    const user = userEvent.setup();
+    setMockWorkers([]);
+
+    const { unmount } = renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const banner = await screen.findByTestId('worker-offline-preflight-banner');
+    const openStatusBtn = within(banner).getByRole('button', { name: /open system status/i });
+    expect(openStatusBtn).toHaveClass('transition-colors');
+    expect(openStatusBtn).not.toHaveClass('transition-colors:bg-amber-900');
+
+    await user.click(openStatusBtn);
+
+    expect(
+      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+    ).toBeVisible();
+    expect(window.location.pathname + window.location.search).toBe('/security?tab=system');
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+    expect(await screen.findByTestId('worker-offline-remediation')).toBeInTheDocument();
+    expect(screen.getByTestId('security-tabs-permission-note')).toHaveTextContent(
+      /audit log, pqc keys, and alert channels require security permissions/i,
+    );
+    expect(screen.queryByRole('tab', { name: /audit log/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('tab', { name: /pqc key management/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('tab', { name: /alert channels & webhooks/i }),
+    ).not.toBeInTheDocument();
+
+    unmount();
+    window.history.replaceState(null, '', '/');
+
+    renderAppAs('alex.steward', 'pipelines');
+    await screen.findByRole('heading', { name: /pipelines/i, level: 2 });
+
+    const pill = await screen.findByTestId('worker-fleet-header-pill');
+    await user.click(pill);
+    const popover = await screen.findByTestId('system-status-popover');
+    await user.click(within(popover).getByRole('button', { name: /open system status tab/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+    ).toBeVisible();
+    expect(window.location.pathname + window.location.search).toBe('/security?tab=system');
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+  });
+
+  it('syncs ?tab=system in the URL when selecting System Status and preserves it across reloads', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderAppAs('casey.admin', 'security');
+
+    const systemTab = await screen.findByRole('tab', { name: /system status/i });
+    await user.click(systemTab);
+
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+    expect(window.location.pathname + window.location.search).toBe('/security?tab=system');
+
+    // Simulate reload at /security?tab=system.
+    unmount();
+    renderAppAs('casey.admin');
+
+    expect(
+      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+    ).toBeVisible();
+    expect(await screen.findByTestId('system-status-panel')).toBeInTheDocument();
+    expect(screen.getByRole('tab', { name: /system status/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+  });
+
+  it('exposes the popover worker list as a keyboard-focusable scrollable region without dismissing on Tab', async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    setMockWorkers(
+      Array.from({ length: 8 }, (_, index) => ({
+        worker_id: `worker-fleet-${index + 1}`,
+        status: 'online' as const,
+        first_seen_at: new Date(now - 3600_000).toISOString(),
+        last_seen_at: new Date(now - 2_000).toISOString(),
+        uptime_secs: 3600 + index * 60,
+        activity_kind: index % 2 === 0 ? ('partition' as const) : ('idle' as const),
+        active_job_id: index % 2 === 0 ? `run-fleet-${index + 1}` : null,
+      })),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const pill = await screen.findByTestId('worker-fleet-header-pill');
+    await screen.findByText(/workers:\s*8 online/i);
+    await user.click(pill);
+
+    const popover = await screen.findByTestId('system-status-popover');
+    expect(await within(popover).findByText('worker-fleet-1')).toBeInTheDocument();
+    expect(within(popover).getByText('worker-fleet-8')).toBeInTheDocument();
+
+    const workerRegion = within(popover).getByRole('region', {
+      name: 'Tracked unbak-worker instances',
+    });
+    expect(workerRegion).toHaveAttribute('tabindex', '0');
+    expect(workerRegion).toHaveClass('overflow-y-auto');
+
+    const openTabButton = within(popover).getByRole('button', {
+      name: /open system status tab/i,
+    });
+    openTabButton.focus();
+    expect(openTabButton).toHaveFocus();
+
+    await user.tab();
+    expect(workerRegion).toHaveFocus();
+    expect(screen.getByTestId('system-status-popover')).toBeInTheDocument();
+    expect(pill).toHaveAttribute('aria-expanded', 'true');
   });
 
   it('exposes LoadingStatus with role="status" and aria-live="polite" while worker fleet and tracked workers load', async () => {

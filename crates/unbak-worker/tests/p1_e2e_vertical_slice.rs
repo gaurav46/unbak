@@ -1216,6 +1216,7 @@ async fn p1_vertical_slice_offline_e2e_zero_leaks_and_4_worker_determinism() {
                 table: table_id,
                 arrow_schema: out_schema,
                 primary_key: vec!["patient_id".to_owned()],
+                destination_naming: None,
             };
             let stage = sink
                 .prepare(&ctx, &target_schema, WriteMode::Raw)
@@ -1303,6 +1304,7 @@ async fn p1_vertical_slice_offline_e2e_zero_leaks_and_4_worker_determinism() {
         table: table_meta.id.clone(),
         arrow_schema: Arc::clone(&out_schema),
         primary_key: vec!["patient_id".to_owned()],
+        destination_naming: None,
     };
     let ch_stage = ch_sink
         .prepare(&ch_ctx, &ch_target, WriteMode::Raw)
@@ -1479,6 +1481,7 @@ async fn p1_real_bak_to_deid_selective_e2e() {
         table: table_meta.id.clone(),
         arrow_schema: Arc::clone(&out_schema),
         primary_key: vec!["patient_id".to_owned()],
+        destination_naming: None,
     };
     let stage = sink
         .prepare(&ctx, &target_schema, WriteMode::Raw)
@@ -1728,6 +1731,7 @@ async fn smoke_p1_e2e_bak_deid_clickhouse_docker() {
         table: table_meta.id.clone(),
         arrow_schema: Arc::clone(&out_schema),
         primary_key: vec!["patient_id".to_owned()],
+        destination_naming: None,
     };
     let stage = ch_sink
         .prepare(&ctx, &target_schema, WriteMode::Raw)

@@ -15,12 +15,13 @@
 | `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, every external container image in `Dockerfile` and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly workflow steps match `rust-toolchain.toml` (plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps and all `migrations/*.up.sql` files mounted in Compose), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks, and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
 | `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`), starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), runs `python3 .github/scripts/verify_migrations_roundtrip.py` (reverse `.down.sql` rollback, empty catalog check, forward `.up.sql` re-apply, and `pg_dump --schema-only` parity check), and dumps logs on failure before tearing down volumes | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
-| `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) with `--locked` without pushing; reads warm `ci-<target>` BuildKit GHA caches on all events and exports `cache-to` only on `main` pushes | Yes |
+| `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) from a single shared `cacher` dependency stage with `--locked` without pushing (cleaning `/src/target` in `build-server`/`build-worker` after stripping `/out/*`); reads the shared `ci-containers` BuildKit GHA cache on all events and exports `cache-to` (`mode=max`) only on `main` pushes | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push, merge queue, manual | Runs `.github/scripts/check_internal_terms.py`: fails if any tracked file or commit message matches the secret pattern (printing matching file names only), fails closed on invalid regexes or `git`/`grep` errors, and skips when `INTERNAL_TERMS_REGEX` is unset | When the secret is set |
 | `release.yml` | `v*` tag, manual dry-run | Validates manifest versions in `prepare`, builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), Rust CycloneDX SBOMs (`cargo-cyclonedx`), read-only multi-arch (`linux/amd64`, `linux/arm64`) OCI container archives + SPDX SBOMs (`syft`), and the validated `unbak-<version>.tgz` Helm chart archive (`package-helm`) in parallel, gates GHCR container (`publish-containers`) and OCI Helm chart (`publish-helm-oci`) promotion behind all builds, and publishes flat release archives + `unbak-<version>.tgz` + all five SBOMs with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA provenance | Yes |
 | `nightly.yml` | daily, manual | New advisories (root and `fuzz/`), the full Docker integration and factory matrix (caching `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` with a separate `--release` Rust cache), and a parallel `fail-fast: false` 10-minute fuzz campaign per discovered target (`--target x86_64-unknown-linux-gnu`), uploading crash inputs as `fuzz-crashes-<target>` (30-day retention) | Yes |
+| `cache-prune.yml` | every 6 h, manual, after `CI` push on `main` | Runs `.github/scripts/prune_main_caches.py` with job-scoped `actions: write` permission to delete superseded `refs/heads/main` caches (retaining newest 2 `v0-rust-rust-workspace-*`, newest 2 `codeql-overlay-base-database-*`, latest `index-ci-containers`, and `buildkit-blob-1-*` blobs accessed during or after the latest successful `main` container build) while protecting Nightly, Playwright, Node, Rust fuzz, and `unbak-testdata-p0` caches | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab | When `ENABLE_CODE_SCANNING=true` |
 | `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |
@@ -89,9 +90,25 @@ CI never hangs waiting for an unavailable runner.
   so the two parallel jobs remain mutually exclusive cache writers across both runner modes
   (refreshing the Linux x64 cache on `main` pushes when `rust` runs on macOS, and restoring
   read-only with `save-if: false` when `rust` runs on `ubuntu-latest`). `fuzz-smoke-target`
-  likewise sets `save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}`,
-  and `containers` keeps `cache-from: type=gha,scope=ci-${{ matrix.target }}` for all events while
-  exporting `cache-to` only on `push` to `refs/heads/main`.
+  likewise sets `save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}`.
+  In `Dockerfile`, `unbak-server` and `unbak-worker` share a single `cacher` stage
+  (`cargo chef cook --release --locked` for both binaries from `recipe.json`),
+  and `build-server`/`build-worker` remove `/src/target` in the same `RUN` layer after copying and
+  stripping `/out/unbak-server` and `/out/unbak-worker` so `mode=max` exports only minimal deltas.
+  `containers` shares one BuildKit cache scope (`cache-from: type=gha,scope=ci-containers`) across
+  both targets for all events while exporting `cache-to: type=gha,mode=max,scope=ci-containers`
+  only on `push` to `refs/heads/main`.
+- **Main cache pruning (`cache-prune.yml`)**: Runs every 6 hours, on manual `workflow_dispatch`
+  (with an optional `dry_run` input), and after successful `push` runs of `CI` on `main` (never on
+  pull requests). Top-level permissions remain `contents: read`, with `actions: write` scoped to
+  the `prune-main-caches` job. `.github/scripts/prune_main_caches.py` prunes superseded entries on
+  `refs/heads/main` only: it keeps the newest 2 `v0-rust-rust-workspace-*` entries, the newest 2
+  `codeql-overlay-base-database-*` entries, the latest `index-ci-containers` revision (removing
+  older revisions and legacy `index-ci-unbak-*` indexes once `index-ci-containers` exists), and any
+  `buildkit-blob-1-*` blob accessed or created during or after the latest successful `main`
+  container build. Long-lived caches (`nightly`, `playwright`, `node-cache`, `rust-fuzz` /
+  `v0-rust-fuzz-`, and `unbak-testdata-p0`) and all unmanaged keys are explicitly protected from
+  deletion.
 - **Security on a public repo**: `select_runner.py` always routes fork PRs to `ubuntu-latest` and
   `ci.yml` withholds `RUNNER_CHECK_TOKEN` from them, but a fork PR can edit workflow files itself.
   Keep **Require approval for all outside collaborators** enabled under **Settings → Actions →

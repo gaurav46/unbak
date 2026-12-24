@@ -1,8 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  CloudOff,
   Database,
+  Loader2,
   RefreshCw,
   Search,
   Server,
@@ -12,6 +15,7 @@ import { useSystemStatus, useSystemWorkers } from '../api/hooks';
 import type { WorkerHealthStatus } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatTimestamp } from '../lib/format';
+import { deriveSystemStatusDisplay, statusBadgeClasses } from '../lib/systemStatusDisplay';
 import { OutlinedButton, Select, TextInput } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -36,20 +40,34 @@ export function SystemStatusPanel() {
   const [nowMs, setNowMs] = useState(() => Date.now());
   const pendingFilterAnnouncementRef = useRef<'search' | 'select' | null>(null);
 
-  const systemStatusQuery = useSystemStatus();
-  const workersQuery = useSystemWorkers();
+  const systemStatusQuery = useSystemStatus({ active: true });
+  const workersQuery = useSystemWorkers({ active: true });
+
+  const hasError = systemStatusQuery.isError || workersQuery.isError;
+  const isWorkerAgingPaused = workersQuery.isError;
+  const isStatusAgingPaused = systemStatusQuery.isError;
 
   useEffect(() => {
+    if (isWorkerAgingPaused && isStatusAgingPaused) return;
     const timer = window.setInterval(() => setNowMs(Date.now()), 5_000);
     return () => window.clearInterval(timer);
-  }, []);
+  }, [isWorkerAgingPaused, isStatusAgingPaused]);
 
   const status = systemStatusQuery.data;
   const workers = useMemo(() => workersQuery.data ?? [], [workersQuery.data]);
-  const activeCount = status?.active_workers_count ?? 0;
-  const staleCount = status?.stale_workers_count ?? 0;
-  const fleetStatus = status?.fleet_status ?? 'offline';
-  const isEphemeral = status?.ephemeral ?? false;
+  const display = deriveSystemStatusDisplay({
+    status,
+    isLoading: systemStatusQuery.isLoading,
+    isError: systemStatusQuery.isError,
+    workersError: workersQuery.isError,
+  });
+
+  const statusEffectiveNowMs = isStatusAgingPaused
+    ? systemStatusQuery.dataUpdatedAt || nowMs
+    : Math.max(nowMs, systemStatusQuery.dataUpdatedAt);
+  const workerEffectiveNowMs = isWorkerAgingPaused
+    ? workersQuery.dataUpdatedAt || nowMs
+    : Math.max(nowMs, workersQuery.dataUpdatedAt);
 
   const filteredWorkers = useMemo(() => {
     const needle = searchQuery.trim().toLowerCase();
@@ -75,6 +93,10 @@ export function SystemStatusPanel() {
 
     const announceFilterResult = () => {
       pendingFilterAnnouncementRef.current = null;
+      if (hasError && workers.length === 0) {
+        announce('Worker list unavailable while control plane API is unreachable');
+        return;
+      }
       if (workers.length === 0) {
         announce('No workers have polled this server yet');
         return;
@@ -98,6 +120,7 @@ export function SystemStatusPanel() {
   }, [
     announce,
     filteredWorkers.length,
+    hasError,
     searchQuery,
     statusFilter,
     workers.length,
@@ -110,15 +133,25 @@ export function SystemStatusPanel() {
     void workersQuery.refetch();
   };
 
-  const fleetLabel =
-    fleetStatus === 'healthy' ? 'Healthy' : fleetStatus === 'degraded' ? 'Degraded' : 'Offline';
+  const isRetrying = systemStatusQuery.isFetching || workersQuery.isFetching;
+
+  const fleetDetailText = systemStatusQuery.isError
+    ? 'Retry to refresh tracked workers'
+    : !status
+      ? 'Waiting for control-plane status response'
+      : status.last_worker_seen_at
+        ? `Last heartbeat ${formatWorkerLastSeen(status.last_worker_seen_at, statusEffectiveNowMs)}${
+            isStatusAgingPaused ? ' (stale)' : ''
+          }`
+        : 'No worker heartbeats recorded yet';
 
   return (
     <div className="space-y-6" data-testid="system-status-panel">
-      {(systemStatusQuery.isError || workersQuery.isError) && (
+      {hasError && (
         <QueryErrorBanner
           error={systemStatusQuery.error ?? workersQuery.error}
           onRetry={handleRefresh}
+          isRetrying={isRetrying}
           title="Unable to load system status"
         />
       )}
@@ -140,13 +173,11 @@ export function SystemStatusPanel() {
           </div>
           <OutlinedButton
             onClick={handleRefresh}
-            disabled={systemStatusQuery.isFetching || workersQuery.isFetching}
+            disabled={isRetrying}
             className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs"
           >
             <RefreshCw
-              className={`h-3.5 w-3.5 ${
-                systemStatusQuery.isFetching || workersQuery.isFetching ? 'animate-spin' : ''
-              }`}
+              className={`h-3.5 w-3.5 ${isRetrying ? 'animate-spin' : ''}`}
               aria-hidden="true"
             />
             Refresh
@@ -157,41 +188,41 @@ export function SystemStatusPanel() {
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-on-surface-variant">Control Plane API</span>
-              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
-                <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-                Healthy
+              <span
+                data-testid="system-status-api-badge"
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClasses(display.api.tone)}`}
+              >
+                {display.api.tone === 'healthy' ? (
+                  <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                ) : display.api.tone === 'error' ? (
+                  <AlertCircle className="h-3 w-3" aria-hidden="true" />
+                ) : (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                )}
+                {display.api.label}
               </span>
             </div>
-            <p className="mt-2 text-sm font-semibold text-on-surface">unbak-server</p>
-            <p className="mt-0.5 text-xs text-on-surface-variant">
-              REST API &amp; WebSocket event stream active
-            </p>
+            <p className="mt-2 text-sm font-semibold text-on-surface">{display.api.title}</p>
+            <p className="mt-0.5 text-xs text-on-surface-variant">{display.api.description}</p>
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
             <div className="flex items-center justify-between gap-2">
               <span className="text-xs font-medium text-on-surface-variant">Metadata Storage</span>
               <span
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                  isEphemeral
-                    ? 'border-amber-200 bg-amber-50 text-amber-900'
-                    : 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                }`}
+                data-testid="system-status-storage-badge"
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClasses(display.storage.tone)}`}
               >
-                <Database className="h-3 w-3" aria-hidden="true" />
-                {isEphemeral ? 'In-memory' : (status?.storage_mode ?? 'Unknown')}
+                {display.storage.badgeLabel === 'Checking…' ? (
+                  <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Database className="h-3 w-3" aria-hidden="true" />
+                )}
+                {display.storage.badgeLabel}
               </span>
             </div>
-            <p className="mt-2 text-sm font-semibold text-on-surface">
-              {isEphemeral ? 'Ephemeral InMemoryStore' : 'Persistent Metadata Store'}
-            </p>
-            <p className="mt-0.5 text-xs text-on-surface-variant">
-              {isEphemeral
-                ? status?.ignored_database_url
-                  ? 'State resets on restart (DATABASE_URL is configured but ignored)'
-                  : 'State resets when unbak-server restarts'
-                : 'Metadata persists across server restarts'}
-            </p>
+            <p className="mt-2 text-sm font-semibold text-on-surface">{display.storage.title}</p>
+            <p className="mt-0.5 text-xs text-on-surface-variant">{display.storage.description}</p>
           </div>
 
           <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs">
@@ -199,36 +230,32 @@ export function SystemStatusPanel() {
               <span className="text-xs font-medium text-on-surface-variant">Worker Fleet</span>
               <span
                 data-testid="system-status-fleet-badge"
-                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                  fleetStatus === 'healthy'
-                    ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                    : fleetStatus === 'degraded'
-                      ? 'border-amber-200 bg-amber-50 text-amber-900'
-                      : 'border-rose-200 bg-rose-50 text-rose-900'
-                }`}
+                className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold ${statusBadgeClasses(display.fleet.tone)}`}
               >
-                {fleetStatus === 'healthy' ? (
+                {display.fleet.tone === 'healthy' ? (
                   <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                ) : display.fleet.tone === 'neutral' ? (
+                  display.fleet.label === 'Checking…' ? (
+                    <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <AlertCircle className="h-3 w-3" aria-hidden="true" />
+                  )
                 ) : (
                   <AlertTriangle className="h-3 w-3" aria-hidden="true" />
                 )}
-                {fleetLabel}
+                {display.fleet.label}
               </span>
             </div>
             <p className="mt-2 text-sm font-semibold tabular-nums text-on-surface">
-              {activeCount} online{staleCount > 0 ? ` · ${staleCount} stale` : ''}
+              {display.fleet.summary}
             </p>
-            <p className="mt-0.5 text-xs text-on-surface-variant">
-              {status?.last_worker_seen_at
-                ? `Last heartbeat ${formatWorkerLastSeen(status.last_worker_seen_at, nowMs)}`
-                : 'No worker heartbeats recorded yet'}
-            </p>
+            <p className="mt-0.5 text-xs text-on-surface-variant">{fleetDetailText}</p>
           </div>
         </div>
       </section>
 
       {/* Offline Remediation Guidance */}
-      {status && activeCount === 0 && (
+      {status && !systemStatusQuery.isError && display.fleet.activeCount === 0 && (
         <section
           aria-labelledby="worker-remediation-heading"
           data-testid="worker-offline-remediation"
@@ -303,7 +330,19 @@ export function SystemStatusPanel() {
         </div>
 
         <div className="rounded-xl border border-slate-200 bg-white shadow-xs">
-          {workersQuery.isLoading ? (
+          {hasError && workers.length === 0 ? (
+            <div
+              data-testid="system-status-workers-unavailable"
+              className="flex flex-col items-center justify-center gap-2.5 p-10 text-center"
+            >
+              <div className="flex h-10 w-10 items-center justify-center rounded-full border border-slate-200 bg-surface-container-low text-on-surface-variant">
+                <CloudOff className="h-5 w-5" aria-hidden="true" />
+              </div>
+              <p className="text-sm text-on-surface-variant">
+                Worker list unavailable while control plane API is unreachable.
+              </p>
+            </div>
+          ) : workersQuery.isLoading ? (
             <LoadingStatus as="p" className="p-6 text-center text-xs text-on-surface-variant">
               Loading tracked workers…
             </LoadingStatus>
@@ -372,8 +411,11 @@ export function SystemStatusPanel() {
                         </td>
                         <td className="px-4 py-3 text-on-surface-variant">
                           <span className="font-mono tabular-nums text-on-surface">
-                            {formatWorkerLastSeen(worker.last_seen_at, nowMs)}
+                            {formatWorkerLastSeen(worker.last_seen_at, workerEffectiveNowMs)}
                           </span>
+                          {isWorkerAgingPaused && (
+                            <span className="ml-1.5 text-[11px] text-rose-700">(stale)</span>
+                          )}
                           <span className="ml-2 text-[11px] text-on-surface-variant">
                             ({formatTimestamp(worker.last_seen_at)})
                           </span>
