@@ -143,10 +143,15 @@ export function formatPrivacyReportCsv(
   summary: PolicyPrivacySummaryResponse,
   metadata: PrivacyReportMetadata,
 ): string {
-  const rationaleByColumn = new Map<string, string>();
+  const rationaleByTable = new Map<string, Map<string, string>>();
   for (const group of summary.recommendation_groups) {
     for (const item of group.items) {
-      rationaleByColumn.set(`${item.table_ref}.${item.column_name}`, item.rationale);
+      let byColumn = rationaleByTable.get(item.table_ref);
+      if (!byColumn) {
+        byColumn = new Map<string, string>();
+        rationaleByTable.set(item.table_ref, byColumn);
+      }
+      byColumn.set(item.column_name, item.rationale);
     }
   }
 
@@ -207,7 +212,7 @@ export function formatPrivacyReportCsv(
           col.recommended_action ?? '',
           col.detector ?? '',
           col.confidence_score ?? '',
-          rationaleByColumn.get(`${col.table_ref}.${col.column_name}`) ?? '',
+          rationaleByTable.get(col.table_ref)?.get(col.column_name) ?? '',
         ])
       : [[...baseCells, '', '', '', '', '', '', '', '', '', '', '', '', '', '']];
 

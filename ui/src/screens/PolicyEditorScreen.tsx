@@ -1505,6 +1505,32 @@ function PolicyVersionEditor({
     onConsumePanel?.();
   };
 
+  const exportPrivacyReport = (format: 'csv' | 'json') => {
+    if (!privacySummary) return;
+    const isDraftSummary = !isViewingHistory && dirty;
+    const versionLabel = isDraftSummary
+      ? viewedVersionNumber > 0
+        ? `v${viewedVersionNumber}-draft`
+        : 'draft'
+      : `v${viewedVersionNumber}`;
+    const metadata = {
+      policyName: policy.name,
+      versionLabel,
+      isDraft: isDraftSummary,
+    };
+    const content =
+      format === 'csv'
+        ? formatPrivacyReportCsv(privacySummary, metadata)
+        : formatPrivacyReportJson(privacySummary, metadata);
+    const mimeType =
+      format === 'csv' ? 'text/csv; charset=utf-8' : 'application/json; charset=utf-8';
+    triggerBlobDownload(
+      content,
+      `privacy-report-${policy.id.slice(0, 8)}-${versionLabel}.${format}`,
+      mimeType,
+    );
+  };
+
   const tableRuleByKey = useMemo(() => {
     const map = new Map<string, PolicyTableRule>();
     for (const t of displayedDefinition.tables) {
@@ -3143,42 +3169,8 @@ function PolicyVersionEditor({
         atRiskOnly={atRiskOnly}
         onToggleAtRiskOnly={() => setAtRiskOnly((v) => !v)}
         onOpenRecommendations={openRecommendationsDrawer}
-        onExportCsv={() => {
-          if (!privacySummary) return;
-          const isDraftSummary = !isViewingHistory && dirty;
-          const versionLabel = isDraftSummary
-            ? viewedVersionNumber > 0
-              ? `v${viewedVersionNumber}-draft`
-              : 'draft'
-            : `v${viewedVersionNumber}`;
-          triggerBlobDownload(
-            formatPrivacyReportCsv(privacySummary, {
-              policyName: policy.name,
-              versionLabel,
-              isDraft: isDraftSummary,
-            }),
-            `privacy-report-${policy.id.slice(0, 8)}-${versionLabel}.csv`,
-            'text/csv; charset=utf-8',
-          );
-        }}
-        onExportJson={() => {
-          if (!privacySummary) return;
-          const isDraftSummary = !isViewingHistory && dirty;
-          const versionLabel = isDraftSummary
-            ? viewedVersionNumber > 0
-              ? `v${viewedVersionNumber}-draft`
-              : 'draft'
-            : `v${viewedVersionNumber}`;
-          triggerBlobDownload(
-            formatPrivacyReportJson(privacySummary, {
-              policyName: policy.name,
-              versionLabel,
-              isDraft: isDraftSummary,
-            }),
-            `privacy-report-${policy.id.slice(0, 8)}-${versionLabel}.json`,
-            'application/json; charset=utf-8',
-          );
-        }}
+        onExportCsv={() => exportPrivacyReport('csv')}
+        onExportJson={() => exportPrivacyReport('json')}
         canAuthor={canAuthor}
       />
 

@@ -240,4 +240,105 @@ describe('compliance report and lineage exports', () => {
     expect(parsed.is_draft).toBe(true);
     expect(parsed.columns).toEqual(summary.columns);
   });
+
+  it('avoids rationale collisions when table_ref or column_name contains dots', () => {
+    const summary: PolicyPrivacySummaryResponse = {
+      policy_id: 'pol-dots',
+      snapshot_id: 'snap-dots',
+      environment: 'lower-env',
+      total_columns: 2,
+      at_risk_columns: 2,
+      protected_columns: 0,
+      not_sensitive_columns: 0,
+      at_risk_pct: 100,
+      protected_pct: 0,
+      not_sensitive_pct: 0,
+      total_recommendations: 2,
+      tables: [],
+      columns: [
+        {
+          schema_name: 'dbo',
+          table_name: 'a',
+          table_ref: 'dbo.a',
+          column_name: 'b.c',
+          logical_type: 'utf8',
+          table_included: true,
+          status: 'at_risk',
+          label: 'phi.direct',
+          label_source: 'approved',
+          current_action: 'keep',
+          recommended_action: 'tokenize',
+          detector: 'hipaa-18.ssn',
+          confidence_score: 0.95,
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'a.b',
+          table_ref: 'dbo.a.b',
+          column_name: 'c',
+          logical_type: 'utf8',
+          table_included: true,
+          status: 'at_risk',
+          label: 'phi.direct',
+          label_source: 'approved',
+          current_action: 'keep',
+          recommended_action: 'redact',
+          detector: 'hipaa-18.name',
+          confidence_score: 0.9,
+        },
+      ],
+      recommendation_groups: [
+        {
+          label: 'phi.direct',
+          v1_action: 'tokenize_or_fake',
+          recommended_action: 'tokenize',
+          column_count: 2,
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'a',
+              table_ref: 'dbo.a',
+              column_name: 'b.c',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              v1_action: 'tokenize_or_fake',
+              recommended_action: 'tokenize',
+              detector: 'hipaa-18.ssn',
+              confidence_score: 0.95,
+              rationale: 'Rationale for dbo.a / b.c',
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'a.b',
+              table_ref: 'dbo.a.b',
+              column_name: 'c',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              v1_action: 'tokenize_or_fake',
+              recommended_action: 'redact',
+              detector: 'hipaa-18.name',
+              confidence_score: 0.9,
+              rationale: 'Rationale for dbo.a.b / c',
+            },
+          ],
+        },
+      ],
+    };
+
+    const csv = formatPrivacyReportCsv(summary, {
+      policyName: 'Dot Test',
+      versionLabel: 'v1',
+      isDraft: false,
+    });
+    expect(csv).toContain(
+      'dbo.a,b.c,utf8,true,at_risk,phi.direct,approved,keep,tokenize,hipaa-18.ssn,0.95,Rationale for dbo.a / b.c',
+    );
+    expect(csv).toContain(
+      'dbo.a.b,c,utf8,true,at_risk,phi.direct,approved,keep,redact,hipaa-18.name,0.9,Rationale for dbo.a.b / c',
+    );
+  });
 });
