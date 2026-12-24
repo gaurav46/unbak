@@ -13,10 +13,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use unbak_core::SecretBytes;
 use unbak_policy::{
-    MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, SemiStructuredFormat,
-    SemiStructuredLeafAction, SemiStructuredValidationError,
-    validate_lower_env_parse_error_fallback, validate_lower_env_semi_structured_sub_rule,
-    validate_semi_structured_path_entry, validate_semi_structured_path_rules_bounds,
+    MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, RegexMaskValidationError,
+    SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,
+    compile_and_inspect_regex_pattern, validate_lower_env_no_match_fallback,
+    validate_lower_env_parse_error_fallback, validate_lower_env_regex_sub_rule,
+    validate_lower_env_semi_structured_sub_rule, validate_regex_group_leaf_action,
+    validate_regex_rules_bounds, validate_semi_structured_path_entry,
+    validate_semi_structured_path_rules_bounds,
 };
 use uuid::Uuid;
 
@@ -3157,6 +3160,17 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 col.classification
             };
 
+            if col.action == ColumnAction::CharacterScramble
+                && let Some(key) = col.key_name.as_deref()
+                && !key.trim().is_empty()
+                && !action_supports_key_name_with_params(col.action, col.transform_params.as_ref())
+            {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` `key_name` for `character_scramble` requires `transform_params.consistent: true`",
+                    col.column
+                )));
+            }
+
             if let Some(params) = col.transform_params.as_ref() {
                 validate_transform_params(
                     col.action,
@@ -3213,6 +3227,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     col.column,
                     col.action.as_str()
                 )));
+            } else if col.action == ColumnAction::RegexMask {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule",
+                    col.column
+                )));
             }
 
             col_info.insert(col.column.as_str(), (effective_label, col.action));
@@ -3250,9 +3269,12 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 if let Some(key) = override_spec.key_name() {
                     let trimmed_key = key.trim();
                     if !trimmed_key.is_empty() {
-                        if !action_supports_key_name(override_action) {
+                        if !action_supports_key_name_with_params(
+                            override_action,
+                            override_spec.transform_params(),
+                        ) {
                             return Err(ServerError::Validation(format!(
-                                "row rule override `{table_key}.{col_name}` `key_name` is only supported for `tokenize`, `fake`, or `date_shift` (got `{}`)",
+                                "row rule override `{table_key}.{col_name}` `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
                                 override_action.as_str()
                             )));
                         }
@@ -3278,6 +3300,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `{}` requires `transform_params.path_rules` with at least one path rule",
                         override_action.as_str()
+                    )));
+                } else if override_action == ColumnAction::RegexMask {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule"
                     )));
                 }
             }
@@ -3431,6 +3457,8 @@ pub fn validate_transform_params(
         Generalize,
         Cast,
         SemiStructured,
+        CharacterScramble,
+        RegexMask,
     }
 
     let allowed_group = match action {
@@ -3442,6 +3470,8 @@ pub fn validate_transform_params(
         ColumnAction::Generalize => Some(ParamGroup::Generalize),
         ColumnAction::Cast => Some(ParamGroup::Cast),
         ColumnAction::JsonMask | ColumnAction::XmlMask => Some(ParamGroup::SemiStructured),
+        ColumnAction::CharacterScramble => Some(ParamGroup::CharacterScramble),
+        ColumnAction::RegexMask => Some(ParamGroup::RegexMask),
     };
 
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
@@ -3450,7 +3480,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 7] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 9] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -3481,6 +3511,18 @@ pub fn validate_transform_params(
             ParamGroup::SemiStructured,
             (params.path_rules.is_some() || params.on_parse_error.is_some())
                 .then_some("path_rules/on_parse_error"),
+        ),
+        (
+            ParamGroup::CharacterScramble,
+            (params.preserve_case.is_some() || params.consistent.is_some())
+                .then_some("preserve_case/consistent"),
+        ),
+        (
+            ParamGroup::RegexMask,
+            (params.regex_rules.is_some()
+                || params.replace_all.is_some()
+                || params.on_no_match.is_some())
+            .then_some("regex_rules/replace_all/on_no_match"),
         ),
     ];
 
@@ -3586,9 +3628,12 @@ pub fn validate_transform_params(
                 .map_err(|err| map_semi_structured_validation_error(err, action, target_desc))?;
 
             if let Some(key) = sub.key_name.as_deref() {
-                if !action_supports_key_name(sub.action) {
+                if !action_supports_key_name_with_params(
+                    sub.action,
+                    sub.transform_params.as_deref(),
+                ) {
                     return Err(ServerError::Validation(format!(
-                        "{sub_desc} `key_name` is only supported for `tokenize`, `fake`, or `date_shift` (got `{}`)",
+                        "{sub_desc} `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
                         sub.action.as_str()
                     )));
                 }
@@ -3615,6 +3660,80 @@ pub fn validate_transform_params(
                     effective_label,
                     &sub_desc,
                 )?;
+            }
+        }
+    }
+
+    if action == ColumnAction::RegexMask {
+        let Some(regex_rules) = params.regex_rules.as_ref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `regex_mask` requires `regex_rules` with at least one regex rule"
+            )));
+        };
+        validate_regex_rules_bounds(regex_rules.len())
+            .map_err(|err| map_regex_mask_validation_error(err, target_desc))?;
+
+        let fallback = params.on_no_match.unwrap_or_default();
+        if environment == Some(PolicyEnvironment::LowerEnv)
+            && let Some(label) = effective_label
+        {
+            validate_lower_env_no_match_fallback(label, fallback)
+                .map_err(|err| map_regex_mask_validation_error(err, target_desc))?;
+        }
+
+        for (rule_idx, rule) in regex_rules.iter().enumerate() {
+            let (_compiled, group_indices) =
+                compile_and_inspect_regex_pattern(rule_idx, &rule.pattern)
+                    .map_err(|err| map_regex_mask_validation_error(err, target_desc))?;
+            if rule.groups.len() != group_indices.len() {
+                return Err(map_regex_mask_validation_error(
+                    RegexMaskValidationError::CaptureGroupCountMismatch {
+                        index: rule_idx,
+                        expected: group_indices.len(),
+                        actual: rule.groups.len(),
+                    },
+                    target_desc,
+                ));
+            }
+            for (group_idx, group) in rule.groups.iter().enumerate() {
+                let sub_desc = format!("{target_desc} regex_rules[{rule_idx}].groups[{group_idx}]");
+                let leaf = semi_structured_leaf_action(group.action, None);
+                validate_regex_group_leaf_action(rule_idx, group_idx, leaf)
+                    .map_err(|err| map_regex_mask_validation_error(err, target_desc))?;
+
+                if let Some(key) = group.key_name.as_deref() {
+                    if !action_supports_key_name_with_params(
+                        group.action,
+                        group.transform_params.as_deref(),
+                    ) {
+                        return Err(ServerError::Validation(format!(
+                            "{sub_desc} `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
+                            group.action.as_str()
+                        )));
+                    }
+                    if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
+                        return Err(ServerError::Validation(format!(
+                            "{sub_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+                        )));
+                    }
+                }
+
+                if environment == Some(PolicyEnvironment::LowerEnv)
+                    && let Some(label) = effective_label
+                {
+                    validate_lower_env_regex_sub_rule(label, rule_idx, group_idx, leaf)
+                        .map_err(|err| map_regex_mask_validation_error(err, target_desc))?;
+                }
+
+                if let Some(sub_params) = group.transform_params.as_deref() {
+                    validate_transform_params(
+                        group.action,
+                        sub_params,
+                        environment,
+                        effective_label,
+                        &sub_desc,
+                    )?;
+                }
             }
         }
     }
@@ -3651,6 +3770,8 @@ const fn semi_structured_leaf_action(
         ColumnAction::Cast => SemiStructuredLeafAction::Cast,
         ColumnAction::JsonMask => SemiStructuredLeafAction::JsonMask,
         ColumnAction::XmlMask => SemiStructuredLeafAction::XmlMask,
+        ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
+        ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
     }
 }
 
@@ -3693,6 +3814,15 @@ fn map_semi_structured_validation_error(
                 outer_format.rule_label()
             )
         }
+        SemiStructuredValidationError::NestedRegexMaskForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot nest `regex_mask` inside `{}`",
+                outer_format.rule_label()
+            )
+        }
         SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, fallback } => {
             format!(
                 "lower-env policy forbids `on_parse_error: {}` for `{}` on {} {target_desc}",
@@ -3720,6 +3850,90 @@ fn map_semi_structured_validation_error(
                     "lower-env policy forbids `{}` sub-rule in `{}` on {} {target_desc} path_rules[{index}]",
                     leaf_action.as_str(),
                     action.as_str(),
+                    label.as_str()
+                )
+            }
+        },
+    };
+    ServerError::Validation(message)
+}
+
+fn map_regex_mask_validation_error(
+    err: RegexMaskValidationError,
+    target_desc: &str,
+) -> ServerError {
+    let message = match err {
+        RegexMaskValidationError::EmptyRegexRules => {
+            format!("{target_desc} `regex_mask` requires at least one entry in `regex_rules`")
+        }
+        RegexMaskValidationError::TooManyRegexRules { count, max } => {
+            format!("{target_desc} `regex_mask` exceeds maximum of {max} regex rules (got {count})")
+        }
+        RegexMaskValidationError::InvalidPatternLength { index, reason } => {
+            format!("{target_desc} regex_rules[{index}] {reason}")
+        }
+        RegexMaskValidationError::InvalidRegexSyntax { index, reason } => {
+            format!("{target_desc} regex_rules[{index}] invalid regular expression: {reason}")
+        }
+        RegexMaskValidationError::NamedCaptureGroupForbidden { index, name } => {
+            format!(
+                "{target_desc} regex_rules[{index}] uses named capture group `{name}`, which is not supported; use unnamed `(...)` capture groups"
+            )
+        }
+        RegexMaskValidationError::NoCaptureGroups { index } => {
+            format!(
+                "{target_desc} regex_rules[{index}] pattern must define at least one top-level unnamed capture group `(...)`"
+            )
+        }
+        RegexMaskValidationError::TooManyCaptureGroups { index, count, max } => {
+            format!(
+                "{target_desc} regex_rules[{index}] exceeds maximum of {max} capture groups (got {count})"
+            )
+        }
+        RegexMaskValidationError::CaptureGroupCountMismatch {
+            index,
+            expected,
+            actual,
+        } => {
+            format!(
+                "{target_desc} regex_rules[{index}] pattern defines {expected} top-level capture group(s) but `groups` has {actual} sub-rule(s)"
+            )
+        }
+        RegexMaskValidationError::NestedCompositeForbidden {
+            rule_index,
+            group_index,
+            nested_action,
+        } => {
+            format!(
+                "{target_desc} regex_rules[{rule_index}].groups[{group_index}] cannot nest `{nested_action}` inside `regex_mask`"
+            )
+        }
+        RegexMaskValidationError::LowerEnvNoMatchFallbackForbidden { label, fallback } => {
+            format!(
+                "lower-env policy forbids `on_no_match: {}` for `regex_mask` on {} {target_desc}",
+                fallback.as_str(),
+                label.as_str()
+            )
+        }
+        RegexMaskValidationError::LowerEnvSubRuleForbidden {
+            label,
+            rule_index,
+            group_index,
+            action: leaf_action,
+        } => match (label, leaf_action) {
+            (
+                ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi,
+                SemiStructuredLeafAction::Redact { keep_last },
+            ) => {
+                format!(
+                    "lower-env policy forbids `redact` with keep_last > {MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST} on {} {target_desc} regex_rules[{rule_index}].groups[{group_index}] (got {keep_last})",
+                    label.as_str()
+                )
+            }
+            _ => {
+                format!(
+                    "lower-env policy forbids `{}` sub-rule in `regex_mask` on {} {target_desc} regex_rules[{rule_index}].groups[{group_index}]",
+                    leaf_action.as_str(),
                     label.as_str()
                 )
             }
@@ -5401,13 +5615,32 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
 }
 
-/// Returns `true` when `action` accepts a logical `key_name` reference.
+/// Returns `true` when `action` always accepts a logical `key_name` reference.
 #[must_use]
 pub const fn action_supports_key_name(action: ColumnAction) -> bool {
     matches!(
         action,
         ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift
     )
+}
+
+/// Returns `true` when `(action, params)` accepts a logical `key_name` reference.
+///
+/// In addition to `tokenize`, `fake`, and `date_shift`, `character_scramble` accepts a `key_name`
+/// only when `transform_params.consistent == Some(true)`.
+#[must_use]
+pub const fn action_supports_key_name_with_params(
+    action: ColumnAction,
+    params: Option<&TransformParams>,
+) -> bool {
+    match action {
+        ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => true,
+        ColumnAction::CharacterScramble => match params {
+            Some(p) => matches!(p.consistent, Some(true)),
+            None => false,
+        },
+        _ => false,
+    }
 }
 
 /// Build the read-only built-in [`TransformPresetRecord`] entries returned alongside custom
@@ -5570,9 +5803,9 @@ pub fn validate_custom_transform_preset(
         )));
     }
     if let Some(key) = key_name {
-        if !action_supports_key_name(action) {
+        if !action_supports_key_name_with_params(action, transform_params) {
             return Err(ServerError::Validation(format!(
-                "transform preset `key_name` is only supported for `tokenize`, `fake`, or `date_shift` (got `{}`)",
+                "transform preset `key_name` is only supported for `tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true` (got `{}`)",
                 action.as_str()
             )));
         }
@@ -5589,6 +5822,10 @@ pub fn validate_custom_transform_preset(
             "transform preset action `{}` requires `transform_params.path_rules` with at least one path rule",
             action.as_str()
         )));
+    } else if action == ColumnAction::RegexMask {
+        return Err(ServerError::Validation(
+            "transform preset action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -8260,6 +8497,11 @@ mod tests {
                 transform_params: None,
             }]),
             on_parse_error: Some(ParseErrorFallback::Null),
+            preserve_case: None,
+            consistent: None,
+            regex_rules: None,
+            replace_all: None,
+            on_no_match: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.
@@ -8358,6 +8600,137 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "validation error: column `public.t.c` sets `path_rules/on_parse_error`, which is not valid for action `redact`"
+        );
+    }
+
+    #[test]
+    fn validate_character_scramble_and_regex_mask_rules_and_presets() {
+        use crate::models::{
+            NoMatchFallback, RegexCaptureGroupParam, RegexRuleParam, TransformParams,
+        };
+
+        // character_scramble: unkeyed rejects key_name in presets; consistent: true allows key_name.
+        assert!(
+            validate_custom_transform_preset(
+                "Scramble Unkeyed",
+                "desc",
+                ColumnAction::CharacterScramble,
+                None,
+                Some(&TransformParams {
+                    preserve_case: Some(true),
+                    consistent: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_custom_transform_preset(
+                "Scramble Unkeyed With Key",
+                "desc",
+                ColumnAction::CharacterScramble,
+                Some("k1"),
+                Some(&TransformParams {
+                    preserve_case: Some(true),
+                    consistent: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_custom_transform_preset(
+                "Scramble Consistent With Key",
+                "desc",
+                ColumnAction::CharacterScramble,
+                Some("k1"),
+                Some(&TransformParams {
+                    preserve_case: Some(true),
+                    consistent: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .is_ok()
+        );
+
+        // regex_mask: requires regex_rules, validates capture-group arity, rejects nesting, and enforces lower-env guardrails.
+        assert!(
+            validate_custom_transform_preset(
+                "Regex Missing Params",
+                "desc",
+                ColumnAction::RegexMask,
+                None,
+                None,
+            )
+            .is_err()
+        );
+
+        let valid_regex_params = TransformParams {
+            regex_rules: Some(vec![RegexRuleParam {
+                pattern: r"^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$".to_owned(),
+                groups: vec![
+                    RegexCaptureGroupParam {
+                        action: ColumnAction::CharacterScramble,
+                        key_name: None,
+                        transform_params: Some(Box::new(TransformParams {
+                            preserve_case: Some(true),
+                            ..Default::default()
+                        })),
+                    },
+                    RegexCaptureGroupParam {
+                        action: ColumnAction::Redact,
+                        key_name: None,
+                        transform_params: Some(Box::new(TransformParams {
+                            mask_char: Some("*".to_owned()),
+                            keep_last: Some(0),
+                            ..Default::default()
+                        })),
+                    },
+                ],
+            }]),
+            replace_all: Some(true),
+            on_no_match: Some(NoMatchFallback::Null),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::RegexMask,
+                &valid_regex_params,
+                Some(PolicyEnvironment::LowerEnv),
+                Some(ClassificationLabel::PhiDirect),
+                "column `dbo.orders.ref`",
+            )
+            .is_ok()
+        );
+
+        // lower-env rejects on_no_match: keep on phi.direct.
+        let mut unsafe_fallback = valid_regex_params.clone();
+        unsafe_fallback.on_no_match = Some(NoMatchFallback::Keep);
+        assert!(
+            validate_transform_params(
+                ColumnAction::RegexMask,
+                &unsafe_fallback,
+                Some(PolicyEnvironment::LowerEnv),
+                Some(ClassificationLabel::PhiDirect),
+                "column `dbo.orders.ref`",
+            )
+            .is_err()
+        );
+
+        // Capture-group arity mismatch is rejected.
+        let mut bad_arity = valid_regex_params;
+        bad_arity.regex_rules.as_mut().expect("rules")[0]
+            .groups
+            .pop();
+        assert!(
+            validate_transform_params(
+                ColumnAction::RegexMask,
+                &bad_arity,
+                Some(PolicyEnvironment::LowerEnv),
+                Some(ClassificationLabel::PhiDirect),
+                "column `dbo.orders.ref`",
+            )
+            .is_err()
         );
     }
 }

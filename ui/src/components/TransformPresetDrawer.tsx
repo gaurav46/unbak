@@ -15,6 +15,7 @@ import {
   ArrowUp,
   BookmarkPlus,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Info,
   Lock,
@@ -32,11 +33,14 @@ import {
 } from '../api/hooks';
 import type {
   ColumnAction,
+  NoMatchFallback,
   ParseErrorFallback,
   PathRuleParam,
   PolicyColumnRule,
   PolicyEnvironment,
   PolicyTableRule,
+  RegexCaptureGroupParam,
+  RegexRuleParam,
   RowColumnOverrideSpec,
   TransformParams,
   TransformPresetRecord,
@@ -51,14 +55,19 @@ import {
   applyRuleActionChange,
   compactRowOverride,
   defaultPathRulesForAction,
+  defaultRegexRules,
+  formatNoMatchFallback,
   formatParseErrorFallback,
+  inspectRegexPattern,
   LEAF_COLUMN_ACTIONS,
+  NO_MATCH_FALLBACKS,
   PARSE_ERROR_FALLBACKS,
   sanitizeTransformParamsForAction,
   validateLinkGroupName,
 } from '../lib/transformParams';
 import {
   ActionButton,
+  Checkbox,
   ClearableTextInput,
   focusFieldById,
   FormErrorSummary,
@@ -132,6 +141,114 @@ function formatPreviewPayload(raw: string, action: ColumnAction): string {
   return raw;
 }
 
+interface RegexPreviewSegment {
+  text: string;
+  groupIndex: number | null;
+}
+
+function buildRegexBeforeSegments(
+  input: string,
+  rules: readonly RegexRuleParam[],
+  replaceAll: boolean,
+): RegexPreviewSegment[] {
+  for (const rule of rules) {
+    let re: RegExp;
+    try {
+      re = new RegExp(rule.pattern, replaceAll ? 'gd' : 'd');
+    } catch {
+      continue;
+    }
+    const matches: RegExpExecArray[] = [];
+    if (replaceAll) {
+      let m: RegExpExecArray | null;
+      while ((m = re.exec(input)) !== null) {
+        matches.push(m);
+        if (m[0].length === 0) {
+          re.lastIndex += 1;
+        }
+      }
+    } else {
+      const m = re.exec(input);
+      if (m) matches.push(m);
+    }
+    if (matches.length === 0) continue;
+
+    const segments: RegexPreviewSegment[] = [];
+    let cursor = 0;
+    for (const m of matches) {
+      const indices = (m as RegExpExecArray & { indices?: ([number, number] | undefined)[] })
+        .indices;
+      if (!indices) continue;
+      for (let gIdx = 0; gIdx < rule.groups.length; gIdx += 1) {
+        const span = indices[gIdx + 1];
+        if (!span) continue;
+        const [start, end] = span;
+        if (start < cursor) continue;
+        if (start > cursor) {
+          segments.push({ text: input.slice(cursor, start), groupIndex: null });
+        }
+        segments.push({ text: input.slice(start, end), groupIndex: gIdx });
+        cursor = end;
+      }
+    }
+    if (cursor < input.length) {
+      segments.push({ text: input.slice(cursor), groupIndex: null });
+    }
+    if (segments.some((s) => s.groupIndex !== null)) {
+      return segments;
+    }
+  }
+  return [{ text: input, groupIndex: null }];
+}
+
+function buildRegexAfterSegments(
+  after: string,
+  beforeSegments: readonly RegexPreviewSegment[],
+): RegexPreviewSegment[] {
+  if (!beforeSegments.some((s) => s.groupIndex !== null)) {
+    return [{ text: after, groupIndex: null }];
+  }
+  const result: RegexPreviewSegment[] = [];
+  let cursor = 0;
+  for (let i = 0; i < beforeSegments.length; i += 1) {
+    const seg = beforeSegments[i]!;
+    if (seg.groupIndex === null) {
+      if (!seg.text) continue;
+      const found = after.indexOf(seg.text, cursor);
+      if (found === -1) {
+        return [{ text: after, groupIndex: null }];
+      }
+      if (found > cursor) {
+        const prevGroup = result.at(-1);
+        if (prevGroup && prevGroup.groupIndex !== null) {
+          prevGroup.text += after.slice(cursor, found);
+        } else {
+          result.push({ text: after.slice(cursor, found), groupIndex: null });
+        }
+      }
+      result.push({ text: seg.text, groupIndex: null });
+      cursor = found + seg.text.length;
+    } else {
+      const nextLiteral = beforeSegments.slice(i + 1).find((s) => s.groupIndex === null && s.text);
+      if (nextLiteral) {
+        const found = after.indexOf(nextLiteral.text, cursor);
+        if (found === -1) {
+          return [{ text: after, groupIndex: null }];
+        }
+        result.push({ text: after.slice(cursor, found), groupIndex: seg.groupIndex });
+        cursor = found;
+      } else {
+        result.push({ text: after.slice(cursor), groupIndex: seg.groupIndex });
+        cursor = after.length;
+      }
+    }
+  }
+  if (cursor < after.length) {
+    result.push({ text: after.slice(cursor), groupIndex: null });
+  }
+  return result;
+}
+
 export function TransformPresetDrawer({
   policyId,
   snapshotId,
@@ -159,6 +276,7 @@ export function TransformPresetDrawer({
   const savePresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const editPresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const addPathRuleButtonRef = useRef<HTMLButtonElement | null>(null);
+  const addRegexRuleButtonRef = useRef<HTMLButtonElement | null>(null);
   const predicateInputId = useId();
   const presetSelectId = useId();
   const actionSelectId = useId();
@@ -235,6 +353,7 @@ export function TransformPresetDrawer({
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
   const [isConfirmingDiscard, setIsConfirmingDiscard] = useState(false);
   const [payloadPreviewOpen, setPayloadPreviewOpen] = useState(true);
+  const [regexSampleIndex, setRegexSampleIndex] = useState(0);
   const [invalidLinkGroupDraft, setInvalidLinkGroupDraft] = useState<{
     source: string;
     value: string;
@@ -394,8 +513,32 @@ export function TransformPresetDrawer({
     return merged.length > 1 ? merged : undefined;
   }, [activeLinkGroup, isOverrideMode, effectiveRule, tableRule.columns]);
 
+  const effectivePreviewColumnRule: PolicyColumnRule = useMemo(() => {
+    const base = isOverrideMode ? columnRule : effectiveRule;
+    if (base.action === 'regex_mask' && !base.transform_params?.regex_rules?.length) {
+      return {
+        ...base,
+        transform_params: {
+          ...base.transform_params,
+          regex_rules: defaultRegexRules(),
+          replace_all: base.transform_params?.replace_all ?? true,
+          on_no_match: base.transform_params?.on_no_match ?? 'null',
+        },
+      };
+    }
+    return base;
+  }, [isOverrideMode, columnRule, effectiveRule]);
+
   const previewTableRule: PolicyTableRule = useMemo(() => {
-    if (!conditionalOverride) return tableRule;
+    if (!conditionalOverride) {
+      if (effectivePreviewColumnRule === effectiveRule) return tableRule;
+      return {
+        ...tableRule,
+        columns: tableRule.columns.map((c) =>
+          c.column === effectivePreviewColumnRule.column ? effectivePreviewColumnRule : c,
+        ),
+      };
+    }
     const rows = (tableRule.rows ?? []).map((rr, idx) => {
       if (idx !== conditionalOverride.rowRuleIndex) return rr;
       return {
@@ -408,7 +551,15 @@ export function TransformPresetDrawer({
       };
     });
     return { ...tableRule, rows };
-  }, [conditionalOverride, tableRule, draftPredicate, columnRule.column, draftOverride]);
+  }, [
+    conditionalOverride,
+    tableRule,
+    draftPredicate,
+    columnRule.column,
+    draftOverride,
+    effectivePreviewColumnRule,
+    effectiveRule,
+  ]);
 
   const {
     preview: previewResponse,
@@ -419,7 +570,7 @@ export function TransformPresetDrawer({
     policyId,
     snapshotId,
     tableRule: previewTableRule,
-    columnRule: isOverrideMode ? columnRule : effectiveRule,
+    columnRule: effectivePreviewColumnRule,
     linkedColumns: linkedPreviewColumns,
     rowRuleIndex: conditionalOverride ? conditionalOverride.rowRuleIndex : null,
     enabled: canPreview && !docked,
@@ -470,7 +621,11 @@ export function TransformPresetDrawer({
   const updateParams = (nextParams: TransformParams | null) => {
     setIsConfirmingDelete(false);
     const cleaned = sanitizeTransformParamsForAction(effectiveRule.action, nextParams);
-    applyRulePatch({ transform_params: cleaned, preset_id: null });
+    const nextPatch: Partial<PolicyColumnRule> = { transform_params: cleaned, preset_id: null };
+    if (!actionSupportsKeyName(effectiveRule.action, cleaned) && effectiveRule.key_name) {
+      nextPatch.key_name = null;
+    }
+    applyRulePatch(nextPatch);
   };
 
   const handlePresetChange = (presetId: string) => {
@@ -488,7 +643,7 @@ export function TransformPresetDrawer({
     const nextAction = chosen.action;
     const nextKeyName = chosen.key_name
       ? chosen.key_name
-      : actionSupportsKeyName(nextAction)
+      : actionSupportsKeyName(nextAction, chosen.transform_params)
         ? (effectiveRule.key_name ?? null)
         : null;
     applyRulePatch({
@@ -537,7 +692,8 @@ export function TransformPresetDrawer({
     const cleanedParams = sanitizeTransformParamsForAction(effectiveRule.action, resolvedParams);
     const finalSpec: RowColumnOverrideSpec = {
       action: effectiveRule.action,
-      ...(actionSupportsKeyName(effectiveRule.action) && effectiveRule.key_name?.trim()
+      ...(actionSupportsKeyName(effectiveRule.action, cleanedParams) &&
+      effectiveRule.key_name?.trim()
         ? { key_name: effectiveRule.key_name.trim() }
         : {}),
       ...(cleanedParams ? { transform_params: cleanedParams } : {}),
@@ -582,7 +738,7 @@ export function TransformPresetDrawer({
       return;
     }
     setPresetError(null);
-    const keyName = actionSupportsKeyName(effectiveRule.action)
+    const keyName = actionSupportsKeyName(effectiveRule.action, cleanedParams)
       ? effectiveRule.key_name?.trim() || null
       : null;
 
@@ -638,6 +794,7 @@ export function TransformPresetDrawer({
 
   const isSemiStructured =
     effectiveRule.action === 'json_mask' || effectiveRule.action === 'xml_mask';
+  const isRegexMask = effectiveRule.action === 'regex_mask';
   const isLowerEnvSensitive =
     environment === 'lower-env' &&
     (effectiveRule.classification === 'phi.direct' ||
@@ -714,9 +871,9 @@ export function TransformPresetDrawer({
           merged.transform_params,
         );
         merged.transform_params = sanitizedSub ?? undefined;
-        if (!actionSupportsKeyName(patch.action)) {
-          delete merged.key_name;
-        }
+      }
+      if (!actionSupportsKeyName(merged.action, merged.transform_params)) {
+        delete merged.key_name;
       }
       return merged;
     });
@@ -739,6 +896,125 @@ export function TransformPresetDrawer({
     const next = currentPathRules.filter((_, i) => i !== index);
     updateSemiStructuredParams(next);
   };
+
+  const regexRulesParam = params?.regex_rules;
+  const currentRegexRules: RegexRuleParam[] = useMemo(
+    () =>
+      isRegexMask && regexRulesParam && regexRulesParam.length > 0
+        ? regexRulesParam
+        : isRegexMask
+          ? defaultRegexRules()
+          : [],
+    [isRegexMask, regexRulesParam],
+  );
+  const currentReplaceAll = params?.replace_all !== false;
+  const currentNoMatchFallback: NoMatchFallback = params?.on_no_match ?? 'null';
+
+  const { armRemovalFocus: armRegexRuleRemovalFocus, getItemRef: getRegexRuleDeleteBtnRef } =
+    useListRemovalFocus({
+      itemCount: currentRegexRules.length,
+      fallbackRef: addRegexRuleButtonRef,
+      fallbackRefs: [closeButtonRef],
+      fallbackToMainContent: false,
+    });
+
+  const updateRegexMaskParams = (
+    nextRules: RegexRuleParam[],
+    nextReplaceAll: boolean = currentReplaceAll,
+    nextFallback: NoMatchFallback = currentNoMatchFallback,
+  ) => {
+    updateParams({
+      regex_rules: nextRules,
+      replace_all: nextReplaceAll,
+      on_no_match: nextFallback,
+    });
+  };
+
+  const handleAddRegexRule = () => {
+    if (!isRegexMask) return;
+    updateRegexMaskParams([
+      ...currentRegexRules,
+      {
+        pattern: '([0-9]+)',
+        groups: [
+          {
+            action: 'redact',
+            transform_params: { mask_char: '*', keep_last: 0 },
+          },
+        ],
+      },
+    ]);
+  };
+
+  const handleUpdateRegexPattern = (index: number, nextPattern: string) => {
+    const inspection = inspectRegexPattern(nextPattern);
+    const next = currentRegexRules.map((rule, i) => {
+      if (i !== index) return rule;
+      let nextGroups = rule.groups;
+      if (inspection.valid && inspection.captureGroupCount !== rule.groups.length) {
+        nextGroups = Array.from({ length: inspection.captureGroupCount }, (_, gIdx) => {
+          const existing = rule.groups[gIdx];
+          if (existing) return existing;
+          return {
+            action: 'redact' as const,
+            transform_params: { mask_char: '*', keep_last: 0 },
+          };
+        });
+      }
+      return {
+        ...rule,
+        pattern: nextPattern,
+        groups: nextGroups,
+      };
+    });
+    updateRegexMaskParams(next);
+  };
+
+  const handleUpdateRegexGroup = (
+    ruleIndex: number,
+    groupIndex: number,
+    patch: Partial<RegexCaptureGroupParam>,
+  ) => {
+    const next = currentRegexRules.map((rule, rIdx) => {
+      if (rIdx !== ruleIndex) return rule;
+      const nextGroups = rule.groups.map((grp, gIdx) => {
+        if (gIdx !== groupIndex) return grp;
+        const merged: RegexCaptureGroupParam = { ...grp, ...patch };
+        if (patch.action && patch.action !== grp.action) {
+          const sanitized = sanitizeTransformParamsForAction(patch.action, merged.transform_params);
+          merged.transform_params = sanitized ?? undefined;
+        }
+        if (!actionSupportsKeyName(merged.action, merged.transform_params)) {
+          delete merged.key_name;
+        }
+        return merged;
+      });
+      return { ...rule, groups: nextGroups };
+    });
+    updateRegexMaskParams(next);
+  };
+
+  const handleMoveRegexRule = (index: number, delta: -1 | 1) => {
+    const target = index + delta;
+    if (target < 0 || target >= currentRegexRules.length) return;
+    const next = [...currentRegexRules];
+    const [moved] = next.splice(index, 1);
+    if (!moved) return;
+    next.splice(target, 0, moved);
+    updateRegexMaskParams(next);
+  };
+
+  const handleDeleteRegexRule = (index: number) => {
+    if (currentRegexRules.length <= 1) return;
+    armRegexRuleRemovalFocus(index);
+    const next = currentRegexRules.filter((_, i) => i !== index);
+    updateRegexMaskParams(next);
+  };
+
+  const totalRegexSamples = previewColumnResult?.samples.length ?? 0;
+  const clampedRegexSampleIndex =
+    totalRegexSamples > 0 ? Math.min(regexSampleIndex, totalRegexSamples - 1) : 0;
+
 
   const drawerHeader = (
     <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
@@ -850,7 +1126,7 @@ export function TransformPresetDrawer({
             : undefined
         }
         dialogTestId="transform-preset-drawer"
-        widthClassName={isSemiStructured || isOverrideMode ? 'max-w-[460px]' : 'max-w-[360px]'}
+        widthClassName={isSemiStructured || isRegexMask || isOverrideMode ? 'max-w-[460px]' : 'max-w-[360px]'}
         header={drawerHeader}
         bodyClassName="space-y-4 px-5 py-4"
         footer={footerContent}
@@ -890,6 +1166,36 @@ export function TransformPresetDrawer({
                   <span data-testid="transform-preset-preview-status" className="sr-only">
                     {previewStatusMessage}
                   </span>
+                      {isRegexMask && totalRegexSamples > 0 && !previewError && (
+                        <div
+                          className="flex items-center gap-1 text-[11px] text-slate-600"
+                          data-testid="regex-preview-pager"
+                        >
+                          <button
+                            type="button"
+                            aria-label="Previous sample"
+                            disabled={clampedRegexSampleIndex <= 0}
+                            onClick={() => setRegexSampleIndex((i) => Math.max(0, i - 1))}
+                            className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-35"
+                          >
+                            <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                          <span className="tabular-nums">
+                            Sample {clampedRegexSampleIndex + 1} of {totalRegexSamples}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="Next sample"
+                            disabled={clampedRegexSampleIndex >= totalRegexSamples - 1}
+                            onClick={() =>
+                              setRegexSampleIndex((i) => Math.min(totalRegexSamples - 1, i + 1))
+                            }
+                            className="rounded p-0.5 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-35"
+                          >
+                            <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
+                        </div>
+                      )}
                   {isOverrideMode ? (
                     isPreviewLoading ? (
                       <span
@@ -1021,6 +1327,99 @@ export function TransformPresetDrawer({
                       )}
                     </div>
                   )
+                ) : isRegexMask ? (
+                  (() => {
+                    const pair = previewColumnResult.samples[clampedRegexSampleIndex];
+                    if (!pair) return null;
+                    const beforeSegments = buildRegexBeforeSegments(
+                      pair.input,
+                      currentRegexRules,
+                      currentReplaceAll,
+                    );
+                    const afterText = previewColumnResult.dropped
+                      ? 'dropped'
+                      : pair.output === null
+                        ? 'NULL'
+                        : pair.output;
+                    const afterSegments =
+                      pair.output !== null && !previewColumnResult.dropped
+                        ? buildRegexAfterSegments(pair.output, beforeSegments)
+                        : [{ text: afterText, groupIndex: null }];
+                    return (
+                      <div className="space-y-2" data-testid="regex-mask-live-preview">
+                        <div className="rounded-md border border-slate-200 bg-slate-50/70 px-3 py-2 space-y-1.5 font-mono text-xs">
+                          <div className="flex items-baseline gap-3">
+                            <span className="w-11 shrink-0 font-sans text-[11px] font-medium text-slate-500">
+                              Before
+                            </span>
+                            <span
+                              className="min-w-0 break-all text-slate-800"
+                              data-testid="regex-preview-before"
+                            >
+                              {beforeSegments.map((seg, sIdx) =>
+                                seg.groupIndex !== null ? (
+                                  <span
+                                    key={sIdx}
+                                    className="rounded bg-sky-100 px-1 py-0.5 font-medium text-sky-900"
+                                  >
+                                    {seg.text}
+                                  </span>
+                                ) : (
+                                  <Fragment key={sIdx}>{seg.text}</Fragment>
+                                ),
+                              )}
+                            </span>
+                          </div>
+                          <div className="flex items-baseline gap-3">
+                            <span className="w-11 shrink-0 font-sans text-[11px] font-medium text-slate-500">
+                              After
+                            </span>
+                            <span
+                              className="min-w-0 break-all text-slate-800"
+                              data-testid="regex-preview-after"
+                            >
+                              {pair.output === null ? (
+                                <span className="font-semibold text-slate-500">NULL</span>
+                              ) : (
+                                afterSegments.map((seg, sIdx) =>
+                                  seg.groupIndex !== null ? (
+                                    <span
+                                      key={sIdx}
+                                      className="rounded bg-emerald-100 px-1 py-0.5 font-semibold text-emerald-900"
+                                    >
+                                      {seg.text}
+                                    </span>
+                                  ) : (
+                                    <Fragment key={sIdx}>{seg.text}</Fragment>
+                                  ),
+                                )
+                              )}
+                            </span>
+                          </div>
+                        </div>
+                        {previewColumnResult.warnings.length > 0 && (
+                          <section
+                            aria-label="Policy validation warnings"
+                            data-testid="transform-preset-preview-warnings"
+                            className="mt-2 space-y-1.5 rounded-md border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-900"
+                          >
+                            <div className="flex items-center gap-1.5 font-semibold text-amber-900">
+                              <AlertTriangle
+                                className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                                aria-hidden="true"
+                              />
+                              <span>Policy validation warnings</span>
+                            </div>
+                            <ul className="list-disc space-y-1 pl-4 leading-relaxed">
+                              {previewColumnResult.warnings.map((warning, idx) => (
+                                <li key={`${idx}-${warning}`}>{warning}</li>
+                              ))}
+                            </ul>
+                          </section>
+                        )}
+                      </div>
+                    );
+                  })()
                 ) : (
                   <div className="space-y-1.5">
                     {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
@@ -1449,8 +1848,8 @@ export function TransformPresetDrawer({
         </Select>
       </div>
 
-      {/* Key name (tokenize, fake, date_shift) */}
-      {actionSupportsKeyName(effectiveRule.action) && (
+      {/* Key name (tokenize, fake, date_shift, consistent character_scramble) */}
+      {actionSupportsKeyName(effectiveRule.action, params) && (
         <KeyReferenceField
           id={keyInputId}
           label="Key name"
@@ -1465,7 +1864,7 @@ export function TransformPresetDrawer({
       )}
 
       {/* Action-specific parameters (shared leaf parameter editor) */}
-      {!isSemiStructured && (
+      {!isSemiStructured && !isRegexMask && (
         <LeafTransformParamsEditor
           action={effectiveRule.action}
           params={params}
@@ -1711,7 +2110,7 @@ export function TransformPresetDrawer({
                       </Select>
                     </label>
 
-                    {actionSupportsKeyName(sub.action) && (
+                    {actionSupportsKeyName(sub.action, subParams) && (
                       <KeyReferenceField
                         label="Key reference"
                         emptyOptionLabel="Default preview key"
@@ -1822,6 +2221,249 @@ export function TransformPresetDrawer({
               <p className="text-[11px] text-slate-500">
                 In <span className="font-mono">lower-env</span>, raw passthrough on parse errors is
                 blocked for sensitive columns.
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+      {isRegexMask && (
+        <div data-testid="regex-mask-rules" className="space-y-4">
+          {/* Regex Rules Header */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                  Regex rules
+                </span>
+                <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+                  {currentRegexRules.length} {currentRegexRules.length === 1 ? 'rule' : 'rules'}
+                </span>
+              </div>
+              {editable && (
+                <OutlinedButton
+                  ref={addRegexRuleButtonRef}
+                  type="button"
+                  data-testid="add-regex-rule-button"
+                  onClick={handleAddRegexRule}
+                  className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  Add rule
+                </OutlinedButton>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Evaluated in order using linear-time regex. Capture groups{' '}
+              <code className="font-mono">(...)</code> map positionally to leaf sub-generators.
+            </p>
+          </div>
+
+          {/* Ordered Regex Rule Cards */}
+          <div className="space-y-3">
+            {currentRegexRules.map((rule, idx) => {
+              const inspection = inspectRegexPattern(rule.pattern);
+              const arityError =
+                inspection.valid && inspection.captureGroupCount !== rule.groups.length
+                  ? `Pattern has ${inspection.captureGroupCount} capture group(s) but ${rule.groups.length} group rule(s) are configured.`
+                  : null;
+
+              return (
+                <div
+                  key={`regex-rule-${idx}`}
+                  data-testid={`regex-rule-${idx}`}
+                  className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                      #{idx + 1}
+                    </span>
+                    {editable && (
+                      <div className="flex items-center gap-1">
+                        <button
+                          type="button"
+                          aria-label={`Move regex rule ${idx + 1} up`}
+                          disabled={idx === 0}
+                          onClick={() => handleMoveRegexRule(idx, -1)}
+                          className="rounded p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-35"
+                        >
+                          <ArrowUp className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label={`Move regex rule ${idx + 1} down`}
+                          disabled={idx === currentRegexRules.length - 1}
+                          onClick={() => handleMoveRegexRule(idx, 1)}
+                          className="rounded p-1 text-slate-500 hover:bg-slate-200/70 hover:text-slate-800 disabled:opacity-35"
+                        >
+                          <ArrowDown className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                        <button
+                          ref={getRegexRuleDeleteBtnRef(idx)}
+                          type="button"
+                          aria-label={`Delete regex rule ${idx + 1}`}
+                          disabled={currentRegexRules.length <= 1}
+                          onClick={() => handleDeleteRegexRule(idx)}
+                          className="rounded p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-35"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Pattern Input */}
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-slate-700">
+                      Pattern
+                      <TextInput
+                        data-testid={`regex-pattern-input-${idx}`}
+                        disabled={!editable}
+                        value={rule.pattern}
+                        placeholder="^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$"
+                        onChange={(e) => handleUpdateRegexPattern(idx, e.target.value)}
+                        className="mt-1 w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+                      />
+                    </label>
+                    {!inspection.valid && (
+                      <p role="alert" className="text-[11px] text-rose-700">
+                        {inspection.error}
+                      </p>
+                    )}
+                    {arityError && (
+                      <p role="alert" className="text-[11px] text-rose-700">
+                        {arityError}
+                      </p>
+                    )}
+                  </div>
+
+                  {/* Capture Groups */}
+                  {rule.groups.length > 0 && (
+                    <div className="space-y-2">
+                      <span className="block text-[11px] font-medium text-slate-700">
+                        Capture groups
+                      </span>
+                      <div className="space-y-2">
+                        {rule.groups.map((grp, gIdx) => {
+                          const grpParams = grp.transform_params ?? null;
+                          return (
+                            <div
+                              key={`regex-rule-${idx}-group-${gIdx}`}
+                              data-testid={`regex-rule-${idx}-group-${gIdx}`}
+                              className="rounded-md border border-slate-200 bg-white p-2.5 space-y-2"
+                            >
+                              <div className="flex items-center gap-2">
+                                <span className="inline-flex shrink-0 items-center rounded bg-sky-50 px-1.5 py-0.5 text-[11px] font-semibold text-sky-800 border border-sky-200/80">
+                                  Group {gIdx + 1}
+                                </span>
+                                <Select
+                                  aria-label={`Rule ${idx + 1} Group ${gIdx + 1} action`}
+                                  disabled={!editable}
+                                  value={grp.action}
+                                  onChange={(e) =>
+                                    handleUpdateRegexGroup(idx, gIdx, {
+                                      action: e.target.value as ColumnAction,
+                                    })
+                                  }
+                                  className="min-w-0 flex-1 rounded-md bg-white px-2 py-1 text-xs"
+                                >
+                                  {LEAF_COLUMN_ACTIONS.map((leaf) => (
+                                    <option key={leaf} value={leaf}>
+                                      {leaf}
+                                    </option>
+                                  ))}
+                                </Select>
+                              </div>
+
+                              {actionSupportsKeyName(grp.action, grpParams) && (
+                                <KeyReferenceField
+                                  label="Key reference"
+                                  emptyOptionLabel="Default preview key"
+                                  placeholder="patient-key"
+                                  value={grp.key_name}
+                                  tokenizationKeys={tokenizationKeys}
+                                  canReadKeys={canReadKeys}
+                                  editable={editable}
+                                  compact
+                                  showUnregisteredBadge
+                                  onChange={(nextKey) =>
+                                    handleUpdateRegexGroup(idx, gIdx, {
+                                      key_name: nextKey?.trim() || undefined,
+                                    })
+                                  }
+                                />
+                              )}
+
+                              <LeafTransformParamsEditor
+                                action={grp.action}
+                                params={grpParams}
+                                editable={editable}
+                                maxKeepLast={maxKeepLast}
+                                isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+                                draftSourceKey={`${draftSourceKey}:regex-${idx}-group-${gIdx}`}
+                                compact
+                                onChange={(nextGrpParams) =>
+                                  handleUpdateRegexGroup(idx, gIdx, {
+                                    transform_params: nextGrpParams ?? undefined,
+                                  })
+                                }
+                              />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Replace all matches */}
+          <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+            <Checkbox
+              data-testid="regex-replace-all-checkbox"
+              disabled={!editable}
+              checked={currentReplaceAll}
+              onChange={(e) =>
+                updateRegexMaskParams(currentRegexRules, e.target.checked, currentNoMatchFallback)
+              }
+            />
+            <span className="font-medium">Replace all matches</span>
+          </label>
+
+          {/* No-match fallback */}
+          <div className="space-y-1.5 border-t border-slate-200 pt-3">
+            <label className="block text-xs font-medium text-slate-700">
+              No-match fallback
+              <Select
+                data-testid="no-match-fallback-select"
+                disabled={!editable}
+                value={currentNoMatchFallback}
+                onChange={(e) =>
+                  updateRegexMaskParams(
+                    currentRegexRules,
+                    currentReplaceAll,
+                    e.target.value as NoMatchFallback,
+                  )
+                }
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                {NO_MATCH_FALLBACKS.map((fb) => {
+                  const disabledOption =
+                    (isLowerEnvSensitive && fb === 'keep') || (isLowerEnvSecret && fb === 'redact');
+                  return (
+                    <option key={fb} value={fb} disabled={disabledOption}>
+                      {formatNoMatchFallback(fb)}
+                      {disabledOption ? ' (blocked in lower-env)' : ''}
+                    </option>
+                  );
+                })}
+              </Select>
+            </label>
+            {isLowerEnvSensitive && (
+              <p className="flex items-center gap-1.5 text-[11px] text-slate-500">
+                <Info className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                <span>Raw passthrough is blocked in lower-env.</span>
               </p>
             )}
           </div>

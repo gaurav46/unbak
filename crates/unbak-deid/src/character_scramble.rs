@@ -1,0 +1,399 @@
+//! In-place character-class scrambling (`character_scramble`).
+//!
+//! Replaces ASCII and Unicode letters with letters and ASCII and Unicode digits with digits while
+//! preserving punctuation, whitespace, and symbols verbatim.
+//!
+//! - When `consistent == false` (default), uses an unkeyed CSPRNG (`getrandom::fill`) buffered in
+//!   zeroized scratch memory with no cryptographic key required.
+//! - When `consistent == true`, derives deterministic pseudorandom bytes via domain-separated
+//!   HMAC-SHA256 (`DOMAIN_CHAR_SCRAMBLE`) over `(entity_type, value, block_counter)` so identical
+//!   inputs map to identical scrambled outputs across tables and batches.
+
+use std::fmt;
+use std::sync::Arc;
+
+use arrow_array::builder::GenericStringBuilder;
+use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
+use arrow_schema::DataType;
+use unbak_core::{SecretBytes, Sensitive};
+use unbak_policy::EntityType;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::downcast;
+use crate::entity::{DOMAIN_CHAR_SCRAMBLE, FramedHmacPrefix};
+use crate::error::{DeidError, Result};
+
+const UPPER_ALPHABET: &[u8; 26] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+const LOWER_ALPHABET: &[u8; 26] = b"abcdefghijklmnopqrstuvwxyz";
+const MIXED_ALPHABET: &[u8; 52] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+const DIGIT_ALPHABET: &[u8; 10] = b"0123456789";
+
+/// Redacted, automatically zeroized per-batch scratch buffer for character scrambling.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub(crate) struct ScrambleScratch {
+    out: String,
+    rng_buf: [u8; 64],
+    rng_pos: usize,
+    rng_len: usize,
+}
+
+impl Default for ScrambleScratch {
+    fn default() -> Self {
+        Self {
+            out: String::with_capacity(64),
+            rng_buf: [0_u8; 64],
+            rng_pos: 0,
+            rng_len: 0,
+        }
+    }
+}
+
+impl ScrambleScratch {
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            out: String::with_capacity(cap),
+            rng_buf: [0_u8; 64],
+            rng_pos: 0,
+            rng_len: 0,
+        }
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        self.out.as_str()
+    }
+
+    pub(crate) fn clear_output_and_zeroize(&mut self) {
+        self.out.zeroize();
+    }
+
+    fn next_csprng_byte(&mut self, column: &str) -> Result<u8> {
+        if self.rng_pos >= self.rng_len {
+            getrandom::fill(&mut self.rng_buf).map_err(|_| DeidError::RngFailed {
+                column: column.to_owned(),
+                operation: "character_scramble",
+            })?;
+            self.rng_pos = 0;
+            self.rng_len = self.rng_buf.len();
+        }
+        let b = self.rng_buf[self.rng_pos];
+        self.rng_pos += 1;
+        Ok(b)
+    }
+}
+
+impl fmt::Debug for ScrambleScratch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ScrambleScratch(<redacted>)")
+    }
+}
+
+struct DeterministicByteStream<'a> {
+    prefix: &'a FramedHmacPrefix,
+    value_bytes: &'a [u8],
+    counter: u32,
+    block: Zeroizing<[u8; 32]>,
+    pos: usize,
+}
+
+impl<'a> DeterministicByteStream<'a> {
+    fn new(prefix: &'a FramedHmacPrefix, value_bytes: &'a [u8]) -> Self {
+        Self {
+            prefix,
+            value_bytes,
+            counter: 0,
+            block: Zeroizing::new([0_u8; 32]),
+            pos: 32,
+        }
+    }
+
+    fn next_byte(&mut self) -> u8 {
+        if self.pos >= 32 {
+            let ctr_bytes = self.counter.to_be_bytes();
+            let digest = self.prefix.finalize_with(&[self.value_bytes, &ctr_bytes]);
+            self.block.copy_from_slice(&digest);
+            self.counter = self.counter.wrapping_add(1);
+            self.pos = 0;
+        }
+        let b = self.block[self.pos];
+        self.pos += 1;
+        b
+    }
+}
+
+/// Rejection-sample a uniform index in `0..modulus` from a byte stream (`modulus <= 52`).
+fn sample_uniform<F>(modulus: u8, mut next_byte: F) -> Result<usize>
+where
+    F: FnMut() -> Result<u8>,
+{
+    let limit = (256_u16 / u16::from(modulus)) * u16::from(modulus);
+    loop {
+        let b = u16::from(next_byte()?);
+        if b < limit {
+            return Ok(usize::from(b % u16::from(modulus)));
+        }
+    }
+}
+
+fn scramble_char<F>(ch: char, preserve_case: bool, next_byte: &mut F) -> Result<char>
+where
+    F: FnMut() -> Result<u8>,
+{
+    if ch.is_ascii_digit() || (!ch.is_ascii() && ch.is_numeric()) {
+        let idx = sample_uniform(10, next_byte)?;
+        return Ok(char::from(DIGIT_ALPHABET[idx]));
+    }
+    if ch.is_alphabetic() {
+        if preserve_case {
+            if ch.is_uppercase() {
+                let idx = sample_uniform(26, next_byte)?;
+                return Ok(char::from(UPPER_ALPHABET[idx]));
+            }
+            let idx = sample_uniform(26, next_byte)?;
+            return Ok(char::from(LOWER_ALPHABET[idx]));
+        }
+        let idx = sample_uniform(52, next_byte)?;
+        return Ok(char::from(MIXED_ALPHABET[idx]));
+    }
+    Ok(ch)
+}
+
+/// Scramble `value` into `scratch.out` using either keyed deterministic HMAC-SHA256 (when
+/// `consistent_prefix` is `Some`) or unkeyed CSPRNG (when `consistent_prefix` is `None`).
+pub(crate) fn character_scramble_str_into(
+    column: &str,
+    value: &str,
+    preserve_case: bool,
+    consistent_prefix: Option<&FramedHmacPrefix>,
+    scratch: &mut ScrambleScratch,
+) -> Result<()> {
+    scratch.out.clear();
+    scratch.out.reserve(value.len());
+
+    if let Some(prefix) = consistent_prefix {
+        let mut stream = DeterministicByteStream::new(prefix, value.as_bytes());
+        let mut next = || -> Result<u8> { Ok(stream.next_byte()) };
+        for ch in value.chars() {
+            let mapped = scramble_char(ch, preserve_case, &mut next)?;
+            scratch.out.push(mapped);
+        }
+    } else {
+        for ch in value.chars() {
+            let mut next = || scratch.next_csprng_byte(column);
+            let mapped = scramble_char(ch, preserve_case, &mut next)?;
+            scratch.out.push(mapped);
+        }
+    }
+
+    Ok(())
+}
+
+/// Scramble a single string in place, replacing letters with letters and digits with digits while
+/// preserving punctuation, whitespace, and symbols.
+///
+/// When `key` is `Some`, produces deterministic output scoped by `entity_type`. When `key` is
+/// `None`, uses unkeyed OS CSPRNG.
+///
+/// # Errors
+/// Returns [`DeidError::RngFailed`] if the OS CSPRNG fails in unkeyed mode.
+pub fn character_scramble_str(
+    value: &str,
+    preserve_case: bool,
+    entity_type: &EntityType,
+    key: Option<&SecretBytes>,
+) -> Result<String> {
+    let prefix = key.map(|k| {
+        FramedHmacPrefix::new(k, DOMAIN_CHAR_SCRAMBLE)
+            .with_part(entity_type.domain_tag().as_bytes())
+    });
+    let mut scratch = ScrambleScratch::with_capacity(value.len());
+    character_scramble_str_into(
+        "character_scramble",
+        value,
+        preserve_case,
+        prefix.as_ref(),
+        &mut scratch,
+    )?;
+    let out = scratch.as_str().to_owned();
+    scratch.clear_output_and_zeroize();
+    Ok(out)
+}
+
+/// Apply character-class scrambling to an Arrow `Utf8` or `LargeUtf8` column.
+///
+/// # Errors
+/// Returns [`DeidError::UnsupportedType`] for non-UTF-8 columns or [`DeidError::RngFailed`] if
+/// unkeyed CSPRNG fails.
+pub fn character_scramble_array(
+    column: &str,
+    array: &dyn Array,
+    preserve_case: bool,
+    entity_type: &EntityType,
+    key: Option<&SecretBytes>,
+) -> Result<ArrayRef> {
+    match array.data_type() {
+        DataType::Utf8 => {
+            character_scramble_utf8_array::<i32>(column, array, preserve_case, entity_type, key)
+        }
+        DataType::LargeUtf8 => {
+            character_scramble_utf8_array::<i64>(column, array, preserve_case, entity_type, key)
+        }
+        other => Err(DeidError::UnsupportedType {
+            column: column.to_owned(),
+            operation: "character_scramble",
+            data_type: format!("{other:?}"),
+        }),
+    }
+}
+
+fn character_scramble_utf8_array<O: OffsetSizeTrait>(
+    column: &str,
+    array: &dyn Array,
+    preserve_case: bool,
+    entity_type: &EntityType,
+    key: Option<&SecretBytes>,
+) -> Result<ArrayRef> {
+    let n = array.len();
+    let typed = downcast::<GenericStringArray<O>>(array, column, "character_scramble")?;
+    let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(16));
+    let prefix = key.map(|k| {
+        FramedHmacPrefix::new(k, DOMAIN_CHAR_SCRAMBLE)
+            .with_part(entity_type.domain_tag().as_bytes())
+    });
+    let mut scratch = ScrambleScratch::with_capacity(64);
+
+    for i in 0..n {
+        if typed.is_null(i) {
+            builder.append_null();
+        } else {
+            let val = Sensitive::new(typed.value(i));
+            character_scramble_str_into(
+                column,
+                val.expose_secret(),
+                preserve_case,
+                prefix.as_ref(),
+                &mut scratch,
+            )?;
+            builder.append_value(scratch.as_str());
+            scratch.clear_output_and_zeroize();
+        }
+    }
+    Ok(Arc::new(builder.finish()))
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::{LargeStringArray, StringArray};
+    use proptest::prelude::*;
+
+    use super::*;
+
+    fn random_test_key() -> SecretBytes {
+        let mut raw = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(&mut raw[..]).expect("getrandom");
+        SecretBytes::new(&raw[..])
+    }
+
+    #[test]
+    fn unkeyed_character_scramble_preserves_classes_case_and_punctuation_on_utf8_and_large_utf8() {
+        let values = vec![
+            Some("ABC.123 123-456-789 Go!"),
+            Some("café-9876"),
+            Some("日本語-0123"),
+            Some(""),
+            None,
+        ];
+        let utf8 = StringArray::from(values.clone());
+        let out_utf8 = character_scramble_array("code", &utf8, true, &EntityType::Patient, None)
+            .expect("utf8 scramble");
+        let out_utf8 = out_utf8
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+
+        let large = LargeStringArray::from(values.clone());
+        let out_large = character_scramble_array("code", &large, true, &EntityType::Patient, None)
+            .expect("large utf8 scramble");
+        let out_large = out_large
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .expect("large utf8");
+
+        assert!(out_utf8.is_null(4));
+        assert!(out_large.is_null(4));
+        assert_eq!(out_utf8.value(3), "");
+        assert_eq!(out_large.value(3), "");
+
+        let sample = out_utf8.value(0);
+        assert_eq!(
+            sample.chars().count(),
+            "ABC.123 123-456-789 Go!".chars().count()
+        );
+        for (orig, masked) in "ABC.123 123-456-789 Go!".chars().zip(sample.chars()) {
+            if orig.is_ascii_uppercase() {
+                assert!(masked.is_ascii_uppercase());
+            } else if orig.is_ascii_lowercase() {
+                assert!(masked.is_ascii_lowercase());
+            } else if orig.is_ascii_digit() {
+                assert!(masked.is_ascii_digit());
+            } else {
+                assert_eq!(orig, masked);
+            }
+        }
+
+        // Unicode letters & digits also map to letters/digits with punctuation preserved.
+        let unicode_masked = out_utf8.value(1);
+        let chars: Vec<char> = unicode_masked.chars().collect();
+        assert_eq!(chars.len(), 9);
+        assert!(chars[0..4].iter().all(char::is_ascii_lowercase));
+        assert_eq!(chars[4], '-');
+        assert!(chars[5..9].iter().all(char::is_ascii_digit));
+    }
+
+    #[test]
+    fn keyed_character_scramble_is_deterministic_across_calls_and_changes_with_key() {
+        let key1 = random_test_key();
+        let key2 = random_test_key();
+
+        let a1 =
+            character_scramble_str("ProductId:123-Go!", true, &EntityType::Patient, Some(&key1))
+                .expect("scramble 1");
+        let a2 =
+            character_scramble_str("ProductId:123-Go!", true, &EntityType::Patient, Some(&key1))
+                .expect("scramble 2");
+        let b1 =
+            character_scramble_str("ProductId:123-Go!", true, &EntityType::Patient, Some(&key2))
+                .expect("scramble 3");
+        assert_eq!(a1, a2);
+        assert_ne!(a1, b1);
+
+        let mut scratch = ScrambleScratch::with_capacity(16);
+        scratch.out.push_str("sensitive-text");
+        assert_eq!(format!("{scratch:?}"), "ScrambleScratch(<redacted>)");
+        scratch.clear_output_and_zeroize();
+        assert_eq!(scratch.as_str(), "");
+    }
+
+    proptest! {
+        #[test]
+        fn prop_character_scramble_preserves_length_and_character_classes(input in ".{0,64}") {
+            let key = random_test_key();
+            let out = character_scramble_str(&input, true, &EntityType::Patient, Some(&key))
+                .expect("scramble");
+            prop_assert_eq!(out.chars().count(), input.chars().count());
+            for (orig, masked) in input.chars().zip(out.chars()) {
+                if orig.is_ascii_digit() || (!orig.is_ascii() && orig.is_numeric()) {
+                    prop_assert!(masked.is_ascii_digit());
+                } else if orig.is_alphabetic() {
+                    prop_assert!(masked.is_ascii_alphabetic());
+                    if orig.is_uppercase() {
+                        prop_assert!(masked.is_ascii_uppercase());
+                    } else {
+                        prop_assert!(masked.is_ascii_lowercase());
+                    }
+                } else {
+                    prop_assert_eq!(orig, masked);
+                }
+            }
+        }
+    }
+}

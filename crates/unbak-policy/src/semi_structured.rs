@@ -53,6 +53,8 @@ pub enum SemiStructuredLeafAction {
         /// Number of trailing characters left unmasked (`0` when unspecified).
         keep_last: usize,
     },
+    /// In-place character-class scrambling.
+    CharacterScramble,
     /// Deterministic tokenization.
     Tokenize,
     /// Deterministic synthetic fake value generation.
@@ -67,6 +69,8 @@ pub enum SemiStructuredLeafAction {
     JsonMask,
     /// Nested `xml_mask` (always forbidden inside a semi-structured mask).
     XmlMask,
+    /// Nested `regex_mask` (always forbidden inside a semi-structured mask).
+    RegexMask,
 }
 
 impl SemiStructuredLeafAction {
@@ -78,6 +82,7 @@ impl SemiStructuredLeafAction {
             Self::Drop => "drop",
             Self::Null => "null",
             Self::Redact { .. } => "redact",
+            Self::CharacterScramble => "character_scramble",
             Self::Tokenize => "tokenize",
             Self::Fake => "fake",
             Self::DateShift => "date_shift",
@@ -85,6 +90,7 @@ impl SemiStructuredLeafAction {
             Self::Cast => "cast",
             Self::JsonMask => "json_mask",
             Self::XmlMask => "xml_mask",
+            Self::RegexMask => "regex_mask",
         }
     }
 
@@ -109,6 +115,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::Redact { keep_last, .. } => Self::Redact {
                 keep_last: *keep_last,
             },
+            ColumnRule::CharacterScramble { .. } => Self::CharacterScramble,
             ColumnRule::Tokenize { .. } => Self::Tokenize,
             ColumnRule::Fake { .. } => Self::Fake,
             ColumnRule::DateShift { .. } => Self::DateShift,
@@ -116,6 +123,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::Cast(_) => Self::Cast,
             ColumnRule::JsonMask { .. } => Self::JsonMask,
             ColumnRule::XmlMask { .. } => Self::XmlMask,
+            ColumnRule::RegexMask { .. } => Self::RegexMask,
         }
     }
 }
@@ -152,6 +160,13 @@ pub enum SemiStructuredValidationError {
         outer_format: SemiStructuredFormat,
         /// Nested semi-structured format (`Json` or `Xml`).
         nested_format: SemiStructuredFormat,
+        /// Zero-based index into `path_rules`.
+        index: usize,
+    },
+    /// A path sub-rule attempted to nest `regex_mask`.
+    NestedRegexMaskForbidden {
+        /// Outer semi-structured format (`Json` or `Xml`).
+        outer_format: SemiStructuredFormat,
         /// Zero-based index into `path_rules`.
         index: usize,
     },
@@ -210,6 +225,16 @@ impl fmt::Display for SemiStructuredValidationError {
                     f,
                     "cannot nest `{}` inside `{}` at path_rules[{index}]",
                     nested_format.rule_label(),
+                    outer_format.rule_label()
+                )
+            }
+            Self::NestedRegexMaskForbidden {
+                outer_format,
+                index,
+            } => {
+                write!(
+                    f,
+                    "cannot nest `regex_mask` inside `{}` at path_rules[{index}]",
                     outer_format.rule_label()
                 )
             }
@@ -296,6 +321,12 @@ pub fn validate_semi_structured_path_entry(
         return Err(SemiStructuredValidationError::NestedMaskForbidden {
             outer_format: format,
             nested_format,
+            index,
+        });
+    }
+    if matches!(action, SemiStructuredLeafAction::RegexMask) {
+        return Err(SemiStructuredValidationError::NestedRegexMaskForbidden {
+            outer_format: format,
             index,
         });
     }

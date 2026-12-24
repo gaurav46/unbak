@@ -22,7 +22,7 @@ import {
   validateDestinationNamingDraft,
 } from '../lib/destinationNaming';
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
-import { normalizeRowOverride } from '../lib/transformParams';
+import { actionSupportsKeyName, normalizeRowOverride } from '../lib/transformParams';
 import type {
   AbortRunRequest,
   ApiTokenStatus,
@@ -6178,12 +6178,9 @@ export const handlers: HttpHandler[] = [
         }
       }
 
-      const effectiveKeyName =
-        colRule.action === 'tokenize' ||
-        colRule.action === 'fake' ||
-        colRule.action === 'date_shift'
-          ? colRule.key_name?.trim() || 'ephemeral-preview-key'
-          : null;
+      const effectiveKeyName = actionSupportsKeyName(colRule.action, colRule.transform_params)
+        ? colRule.key_name?.trim() || 'ephemeral-preview-key'
+        : null;
 
       const suggestion = snapshotId
         ? state.suggestions.find(
@@ -6244,6 +6241,15 @@ export const handlers: HttpHandler[] = [
             '<record><patient><name>Jane Doe</name><ssn>123-45-6789</ssn><dob>1984-06-15</dob></patient><encounter_id>ENC-4012</encounter_id></record>',
             '<record><patient><name>John Smith</name><ssn>987-65-4321</ssn><dob>1971-11-03</dob></patient><encounter_id>ENC-4013</encounter_id></record>',
             '<record><patient><name>Maria Garcia</name><ssn>555-23-8901</ssn><dob>1992-02-28</dob></patient><encounter_id>ENC-4014</encounter_id></record>',
+          ];
+        } else if (colRule.action === 'regex_mask') {
+          sampleSource = 'synthetic';
+          inputs = [
+            'ProductId:123-BuyerId:234',
+            'ProductId:456-BuyerId:789',
+            'ProductId:801-BuyerId:542',
+            'ProductId:912-BuyerId:305',
+            'Order-NoMatch-42',
           ];
         } else if (masked && masked.length > 0) {
           sampleSource = 'catalog_masked';
@@ -10197,6 +10203,137 @@ function mockTransformSamples(
           });
         }
         return { input, output: xmlOut };
+      }
+      case 'character_scramble': {
+        const preserveCase = params?.preserve_case !== false;
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        let cursor = 0;
+        const scrambled = Array.from(input)
+          .map((ch) => {
+            const hex = deterministicHex(`${seed}|${cursor}`, 8);
+            const val = Number.parseInt(hex, 16);
+            cursor += 1;
+            if (ch >= '0' && ch <= '9') {
+              return String(val % 10);
+            }
+            if (ch >= 'A' && ch <= 'Z') {
+              if (preserveCase) {
+                return String.fromCharCode(65 + (val % 26));
+              }
+              const idx52 = val % 52;
+              return idx52 < 26
+                ? String.fromCharCode(65 + idx52)
+                : String.fromCharCode(97 + (idx52 - 26));
+            }
+            if (ch >= 'a' && ch <= 'z') {
+              if (preserveCase) {
+                return String.fromCharCode(97 + (val % 26));
+              }
+              const idx52 = val % 52;
+              return idx52 < 26
+                ? String.fromCharCode(65 + idx52)
+                : String.fromCharCode(97 + (idx52 - 26));
+            }
+            return ch;
+          })
+          .join('');
+        return { input, output: scrambled };
+      }
+      case 'regex_mask': {
+        const rules = params?.regex_rules ?? [];
+        const replaceAll = params?.replace_all !== false;
+        const fallback = params?.on_no_match ?? 'null';
+        let matched = false;
+        let output: string | null = input;
+
+        for (const rule of rules) {
+          let re: RegExp;
+          try {
+            re = new RegExp(rule.pattern, replaceAll ? 'gd' : 'd');
+          } catch {
+            continue;
+          }
+          const matches: RegExpExecArray[] = [];
+          if (replaceAll) {
+            let m: RegExpExecArray | null;
+            while ((m = re.exec(input)) !== null) {
+              matches.push(m);
+              if (m[0].length === 0) {
+                re.lastIndex += 1;
+              }
+            }
+          } else {
+            const m = re.exec(input);
+            if (m) matches.push(m);
+          }
+          if (matches.length === 0) continue;
+
+          matched = true;
+          let result = '';
+          let lastCopied = 0;
+          for (const m of matches) {
+            const indices = (m as RegExpExecArray & { indices?: ([number, number] | undefined)[] })
+              .indices;
+            if (!indices) {
+              result += input.slice(lastCopied, m.index + m[0].length);
+              lastCopied = m.index + m[0].length;
+              continue;
+            }
+            const matchStart = m.index;
+            const matchEnd = matchStart + m[0].length;
+            if (matchStart > lastCopied) {
+              result += input.slice(lastCopied, matchStart);
+            }
+            let innerCursor = matchStart;
+            for (let gIdx = 0; gIdx < rule.groups.length; gIdx += 1) {
+              const span = indices[gIdx + 1];
+              if (!span) continue;
+              const [gStart, gEnd] = span;
+              if (gStart < innerCursor) continue;
+              result += input.slice(innerCursor, gStart);
+              const captured = input.slice(gStart, gEnd);
+              const grp = rule.groups[gIdx]!;
+              if (grp.action === 'drop' || grp.action === 'null') {
+                // empty replacement for dropped/nullified capture group
+              } else {
+                const [res] = mockTransformSamples(
+                  policyId,
+                  tableRef,
+                  column,
+                  grp.action,
+                  'utf8',
+                  entityType,
+                  grp.key_name?.trim() || keyName,
+                  [captured],
+                  grp.transform_params ?? null,
+                );
+                result += res?.output ?? '';
+              }
+              innerCursor = gEnd;
+            }
+            if (innerCursor < matchEnd) {
+              result += input.slice(innerCursor, matchEnd);
+            }
+            lastCopied = matchEnd;
+          }
+          if (lastCopied < input.length) {
+            result += input.slice(lastCopied);
+          }
+          output = result;
+          break;
+        }
+
+        if (!matched) {
+          if (fallback === 'keep') return { input, output: input };
+          if (fallback === 'redact') {
+            return { input, output: input.replace(/[a-zA-Z0-9]/g, '*') };
+          }
+          return { input, output: null };
+        }
+        return { input, output };
       }
     }
   });

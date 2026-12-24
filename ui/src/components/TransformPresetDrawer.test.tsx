@@ -2471,4 +2471,92 @@ describe('TransformPresetDrawer', () => {
     expect(onUpdateColumn).not.toHaveBeenCalled();
     expect(onApply).not.toHaveBeenCalled();
   });
+
+  it('toggles key_name visibility for character_scramble only when consistent is enabled', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'order_code',
+        action: 'character_scramble',
+        classification: 'phi.direct',
+        transform_params: { preserve_case: true, consistent: false },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+
+    // Non-consistent mode hides key_name.
+    expect(within(dialog).queryByLabelText(/^key name$/i)).not.toBeInTheDocument();
+    const preserveCaseBox = within(dialog).getByRole('checkbox', { name: /preserve case/i });
+    const consistentBox = within(dialog).getByRole('checkbox', { name: /consistent/i });
+    expect(preserveCaseBox).toBeChecked();
+    expect(consistentBox).not.toBeChecked();
+
+    // Enabling consistent reveals key_name.
+    await user.click(consistentBox);
+    expect(consistentBox).toBeChecked();
+    expect(within(dialog).getByLabelText(/^key name$/i)).toBeInTheDocument();
+
+    // Disabling consistent hides key_name again.
+    await user.click(consistentBox);
+    expect(within(dialog).queryByLabelText(/^key name$/i)).not.toBeInTheDocument();
+  });
+
+  it('edits regex_mask patterns, syncs capture group rows, validates syntax, enforces lower-env fallback, and navigates live preview samples', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: true,
+      initialColumnRule: {
+        column: 'order_reference',
+        action: 'regex_mask',
+        classification: 'phi.direct',
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+
+    // Uses wide 460px drawer width and renders default 2-group regex rule.
+    expect(dialog).toHaveClass('max-w-[460px]');
+    expect(within(dialog).getByTestId('regex-mask-rules')).toBeInTheDocument();
+    expect(within(dialog).getByTestId('regex-rule-0-group-0')).toBeInTheDocument();
+    expect(within(dialog).getByTestId('regex-rule-0-group-1')).toBeInTheDocument();
+
+    // Lower-env blocks `keep` on no-match fallback for sensitive columns.
+    const fallbackSelect = within(dialog).getByTestId('no-match-fallback-select');
+    const keepOption = within(fallbackSelect).getByRole<HTMLOptionElement>('option', {
+      name: /keep raw value/i,
+    });
+    expect(keepOption.disabled).toBe(true);
+
+    // Live preview loads 5 samples with pager navigation and highlighted capture groups.
+    await waitFor(() => {
+      expect(within(dialog).getByTestId('regex-preview-pager')).toHaveTextContent('Sample 1 of 5');
+    });
+    expect(within(dialog).getByTestId('regex-preview-before')).toHaveTextContent(
+      'ProductId:123-BuyerId:234',
+    );
+    expect(within(dialog).getByTestId('regex-preview-after')).toHaveTextContent(
+      /^ProductId:\d{3}-BuyerId:\*\*\*$/,
+    );
+
+    const nextBtn = within(dialog).getByRole('button', { name: /next sample/i });
+    await user.click(nextBtn);
+    expect(within(dialog).getByTestId('regex-preview-pager')).toHaveTextContent('Sample 2 of 5');
+    expect(within(dialog).getByTestId('regex-preview-before')).toHaveTextContent(
+      'ProductId:456-BuyerId:789',
+    );
+
+    // Editing pattern to 3 capture groups adds Group 3 automatically.
+    const patternInput = within(dialog).getByTestId('regex-pattern-input-0');
+    await user.clear(patternInput);
+    fireEvent.change(patternInput, { target: { value: '^([A-Z]+)-([0-9]+)-([0-9]+)$' } });
+    expect(within(dialog).getByTestId('regex-rule-0-group-2')).toBeInTheDocument();
+
+    // Entering an invalid lookahead pattern shows inline alert error.
+    fireEvent.change(patternInput, { target: { value: '(?=foo)([0-9]+)' } });
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(/lookahead/i);
+  });
 });

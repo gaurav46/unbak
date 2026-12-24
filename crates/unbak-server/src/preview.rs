@@ -16,14 +16,15 @@ use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
     DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY, SemiStructuredFormat, cast_array,
-    civil_from_days, date_shift_array, days_from_civil, fake_array_with_link_group,
-    generalize_array, mask_semi_structured_array, null_array, redact_array, tokenize_array,
+    character_scramble_array, civil_from_days, date_shift_array, days_from_civil,
+    fake_array_with_link_group, generalize_array, mask_semi_structured_array, null_array,
+    redact_array, regex_mask_array, tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
     ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag, FakeKind, GeneralizeMode,
-    ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RowPredicate,
-    RowRule, TablePolicy,
+    NoMatchFallback, ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState,
+    RegexMaskRule, RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
@@ -34,7 +35,7 @@ use crate::models::{
     MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_ROW_FILTER_BYTES,
     MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PathRuleParam, PolicyColumnRule, PolicyEnvironment,
     PolicyPreviewRequest, PolicyPreviewResponse, PolicyTableRule, PreviewRow, PreviewRowCell,
-    PreviewSamplePair, PreviewSampleSource, RowColumnOverride, TransformParams,
+    PreviewSamplePair, PreviewSampleSource, RegexRuleParam, RowColumnOverride, TransformParams,
 };
 
 /// Default ephemeral key reference name when a keyed action has no explicit `key_name`.
@@ -245,7 +246,10 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
                 col.classification,
                 &format!("column `{}`", col.column),
             )?;
-        } else if matches!(col.action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
+        } else if matches!(
+            col.action,
+            ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask
+        ) {
             crate::store::validate_transform_params(
                 col.action,
                 &TransformParams::default(),
@@ -309,7 +313,7 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
                 )?;
             } else if matches!(
                 override_spec.action(),
-                ColumnAction::JsonMask | ColumnAction::XmlMask
+                ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask
             ) {
                 crate::store::validate_transform_params(
                     override_spec.action(),
@@ -1142,7 +1146,7 @@ fn preview_single_column(
 
     let (effective_action, effective_key_name, effective_rule) = if let Some(ov) = active_override {
         let (ov_key_name, ov_used_fallback) =
-            effective_key_name_for_parts(ov.action(), ov.key_name());
+            effective_key_name_for_parts(ov.action(), ov.key_name(), ov.transform_params());
         if ov_used_fallback {
             warnings.push(format!(
                 "Conditional override `{}` on `{table_ref}.{}` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`",
@@ -1228,6 +1232,7 @@ fn preview_single_column(
             match effective_action {
                 ColumnAction::JsonMask => synthesize_json_preview_samples(),
                 ColumnAction::XmlMask => synthesize_xml_preview_samples(),
+                ColumnAction::RegexMask => synthesize_regex_preview_samples(),
                 _ => synthesize_preview_samples(
                     &col_rule.column,
                     &logical_type,
@@ -1275,21 +1280,30 @@ fn preview_single_column(
 fn effective_key_name_for_parts(
     action: ColumnAction,
     key_name: Option<&str>,
+    params: Option<&TransformParams>,
 ) -> (Option<String>, bool) {
-    match action {
-        ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => {
-            let trimmed = key_name.map(str::trim).filter(|s| !s.is_empty());
-            match trimmed {
-                Some(name) => (Some(name.to_owned()), false),
-                None => (Some(DEFAULT_PREVIEW_KEY_NAME.to_owned()), true),
-            }
+    let keyed = match action {
+        ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => true,
+        ColumnAction::CharacterScramble => params.and_then(|p| p.consistent).unwrap_or(false),
+        _ => false,
+    };
+    if keyed {
+        let trimmed = key_name.map(str::trim).filter(|s| !s.is_empty());
+        match trimmed {
+            Some(name) => (Some(name.to_owned()), false),
+            None => (Some(DEFAULT_PREVIEW_KEY_NAME.to_owned()), true),
         }
-        _ => (None, false),
+    } else {
+        (None, false)
     }
 }
 
 fn effective_key_name_for_action(col_rule: &PolicyColumnRule) -> (Option<String>, bool) {
-    effective_key_name_for_parts(col_rule.action, col_rule.key_name.as_deref())
+    effective_key_name_for_parts(
+        col_rule.action,
+        col_rule.key_name.as_deref(),
+        col_rule.transform_params.as_ref(),
+    )
 }
 
 fn resolve_entity_type(col_rule: &PolicyColumnRule, table_rule: &PolicyTableRule) -> EntityType {
@@ -1429,7 +1443,45 @@ fn to_policy_scalar_rule(
                 .and_then(|t| t.to_logical_type().ok())
                 .unwrap_or_else(|| infer_cast_target(logical_type)),
         ),
-        ColumnAction::JsonMask | ColumnAction::XmlMask => ColumnRule::Null,
+        ColumnAction::CharacterScramble => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            ColumnRule::CharacterScramble {
+                preserve_case: params.and_then(|p| p.preserve_case).unwrap_or(true),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+            }
+        }
+        ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask => {
+            ColumnRule::Null
+        }
+    }
+}
+
+fn to_policy_regex_rule(sub: &RegexRuleParam, entity_type: &EntityType) -> RegexMaskRule {
+    let group_rules = sub
+        .groups
+        .iter()
+        .map(|g| {
+            let key_ref = g
+                .key_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_PREVIEW_KEY_NAME)
+                .to_owned();
+            to_policy_scalar_rule(
+                g.action,
+                g.transform_params.as_deref(),
+                &sub.pattern,
+                &LogicalType::Utf8,
+                entity_type,
+                key_ref,
+            )
+        })
+        .collect();
+    RegexMaskRule {
+        pattern: sub.pattern.clone(),
+        group_rules,
     }
 }
 
@@ -1494,6 +1546,21 @@ fn to_policy_rule_from_parts(
             on_parse_error: params
                 .and_then(|p| p.on_parse_error)
                 .unwrap_or(ParseErrorFallback::Null),
+        },
+        ColumnAction::RegexMask => ColumnRule::RegexMask {
+            regex_rules: params
+                .and_then(|p| p.regex_rules.as_ref())
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .map(|sub| to_policy_regex_rule(sub, entity_type))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            replace_all: params.and_then(|p| p.replace_all).unwrap_or(true),
+            on_no_match: params
+                .and_then(|p| p.on_no_match)
+                .unwrap_or(NoMatchFallback::Null),
         },
         scalar => to_policy_scalar_rule(scalar, params, column, logical_type, entity_type, key_ref),
     }
@@ -1749,8 +1816,11 @@ fn collect_compiler_warnings(
                         .unwrap_or(LogicalType::Utf8)
                 };
                 let ov_entity = resolve_entity_type(target_col_rule, table_rule);
-                let (ov_key, _) =
-                    effective_key_name_for_parts(ov_spec.action(), ov_spec.key_name());
+                let (ov_key, _) = effective_key_name_for_parts(
+                    ov_spec.action(),
+                    ov_spec.key_name(),
+                    ov_spec.transform_params(),
+                );
                 let ov_rule = to_policy_rule_from_parts(
                     ov_spec.action(),
                     ov_spec.transform_params(),
@@ -2027,6 +2097,10 @@ fn apply_preview_transform_with_entity_keys(
                     ColumnRule::Tokenize { key_ref, .. }
                     | ColumnRule::Fake { key_ref, .. }
                     | ColumnRule::DateShift { key_ref, .. } => Some(key_ref.as_str()),
+                    ColumnRule::CharacterScramble {
+                        key_ref: Some(key_ref),
+                        ..
+                    } => Some(key_ref.as_str()),
                     _ => None,
                 };
                 if let Some(key_ref) = maybe_key
@@ -2069,6 +2143,104 @@ fn apply_preview_transform_with_entity_keys(
                 }
                 Err(err) => {
                     warnings.push(format!("preview {}_mask failed: {err}", format.as_str()));
+                    Ok(inputs
+                        .iter()
+                        .map(|input| PreviewSamplePair {
+                            input: input.clone(),
+                            output: None,
+                        })
+                        .collect())
+                }
+            }
+        }
+        ColumnRule::CharacterScramble {
+            preserve_case,
+            consistent: _,
+            key_ref,
+        } => {
+            let key = match key_ref.as_deref() {
+                Some(kr) => Some(derive_ephemeral_preview_key(
+                    policy_id, table_ref, column, kr,
+                )?),
+                None => None,
+            };
+            let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
+            match character_scramble_array(
+                column,
+                arr.as_ref(),
+                *preserve_case,
+                entity_type,
+                key.as_ref(),
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview character_scramble failed: {err}"));
+                    Ok(inputs
+                        .iter()
+                        .map(|input| PreviewSamplePair {
+                            input: input.clone(),
+                            output: None,
+                        })
+                        .collect())
+                }
+            }
+        }
+        ColumnRule::RegexMask {
+            regex_rules,
+            replace_all,
+            on_no_match,
+        } => {
+            let mut keys = BTreeMap::new();
+            for regex_rule in regex_rules {
+                for sub in &regex_rule.group_rules {
+                    let maybe_key = match sub {
+                        ColumnRule::Tokenize { key_ref, .. }
+                        | ColumnRule::Fake { key_ref, .. }
+                        | ColumnRule::DateShift { key_ref, .. } => Some(key_ref.as_str()),
+                        ColumnRule::CharacterScramble {
+                            key_ref: Some(key_ref),
+                            ..
+                        } => Some(key_ref.as_str()),
+                        _ => None,
+                    };
+                    if let Some(key_ref) = maybe_key
+                        && !keys.contains_key(key_ref)
+                    {
+                        let derived =
+                            derive_ephemeral_preview_key(policy_id, table_ref, column, key_ref)?;
+                        keys.insert(key_ref.to_owned(), derived);
+                    }
+                }
+            }
+            let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
+            let entity_keys = preview_entity_keys(inputs);
+            match regex_mask_array(
+                column,
+                arr.as_ref(),
+                regex_rules,
+                *replace_all,
+                *on_no_match,
+                entity_type,
+                Some(&entity_keys),
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(DeidError::RegexNoMatch { row_index, .. }) => {
+                    warnings.push(format!(
+                        "regex_mask did not match at sample row {row_index} and triggered `on_no_match: fail_run`"
+                    ));
+                    Ok(inputs
+                        .iter()
+                        .map(|input| PreviewSamplePair {
+                            input: input.clone(),
+                            output: None,
+                        })
+                        .collect())
+                }
+                Err(err) => {
+                    warnings.push(format!("preview regex_mask failed: {err}"));
                     Ok(inputs
                         .iter()
                         .map(|input| PreviewSamplePair {
@@ -2414,6 +2586,16 @@ fn synthesize_xml_preview_samples() -> Vec<String> {
         "<record><patient><name>Jane Doe</name><ssn>123-45-6789</ssn><dob>1984-06-15</dob></patient><encounter_id>ENC-4012</encounter_id></record>".to_owned(),
         "<record><patient><name>John Smith</name><ssn>987-65-4321</ssn><dob>1971-11-03</dob></patient><encounter_id>ENC-4013</encounter_id></record>".to_owned(),
         "<record><patient><name>Maria Garcia</name><ssn>555-23-8901</ssn><dob>1992-02-28</dob></patient><encounter_id>ENC-4014</encounter_id></record>".to_owned(),
+    ]
+}
+
+fn synthesize_regex_preview_samples() -> Vec<String> {
+    vec![
+        "ProductId:123-BuyerId:234".to_owned(),
+        "ProductId:456-BuyerId:789".to_owned(),
+        "ProductId:908-BuyerId:112".to_owned(),
+        "ProductId:314-BuyerId:628".to_owned(),
+        "ProductId:775-BuyerId:490".to_owned(),
     ]
 }
 
@@ -3673,5 +3855,122 @@ mod tests {
             execute_policy_preview(&synth_req, &synth_ctx).expect("synthetic preview succeeds");
         assert_eq!(synth_resp.sample_source, PreviewSampleSource::Synthetic);
         assert!(!synth_resp.rows.is_empty());
+    }
+
+    #[test]
+    fn preview_executes_character_scramble_and_regex_mask_rules() {
+        use crate::models::{NoMatchFallback, RegexCaptureGroupParam, RegexRuleParam};
+
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+
+        // 1. Consistent keyed character_scramble produces deterministic class-preserving output.
+        let scramble_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![PolicyColumnRule {
+                    column: "mrn".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::CharacterScramble,
+                    entity_type: None,
+                    key_name: Some("patient-mrn-key".to_owned()),
+                    transform_params: Some(TransformParams {
+                        preserve_case: Some(true),
+                        consistent: Some(true),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("mrn".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        let resp_a = execute_policy_preview(&scramble_req, &ctx)
+            .expect("character_scramble preview succeeds");
+        let resp_b = execute_policy_preview(&scramble_req, &ctx)
+            .expect("second character_scramble preview succeeds");
+        assert!(
+            resp_a.columns[0].warnings.is_empty(),
+            "warnings: {:?}",
+            resp_a.columns[0].warnings
+        );
+        assert_eq!(resp_a.columns[0].samples, resp_b.columns[0].samples);
+        assert_eq!(resp_a.columns[0].samples.len(), 3);
+
+        // 2. regex_mask with two capture groups (character_scramble + redact) masks synthetic
+        //    ProductId:123-BuyerId:234 samples cleanly.
+        let regex_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![PolicyColumnRule {
+                    column: "composite_id".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::RegexMask,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        regex_rules: Some(vec![RegexRuleParam {
+                            pattern: r"^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$".to_owned(),
+                            groups: vec![
+                                RegexCaptureGroupParam {
+                                    action: ColumnAction::CharacterScramble,
+                                    key_name: None,
+                                    transform_params: Some(Box::new(TransformParams {
+                                        preserve_case: Some(true),
+                                        ..Default::default()
+                                    })),
+                                },
+                                RegexCaptureGroupParam {
+                                    action: ColumnAction::Redact,
+                                    key_name: None,
+                                    transform_params: Some(Box::new(TransformParams {
+                                        mask_char: Some("*".to_owned()),
+                                        keep_last: Some(0),
+                                        ..Default::default()
+                                    })),
+                                },
+                            ],
+                        }]),
+                        replace_all: Some(true),
+                        on_no_match: Some(NoMatchFallback::Null),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("composite_id".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        let regex_resp =
+            execute_policy_preview(&regex_req, &ctx).expect("regex_mask preview succeeds");
+        let regex_col = &regex_resp.columns[0];
+        assert!(
+            regex_col.warnings.is_empty(),
+            "warnings: {:?}",
+            regex_col.warnings
+        );
+        assert_eq!(regex_col.samples.len(), 5);
+        for sample in &regex_col.samples {
+            let out = sample.output.as_deref().expect("regex_mask output");
+            assert!(out.starts_with("ProductId:"), "got: {out}");
+            assert!(out.ends_with("-BuyerId:***"), "got: {out}");
+        }
     }
 }
