@@ -2075,7 +2075,6 @@ mod tests {
             batches: Mutex<Vec<Vec<PushPartitionLogItem>>>,
         }
 
-        #[async_trait::async_trait]
         impl PartitionLeaseClient for CaptureLogClient {
             async fn lease_next(
                 &self,
@@ -2386,7 +2385,6 @@ mod tests {
             on_heartbeat: Arc<Notify>,
         }
 
-        #[async_trait::async_trait]
         impl PartitionLeaseClient for HeartbeatCountingClient {
             async fn lease_next(
                 &self,

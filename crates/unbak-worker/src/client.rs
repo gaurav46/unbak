@@ -3,7 +3,6 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use async_trait::async_trait;
 use jiff::{SignedDuration, Timestamp};
 use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
@@ -91,51 +90,50 @@ struct LoginTokenResponse {
 }
 
 /// Control-plane lease API client contract (ADR 0010).
-#[async_trait]
 pub trait PartitionLeaseClient: Send + Sync {
     /// Lease the next available partition for `worker_id` (optionally scoped to `run_id`).
-    async fn lease_next(
+    fn lease_next(
         &self,
         worker_id: &str,
         run_id: Option<Uuid>,
         lease_ttl_secs: i64,
-    ) -> Result<Option<RunPartition>>;
+    ) -> impl Future<Output = Result<Option<RunPartition>>> + Send;
 
     /// Renew an active lease and optionally store a value-free checkpoint JSON.
-    async fn heartbeat(
+    fn heartbeat(
         &self,
         partition_row_id: Uuid,
         worker_id: &str,
         lease_ttl_secs: i64,
         checkpoint: Option<serde_json::Value>,
-    ) -> Result<RunPartition>;
+    ) -> impl Future<Output = Result<RunPartition>> + Send;
 
     /// Idempotently report partition completion with its write manifest and lineage edges.
-    async fn complete(
+    fn complete(
         &self,
         partition_row_id: Uuid,
         worker_id: &str,
         write_manifest: PartitionWriteManifest,
         lineage_edges: Vec<ReportedLineageEdge>,
-    ) -> Result<RunPartition>;
+    ) -> impl Future<Output = Result<RunPartition>> + Send;
 
     /// Report a partition failure (retryable or terminal).
-    async fn fail(
+    fn fail(
         &self,
         partition_row_id: Uuid,
         worker_id: &str,
         error_kind: &str,
         error_detail: &str,
         retryable: bool,
-    ) -> Result<RunPartition>;
+    ) -> impl Future<Output = Result<RunPartition>> + Send;
 
     /// Push a bounded batch of structured, redacted execution logs for an actively leased partition.
-    async fn push_partition_logs(
+    fn push_partition_logs(
         &self,
         partition_row_id: Uuid,
         worker_id: &str,
         entries: Vec<PushPartitionLogItem>,
-    ) -> Result<PushPartitionLogsResponse>;
+    ) -> impl Future<Output = Result<PushPartitionLogsResponse>> + Send;
 
     /// Atomically lease the next available unit of work across probe, discovery, and partition
     /// queues in strict priority order via `POST /api/worker/work/lease`.
@@ -143,13 +141,13 @@ pub trait PartitionLeaseClient: Send + Sync {
     /// Returns `Ok(None)` when the client or server does not support the unified endpoint
     /// (allowing the caller to fall back to the legacy three-endpoint polling path), or
     /// `Ok(Some(work))` when the unified endpoint responded.
-    async fn lease_work(
+    fn lease_work(
         &self,
         _worker_id: &str,
         _run_id: Option<Uuid>,
         _lease_ttl_secs: i64,
-    ) -> Result<Option<LeasedWork>> {
-        Ok(None)
+    ) -> impl Future<Output = Result<Option<LeasedWork>>> + Send {
+        async move { Ok(None) }
     }
 
     /// Idempotently report partition completion with its write manifest, lineage edges, and
@@ -157,28 +155,30 @@ pub trait PartitionLeaseClient: Send + Sync {
     ///
     /// Default implementation pushes non-empty logs via [`Self::push_partition_logs`] before
     /// calling [`Self::complete`] so existing mock clients remain compatible.
-    async fn complete_with_logs(
+    fn complete_with_logs(
         &self,
         partition_row_id: Uuid,
         worker_id: &str,
         write_manifest: PartitionWriteManifest,
         lineage_edges: Vec<ReportedLineageEdge>,
         log_entries: Vec<PushPartitionLogItem>,
-    ) -> Result<RunPartition> {
-        if !log_entries.is_empty() {
-            let _ = self
-                .push_partition_logs(partition_row_id, worker_id, log_entries)
-                .await;
+    ) -> impl Future<Output = Result<RunPartition>> + Send {
+        async move {
+            if !log_entries.is_empty() {
+                let _ = self
+                    .push_partition_logs(partition_row_id, worker_id, log_entries)
+                    .await;
+            }
+            self.complete(partition_row_id, worker_id, write_manifest, lineage_edges)
+                .await
         }
-        self.complete(partition_row_id, worker_id, write_manifest, lineage_edges)
-            .await
     }
 
     /// Report a partition failure (retryable or terminal) with optional inline execution logs.
     ///
     /// Default implementation pushes non-empty logs via [`Self::push_partition_logs`] before
     /// calling [`Self::fail`] so existing mock clients remain compatible.
-    async fn fail_with_logs(
+    fn fail_with_logs(
         &self,
         partition_row_id: Uuid,
         worker_id: &str,
@@ -186,80 +186,88 @@ pub trait PartitionLeaseClient: Send + Sync {
         error_detail: &str,
         retryable: bool,
         log_entries: Vec<PushPartitionLogItem>,
-    ) -> Result<RunPartition> {
-        if !log_entries.is_empty() {
-            let _ = self
-                .push_partition_logs(partition_row_id, worker_id, log_entries)
-                .await;
+    ) -> impl Future<Output = Result<RunPartition>> + Send {
+        async move {
+            if !log_entries.is_empty() {
+                let _ = self
+                    .push_partition_logs(partition_row_id, worker_id, log_entries)
+                    .await;
+            }
+            self.fail(
+                partition_row_id,
+                worker_id,
+                error_kind,
+                error_detail,
+                retryable,
+            )
+            .await
         }
-        self.fail(
-            partition_row_id,
-            worker_id,
-            error_kind,
-            error_detail,
-            retryable,
-        )
-        .await
     }
 }
 
 /// Control-plane asynchronous snapshot discovery lease API client contract.
-#[async_trait]
 pub trait DiscoveryLeaseClient: Send + Sync {
     /// Lease the next pending or expired discovery job for `worker_id`.
-    async fn lease_next_discovery(
+    fn lease_next_discovery(
         &self,
         worker_id: &str,
         lease_ttl_secs: i64,
-    ) -> Result<Option<LeasedDiscoveryJob>>;
+    ) -> impl Future<Output = Result<Option<LeasedDiscoveryJob>>> + Send;
 
     /// Renew an active discovery job lease owned by `worker_id`.
-    async fn heartbeat_discovery(
+    fn heartbeat_discovery(
         &self,
         job_id: Uuid,
         worker_id: &str,
         lease_ttl_secs: i64,
-    ) -> Result<DiscoveryJob>;
+    ) -> impl Future<Output = Result<DiscoveryJob>> + Send;
 
     /// Report successful discovery completion with catalog metadata and masked suggestions.
-    async fn complete_discovery(
+    fn complete_discovery(
         &self,
         job_id: Uuid,
         req: CompleteDiscoveryJobRequest,
-    ) -> Result<CompleteDiscoveryJobResponse>;
+    ) -> impl Future<Output = Result<CompleteDiscoveryJobResponse>> + Send;
 
     /// Report a sanitized discovery failure for `job_id`.
-    async fn fail_discovery(
+    fn fail_discovery(
         &self,
         job_id: Uuid,
         worker_id: &str,
         error_detail: &str,
-    ) -> Result<DiscoveryJob>;
+    ) -> impl Future<Output = Result<DiscoveryJob>> + Send;
 }
 
 /// Control-plane worker-dispatched connection/sink probe lease API client contract.
-#[async_trait]
 pub trait ProbeLeaseClient: Send + Sync {
     /// Lease the next pending or expired probe job for `worker_id`.
-    async fn lease_next_probe(
+    fn lease_next_probe(
         &self,
         worker_id: &str,
         lease_ttl_secs: i64,
-    ) -> Result<Option<LeasedProbeJob>>;
+    ) -> impl Future<Output = Result<Option<LeasedProbeJob>>> + Send;
 
     /// Report intermediate probe stage results for an active leased probe job.
-    async fn report_probe_progress(
+    fn report_probe_progress(
         &self,
         job_id: Uuid,
         worker_id: &str,
         steps: Vec<ProbeStepResult>,
-    ) -> Result<ProbeJob>;
+    ) -> impl Future<Output = Result<ProbeJob>> + Send;
 
     /// Complete a leased probe job with the worker's verified stage results.
-    async fn complete_probe(&self, job_id: Uuid, req: CompleteProbeJobRequest) -> Result<ProbeJob>;
+    fn complete_probe(
+        &self,
+        job_id: Uuid,
+        req: CompleteProbeJobRequest,
+    ) -> impl Future<Output = Result<ProbeJob>> + Send;
 
     /// Report a sanitized probe failure for `job_id`.
-    async fn fail_probe(&self, job_id: Uuid, req: FailProbeJobRequest) -> Result<ProbeJob>;
+    fn fail_probe(
+        &self,
+        job_id: Uuid,
+        req: FailProbeJobRequest,
+    ) -> impl Future<Output = Result<ProbeJob>> + Send;
 }
 
 /// HTTP client implementing [`PartitionLeaseClient`] against `unbak-server` over `rustls`.
@@ -728,7 +736,6 @@ fn classify_transport_error(err: &reqwest::Error) -> &'static str {
     }
 }
 
-#[async_trait]
 impl PartitionLeaseClient for HttpLeaseClient {
     async fn lease_next(
         &self,
@@ -903,7 +910,6 @@ impl PartitionLeaseClient for HttpLeaseClient {
     }
 }
 
-#[async_trait]
 impl DiscoveryLeaseClient for HttpLeaseClient {
     async fn lease_next_discovery(
         &self,
@@ -970,7 +976,6 @@ impl DiscoveryLeaseClient for HttpLeaseClient {
     }
 }
 
-#[async_trait]
 impl ProbeLeaseClient for HttpLeaseClient {
     async fn lease_next_probe(
         &self,
