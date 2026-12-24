@@ -3720,22 +3720,21 @@ mod tests {
         data: String,
     }
 
-    /// Spawn a minimal async in-process mock SMTP server on `bind_addr` (e.g. `127.0.0.1:0`).
-    /// Each entry in `data_responses` controls the response code/message returned after `DATA`
-    /// for successive messages (falls back to `"250 2.0.0 OK queued"` once exhausted).
-    async fn spawn_mock_smtp_server_on(
+    /// Fallible variant of [`spawn_mock_smtp_server_on`] for loopback addresses that may not
+    /// be configured on every OS (for example `127.0.0.2` on macOS).
+    async fn try_spawn_mock_smtp_server_on(
         bind_addr: &str,
         data_responses: Vec<String>,
-    ) -> (
+    ) -> std::io::Result<(
         std::net::SocketAddr,
         Arc<tokio::sync::Mutex<Vec<CapturedSmtpMessage>>>,
         Arc<AtomicUsize>,
         tokio::task::JoinHandle<()>,
-    ) {
+    )> {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-        let listener = TcpListener::bind(bind_addr).await.expect("bind smtp");
-        let addr = listener.local_addr().expect("smtp local addr");
+        let listener = TcpListener::bind(bind_addr).await?;
+        let addr = listener.local_addr()?;
         let captured = Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let captured_clone = Arc::clone(&captured);
         let accepted_connections = Arc::new(AtomicUsize::new(0));
@@ -3831,7 +3830,24 @@ mod tests {
             }
         });
 
-        (addr, captured, accepted_connections, handle)
+        Ok((addr, captured, accepted_connections, handle))
+    }
+
+    /// Spawn a minimal async in-process mock SMTP server on `bind_addr` (e.g. `127.0.0.1:0`).
+    /// Each entry in `data_responses` controls the response code/message returned after `DATA`
+    /// for successive messages (falls back to `"250 2.0.0 OK queued"` once exhausted).
+    async fn spawn_mock_smtp_server_on(
+        bind_addr: &str,
+        data_responses: Vec<String>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<tokio::sync::Mutex<Vec<CapturedSmtpMessage>>>,
+        Arc<AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        try_spawn_mock_smtp_server_on(bind_addr, data_responses)
+            .await
+            .expect("bind smtp")
     }
 
     async fn spawn_mock_smtp_server(
@@ -4339,6 +4355,9 @@ mod tests {
             .await
             .expect("create email channel");
 
+        let initial_pw = Uuid::new_v4().to_string();
+        let rotated_pw = Uuid::new_v4().to_string();
+
         let (addr1, captured1, accepted1, handle1) = spawn_mock_smtp_server(Vec::new()).await;
         store
             .configure_startup_smtp_relay(
@@ -4347,7 +4366,7 @@ mod tests {
                 SmtpTlsMode::StartTls,
                 "alerts@unbak.local",
                 Some("relay-user"),
-                Some(SecretBytes::new(b"initial-smtp-pw".to_vec())),
+                Some(SecretBytes::new(initial_pw.as_bytes().to_vec())),
             )
             .await
             .expect("configure initial smtp");
@@ -4392,7 +4411,7 @@ mod tests {
                 SmtpTlsMode::StartTls,
                 "alerts@unbak.local",
                 Some("relay-user"),
-                Some(SecretBytes::new(b"rotated-smtp-pw".to_vec())),
+                Some(SecretBytes::new(rotated_pw.as_bytes().to_vec())),
             )
             .await
             .expect("rotate smtp credentials");
@@ -4409,8 +4428,8 @@ mod tests {
             2,
             "rotating SMTP credentials must open a new pooled transport connection"
         );
-        let expected_rotated_auth =
-            base64::engine::general_purpose::STANDARD.encode(b"\0relay-user\0rotated-smtp-pw");
+        let expected_rotated_auth = base64::engine::general_purpose::STANDARD
+            .encode(format!("\0relay-user\0{rotated_pw}").as_bytes());
         {
             let msgs = captured1.lock().await;
             assert_eq!(msgs.len(), 6);
@@ -4430,7 +4449,7 @@ mod tests {
                 SmtpTlsMode::StartTls,
                 "alerts@unbak.local",
                 Some("relay-user"),
-                Some(SecretBytes::new(b"rotated-smtp-pw".to_vec())),
+                Some(SecretBytes::new(rotated_pw.as_bytes().to_vec())),
             )
             .await
             .expect("switch smtp port");
@@ -4443,29 +4462,42 @@ mod tests {
         assert_eq!(accepted1.load(Ordering::SeqCst), 2);
 
         // 4. Changing target_ip misses the cache and opens a new transport to the new IP.
-        let (addr3, captured3, accepted3, handle3) =
-            spawn_mock_smtp_server_on("127.0.0.2:0", Vec::new()).await;
-        store
-            .configure_startup_smtp_relay(
-                "127.0.0.2",
-                addr3.port(),
-                SmtpTlsMode::StartTls,
-                "alerts@unbak.local",
-                Some("relay-user"),
-                Some(SecretBytes::new(b"rotated-smtp-pw".to_vec())),
-            )
-            .await
-            .expect("switch smtp target_ip");
+        // `127.0.0.2` is not bound by default on macOS loopback, so fall back to `[::1]:0`
+        // and skip only the live secondary-loopback socket assertion if neither is bindable.
+        let secondary_server = match try_spawn_mock_smtp_server_on("127.0.0.2:0", Vec::new()).await
+        {
+            Ok(server) => Some(server),
+            Err(err) if err.kind() == std::io::ErrorKind::AddrNotAvailable => {
+                try_spawn_mock_smtp_server_on("[::1]:0", Vec::new())
+                    .await
+                    .ok()
+            }
+            Err(err) => panic!("bind secondary loopback mock smtp server: {err}"),
+        };
+        if let Some((addr3, captured3, accepted3, handle3)) = secondary_server {
+            let secondary_host = addr3.ip().to_string();
+            store
+                .configure_startup_smtp_relay(
+                    &secondary_host,
+                    addr3.port(),
+                    SmtpTlsMode::StartTls,
+                    "alerts@unbak.local",
+                    Some("relay-user"),
+                    Some(SecretBytes::new(rotated_pw.as_bytes().to_vec())),
+                )
+                .await
+                .expect("switch smtp target_ip");
 
-        let ip_delivery =
-            deliver_to_channel(store.as_ref(), &channel, &event, false, cfg, &shutdown).await;
-        assert_eq!(ip_delivery.status, NotificationDeliveryStatus::Delivered);
-        assert_eq!(accepted3.load(Ordering::SeqCst), 1);
-        assert_eq!(captured3.lock().await.len(), 1);
+            let ip_delivery =
+                deliver_to_channel(store.as_ref(), &channel, &event, false, cfg, &shutdown).await;
+            assert_eq!(ip_delivery.status, NotificationDeliveryStatus::Delivered);
+            assert_eq!(accepted3.load(Ordering::SeqCst), 1);
+            assert_eq!(captured3.lock().await.len(), 1);
+            handle3.abort();
+        }
 
         handle1.abort();
         handle2.abort();
-        handle3.abort();
     }
 
     #[tokio::test]
@@ -4475,6 +4507,7 @@ mod tests {
         use unbak_core::SecretBytes;
 
         // 1. Verify cache key isolation (credentials, port, target_ip) and bounded capacity.
+        let cache_pw = Uuid::new_v4().to_string();
         let base_key = SmtpTransportCacheKey {
             target_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             host: "127.0.0.1".to_owned(),
@@ -4482,17 +4515,17 @@ mod tests {
             tls_mode: SmtpTlsMode::StartTls,
             per_attempt_timeout: Duration::from_secs(2),
             allow_insecure_smtp_tls_for_tests: true,
-            credentials_digest: Some(hash_smtp_credentials("user", "pw-1")),
+            credentials_digest: Some(hash_smtp_credentials("user", &cache_pw)),
         };
         let t1 = shared_smtp_transport(
             base_key.clone(),
-            Some(("user".to_owned(), Zeroizing::new("pw-1".to_owned()))),
+            Some(("user".to_owned(), Zeroizing::new(cache_pw.clone()))),
         )
         .await
         .expect("build t1");
         let t1_again = shared_smtp_transport(
             base_key.clone(),
-            Some(("user".to_owned(), Zeroizing::new("pw-1".to_owned()))),
+            Some(("user".to_owned(), Zeroizing::new(cache_pw.clone()))),
         )
         .await
         .expect("reuse t1");
@@ -4505,7 +4538,7 @@ mod tests {
         diff_ip_key.target_ip = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
         let t_diff_ip = shared_smtp_transport(
             diff_ip_key,
-            Some(("user".to_owned(), Zeroizing::new("pw-1".to_owned()))),
+            Some(("user".to_owned(), Zeroizing::new(cache_pw.clone()))),
         )
         .await
         .expect("build diff ip");
@@ -4516,7 +4549,7 @@ mod tests {
             key.port = 3000 + u16::try_from(idx).expect("port offset fits u16");
             let _ = shared_smtp_transport(
                 key,
-                Some(("user".to_owned(), Zeroizing::new("pw-1".to_owned()))),
+                Some(("user".to_owned(), Zeroizing::new(cache_pw.clone()))),
             )
             .await
             .expect("build bounded entry");
@@ -4551,6 +4584,7 @@ mod tests {
             .await
             .expect("create email channel");
 
+        let burst_pw = Uuid::new_v4().to_string();
         let (addr, captured, accepted_connections, smtp_handle) =
             spawn_mock_smtp_server(Vec::new()).await;
         store
@@ -4560,7 +4594,7 @@ mod tests {
                 SmtpTlsMode::StartTls,
                 "alerts@unbak.local",
                 Some("burst-user"),
-                Some(SecretBytes::new(b"burst-secret-pw".to_vec())),
+                Some(SecretBytes::new(burst_pw.as_bytes().to_vec())),
             )
             .await
             .expect("configure smtp");
