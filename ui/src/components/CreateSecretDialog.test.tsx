@@ -701,4 +701,132 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
       });
     });
   });
+
+  describe('backup_cert and tls_client_cert PEM validation', () => {
+    afterEach(() => {
+      vi.restoreAllMocks();
+    });
+
+    it('blocks non-PEM text for backup_cert before sealing and focuses Secret Value', async () => {
+      const user = userEvent.setup();
+      const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpload');
+
+      render(
+        <CreateSecretHarness defaultPurpose="backup_cert" allowedPurposes={['backup_cert']} />,
+      );
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      await user.type(within(dialog).getByLabelText(/secret name/i), 'invalid-tde-cert');
+      const certArea = within(dialog).getByLabelText(/secret value/i);
+      await user.click(certArea);
+      await user.paste('not-a-pem-certificate');
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(
+        /valid multi-line pem certificate/i,
+      );
+      expect(certArea).toHaveAttribute('aria-invalid', 'true');
+      expect(certArea).toHaveFocus();
+      expect(sealSpy).not.toHaveBeenCalled();
+    });
+
+    it('renders dual mTLS fields, blocks partial input with focus movement, splits combined bundles, seals JSON, and clears on close', async () => {
+      const user = userEvent.setup();
+      const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpload');
+
+      server.use(
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({ active_kek_id: 'dev-kek-01' }),
+        ),
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            {
+              id: 'sec-mtls-1',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: 'dev-kek-01',
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(<CreateSecretHarness defaultPurpose="tls_client_cert" />);
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      await user.type(within(dialog).getByLabelText(/secret name/i), 'pg-claims-mtls-client');
+      const certArea = within(dialog).getByLabelText(/client certificate \(pem\)/i);
+      const keyArea = within(dialog).getByLabelText(/client private key \(pem\)/i);
+
+      const validCert =
+        '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+      const validKey =
+        '-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtestkeymaterial\n-----END RSA PRIVATE KEY-----';
+
+      // Certificate only -> blocked with inline error and focus moves to private key field.
+      await user.click(certArea);
+      await user.paste(validCert);
+      expect(within(dialog).getByText(/certificate block detected/i)).toBeInTheDocument();
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(
+        /enter a pem private key.*alongside the client certificate/i,
+      );
+      expect(keyArea).toHaveAttribute('aria-invalid', 'true');
+      expect(keyArea).toHaveFocus();
+      expect(sealSpy).not.toHaveBeenCalled();
+
+      // Private key only -> blocked with inline error and focus moves to certificate field.
+      await user.clear(certArea);
+      await user.click(keyArea);
+      await user.paste(validKey);
+      expect(within(dialog).getByText(/private key block detected/i)).toBeInTheDocument();
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(
+        /enter a pem client certificate.*alongside the private key/i,
+      );
+      expect(certArea).toHaveAttribute('aria-invalid', 'true');
+      expect(certArea).toHaveFocus();
+      expect(sealSpy).not.toHaveBeenCalled();
+
+      // Closing clears both mTLS fields on reopen.
+      await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const reopened = screen.getByRole('dialog');
+      const certArea2 = within(reopened).getByLabelText(/client certificate \(pem\)/i);
+      const keyArea2 = within(reopened).getByLabelText(/client private key \(pem\)/i);
+      expect(certArea2).toHaveValue('');
+      expect(keyArea2).toHaveValue('');
+
+      // Pasting a combined bundle into Client Certificate splits cleanly into both fields.
+      await user.type(within(reopened).getByLabelText(/secret name/i), 'pg-claims-mtls-client');
+      await user.click(certArea2);
+      await user.paste(`${validCert}\n${validKey}`);
+      expect(certArea2).toHaveValue(validCert);
+      expect(keyArea2).toHaveValue(validKey);
+      expect(within(reopened).getByRole('status')).toHaveTextContent(/combined pem bundle/i);
+
+      await user.click(within(reopened).getByRole('button', { name: /save secret/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      expect(sealSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(sealSpy.mock.calls[0]![4])).toEqual({
+        client_certificate: validCert,
+        client_key: validKey,
+      });
+    });
+  });
 });
