@@ -1,13 +1,20 @@
-import { act, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { emitSimulatedRemotePacket, resetMockRealtimeBus } from '../lib/realtime/mockRealtimeBus';
-import { resolveDefaultServerUrl } from '../lib/workerCommand';
+import {
+  buildWorkerRemediationCommand,
+  escapePosixSingleQuoted,
+  resolveDefaultServerUrl,
+} from '../lib/workerCommand';
 import { resetMockState, setMockWorkers } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import { SystemStatusPanel } from './SystemStatusPanel';
 
 describe('WorkerFleetStatus and System Status', () => {
   afterEach(() => {
@@ -170,7 +177,7 @@ describe('WorkerFleetStatus and System Status', () => {
     expect(remediation).toBeInTheDocument();
     const expectedServerUrl = resolveDefaultServerUrl();
     expect(remediation).toHaveTextContent(
-      `unbak-worker --server-url ${expectedServerUrl} --worker-id worker-prod-1 --token-file /path/to/worker-token`,
+      `unbak-worker --server-url ${escapePosixSingleQuoted(expectedServerUrl)} --worker-id worker-prod-1 --token-file /path/to/worker-token`,
     );
     expect(remediation).not.toHaveTextContent(/--api-token-file/);
   });
@@ -186,7 +193,7 @@ describe('WorkerFleetStatus and System Status', () => {
 
     const remediation = await screen.findByTestId('worker-offline-remediation');
     expect(remediation).toHaveTextContent(
-      'unbak-worker --server-url https://control-plane.example.com --worker-id worker-prod-1 --token-file /path/to/worker-token',
+      "unbak-worker --server-url 'https://control-plane.example.com' --worker-id worker-prod-1 --token-file /path/to/worker-token",
     );
     expect(remediation).not.toHaveTextContent(/--api-token-file/);
   });
@@ -558,7 +565,7 @@ describe('WorkerFleetStatus and System Status', () => {
     });
 
     await waitFor(() => {
-      expect(within(panel).getByRole('alert')).toHaveTextContent(/unable to load system status/i);
+      expect(within(panel).getByRole('alert')).toHaveTextContent(/unable to load worker list/i);
     });
     const row = within(panel).getByText('worker-panel-poll-1').closest('tr');
     expect(row).not.toBeNull();
@@ -964,5 +971,134 @@ describe('WorkerFleetStatus and System Status', () => {
     } finally {
       rectSpy.mockRestore();
     }
+  });
+
+  it('builds worker remediation command with --token-file and dynamic origin, supports clipboard copy feedback, and navigates to Account Settings', async () => {
+    expect(
+      buildWorkerRemediationCommand({
+        envServerUrl: '',
+        isDev: false,
+        windowOrigin: 'https://unbak.example.com/',
+      }),
+    ).toBe(
+      "unbak-worker --server-url 'https://unbak.example.com' --worker-id worker-prod-1 --token-file /path/to/worker-token",
+    );
+    expect(
+      buildWorkerRemediationCommand({
+        envServerUrl: '',
+        isDev: true,
+        windowOrigin: 'http://localhost:5173',
+      }),
+    ).toBe(
+      "unbak-worker --server-url 'http://127.0.0.1:8080' --worker-id worker-prod-1 --token-file /path/to/worker-token",
+    );
+
+    const user = userEvent.setup();
+    const writeText = vi.spyOn(navigator.clipboard, 'writeText').mockResolvedValue(undefined);
+
+    setMockWorkers([]);
+    renderAppAs('casey.admin', 'security');
+
+    const systemTab = await screen.findByRole('tab', { name: /system status/i });
+    await user.click(systemTab);
+
+    const remediation = await screen.findByTestId('worker-offline-remediation');
+    const commandEl = within(remediation).getByTestId('worker-remediation-command');
+    const expectedCommand = buildWorkerRemediationCommand();
+    expect(commandEl).toHaveTextContent(expectedCommand);
+    expect(commandEl.textContent).toContain('--token-file /path/to/worker-token');
+    expect(commandEl.textContent).not.toContain('--api-token-file');
+
+    const copyButton = within(remediation).getByRole('button', { name: /copy command/i });
+    await user.click(copyButton);
+
+    await waitFor(() => {
+      expect(writeText).toHaveBeenCalledWith(expectedCommand);
+      expect(within(remediation).getByRole('button', { name: /^copied$/i })).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Worker start command copied to clipboard.',
+    );
+
+    // Verify clipboard failure feedback and live announcement.
+    writeText.mockRejectedValueOnce(new Error('Clipboard blocked'));
+    await user.click(within(remediation).getByRole('button', { name: /^copied$/i }));
+    await waitFor(() => {
+      expect(within(remediation).getByRole('button', { name: /copy failed/i })).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Failed to copy worker start command to clipboard.',
+    );
+
+    // Clicking Account Settings navigates to the Account screen.
+    const accountLink = within(remediation).getByRole('button', { name: /account settings/i });
+    await user.click(accountLink);
+
+    expect(await screen.findByRole('heading', { name: /account/i, level: 1 })).toBeVisible();
+    expect(window.location.pathname).toBe('/account');
+  });
+
+  it('renders plain Account Settings text when SystemStatusPanel mounts without onNavigate', async () => {
+    server.use(
+      http.get(`${API_BASE}/system/status`, () =>
+        HttpResponse.json({
+          storage_mode: 'in_memory',
+          ephemeral: true,
+          ignored_database_url: false,
+          active_workers_count: 0,
+          stale_workers_count: 0,
+          fleet_status: 'offline',
+          last_worker_seen_at: null,
+        }),
+      ),
+      http.get(`${API_BASE}/system/workers`, () => HttpResponse.json([])),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SystemStatusPanel />
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const remediation = await screen.findByTestId('worker-offline-remediation');
+    expect(within(remediation).getByText('Account Settings')).toBeInTheDocument();
+    expect(
+      within(remediation).queryByRole('button', { name: /account settings/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows worker-list-only error copy while keeping Control Plane API Healthy when only /system/workers fails', async () => {
+    server.use(
+      http.get(`${API_BASE}/system/workers`, () =>
+        HttpResponse.json({ message: 'workers endpoint failed' }, { status: 500 }),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    const systemTab = await screen.findByRole('tab', { name: /system status/i });
+    await user.click(systemTab);
+
+    const panel = await screen.findByTestId('system-status-panel');
+
+    await waitFor(() => {
+      expect(within(panel).getByRole('alert')).toHaveTextContent(/unable to load worker list/i);
+    });
+    expect(within(panel).getByRole('alert')).not.toHaveTextContent(/unable to load system status/i);
+
+    const apiBadge = within(panel).getByTestId('system-status-api-badge');
+    expect(apiBadge).toHaveTextContent('Healthy');
+    expect(apiBadge.className).toContain('bg-emerald-50');
+
+    const workersUnavailable = within(panel).getByTestId('system-status-workers-unavailable');
+    expect(workersUnavailable).toHaveTextContent(
+      /unable to load the worker list while the control plane api remains reachable/i,
+    );
+    expect(workersUnavailable).not.toHaveTextContent(/control plane api is unreachable/i);
   });
 });

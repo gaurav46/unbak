@@ -61,6 +61,7 @@ import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
 import {
+  escapePosixSingleQuoted,
   hasControlCharacters,
   isViteDevProxyUrl,
   resolveDefaultServerUrl,
@@ -637,7 +638,7 @@ function CopyCurlButton({ copied, disabled, onClick }: CopyCurlButtonProps) {
 const PREVIEW_TOKEN_PLACEHOLDER = 'unbak_pqt_...';
 
 /** @testOnly */
-export { isViteDevProxyUrl, resolveDefaultServerUrl, validateServerUrl };
+export { escapePosixSingleQuoted, isViteDevProxyUrl, resolveDefaultServerUrl, validateServerUrl };
 
 function defaultServerUrl(): string {
   return resolveDefaultServerUrl();
@@ -658,10 +659,6 @@ export function validateWorkerPath(raw: string, label: string): WorkerPathValida
     return { ok: true, value: null };
   }
   return { ok: true, value: trimmed };
-}
-
-export function escapePosixSingleQuoted(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
 export interface WorkerSnippetOptions {

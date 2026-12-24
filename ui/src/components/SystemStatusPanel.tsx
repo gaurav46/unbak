@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  Check,
   CheckCircle2,
   CloudOff,
+  Copy,
   Database,
   Loader2,
   RefreshCw,
@@ -15,9 +17,11 @@ import { useSystemStatus, useSystemWorkers } from '../api/hooks';
 import type { WorkerHealthStatus } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatTimestamp } from '../lib/format';
+import type { AppRoute } from '../lib/router';
 import { deriveSystemStatusDisplay, statusBadgeClasses } from '../lib/systemStatusDisplay';
+import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
-import { resolveDefaultServerUrl } from '../lib/workerCommand';
+import { buildWorkerRemediationCommand } from '../lib/workerCommand';
 import { OutlinedButton, Select, TextInput } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -31,22 +35,36 @@ import {
 
 const WORKER_FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
+export interface SystemStatusPanelProps {
+  onNavigate?: (route: AppRoute) => boolean | void;
+}
+
 /**
  * Full System Status tab inside `SecurityAuditScreen` showing Control Plane service health,
  * a filterable table of passively tracked `unbak-worker` instances, and offline remediation steps.
  */
-export function SystemStatusPanel() {
+export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
   const announce = useLiveAnnounce();
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<WorkerHealthStatus | 'all'>('all');
   const pendingFilterAnnouncementRef = useRef<'search' | 'select' | null>(null);
+  const { status: copyCommandStatus, copy: copyCommand } = useCopyFeedback({
+    allowExecCommandFallback: true,
+    resetStatusOnTimeout: true,
+    onSuccess: () => announce('Worker start command copied to clipboard.'),
+    onError: () => announce('Failed to copy worker start command to clipboard.'),
+  });
 
   const systemStatusQuery = useSystemStatus({ active: true });
   const workersQuery = useSystemWorkers({ active: true });
 
-  const hasError = systemStatusQuery.isError || workersQuery.isError;
-  const isWorkerAgingPaused = workersQuery.isError;
-  const isStatusAgingPaused = systemStatusQuery.isError;
+  const hasStatusError = systemStatusQuery.isError;
+  const hasWorkersError = workersQuery.isError;
+  const hasError = hasStatusError || hasWorkersError;
+  const isWorkersOnlyError = hasWorkersError && !hasStatusError;
+  const isWorkerAgingPaused = hasWorkersError;
+  const isStatusAgingPaused = hasStatusError;
+  const remediationCommand = buildWorkerRemediationCommand();
 
   const liveNowMs = useLiveClock(!isWorkerAgingPaused || !isStatusAgingPaused, 5_000);
   const nowMs = liveNowMs ?? 0;
@@ -128,7 +146,6 @@ export function SystemStatusPanel() {
 
   const isRetrying = systemStatusQuery.isFetching || workersQuery.isFetching;
 
-  const serverUrl = resolveDefaultServerUrl();
 
   const fleetDetailText = systemStatusQuery.isError
     ? 'Retry to refresh tracked workers'
@@ -147,7 +164,7 @@ export function SystemStatusPanel() {
           error={systemStatusQuery.error ?? workersQuery.error}
           onRetry={handleRefresh}
           isRetrying={isRetrying}
-          title="Unable to load system status"
+          title={isWorkersOnlyError ? 'Unable to load worker list' : 'Unable to load system status'}
         />
       )}
 
@@ -250,28 +267,66 @@ export function SystemStatusPanel() {
       </section>
 
       {/* Offline Remediation Guidance */}
-      {status && !systemStatusQuery.isError && display.fleet.activeCount === 0 && (
+      {status && !hasStatusError && display.fleet.activeCount === 0 && (
         <section
           aria-labelledby="worker-remediation-heading"
           data-testid="worker-offline-remediation"
           className="rounded-xl border border-amber-300 bg-amber-50/80 p-4 text-xs text-amber-950"
         >
           <div className="flex items-start gap-3">
-            <Terminal className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-            <div className="space-y-2">
+            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-amber-200/80 bg-amber-100 text-amber-800">
+              <Terminal className="h-4 w-4" aria-hidden="true" />
+            </div>
+            <div className="min-w-0 flex-1 space-y-2">
               <h3 id="worker-remediation-heading" className="text-sm font-semibold">
                 No active unbak-worker instances online
               </h3>
-              <p className="text-amber-900">
+              <p className="leading-relaxed text-amber-900">
                 Connection probes, snapshot discovery scans, and pipeline runs require at least one
                 running <code className="font-mono font-semibold">unbak-worker</code> polling this
-                control plane. Start a worker with an operator API token (from{' '}
-                <span className="font-semibold">Account Settings</span>) and it will register
-                automatically on its first poll:
+                control plane. Start a worker with an operator API token from{' '}
+                {onNavigate ? (
+                  <button
+                    type="button"
+                    onClick={() => onNavigate({ screen: 'account', params: {} })}
+                    className="font-medium text-primary underline underline-offset-2 hover:text-primary/80"
+                  >
+                    Account Settings
+                  </button>
+                ) : (
+                  <span className="font-semibold">Account Settings</span>
+                )}{' '}
+                and it will register automatically on its first poll:
               </p>
-              <pre className="rounded-lg border border-amber-200 bg-white/90 px-3 py-2 font-mono text-[11px] text-slate-900 whitespace-pre-wrap break-all">
-                {`unbak-worker --server-url ${serverUrl} --worker-id worker-prod-1 --token-file /path/to/worker-token`}
-              </pre>
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-white/90 px-3 py-2 sm:flex-nowrap">
+                <ScrollableRegion
+                  axis="x"
+                  ariaLabel="Worker start command"
+                  className="min-w-0 flex-1"
+                >
+                  <code
+                    data-testid="worker-remediation-command"
+                    className="block whitespace-nowrap font-mono text-[11px] text-slate-900 select-all"
+                  >
+                    {remediationCommand}
+                  </code>
+                </ScrollableRegion>
+                <OutlinedButton
+                  onClick={() => void copyCommand(remediationCommand)}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-full px-3 py-1 text-[11px]"
+                >
+                  {copyCommandStatus === 'copied' ? (
+                    <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {copyCommandStatus === 'copied'
+                    ? 'Copied'
+                    : copyCommandStatus === 'failed'
+                      ? 'Copy failed'
+                      : 'Copy command'}
+                </OutlinedButton>
+              </div>
             </div>
           </div>
         </section>
@@ -333,7 +388,9 @@ export function SystemStatusPanel() {
                 <CloudOff className="h-5 w-5" aria-hidden="true" />
               </div>
               <p className="text-sm text-on-surface-variant">
-                Worker list unavailable while control plane API is unreachable.
+                {isWorkersOnlyError
+                  ? 'Unable to load the worker list while the control plane API remains reachable. Retry to refresh tracked workers.'
+                  : 'Worker list unavailable while control plane API is unreachable.'}
               </p>
             </div>
           ) : workersQuery.isLoading ? (

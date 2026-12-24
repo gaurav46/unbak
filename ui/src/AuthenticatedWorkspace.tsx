@@ -756,6 +756,7 @@ function AuthenticatedWorkspaceContent({
               onSelectTab={handleSelectSecurityTab}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
+              onNavigate={navigate}
             />
           )}
           {activeScreen === 'account' && (
