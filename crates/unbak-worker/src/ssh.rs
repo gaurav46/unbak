@@ -13,7 +13,9 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use russh::keys::{HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
+use russh::keys::{
+    HashAlg, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key,
+};
 use russh::{ChannelStream, Disconnect};
 use subtle::ConstantTimeEq as _;
 use tokio::net::{TcpListener, TcpStream};
@@ -258,12 +260,7 @@ impl SshTunnelSession {
                     )
                 })?;
                 let passphrase = creds.passphrase.as_deref().map(String::as_str);
-                let private_key = decode_secret_key(pem.as_str(), passphrase).map_err(|_| {
-                    SshTunnelError::new(
-                        "Failed to decode SSH private key from `ssh_tunnel_credential` secret",
-                        "Verify the PEM private key format (Ed25519, ECDSA, or RSA) and include `passphrase` in JSON if the key is encrypted.",
-                    )
-                })?;
+                let private_key = decode_secret_key_blocking(pem.as_str(), passphrase).await?;
                 let hash_alg = if private_key.algorithm().is_rsa() {
                     handle
                         .best_supported_rsa_hash()
@@ -509,6 +506,30 @@ impl Drop for SshLoopbackForwarder {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
+}
+
+async fn decode_secret_key_blocking(
+    pem: &str,
+    passphrase: Option<&str>,
+) -> std::result::Result<PrivateKey, SshTunnelError> {
+    let pem = Zeroizing::new(pem.to_owned());
+    let passphrase = passphrase.map(|p| Zeroizing::new(p.to_owned()));
+    tokio::task::spawn_blocking(move || {
+        decode_secret_key(pem.as_str(), passphrase.as_deref().map(String::as_str))
+    })
+    .await
+    .map_err(|_| {
+        SshTunnelError::new(
+            "SSH private key decoding worker task failed",
+            "Retry the connection; if the failure persists, check worker health and key format.",
+        )
+    })?
+    .map_err(|_| {
+        SshTunnelError::new(
+            "Failed to decode SSH private key from `ssh_tunnel_credential` secret",
+            "Verify the PEM private key format (Ed25519, ECDSA, or RSA) and include `passphrase` in JSON if the key is encrypted.",
+        )
+    })
 }
 
 fn parse_canonical_tunnel_target_ip(

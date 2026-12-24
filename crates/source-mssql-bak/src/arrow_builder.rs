@@ -19,7 +19,9 @@ use unbak_types::LogicalType;
 
 use crate::catalog::PhysicalColumn;
 use crate::error::{BakError, BakResult};
-use crate::lob::LobStoreRef;
+#[cfg(any(test, feature = "test-support"))]
+use crate::lob::LobPageStore;
+use crate::lob::{LobScratch, LobStoreRef};
 use crate::page_compression::{
     PageCompressionInfoRef, ResolvedPageColumn, resolve_page_cd_column_ref,
 };
@@ -125,6 +127,7 @@ pub struct ProjectedBatchBuilder {
     string_scratch: String,
     binary_scratch: Vec<u8>,
     page_symbol_scratch: Vec<u8>,
+    lob_scratch: LobScratch,
 }
 
 impl ProjectedBatchBuilder {
@@ -184,6 +187,7 @@ impl ProjectedBatchBuilder {
             string_scratch: String::with_capacity(256),
             binary_scratch: Vec::new(),
             page_symbol_scratch: Vec::new(),
+            lob_scratch: LobScratch::new(),
         })
     }
 
@@ -204,6 +208,29 @@ impl ProjectedBatchBuilder {
     #[must_use]
     pub fn estimated_bytes(&self) -> usize {
         self.estimated_bytes
+    }
+
+    /// Append a parsed uncompressed record using a borrowed [`LobPageStore`] for complex columns.
+    ///
+    /// # Errors
+    /// Returns [`BakError`] if decoding or LOB resolution fails.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn append_record_with_lob_store(
+        &mut self,
+        record: &ParsedRecord<'_>,
+        lob_store: &LobPageStore<'_>,
+        max_lob_bytes: usize,
+        budget: Option<&ByteBudget>,
+        lob_reserved_bytes: usize,
+    ) -> BakResult<()> {
+        let mut store_ref = LobStoreRef::Borrowed(lob_store);
+        self.append_record_with_lob_reserve(
+            record,
+            Some(&mut store_ref),
+            max_lob_bytes,
+            budget,
+            lob_reserved_bytes,
+        )
     }
 
     pub(crate) fn append_record_with_lob_reserve(
@@ -258,11 +285,12 @@ impl ProjectedBatchBuilder {
                     let store = lob_store.as_deref_mut().ok_or(BakError::UnsupportedFeature {
                         detail: "complex row-overflow/LOB column encountered without LobPageStore",
                     })?;
-                    let reassembled = store.resolve_complex_column_with_reserve(
+                    let reassembled = store.resolve_complex_column_into(
                         var_slice.bytes,
                         max_lob_bytes,
                         budget,
                         lob_reserved_bytes,
+                        &mut self.lob_scratch,
                     )?;
                     let raw = reassembled.as_bytes();
                     row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));
@@ -412,11 +440,12 @@ impl ProjectedBatchBuilder {
                         .ok_or(BakError::UnsupportedFeature {
                             detail: errors.missing_lob_store,
                         })?;
-                    let reassembled = store.resolve_complex_column_with_reserve(
+                    let reassembled = store.resolve_complex_column_into(
                         var_slice.bytes,
                         max_lob_bytes,
                         budget,
                         lob_reserved_bytes,
+                        &mut self.lob_scratch,
                     )?;
                     let raw = reassembled.as_bytes();
                     row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));

@@ -626,11 +626,21 @@ export function useApplySchemaChangesToDraft() {
     mutationFn: (body: ApplySchemaChangesToDraftRequest) =>
       apiCall('post', '/schema-changes/apply-to-draft', { body }),
     onSuccess: (data) => {
-      void queryClient.invalidateQueries({ queryKey: ['policies'] });
+      void queryClient.invalidateQueries({ queryKey: ['policies'], exact: true });
+      void queryClient.invalidateQueries({
+        queryKey: ['policies', 'include-archived'],
+        exact: true,
+      });
       void queryClient.invalidateQueries({
         queryKey: ['policies', data.policy_id, 'versions-list'],
       });
-      void queryClient.invalidateQueries({ queryKey: ['policies', data.policy_id, 'versions'] });
+      const draftVersion = data.draft_version?.version;
+      if (typeof draftVersion === 'number') {
+        void queryClient.invalidateQueries({
+          queryKey: ['policies', data.policy_id, 'versions', draftVersion],
+          exact: true,
+        });
+      }
       void queryClient.invalidateQueries({ queryKey: ['schema-changes'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
