@@ -35,11 +35,9 @@ import {
   Users,
   XCircle,
 } from 'lucide-react';
-import { useVirtualizer } from '@tanstack/react-virtual';
 import { errorMessage } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
-import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -122,6 +120,7 @@ import { ScrollableRegion } from '../components/ScrollableRegion';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { SubsettingPanel } from '../components/SubsettingPanel';
+import { VirtualizedList, type VirtualizedListHandle } from '../components/VirtualizedList';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useCurrentUser, useSession } from '../context/SessionContext';
@@ -777,6 +776,15 @@ function CreatePolicyForm({
 const TABLE_SIDEBAR_ROW_ESTIMATE_PX = 36;
 const TABLE_SIDEBAR_ROW_GAP_PX = 4;
 const TABLE_SIDEBAR_INITIAL_RECT = { width: 320, height: 480 } as const;
+const TABLE_SIDEBAR_ITEM_CLASS_NAME =
+  'flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50';
+
+const getTableSidebarItemKey = (key: string): string => key;
+
+const measureTableSidebarRow = (element: HTMLLIElement): number => {
+  const height = element.getBoundingClientRect().height;
+  return height > 0 ? height : TABLE_SIDEBAR_ROW_ESTIMATE_PX;
+};
 
 interface TableDriftSummary {
   count: number;
@@ -790,8 +798,6 @@ interface TablePrivacySummary {
 
 interface PolicyTableSidebarRowProps {
   tableKey: string;
-  rowIndex: number;
-  start: number;
   included: boolean;
   isTruncate: boolean;
   isPreserved: boolean;
@@ -802,13 +808,10 @@ interface PolicyTableSidebarRowProps {
   editable: boolean;
   onToggleTable: (key: string, include: boolean) => void;
   onSelectTable: (key: string) => void;
-  measureRef: (node: HTMLLIElement | null) => void;
 }
 
 const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
   tableKey: key,
-  rowIndex,
-  start,
   included,
   isTruncate,
   isPreserved,
@@ -819,21 +822,9 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
   editable,
   onToggleTable,
   onSelectTable,
-  measureRef,
 }: PolicyTableSidebarRowProps) {
   return (
-    <li
-      ref={measureRef}
-      data-index={rowIndex}
-      style={{
-        position: 'absolute',
-        top: 0,
-        left: 0,
-        width: '100%',
-        transform: `translateY(${start}px)`,
-      }}
-      className="flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50"
-    >
+    <>
       <Checkbox
         aria-label={`Include table ${key}`}
         checked={included}
@@ -879,7 +870,7 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
           {driftCount}
         </span>
       )}
-    </li>
+    </>
   );
 });
 
@@ -910,25 +901,10 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
   onToggleTable,
   onSelectTable,
 }: PolicyTableSidebarListProps) {
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<VirtualizedListHandle | null>(null);
   const prevFilterRef = useRef({ tableSearch, atRiskOnly });
   const lastInternalSelectedKeyRef = useRef<string | null>(null);
   const lastScrolledExternalKeyRef = useRef<string | null>(null);
-
-  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
-  const rowVirtualizer = useVirtualizer({
-    count: filteredTableKeys.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => TABLE_SIDEBAR_ROW_ESTIMATE_PX,
-    gap: TABLE_SIDEBAR_ROW_GAP_PX,
-    overscan: 8,
-    initialRect: TABLE_SIDEBAR_INITIAL_RECT,
-    measureElement: (element) => {
-      const height = element.getBoundingClientRect().height;
-      return height > 0 ? height : TABLE_SIDEBAR_ROW_ESTIMATE_PX;
-    },
-    observeElementRect: observeElementRectWithFallback,
-  });
 
   const handleRowSelect = useCallback(
     (key: string) => {
@@ -950,11 +926,9 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
     const prev = prevFilterRef.current;
     if (prev.tableSearch !== tableSearch || prev.atRiskOnly !== atRiskOnly) {
       prevFilterRef.current = { tableSearch, atRiskOnly };
-      if (scrollContainerRef.current) {
-        rowVirtualizer.scrollToOffset(0);
-      }
+      listRef.current?.scrollToOffset(0);
     }
-  }, [tableSearch, atRiskOnly, rowVirtualizer]);
+  }, [tableSearch, atRiskOnly]);
 
   useEffect(() => {
     if (!activeTableKey) {
@@ -973,9 +947,9 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
     const idx = filteredTableKeys.indexOf(activeTableKey);
     if (idx >= 0) {
       lastScrolledExternalKeyRef.current = activeTableKey;
-      rowVirtualizer.scrollToIndex(idx, { align: 'auto' });
+      listRef.current?.scrollToIndex(idx, { align: 'auto' });
     }
-  }, [activeTableKey, filteredTableKeys, rowVirtualizer]);
+  }, [activeTableKey, filteredTableKeys]);
 
   if (filteredTableKeys.length === 0) {
     return (
@@ -985,54 +959,45 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
     );
   }
 
-  const virtualRows = rowVirtualizer.getVirtualItems();
-  const totalHeight = rowVirtualizer.getTotalSize();
-
   return (
-    <ScrollableRegion
-      ref={scrollContainerRef}
+    <VirtualizedList
+      ref={listRef}
+      items={filteredTableKeys}
+      estimateSize={TABLE_SIDEBAR_ROW_ESTIMATE_PX}
+      gap={TABLE_SIDEBAR_ROW_GAP_PX}
+      overscan={8}
+      initialRect={TABLE_SIDEBAR_INITIAL_RECT}
+      measureElement={measureTableSidebarRow}
+      getItemKey={getTableSidebarItemKey}
       axis="y"
       ariaLabel="Filtered tables"
       className="max-h-[480px] p-2"
-    >
-      <ul
-        style={{
-          height: `${totalHeight}px`,
-          position: 'relative',
-        }}
-      >
-        {virtualRows.map((virtualRow) => {
-          const key = filteredTableKeys[virtualRow.index];
-          if (key === undefined) return null;
-          const tableMode = includedTableModeByKey.get(key);
-          const included = tableMode !== undefined;
-          const isTruncate = tableMode === 'truncate';
-          const isPreserved = tableMode === 'preserve_destination';
-          const driftSummary = unresolvedDriftSummaryByTable.get(key);
-          const atRiskCount = tablePrivacyByRef.get(key)?.atRisk ?? 0;
-          const isActiveTable = activeTableKey === key;
-          return (
-            <PolicyTableSidebarRow
-              key={key}
-              tableKey={key}
-              rowIndex={virtualRow.index}
-              start={virtualRow.start}
-              included={included}
-              isTruncate={isTruncate}
-              isPreserved={isPreserved}
-              atRiskCount={atRiskCount}
-              driftCount={driftSummary?.count ?? 0}
-              hasBreakingDrift={driftSummary?.hasBreaking ?? false}
-              isActiveTable={isActiveTable}
-              editable={editable}
-              onToggleTable={handleRowToggle}
-              onSelectTable={handleRowSelect}
-              measureRef={rowVirtualizer.measureElement}
-            />
-          );
-        })}
-      </ul>
-    </ScrollableRegion>
+      itemClassName={TABLE_SIDEBAR_ITEM_CLASS_NAME}
+      renderItem={(key) => {
+        const tableMode = includedTableModeByKey.get(key);
+        const included = tableMode !== undefined;
+        const isTruncate = tableMode === 'truncate';
+        const isPreserved = tableMode === 'preserve_destination';
+        const driftSummary = unresolvedDriftSummaryByTable.get(key);
+        const atRiskCount = tablePrivacyByRef.get(key)?.atRisk ?? 0;
+        const isActiveTable = activeTableKey === key;
+        return (
+          <PolicyTableSidebarRow
+            tableKey={key}
+            included={included}
+            isTruncate={isTruncate}
+            isPreserved={isPreserved}
+            atRiskCount={atRiskCount}
+            driftCount={driftSummary?.count ?? 0}
+            hasBreakingDrift={driftSummary?.hasBreaking ?? false}
+            isActiveTable={isActiveTable}
+            editable={editable}
+            onToggleTable={handleRowToggle}
+            onSelectTable={handleRowSelect}
+          />
+        );
+      }}
+    />
   );
 });
 

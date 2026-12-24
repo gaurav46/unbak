@@ -5192,11 +5192,46 @@ describe('PipelinesRunsScreen', () => {
       expect(within(complianceTable).getByText('col_0000')).toBeInTheDocument();
       expect(within(complianceTable).queryByText('col_0499')).not.toBeInTheDocument();
 
-      const lineageItems = within(lineageSection).getAllByRole('listitem');
+      const lineageRegion = within(lineageSection).getByRole('region', {
+        name: 'Column lineage list',
+      });
+      expect(lineageRegion).toHaveClass('overflow-auto');
+      const lineageItems = within(lineageRegion).getAllByRole('listitem');
       expect(lineageItems.length).toBeGreaterThan(0);
       expect(lineageItems.length).toBeLessThan(40);
+      for (const item of lineageItems) {
+        const idx = Number(item.getAttribute('data-index'));
+        expect(item).toHaveAttribute('aria-setsize', '500');
+        expect(item).toHaveAttribute('aria-posinset', String(idx + 1));
+      }
       expect(within(lineageSection).getByText(/col_0000_out/)).toBeInTheDocument();
       expect(within(lineageSection).queryByText(/col_0499_out/)).not.toBeInTheDocument();
+
+      // Scrolling the column lineage region updates mounted indices and 1-based aria-posinset.
+      Object.defineProperties(lineageRegion, {
+        clientHeight: { configurable: true, value: 280 },
+        scrollHeight: { configurable: true, value: 12_000 },
+      });
+      lineageRegion.scrollTop = 6000;
+      fireEvent.scroll(lineageRegion);
+      const scrolledLineageItems = within(lineageRegion).getAllByRole('listitem');
+      expect(scrolledLineageItems.length).toBeGreaterThan(0);
+      const scrolledIndices = scrolledLineageItems.map((el) =>
+        Number(el.getAttribute('data-index')),
+      );
+      expect(Math.min(...scrolledIndices)).toBeGreaterThan(100);
+      for (const item of scrolledLineageItems) {
+        const idx = Number(item.getAttribute('data-index'));
+        expect(item).toHaveAttribute('aria-setsize', '500');
+        expect(item).toHaveAttribute('aria-posinset', String(idx + 1));
+      }
+
+      // Print mode renders the full static non-virtualized <ul> of all 500 lineage entries.
+      fireEvent(window, new Event('beforeprint'));
+      expect(within(lineageSection).getAllByRole('listitem')).toHaveLength(500);
+      expect(within(lineageSection).getByText(/col_0499_out/)).toBeInTheDocument();
+      fireEvent(window, new Event('afterprint'));
+      expect(within(lineageSection).getAllByRole('listitem').length).toBeLessThan(40);
 
       // Exports must still contain all 500 items despite virtualization.
       await user.click(within(complianceSection).getByRole('button', { name: /export csv/i }));
