@@ -289,7 +289,7 @@ export function PipelineSyncStatusPanel({
               y1={plotBottom}
               x2={svgWidth - 8}
               y2={plotBottom}
-              stroke="#cbd5e1"
+              className="stroke-slate-300"
               strokeWidth={1}
             />
             {runs.map((run, idx) => {
@@ -317,7 +317,7 @@ export function PipelineSyncStatusPanel({
                   tabIndex={0}
                   aria-label={ariaLabel}
                   data-testid={`streams-bar-${run.run_id}`}
-                  className="cursor-pointer focus:outline-none"
+                  className="cursor-pointer focus-ring-visible"
                   onClick={() => onSelectRun(run.run_id)}
                   onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
                   onMouseEnter={() => setHoveredStreamsIndex(idx)}
@@ -332,8 +332,7 @@ export function PipelineSyncStatusPanel({
                       width={barWidth + 6}
                       height={barTotalHeight + 6}
                       rx={5}
-                      fill="none"
-                      stroke={isSelected ? '#0f766e' : '#14b8a6'}
+                      className={`fill-none ${isSelected ? 'stroke-indigo-700' : 'stroke-indigo-400'}`}
                       strokeWidth={2}
                     />
                   )}
@@ -344,7 +343,7 @@ export function PipelineSyncStatusPanel({
                       width={barWidth}
                       height={16}
                       rx={3}
-                      fill={run.status === 'failed' ? '#be123c' : '#94a3b8'}
+                      className={run.status === 'failed' ? 'fill-rose-700' : 'fill-slate-400'}
                     />
                   ) : (
                     <>
@@ -355,7 +354,7 @@ export function PipelineSyncStatusPanel({
                           width={barWidth}
                           height={otherHeight}
                           rx={3}
-                          fill="#cbd5e1"
+                          className="fill-slate-300"
                         />
                       )}
                       {failedHeight > 0 && (
@@ -365,7 +364,7 @@ export function PipelineSyncStatusPanel({
                           width={barWidth}
                           height={failedHeight}
                           rx={otherHeight === 0 ? 3 : 0}
-                          fill="#be123c"
+                          className="fill-rose-700"
                         />
                       )}
                       {syncedHeight > 0 && (
@@ -375,7 +374,7 @@ export function PipelineSyncStatusPanel({
                           width={barWidth}
                           height={syncedHeight}
                           rx={failedHeight === 0 && otherHeight === 0 ? 3 : 0}
-                          fill="#0f766e"
+                          className="fill-indigo-700"
                         />
                       )}
                     </>
@@ -433,7 +432,7 @@ export function PipelineSyncStatusPanel({
               y1={plotBottom}
               x2={svgWidth - 8}
               y2={plotBottom}
-              stroke="#cbd5e1"
+              className="stroke-slate-300"
               strokeWidth={1}
             />
             {runs.map((run, idx) => {
@@ -454,7 +453,7 @@ export function PipelineSyncStatusPanel({
                   tabIndex={0}
                   aria-label={ariaLabel}
                   data-testid={`rows-bar-${run.run_id}`}
-                  className="cursor-pointer focus:outline-none"
+                  className="cursor-pointer focus-ring-visible"
                   onClick={() => onSelectRun(run.run_id)}
                   onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
                   onMouseEnter={() => setHoveredRowsIndex(idx)}
@@ -469,8 +468,7 @@ export function PipelineSyncStatusPanel({
                       width={barWidth + 6}
                       height={barHeight + 6}
                       rx={5}
-                      fill="none"
-                      stroke={isSelected ? '#0f766e' : '#14b8a6'}
+                      className={`fill-none ${isSelected ? 'stroke-indigo-700' : 'stroke-indigo-400'}`}
                       strokeWidth={2}
                     />
                   )}
@@ -480,12 +478,12 @@ export function PipelineSyncStatusPanel({
                     width={barWidth}
                     height={barHeight}
                     rx={3}
-                    fill={
+                    className={
                       isHovered || isSelected
-                        ? '#0f766e'
+                        ? 'fill-indigo-700'
                         : run.status === 'failed'
-                          ? '#9f1239'
-                          : '#0d9488'
+                          ? 'fill-rose-700'
+                          : 'fill-indigo-600'
                     }
                   />
                   <text

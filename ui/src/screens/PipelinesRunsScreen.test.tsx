@@ -7936,6 +7936,15 @@ describe('PipelinesRunsScreen', () => {
 
       // Clicking a bar in the Streams status SVG chart opens that run in RunDetail and scrolls it into view.
       const latestBar = within(panel).getByTestId(`streams-bar-${runLatestId}`);
+      expect(latestBar).toHaveClass('focus-ring-visible');
+      expect(latestBar).not.toHaveClass('focus:outline-none');
+      // SVG chart bars and baselines use theme-mapped Tailwind classes (no hardcoded hex fill/stroke).
+      for (const el of panel.querySelectorAll('svg rect, svg line')) {
+        expect(el.getAttribute('fill') ?? '').not.toMatch(/^#/);
+        expect(el.getAttribute('stroke') ?? '').not.toMatch(/^#/);
+      }
+      expect(latestBar.querySelector('rect.fill-indigo-700')).toBeInTheDocument();
+      expect(latestBar.querySelector('rect.fill-rose-700')).toBeInTheDocument();
       await user.click(latestBar);
       await screen.findByRole('article', { name: `Run ${runLatestId}` });
       expect(scrollSpy).toHaveBeenCalled();
@@ -7949,6 +7958,8 @@ describe('PipelinesRunsScreen', () => {
 
       // Keyboard Enter on a Rows loaded SVG bar also selects that run.
       const latestRowsBar = within(panel).getByTestId(`rows-bar-${runLatestId}`);
+      expect(latestRowsBar).toHaveClass('focus-ring-visible');
+      expect(latestRowsBar).not.toHaveClass('focus:outline-none');
       act(() => {
         latestRowsBar.focus();
       });
