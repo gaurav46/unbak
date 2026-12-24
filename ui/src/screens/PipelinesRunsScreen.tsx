@@ -7021,23 +7021,12 @@ function PreRunFreshnessFields({
             Verify schema freshness before scheduled runs
           </p>
         </div>
-        <button
-          type="button"
-          role="switch"
-          aria-checked={enabled}
+        <Switch
+          size="sm"
+          checked={enabled}
           aria-label="Pre-run schema check"
           onClick={() => onEnabledChange(!enabled)}
-          className={`relative inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border-2 border-transparent transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 ${
-            enabled ? 'bg-emerald-700' : 'bg-slate-300'
-          }`}
-        >
-          <span
-            aria-hidden="true"
-            className={`pointer-events-none inline-block h-4 w-4 transform rounded-full bg-white shadow-xs transition-transform ${
-              enabled ? 'translate-x-4' : 'translate-x-0'
-            }`}
-          />
-        </button>
+        />
       </div>
       <label htmlFor={selectId} className="block">
         <span className="font-medium text-slate-700">Freshness limit</span>

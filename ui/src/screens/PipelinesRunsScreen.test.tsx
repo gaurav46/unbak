@@ -8284,4 +8284,73 @@ describe('PipelinesRunsScreen', () => {
     const historyBadge = await screen.findByTestId(`run-scope-badge-${selectiveRunId}`);
     expect(historyBadge.textContent).toBe('1 of 2 tables');
   });
+
+  it('uses shared Switch with high-contrast Material 3 classes for Pre-run schema check across create, edit, and clone forms', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const assertFreshnessSwitch = async (container: HTMLElement) => {
+      const toggle = within(container).getByRole('switch', { name: /pre-run schema check/i });
+      const thumb = toggle.querySelector('span[aria-hidden="true"]');
+      const limitSelect = within(container).getByLabelText(/freshness limit/i);
+      const initiallyChecked = toggle.getAttribute('aria-checked') === 'true';
+
+      expect(toggle).toHaveClass('h-5', 'w-9', 'border-2');
+      expect(thumb).not.toBeNull();
+      if (initiallyChecked) {
+        expect(toggle).toHaveClass('border-primary', 'bg-primary');
+        expect(thumb).toHaveClass('bg-on-primary');
+        expect(limitSelect).toBeEnabled();
+
+        await user.click(toggle);
+        expect(toggle).toHaveAttribute('aria-checked', 'false');
+        expect(toggle).toHaveClass('border-outline', 'bg-surface-container-high');
+        expect(thumb).toHaveClass('bg-outline');
+        expect(limitSelect).toBeDisabled();
+
+        await user.click(toggle);
+        expect(toggle).toHaveAttribute('aria-checked', 'true');
+        expect(toggle).toHaveClass('border-primary', 'bg-primary');
+        expect(thumb).toHaveClass('bg-on-primary');
+        expect(limitSelect).toBeEnabled();
+      } else {
+        expect(toggle).toHaveClass('border-outline', 'bg-surface-container-high');
+        expect(thumb).toHaveClass('bg-outline');
+        expect(limitSelect).toBeDisabled();
+
+        await user.click(toggle);
+        expect(toggle).toHaveAttribute('aria-checked', 'true');
+        expect(toggle).toHaveClass('border-primary', 'bg-primary');
+        expect(thumb).toHaveClass('bg-on-primary');
+        expect(limitSelect).toBeEnabled();
+
+        await user.click(toggle);
+        expect(toggle).toHaveAttribute('aria-checked', 'false');
+        expect(toggle).toHaveClass('border-outline', 'bg-surface-container-high');
+        expect(thumb).toHaveClass('bg-outline');
+        expect(limitSelect).toBeDisabled();
+      }
+    };
+
+    // 1. CreatePipelineForm
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await assertFreshnessSwitch(createForm);
+
+    // 2. EditPipelineForm
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    await assertFreshnessSwitch(editForm);
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 3. ClonePipelineModal
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+    const cloneDialog = await screen.findByRole('dialog');
+    await assertFreshnessSwitch(cloneDialog);
+    await user.click(within(cloneDialog).getByRole('button', { name: /^cancel$/i }));
+  });
 });
