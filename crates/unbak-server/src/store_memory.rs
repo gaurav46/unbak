@@ -35544,6 +35544,10 @@ mod tests {
                         finished_at: Some(Timestamp::now()),
                     }],
                     post_job_results: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
                 })
@@ -35611,6 +35615,10 @@ mod tests {
                         finished_at: Some(Timestamp::now()),
                     }],
                     post_job_results: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
                 })
@@ -36255,6 +36263,10 @@ mod tests {
                 finished_at: Some(Timestamp::now()),
             }],
             post_job_results: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
             key_versions: BTreeMap::new(),
             read_mode: PlannedReadMode::Streaming,
         };
@@ -36502,6 +36514,10 @@ mod tests {
             partitions_completed: 0,
             data_committed,
             post_job_results: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
             partitions: Vec::new(),
         };
 
@@ -36552,7 +36568,9 @@ mod tests {
 
     #[tokio::test]
     async fn latest_completed_run_calibration_indexed_matches_legacy_full_scan_across_edge_cases() {
-        use crate::models::{LookupTableMode, PartitionWriteManifest, PolicySubsetTarget, PolicySubsettingConfig};
+        use crate::models::{
+            LookupTableMode, PartitionWriteManifest, PolicySubsetTarget, PolicySubsettingConfig,
+        };
 
         let store = InMemoryStore::new();
         let author = mk_fast_user(&store, "calib-author", vec![Role::DataSteward]).await;
@@ -36777,6 +36795,10 @@ mod tests {
                 partitions_completed: 1,
                 data_committed,
                 post_job_results: Vec::new(),
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
+                destination_targets: Vec::new(),
                 partitions: Vec::new(),
             });
             guard.partitions.insert(
@@ -37436,6 +37458,10 @@ mod tests {
                 partitions_completed: 1,
                 data_committed: true,
                 post_job_results: Vec::new(),
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
+                destination_targets: Vec::new(),
                 partitions: Vec::new(),
             });
             guard.partitions.insert(
@@ -37497,6 +37523,10 @@ mod tests {
                     partitions_completed: 0,
                     data_committed: true,
                     post_job_results: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
                     partitions: Vec::new(),
                 });
             }
