@@ -3,16 +3,30 @@ import { Lock, X } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
 import { useUpdateKey } from '../api/hooks';
 import type { PqcEncryptedEnvelope, SecretRef, SecretUsageRef } from '../api/types';
+import { hasPemCertificateBlock } from '../lib/pemValidation';
 import { sealSecretForUpdate } from '../lib/secretEnvelope';
-import { ActionButton, OutlinedButton, TextArea, TextInput } from './FormControls';
+import {
+  ActionButton,
+  FormErrorSummary,
+  FormField,
+  OutlinedButton,
+  TextArea,
+  TextInput,
+  focusFieldById,
+} from './FormControls';
 import { ModalDialog } from './ModalDialog';
 import {
   SshCredentialFields,
   createEmptySshCredential,
-  isValidPemBlock,
   validateAndSerializeSshCredential,
   type SshCredentialValue,
 } from './SshCredentialFields';
+import {
+  TlsClientCertFields,
+  createEmptyTlsClientCert,
+  validateAndSerializeTlsClientCert,
+  type TlsClientCertValue,
+} from './TlsClientCertFields';
 
 const SERVER_GENERATED_PURPOSES = new Set([
   'tokenization',
@@ -86,9 +100,19 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
   const [sshCredential, setSshCredential] = useState<SshCredentialValue>(() =>
     createEmptySshCredential('ssh_key'),
   );
+  const [tlsClientCert, setTlsClientCert] = useState<TlsClientCertValue>(() =>
+    createEmptyTlsClientCert(),
+  );
   const [reason, setReason] = useState('');
   const [sealing, setSealing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    secretValue?: string;
+    tlsCert?: string;
+    tlsKey?: string;
+    reason?: string;
+  }>({});
+  const [serverError, setServerError] = useState<string | null>(null);
   const [prevSecretKey, setPrevSecretKey] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -99,28 +123,34 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       setName(secret.name);
       setSecretValue('');
       setSshCredential(createEmptySshCredential('ssh_key'));
+      setTlsClientCert(createEmptyTlsClientCert());
       setReason('');
-      setError(null);
+      setFieldErrors({});
+      setServerError(null);
     } else {
       setSecretValue('');
       setSshCredential(createEmptySshCredential('ssh_key'));
+      setTlsClientCert(createEmptyTlsClientCert());
       setReason('');
-      setError(null);
+      setFieldErrors({});
+      setServerError(null);
     }
   }
 
   const isSubmitting = updateKey.isPending || sealing;
   const isServerGenerated = secret ? SERVER_GENERATED_PURPOSES.has(secret.purpose) : false;
-  const isMultiLineCertificate =
-    secret?.purpose === 'backup_cert' || secret?.purpose === 'tls_client_cert';
+  const isBackupCert = secret?.purpose === 'backup_cert';
+  const isTlsClientCert = secret?.purpose === 'tls_client_cert';
   const isSshTunnelCredential = secret?.purpose === 'ssh_tunnel_credential';
   const usageSummary = secret ? summarizeUsageImpact(secret.used_by ?? []) : null;
 
   const handleClose = () => {
     setSecretValue('');
     setSshCredential(createEmptySshCredential('ssh_key'));
+    setTlsClientCert(createEmptyTlsClientCert());
     setReason('');
-    setError(null);
+    setFieldErrors({});
+    setServerError(null);
     onClose();
   };
 
@@ -131,37 +161,80 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
     const trimmedName = name.trim();
     const trimmedReason = reason.trim();
     const nameChanged = trimmedName !== secret.name;
+    const nextFieldErrors: {
+      name?: string;
+      secretValue?: string;
+      tlsCert?: string;
+      tlsKey?: string;
+      reason?: string;
+    } = {};
+    let secretFocusTargetId = 'edit-secret-value';
 
     if (!trimmedName) {
-      setError('Secret name is required.');
-      return;
-    }
-    if (!trimmedReason) {
-      setError('An audit reason is required.');
-      return;
+      nextFieldErrors.name = 'Secret name is required.';
     }
 
     let secretPayload: string | null = null;
     if (isSshTunnelCredential) {
       const sshValidation = validateAndSerializeSshCredential(sshCredential, { required: false });
       if (sshValidation.error) {
-        setError(sshValidation.error);
-        return;
+        nextFieldErrors.secretValue = sshValidation.error;
+        secretFocusTargetId =
+          sshValidation.errorField === 'password'
+            ? 'edit-ssh-credential-password'
+            : 'edit-ssh-credential-private-key';
+      } else {
+        secretPayload = sshValidation.payload;
       }
-      secretPayload = sshValidation.payload;
+    } else if (isTlsClientCert) {
+      const tlsValidation = validateAndSerializeTlsClientCert(tlsClientCert, { required: false });
+      if (tlsValidation.error) {
+        if (tlsValidation.errorField === 'clientKey') {
+          nextFieldErrors.tlsKey = tlsValidation.error;
+          secretFocusTargetId = 'edit-tls-client-cert-private-key';
+        } else {
+          nextFieldErrors.tlsCert = tlsValidation.error;
+          secretFocusTargetId = 'edit-tls-client-cert-certificate';
+        }
+      } else {
+        secretPayload = tlsValidation.payload;
+      }
     } else if (!isServerGenerated && secretValue.length > 0) {
-      if (isMultiLineCertificate && !isValidPemBlock(secretValue)) {
-        setError(
-          'Enter a valid multi-line PEM certificate including -----BEGIN and -----END lines.',
-        );
-        return;
+      if (isBackupCert && !hasPemCertificateBlock(secretValue)) {
+        nextFieldErrors.secretValue =
+          'Enter a valid multi-line PEM certificate including -----BEGIN CERTIFICATE----- and -----END CERTIFICATE----- lines.';
+      } else {
+        secretPayload = secretValue;
       }
-      secretPayload = secretValue;
+    }
+
+    if (!trimmedReason) {
+      nextFieldErrors.reason = 'An audit reason is required.';
+    }
+
+    if (
+      nextFieldErrors.name ||
+      nextFieldErrors.secretValue ||
+      nextFieldErrors.tlsCert ||
+      nextFieldErrors.tlsKey ||
+      nextFieldErrors.reason
+    ) {
+      setFieldErrors(nextFieldErrors);
+      setServerError(null);
+      if (nextFieldErrors.name) {
+        focusFieldById('edit-secret-name');
+      } else if (nextFieldErrors.secretValue || nextFieldErrors.tlsCert || nextFieldErrors.tlsKey) {
+        focusFieldById(secretFocusTargetId);
+      } else {
+        focusFieldById('edit-secret-reason');
+      }
+      return;
     }
 
     const hasNewValue = secretPayload !== null;
     if (!nameChanged && !hasNewValue) {
-      setError(
+      setFieldErrors({});
+      setServerError(
         isServerGenerated
           ? 'Enter a new logical name to update this key.'
           : 'Change the secret name or enter a new secret value to save.',
@@ -169,7 +242,8 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       return;
     }
 
-    setError(null);
+    setFieldErrors({});
+    setServerError(null);
     let pqcEncryptedSecret: PqcEncryptedEnvelope | null = null;
 
     if (secretPayload !== null) {
@@ -188,7 +262,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
           secretPayload,
         );
       } catch (err) {
-        setError(errorMessage(err));
+        setServerError(errorMessage(err));
         return;
       } finally {
         setSealing(false);
@@ -209,11 +283,13 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
         onSuccess: (updated) => {
           setSecretValue('');
           setSshCredential(createEmptySshCredential('ssh_key'));
+          setTlsClientCert(createEmptyTlsClientCert());
           setReason('');
-          setError(null);
+          setFieldErrors({});
+          setServerError(null);
           onUpdated(updated, hasNewValue);
         },
-        onError: (err) => setError(errorMessage(err)),
+        onError: (err) => setServerError(errorMessage(err)),
       },
     );
   };
@@ -251,6 +327,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       formProps={
         secret
           ? {
+              noValidate: true,
               onSubmit: (e) => void handleSubmit(e),
               'aria-label': 'Edit envelope-encrypted secret',
             }
@@ -294,20 +371,25 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
             )}
           </div>
 
-          <div>
-            <label htmlFor="edit-secret-name" className="block text-xs font-medium text-slate-700">
-              Secret Name
-            </label>
-            <TextInput
-              ref={nameInputRef}
-              id="edit-secret-name"
-              type="text"
-              required
-              value={name}
-              onChange={(e) => setName(e.target.value)}
-              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-            />
-          </div>
+          <FormField id="edit-secret-name" label="Secret Name" error={fieldErrors.name}>
+            {(controlProps) => (
+              <TextInput
+                ref={nameInputRef}
+                {...controlProps}
+                type="text"
+                required
+                value={name}
+                onChange={(e) => {
+                  setName(e.target.value);
+                  if (fieldErrors.name) {
+                    setFieldErrors((prev) => ({ ...prev, name: undefined }));
+                  }
+                  if (serverError) setServerError(null);
+                }}
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+              />
+            )}
+          </FormField>
 
           {isServerGenerated ? (
             <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
@@ -323,79 +405,121 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
               value={sshCredential}
               onChange={(next) => {
                 setSshCredential(next);
-                if (error) setError(null);
+                if (fieldErrors.secretValue) {
+                  setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                }
+                if (serverError) setServerError(null);
               }}
+              error={fieldErrors.secretValue}
+              disabled={isSubmitting}
+            />
+          ) : isTlsClientCert ? (
+            <TlsClientCertFields
+              idPrefix="edit-tls-client-cert"
+              variant="edit"
+              value={tlsClientCert}
+              onChange={(next) => {
+                setTlsClientCert(next);
+                if (fieldErrors.tlsCert || fieldErrors.tlsKey) {
+                  setFieldErrors((prev) => ({
+                    ...prev,
+                    tlsCert: undefined,
+                    tlsKey: undefined,
+                  }));
+                }
+                if (serverError) setServerError(null);
+              }}
+              certificateError={fieldErrors.tlsCert}
+              privateKeyError={fieldErrors.tlsKey}
               disabled={isSubmitting}
             />
           ) : (
-            <div>
-              <label
-                htmlFor="edit-secret-value"
-                className="block text-xs font-medium text-slate-700"
-              >
-                New Secret Value (write-only)
-              </label>
-              {isMultiLineCertificate ? (
-                <TextArea
-                  id="edit-secret-value"
-                  rows={5}
-                  spellCheck={false}
-                  value={secretValue}
-                  onChange={(e) => setSecretValue(e.target.value)}
-                  placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
-                />
-              ) : (
-                <TextInput
-                  id="edit-secret-value"
-                  type="password"
-                  autoComplete="new-password"
-                  value={secretValue}
-                  onChange={(e) => setSecretValue(e.target.value)}
-                  placeholder="Leave blank to keep current secret value"
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                />
-              )}
-              <p className="mt-1.5 flex items-start gap-1.5 text-[11px] text-slate-500">
-                <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-                <span>
-                  {isMultiLineCertificate
-                    ? 'Leave blank to keep the current certificate. Sealed in browser with ML-KEM-768 before upload with line breaks preserved.'
-                    : 'Sealed in browser with ML-KEM-768 before upload. Plaintext is never shown again.'}
+            <FormField
+              id="edit-secret-value"
+              label="New Secret Value (write-only)"
+              error={fieldErrors.secretValue}
+              hint={
+                <span className="flex items-start gap-1.5">
+                  <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
+                  <span>
+                    {isBackupCert
+                      ? 'Leave blank to keep the current certificate. Sealed in browser with ML-KEM-768 before upload with line breaks preserved.'
+                      : 'Sealed in browser with ML-KEM-768 before upload. Plaintext is never shown again.'}
+                  </span>
                 </span>
-              </p>
-            </div>
-          )}
-
-          <div>
-            <label
-              htmlFor="edit-secret-reason"
-              className="block text-xs font-medium text-slate-700"
-            >
-              Update Reason (audited)
-            </label>
-            <TextInput
-              id="edit-secret-reason"
-              type="text"
-              required
-              value={reason}
-              onChange={(e) => setReason(e.target.value)}
-              placeholder={
-                isMultiLineCertificate
-                  ? 'e.g. Annual TDE backup certificate rotation'
-                  : isSshTunnelCredential
-                    ? 'e.g. Quarterly bastion SSH key rotation'
-                    : 'e.g. Quarterly database password rotation'
               }
-              className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
-            />
-          </div>
-
-          {error && (
-            <div role="alert" className="text-xs text-rose-700">
-              {error}
-            </div>
+            >
+              {(controlProps) =>
+                isBackupCert ? (
+                  <TextArea
+                    {...controlProps}
+                    rows={5}
+                    spellCheck={false}
+                    value={secretValue}
+                    onChange={(e) => {
+                      setSecretValue(e.target.value);
+                      if (fieldErrors.secretValue) {
+                        setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                      }
+                      if (serverError) setServerError(null);
+                    }}
+                    placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
+                  />
+                ) : (
+                  <TextInput
+                    {...controlProps}
+                    type="password"
+                    autoComplete="new-password"
+                    value={secretValue}
+                    onChange={(e) => {
+                      setSecretValue(e.target.value);
+                      if (fieldErrors.secretValue) {
+                        setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                      }
+                      if (serverError) setServerError(null);
+                    }}
+                    placeholder="Leave blank to keep current secret value"
+                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                  />
+                )
+              }
+            </FormField>
           )}
+
+          <FormField
+            id="edit-secret-reason"
+            label="Update Reason (audited)"
+            error={fieldErrors.reason}
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                type="text"
+                required
+                value={reason}
+                onChange={(e) => {
+                  setReason(e.target.value);
+                  if (fieldErrors.reason) {
+                    setFieldErrors((prev) => ({ ...prev, reason: undefined }));
+                  }
+                  if (serverError) setServerError(null);
+                }}
+                placeholder={
+                  isTlsClientCert
+                    ? 'e.g. Quarterly PostgreSQL mTLS client certificate rotation'
+                    : isBackupCert
+                      ? 'e.g. Annual TDE backup certificate rotation'
+                      : isSshTunnelCredential
+                        ? 'e.g. Quarterly bastion SSH key rotation'
+                        : 'e.g. Quarterly database password rotation'
+                }
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+              />
+            )}
+          </FormField>
+
+          <FormErrorSummary error={serverError} />
         </>
       )}
     </ModalDialog>

@@ -1133,13 +1133,11 @@ function PostgresTlsPanel({
   onChangeTlsClientSecretId: (next: string) => void;
   onCreateTlsSecret?: () => void;
 }) {
-  const [mtlsOpen, setMtlsOpen] = useState(() => tlsClientSecretId.trim().length > 0);
-  const isMtlsOpen =
-    mtlsOpen || Boolean(tlsClientSecretIdError) || tlsClientSecretId.trim().length > 0;
   const caId = `${idPrefix}-ca-certificate`;
   const caErrorId = `${caId}-error`;
   const tlsSecretId = `${idPrefix}-tls-client-secret`;
   const tlsSecretErrorId = `${tlsSecretId}-error`;
+  const tlsSecretWarningId = `${tlsSecretId}-warning`;
   const tlsKeys = keys.filter((k) => k.purpose === 'tls_client_cert');
   const selectedTlsKey =
     tlsClientSecretId !== '' ? keys.find((k) => k.id === tlsClientSecretId) : undefined;
@@ -1147,6 +1145,16 @@ function PostgresTlsPanel({
   const hasDisallowedSelectedTlsKey = Boolean(
     selectedTlsKey && selectedTlsKey.purpose !== 'tls_client_cert',
   );
+  const selectedSecretLabel = selectedTlsKey?.name ?? (tlsClientSecretId.trim() || null);
+  const [mtlsOpen, setMtlsOpen] = useState(() => tlsClientSecretId.trim().length > 0);
+  const isMtlsOpen = mtlsOpen || Boolean(tlsClientSecretIdError) || hasDisallowedSelectedTlsKey;
+  const tlsSelectDescribedBy =
+    [
+      tlsClientSecretIdError ? tlsSecretErrorId : null,
+      hasDisallowedSelectedTlsKey ? tlsSecretWarningId : null,
+    ]
+      .filter(Boolean)
+      .join(' ') || undefined;
 
   return (
     <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-white p-3.5 space-y-3">
@@ -1179,7 +1187,7 @@ function PostgresTlsPanel({
           onClick={() => setMtlsOpen((prev) => !prev)}
           className="w-full flex items-center justify-between gap-2 text-left rounded-md py-1 hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-indigo-600 focus-visible:outline-offset-2 transition-colors"
         >
-          <div>
+          <div className="min-w-0">
             <div className="text-xs font-medium text-slate-800">
               Client authentication (mTLS, optional)
             </div>
@@ -1187,11 +1195,25 @@ function PostgresTlsPanel({
               Attach an envelope-encrypted client certificate secret
             </div>
           </div>
-          {isMtlsOpen ? (
-            <ChevronDown className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
-          ) : (
-            <ChevronRight className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
-          )}
+          <div className="flex items-center gap-2 shrink-0">
+            {selectedSecretLabel && (
+              <span
+                title={selectedSecretLabel}
+                className={`max-w-[180px] truncate rounded-full border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                  hasDisallowedSelectedTlsKey
+                    ? 'border-amber-300 bg-amber-50 text-amber-800'
+                    : 'border-slate-200 bg-slate-100 text-slate-700'
+                }`}
+              >
+                {selectedSecretLabel}
+              </span>
+            )}
+            {isMtlsOpen ? (
+              <ChevronDown className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+            ) : (
+              <ChevronRight className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+            )}
+          </div>
         </button>
 
         {isMtlsOpen && (
@@ -1205,7 +1227,7 @@ function PostgresTlsPanel({
                   <Select
                     id={tlsSecretId}
                     invalid={Boolean(tlsClientSecretIdError)}
-                    aria-describedby={tlsClientSecretIdError ? tlsSecretErrorId : undefined}
+                    aria-describedby={tlsSelectDescribedBy}
                     value={tlsClientSecretId}
                     onChange={(e) => onChangeTlsClientSecretId(e.target.value)}
                     className="flex-1 min-w-0 rounded-md px-2.5 py-1.5 text-sm"
@@ -1243,6 +1265,23 @@ function PostgresTlsPanel({
                   )}
                 </div>
                 <FieldError id={tlsSecretErrorId} error={tlsClientSecretIdError} />
+                {hasDisallowedSelectedTlsKey && selectedTlsKey && (
+                  <p
+                    id={tlsSecretWarningId}
+                    role="alert"
+                    className="mt-1.5 flex items-start gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800"
+                  >
+                    <AlertTriangle
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      Selected key <span className="font-mono">{selectedTlsKey.name}</span> has
+                      purpose <span className="font-mono">{selectedTlsKey.purpose}</span> and cannot
+                      be used for PostgreSQL mTLS. Select a TLS client certificate secret.
+                    </span>
+                  </p>
+                )}
               </div>
             ) : (
               <FormField

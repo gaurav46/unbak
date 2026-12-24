@@ -61,6 +61,25 @@ const SSH_TUNNEL_SECRET: SecretRef = {
   ],
 };
 
+const TLS_CLIENT_CERT_SECRET: SecretRef = {
+  id: 'sec-tls-client-1',
+  name: 'pg-claims-mtls-client',
+  purpose: 'tls_client_cert',
+  kek_id: 'kek-primary-2026',
+  algorithm: 'AES-256-GCM',
+  version: 2,
+  created_by: 'u-admin',
+  created_at: '2026-01-10T00:00:00Z',
+  rotated_at: '2026-03-01T00:00:00Z',
+  used_by: [
+    {
+      resource_kind: 'connection',
+      resource_id: 'conn-pg-claims',
+      resource_name: 'prod-claims-pg',
+    },
+  ],
+};
+
 function EditSecretHarness({
   initialSecret,
   onUpdated,
@@ -462,5 +481,136 @@ describe('EditSecretDialog', () => {
     });
     expect(sealSpy).toHaveBeenCalledTimes(1);
     expect(sealSpy.mock.calls[0]?.[4]).toBe('synthetic-bastion-pass-2');
+  });
+
+  it('renders dual mTLS fields with mTLS audit placeholder, blocks partial input with focus movement, and seals JSON on rotation', async () => {
+    const user = userEvent.setup();
+    const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpdate');
+    const onUpdated = vi.fn();
+
+    server.use(
+      http.patch(`${API_BASE}/keys/:id`, () =>
+        HttpResponse.json({
+          ...TLS_CLIENT_CERT_SECRET,
+          version: 3,
+          rotated_at: new Date().toISOString(),
+        }),
+      ),
+    );
+
+    render(<EditSecretHarness initialSecret={TLS_CLIENT_CERT_SECRET} onUpdated={onUpdated} />);
+    const dialog = screen.getByRole('dialog');
+
+    const form = within(dialog).getByRole('form', { name: /edit envelope-encrypted secret/i });
+    expect(form).toHaveAttribute('novalidate');
+
+    const reasonInput = within(dialog).getByLabelText(/update reason/i);
+    expect(reasonInput).toHaveAttribute(
+      'placeholder',
+      'e.g. Quarterly PostgreSQL mTLS client certificate rotation',
+    );
+
+    const certArea = within(dialog).getByLabelText(/client certificate \(pem\)/i);
+    const keyArea = within(dialog).getByLabelText(/client private key \(pem\)/i);
+
+    const validCert =
+      '-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----';
+    const validEcKey =
+      '-----BEGIN EC PRIVATE KEY-----\nMHcCAQEEI syntheticEcKeyMaterial\n-----END EC PRIVATE KEY-----';
+
+    // Fill reason and certificate only -> blocked with inline error on Client Private Key and focus moves there.
+    await user.click(reasonInput);
+    await user.paste('Quarterly PostgreSQL mTLS client certificate rotation');
+    await user.click(certArea);
+    await user.paste(validCert);
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      /enter a pem private key.*alongside the client certificate/i,
+    );
+    expect(keyArea).toHaveAttribute('aria-invalid', 'true');
+    expect(keyArea).toHaveFocus();
+    expect(sealSpy).not.toHaveBeenCalled();
+
+    // Fill private key only -> blocked with inline error on Client Certificate and focus moves there.
+    await user.clear(certArea);
+    await user.click(keyArea);
+    await user.paste(validEcKey);
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      /enter a pem client certificate.*alongside the private key/i,
+    );
+    expect(certArea).toHaveAttribute('aria-invalid', 'true');
+    expect(certArea).toHaveFocus();
+    expect(sealSpy).not.toHaveBeenCalled();
+
+    // Fill both valid blocks -> seals JSON {client_certificate, client_key}.
+    await user.click(certArea);
+    await user.paste(validCert);
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    expect(sealSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(sealSpy.mock.calls[0]![4])).toEqual({
+      client_certificate: validCert,
+      client_key: validEcKey,
+    });
+    expect(onUpdated).toHaveBeenCalledWith(expect.objectContaining({ version: 3 }), true);
+  });
+
+  it('allows metadata-only rename of a tls_client_cert when both fields are blank and focuses missing audit reason', async () => {
+    const user = userEvent.setup();
+    const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpdate');
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const onUpdated = vi.fn();
+
+    server.use(
+      http.patch(`${API_BASE}/keys/:id`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json({
+          ...TLS_CLIENT_CERT_SECRET,
+          name: typeof body.name === 'string' ? body.name : TLS_CLIENT_CERT_SECRET.name,
+        });
+      }),
+    );
+
+    render(<EditSecretHarness initialSecret={TLS_CLIENT_CERT_SECRET} onUpdated={onUpdated} />);
+    const dialog = screen.getByRole('dialog');
+
+    const nameInput = within(dialog).getByLabelText(/secret name/i);
+    await user.clear(nameInput);
+    await user.paste('pg-claims-mtls-client-2026');
+
+    // Submitting with blank audit reason triggers FormField error and moves focus to Update Reason.
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+    const reasonInput = within(dialog).getByLabelText(/update reason/i);
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(/audit reason is required/i);
+    expect(reasonInput).toHaveAttribute('aria-invalid', 'true');
+    expect(reasonInput).toHaveFocus();
+    expect(capturedBodies).toHaveLength(0);
+
+    await user.paste('Standardize mTLS secret naming');
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    expect(sealSpy).not.toHaveBeenCalled();
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]).toMatchObject({
+      name: 'pg-claims-mtls-client-2026',
+      pqc_encrypted_secret: null,
+      reason: 'Standardize mTLS secret naming',
+    });
+    expect(onUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'pg-claims-mtls-client-2026' }),
+      false,
+    );
   });
 });

@@ -3,6 +3,7 @@ import { KeyRound, Lock, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useCreateKey, useKeyMetadata } from '../api/hooks';
 import type { PqcEncryptedEnvelope, SecretRef } from '../api/types';
+import { hasPemCertificateBlock } from '../lib/pemValidation';
 import { acquirePqcChallengeContext } from '../lib/pqcChallenge';
 import { sealSecretForUpload } from '../lib/secretEnvelope';
 import {
@@ -22,6 +23,12 @@ import {
   type SshCredentialMode,
   type SshCredentialValue,
 } from './SshCredentialFields';
+import {
+  TlsClientCertFields,
+  createEmptyTlsClientCert,
+  validateAndSerializeTlsClientCert,
+  type TlsClientCertValue,
+} from './TlsClientCertFields';
 
 const SECRET_PURPOSES = [
   {
@@ -119,8 +126,16 @@ export function CreateSecretDialog({
   const [sshCredential, setSshCredential] = useState<SshCredentialValue>(() =>
     createEmptySshCredential(defaultSshCredentialMode),
   );
+  const [tlsClientCert, setTlsClientCert] = useState<TlsClientCertValue>(() =>
+    createEmptyTlsClientCert(),
+  );
   const [sealing, setSealing] = useState(false);
-  const [fieldErrors, setFieldErrors] = useState<{ name?: string; secretValue?: string }>({});
+  const [fieldErrors, setFieldErrors] = useState<{
+    name?: string;
+    secretValue?: string;
+    tlsCert?: string;
+    tlsKey?: string;
+  }>({});
   const [serverError, setServerError] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -134,12 +149,14 @@ export function CreateSecretDialog({
       setKekIdTouched(false);
       setSecretValue('');
       setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
+      setTlsClientCert(createEmptyTlsClientCert());
       setFieldErrors({});
       setServerError(null);
     } else {
       setName('');
       setSecretValue('');
       setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
+      setTlsClientCert(createEmptyTlsClientCert());
     }
   }
 
@@ -147,13 +164,15 @@ export function CreateSecretDialog({
   const isSubmitting = createKey.isPending || sealing;
   const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
-  const isMultiLineCertificate = purpose === 'backup_cert' || purpose === 'tls_client_cert';
+  const isBackupCert = purpose === 'backup_cert';
+  const isTlsClientCert = purpose === 'tls_client_cert';
   const isSshTunnelCredential = purpose === 'ssh_tunnel_credential';
 
   const handleClose = () => {
     setName('');
     setSecretValue('');
     setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
+    setTlsClientCert(createEmptyTlsClientCert());
     onClose();
   };
 
@@ -161,7 +180,12 @@ export function CreateSecretDialog({
     event.preventDefault();
     const trimmedName = name.trim();
     const trimmedKek = displayedKekId.trim();
-    const nextFieldErrors: { name?: string; secretValue?: string } = {};
+    const nextFieldErrors: {
+      name?: string;
+      secretValue?: string;
+      tlsCert?: string;
+      tlsKey?: string;
+    } = {};
     let focusTargetId = 'secret-value';
     let secretPayload: string | null = null;
 
@@ -180,14 +204,35 @@ export function CreateSecretDialog({
         } else {
           secretPayload = sshValidation.payload;
         }
+      } else if (isTlsClientCert) {
+        const tlsValidation = validateAndSerializeTlsClientCert(tlsClientCert, { required: true });
+        if (tlsValidation.error) {
+          if (tlsValidation.errorField === 'clientKey') {
+            nextFieldErrors.tlsKey = tlsValidation.error;
+            focusTargetId = 'create-tls-client-cert-private-key';
+          } else {
+            nextFieldErrors.tlsCert = tlsValidation.error;
+            focusTargetId = 'create-tls-client-cert-certificate';
+          }
+        } else {
+          secretPayload = tlsValidation.payload;
+        }
       } else if (!secretValue.trim()) {
         nextFieldErrors.secretValue =
           'Enter the credential or certificate secret to envelope-encrypt.';
+      } else if (isBackupCert && !hasPemCertificateBlock(secretValue)) {
+        nextFieldErrors.secretValue =
+          'Enter a valid multi-line PEM certificate including -----BEGIN CERTIFICATE----- and -----END CERTIFICATE----- lines.';
       } else {
         secretPayload = secretValue;
       }
     }
-    if (nextFieldErrors.name || nextFieldErrors.secretValue) {
+    if (
+      nextFieldErrors.name ||
+      nextFieldErrors.secretValue ||
+      nextFieldErrors.tlsCert ||
+      nextFieldErrors.tlsKey
+    ) {
       setFieldErrors(nextFieldErrors);
       setServerError(null);
       focusFieldById(nextFieldErrors.name ? 'secret-name' : focusTargetId);
@@ -231,6 +276,7 @@ export function CreateSecretDialog({
           setName('');
           setSecretValue('');
           setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
+          setTlsClientCert(createEmptyTlsClientCert());
           setFieldErrors({});
           setServerError(null);
           onCreated(created);
@@ -334,6 +380,7 @@ export function CreateSecretDialog({
             setPurpose(e.target.value);
             setSecretValue('');
             setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
+            setTlsClientCert(createEmptyTlsClientCert());
             setFieldErrors({});
             setServerError(null);
           }}
@@ -396,6 +443,25 @@ export function CreateSecretDialog({
           error={fieldErrors.secretValue}
           disabled={isSubmitting}
         />
+      ) : isTlsClientCert ? (
+        <TlsClientCertFields
+          idPrefix="create-tls-client-cert"
+          variant="create"
+          value={tlsClientCert}
+          onChange={(next) => {
+            setTlsClientCert(next);
+            if (fieldErrors.tlsCert || fieldErrors.tlsKey) {
+              setFieldErrors((prev) => ({
+                ...prev,
+                tlsCert: undefined,
+                tlsKey: undefined,
+              }));
+            }
+          }}
+          certificateError={fieldErrors.tlsCert}
+          privateKeyError={fieldErrors.tlsKey}
+          disabled={isSubmitting}
+        />
       ) : (
         <FormField
           id="secret-value"
@@ -409,7 +475,7 @@ export function CreateSecretDialog({
           error={fieldErrors.secretValue}
         >
           {(controlProps) =>
-            isMultiLineCertificate ? (
+            isBackupCert ? (
               <TextArea
                 {...controlProps}
                 rows={5}
@@ -422,11 +488,7 @@ export function CreateSecretDialog({
                     setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
                   }
                 }}
-                placeholder={
-                  purpose === 'tls_client_cert'
-                    ? '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'
-                    : '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'
-                }
+                placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
                 className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
               />
             ) : (
