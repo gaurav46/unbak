@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -31,6 +32,9 @@ pub const MAX_ZSTD_LEVEL: i32 = 22;
 
 /// Fixed per-file Parquet writer metadata and page-header budget overhead (bytes).
 pub const PARQUET_WRITER_OVERHEAD_BYTES: usize = 4096;
+
+/// Write buffer capacity for Parquet data files (64 KiB).
+const PARQUET_FILE_WRITE_BUF_BYTES: usize = 64 * 1024;
 
 /// Compute the deterministic relative Parquet data-file path for `(run_id, partition_id,
 /// file_seq)`.
@@ -96,7 +100,7 @@ pub struct PartitionParquetWriterOptions {
 struct ActiveParquetFile {
     tmp_path: PathBuf,
     target_path: PathBuf,
-    writer: Option<ArrowWriter<File>>,
+    writer: Option<ArrowWriter<BufWriter<File>>>,
     writer_permit: Option<BudgetPermit>,
     record_count: u64,
     col_null_counts: Vec<u64>,
@@ -114,7 +118,8 @@ impl ActiveParquetFile {
     ) -> Result<Self> {
         let tmp_path = create_unique_tmp_path(&target_path)?;
         let tmp_file = File::create(&tmp_path)?;
-        let Ok(writer) = ArrowWriter::try_new(tmp_file, annotated_schema, Some(props)) else {
+        let buffered_file = BufWriter::with_capacity(PARQUET_FILE_WRITE_BUF_BYTES, tmp_file);
+        let Ok(writer) = ArrowWriter::try_new(buffered_file, annotated_schema, Some(props)) else {
             let _ = fs::remove_file(&tmp_path);
             drop(writer_permit);
             return Err(Error::data(
@@ -228,8 +233,10 @@ impl ActiveParquetFile {
                 "failed to finalize Parquet footer",
             )
         })?;
-        writer.inner().sync_all()?;
-        let file_size = writer.inner().metadata()?.len();
+        writer.inner_mut().flush()?;
+        let file = writer.inner().get_ref();
+        file.sync_all()?;
+        let file_size = file.metadata()?.len();
         drop(writer);
 
         fs::rename(&self.tmp_path, &self.target_path)?;
@@ -2376,6 +2383,95 @@ mod tests {
         drop(external_permit);
         assert_eq!(budget.stats().in_use, 0);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn buffered_writer_flushes_exact_file_size_and_all_rows_for_both_write_paths() {
+        let (dir, schema, iceberg_schema, pid, budget) =
+            rolling_test_fixture("buffered-file-size-and-rows");
+        let ctx = Ctx::new(
+            RunId::new("buffered-size-rows"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let batch_a = make_synthetic_writer_batch(&schema, 11, "alpha");
+        let batch_b = make_synthetic_writer_batch(&schema, 17, "beta");
+
+        // 1. Streaming `PartitionParquetWriter` path (small multi-batch file well under 64 KiB).
+        let stream_opts = PartitionParquetWriterOptions {
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            batch_budget_bytes: 1024 * 1024,
+            target_file_size_bytes: 1024 * 1024,
+            max_row_group_bytes: 256 * 1024,
+        };
+        let mut partition_writer = PartitionParquetWriter::new(
+            &dir,
+            "buffered-stream",
+            &pid,
+            schema.as_ref(),
+            &iceberg_schema,
+            stream_opts,
+        )
+        .expect("partition writer");
+        assert!(
+            partition_writer
+                .write_batch(&ctx, &batch_a)
+                .await
+                .expect("write batch_a")
+                .is_none()
+        );
+        assert!(
+            partition_writer
+                .write_batch(&ctx, &batch_b)
+                .await
+                .expect("write batch_b")
+                .is_none()
+        );
+        let stream_entry = partition_writer
+            .finish(&ctx)
+            .await
+            .expect("finish")
+            .expect("stream entry");
+        let stream_on_disk = fs::metadata(&stream_entry.file_path)
+            .expect("stream metadata")
+            .len();
+        assert_eq!(stream_entry.file_size_in_bytes, stream_on_disk);
+        assert!(stream_on_disk > 0);
+        let (_, stream_batches) =
+            read_parquet_batches(Path::new(&stream_entry.file_path)).expect("read stream parquet");
+        let stream_rows: usize = stream_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(stream_rows, batch_a.num_rows() + batch_b.num_rows());
+        assert_eq!(
+            u64::try_from(stream_rows).expect("u64"),
+            stream_entry.record_count
+        );
+
+        // 2. Single-batch `write_parquet_batch` path.
+        let single_opts = ParquetWriteOptions {
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            batch_budget_bytes: 1024 * 1024,
+        };
+        let single_entry =
+            write_parquet_batch(&ctx, &dir, &pid, 0, &batch_a, &iceberg_schema, single_opts)
+                .await
+                .expect("single write");
+        let single_on_disk = fs::metadata(&single_entry.file_path)
+            .expect("single metadata")
+            .len();
+        assert_eq!(single_entry.file_size_in_bytes, single_on_disk);
+        assert!(single_on_disk > 0);
+        let (_, single_batches) =
+            read_parquet_batches(Path::new(&single_entry.file_path)).expect("read single parquet");
+        let single_rows: usize = single_batches.iter().map(RecordBatch::num_rows).sum();
+        assert_eq!(single_rows, batch_a.num_rows());
+        assert_eq!(
+            u64::try_from(single_rows).expect("u64"),
+            single_entry.record_count
+        );
+
+        assert_eq!(budget.stats().in_use, 0);
+        assert!(!has_any_tmp_files(&dir));
         let _ = fs::remove_dir_all(&dir);
     }
 }
