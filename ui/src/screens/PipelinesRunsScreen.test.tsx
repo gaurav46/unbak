@@ -2,7 +2,7 @@ import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { API_BASE } from '../api/client';
+import { API_BASE, buildApiUrl } from '../api/client';
 import * as hooksModule from '../api/hooks';
 import { setRunPollIntervalMs } from '../api/hooks';
 import type {
@@ -7786,5 +7786,222 @@ describe('PipelinesRunsScreen', () => {
       rectSpy.mockRestore();
       vi.unstubAllGlobals();
     }
+  });
+
+  it('lazily loads pipeline sync summary on Status & History toggle, renders SVG charts and table freshness, and opens RunDetail on click or keyboard activation', async () => {
+    const syncSummaryUrl = buildApiUrl('/pipelines/{id}/sync-summary', { id: PIPELINE_CLINICAL });
+    let fetchCount = 0;
+    const runOlderId = '00000000-0000-4000-8000-000000009901';
+    const runLatestId = '00000000-0000-4000-8000-000000009902';
+
+    const scrollSpy = vi.fn();
+    const origScrollDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollIntoView');
+    Object.defineProperty(Element.prototype, 'scrollIntoView', {
+      configurable: true,
+      writable: true,
+      value: scrollSpy,
+    });
+
+    server.use(
+      http.get(syncSummaryUrl, () => {
+        fetchCount += 1;
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_CLINICAL,
+          limit: 8,
+          runs: [
+            {
+              run_id: runOlderId,
+              status: 'committed',
+              started_at: '2026-12-22T10:00:00Z',
+              finished_at: '2026-12-22T10:02:14Z',
+              duration_secs: 134,
+              rows_in: 120000,
+              rows_out: 120000,
+              bytes_written: 12000000,
+              tables_total: 2,
+              tables_synced: 2,
+              tables_failed: 0,
+            },
+            {
+              run_id: runLatestId,
+              status: 'failed',
+              started_at: '2026-12-23T14:00:00Z',
+              finished_at: '2026-12-23T14:01:30Z',
+              duration_secs: 90,
+              rows_in: 64210,
+              rows_out: 64210,
+              bytes_written: 6421000,
+              tables_total: 2,
+              tables_synced: 1,
+              tables_failed: 1,
+            },
+          ],
+          tables: [
+            {
+              table_schema: 'public',
+              table_name: 'orders',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-23T14:01:30Z',
+              rows_out: 64210,
+              bytes_written: 6421000,
+              error_kind: null,
+              latest_run_id: runLatestId,
+            },
+            {
+              table_schema: 'public',
+              table_name: 'payments',
+              latest_status: 'failed',
+              last_committed_at: '2026-12-22T10:02:14Z',
+              rows_out: 0,
+              bytes_written: 0,
+              error_kind: 'transient',
+              latest_run_id: runOlderId,
+            },
+          ],
+        });
+      }),
+      http.get(buildApiUrl('/runs/{id}', { id: runOlderId }), () =>
+        HttpResponse.json({
+          id: runOlderId,
+          pipeline_id: PIPELINE_CLINICAL,
+          pipeline_name: 'clinical-lowerenv-to-clickhouse',
+          snapshot_id: null,
+          policy_version_id: '00000000-0000-4000-8000-000000000101',
+          status: 'committed',
+          read_mode: 'selective',
+          stage_id: 'stage-older',
+          commit_id: 'commit-older',
+          key_versions: {},
+          rows_in: 120000,
+          rows_out: 120000,
+          bytes_written: 12000000,
+          triggered_by: '00000000-0000-4000-8000-000000000001',
+          started_at: '2026-12-22T10:00:00Z',
+          finished_at: '2026-12-22T10:02:14Z',
+          partitions_total: 2,
+          partitions_completed: 2,
+          data_committed: true,
+          post_job_results: [],
+          destination_targets: [],
+          partitions: [],
+        }),
+      ),
+      http.get(buildApiUrl('/runs/{id}', { id: runLatestId }), () =>
+        HttpResponse.json({
+          id: runLatestId,
+          pipeline_id: PIPELINE_CLINICAL,
+          pipeline_name: 'clinical-lowerenv-to-clickhouse',
+          snapshot_id: null,
+          policy_version_id: '00000000-0000-4000-8000-000000000101',
+          status: 'failed',
+          read_mode: 'selective',
+          stage_id: 'stage-latest',
+          commit_id: null,
+          key_versions: {},
+          rows_in: 64210,
+          rows_out: 64210,
+          bytes_written: 6421000,
+          triggered_by: '00000000-0000-4000-8000-000000000001',
+          started_at: '2026-12-23T14:00:00Z',
+          finished_at: '2026-12-23T14:01:30Z',
+          partitions_total: 2,
+          partitions_completed: 1,
+          data_committed: false,
+          post_job_results: [],
+          destination_targets: [],
+          partitions: [],
+        }),
+      ),
+    );
+
+    try {
+      const user = userEvent.setup();
+      // Viewers have catalog:read and can inspect Status & History.
+      renderAppAs('pat.viewer', 'pipelines');
+
+      const toggleBtn = await screen.findByTestId(`pipeline-status-toggle-${PIPELINE_CLINICAL}`);
+      expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
+      expect(fetchCount).toBe(0);
+
+      await user.click(toggleBtn);
+      expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
+
+      const panel = await screen.findByTestId(`pipeline-sync-summary-panel-${PIPELINE_CLINICAL}`);
+      expect(fetchCount).toBe(1);
+      expect(within(panel).getByText(/streams status \(last 8 syncs\)/i)).toBeInTheDocument();
+      expect(within(panel).getByText(/rows loaded \(last 8 syncs\)/i)).toBeInTheDocument();
+      expect(within(panel).getByText('public.orders')).toBeInTheDocument();
+      expect(within(panel).getByText('public.payments')).toBeInTheDocument();
+      expect(within(panel).getByText('transient')).toBeInTheDocument();
+
+      // Clicking a bar in the Streams status SVG chart opens that run in RunDetail and scrolls it into view.
+      const latestBar = within(panel).getByTestId(`streams-bar-${runLatestId}`);
+      await user.click(latestBar);
+      await screen.findByRole('article', { name: `Run ${runLatestId}` });
+      expect(scrollSpy).toHaveBeenCalled();
+
+      // Clicking a table row's run link opens that run in RunDetail.
+      const olderRunLink = within(panel).getByRole('button', {
+        name: /open run run-000000 for public\.payments/i,
+      });
+      await user.click(olderRunLink);
+      await screen.findByRole('article', { name: `Run ${runOlderId}` });
+
+      // Keyboard Enter on a Rows loaded SVG bar also selects that run.
+      const latestRowsBar = within(panel).getByTestId(`rows-bar-${runLatestId}`);
+      act(() => {
+        latestRowsBar.focus();
+      });
+      await user.keyboard('{Enter}');
+      await screen.findByRole('article', { name: `Run ${runLatestId}` });
+    } finally {
+      if (origScrollDesc) {
+        Object.defineProperty(Element.prototype, 'scrollIntoView', origScrollDesc);
+      } else {
+        Reflect.deleteProperty(Element.prototype, 'scrollIntoView');
+      }
+    }
+  });
+
+  it('shows empty state for pipelines with zero runs and retryable error state in Status & History', async () => {
+    const emptyUrl = buildApiUrl('/pipelines/{id}/sync-summary', { id: PIPELINE_CLINICAL });
+    let shouldFail = true;
+    server.use(
+      http.get(emptyUrl, () => {
+        if (shouldFail) {
+          return HttpResponse.json(
+            { error: { code: 'internal_error', message: 'sync rollup unavailable' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_CLINICAL,
+          limit: 8,
+          runs: [],
+          tables: [],
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const toggleBtn = await screen.findByTestId(`pipeline-status-toggle-${PIPELINE_CLINICAL}`);
+    await user.click(toggleBtn);
+
+    const errorBox = await screen.findByTestId(
+      `pipeline-sync-summary-error-${PIPELINE_CLINICAL}`,
+      undefined,
+      { timeout: 5000 },
+    );
+    expect(within(errorBox).getByText(/unable to load sync summary/i)).toBeInTheDocument();
+    expect(within(errorBox).getByText(/sync rollup unavailable/i)).toBeInTheDocument();
+
+    shouldFail = false;
+    await user.click(within(errorBox).getByRole('button', { name: /retry/i }));
+
+    const emptyBox = await screen.findByTestId(`pipeline-sync-summary-empty-${PIPELINE_CLINICAL}`);
+    expect(within(emptyBox).getByText(/no sync history yet/i)).toBeInTheDocument();
+    expect(within(emptyBox).getByText(/after the first run/i)).toBeInTheDocument();
   });
 });

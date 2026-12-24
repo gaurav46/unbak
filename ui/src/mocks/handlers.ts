@@ -62,7 +62,11 @@ import type {
   PermissionOverride,
   Pipeline,
   PipelineScheduleStatus,
+  PipelineSyncRunPoint,
+  PipelineSyncSummaryResponse,
+  PipelineTableFreshness,
   PolicyColumnRule,
+  TableSyncStatus,
   PolicyDefinition,
   PolicyEnvironment,
   PolicyPreviewRequest,
@@ -7818,6 +7822,187 @@ export const handlers: HttpHandler[] = [
       provenance: estimate.provenance,
       caveats: estimate.caveats,
     };
+  }),
+  route('get', '/pipelines/{id}/sync-summary', ({ params, url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const pipeline = state.pipelines.find((p) => p.id === params.id);
+    if (!pipeline) {
+      throw notFound('pipeline', params.id ?? '');
+    }
+    const rawLimit = url.searchParams.get('limit');
+    let parsedLimit = 8;
+    if (rawLimit !== null && rawLimit.trim() !== '') {
+      const n = Number(rawLimit);
+      if (!Number.isInteger(n) || n < 0) {
+        throw validation('limit must be a non-negative integer');
+      }
+      parsedLimit = n;
+    }
+    const effectiveLimit = Math.min(30, Math.max(1, parsedLimit));
+
+    const pipelineRuns = state.runs
+      .filter((r) => r.pipeline_id === pipeline.id)
+      .slice()
+      .sort((a, b) => {
+        const cmp = Date.parse(b.started_at) - Date.parse(a.started_at);
+        return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+      })
+      .slice(0, effectiveLimit);
+
+    const runPoints: PipelineSyncRunPoint[] = [];
+    const tableFreshness = new Map<string, PipelineTableFreshness>();
+
+    for (const run of pipelineRuns) {
+      const perTable = new Map<
+        string,
+        {
+          table_schema: string;
+          table_name: string;
+          totalParts: number;
+          completedParts: number;
+          failedParts: number;
+          leasedParts: number;
+          rowsOut: number;
+          bytesWritten: number;
+          errorKind: string | null;
+          latestFinishedAt: string | null;
+        }
+      >();
+
+      for (const part of run.partitions ?? []) {
+        const key = `${part.table_schema}\u0000${part.table_name}`;
+        let agg = perTable.get(key);
+        if (!agg) {
+          agg = {
+            table_schema: part.table_schema,
+            table_name: part.table_name,
+            totalParts: 0,
+            completedParts: 0,
+            failedParts: 0,
+            leasedParts: 0,
+            rowsOut: 0,
+            bytesWritten: 0,
+            errorKind: null,
+            latestFinishedAt: null,
+          };
+          perTable.set(key, agg);
+        }
+        agg.totalParts += 1;
+        if (part.status === 'completed') {
+          agg.completedParts += 1;
+          if (part.write_manifest) {
+            agg.rowsOut += part.write_manifest.rows_out;
+            agg.bytesWritten += part.write_manifest.bytes_written;
+          }
+          if (
+            part.finished_at &&
+            (!agg.latestFinishedAt ||
+              Date.parse(part.finished_at) > Date.parse(agg.latestFinishedAt))
+          ) {
+            agg.latestFinishedAt = part.finished_at;
+          }
+        } else if (part.status === 'failed') {
+          agg.failedParts += 1;
+          if (agg.errorKind === null && part.error_kind) {
+            agg.errorKind = part.error_kind;
+          }
+        } else if (part.status === 'leased') {
+          agg.leasedParts += 1;
+        }
+      }
+
+      let tablesTotal = 0;
+      let tablesSynced = 0;
+      let tablesFailed = 0;
+
+      for (const [key, stats] of perTable.entries()) {
+        tablesTotal += 1;
+        if (stats.failedParts > 0) {
+          tablesFailed += 1;
+        } else if (stats.totalParts > 0 && stats.completedParts === stats.totalParts) {
+          tablesSynced += 1;
+        }
+
+        const tableCommitted =
+          stats.failedParts === 0 &&
+          stats.totalParts > 0 &&
+          stats.completedParts === stats.totalParts &&
+          (run.status === 'committed' || Boolean(run.data_committed));
+        const committedTs = tableCommitted
+          ? (run.finished_at ?? stats.latestFinishedAt ?? run.started_at)
+          : null;
+
+        const existing = tableFreshness.get(key);
+        if (existing) {
+          if (existing.last_committed_at === null && committedTs !== null) {
+            existing.last_committed_at = committedTs;
+          }
+        } else {
+          let latestStatus: TableSyncStatus;
+          if (stats.failedParts > 0) {
+            latestStatus = 'failed';
+          } else if (tableCommitted) {
+            latestStatus = 'committed';
+          } else if (run.status === 'aborted') {
+            latestStatus = 'aborted';
+          } else if (run.status === 'failed') {
+            latestStatus = 'failed';
+          } else if (
+            stats.leasedParts > 0 ||
+            stats.completedParts > 0 ||
+            run.status === 'running' ||
+            run.status === 'committing' ||
+            run.status === 'post_job'
+          ) {
+            latestStatus = 'running';
+          } else {
+            latestStatus = 'pending';
+          }
+          tableFreshness.set(key, {
+            table_schema: stats.table_schema,
+            table_name: stats.table_name,
+            latest_status: latestStatus,
+            last_committed_at: committedTs,
+            rows_out: stats.rowsOut,
+            bytes_written: stats.bytesWritten,
+            error_kind: stats.errorKind,
+            latest_run_id: run.id,
+          });
+        }
+      }
+
+      const durationSecs = run.finished_at
+        ? Math.max(0, Math.floor((Date.parse(run.finished_at) - Date.parse(run.started_at)) / 1000))
+        : null;
+
+      runPoints.push({
+        run_id: run.id,
+        status: run.status,
+        started_at: run.started_at,
+        finished_at: run.finished_at ?? null,
+        duration_secs: durationSecs,
+        rows_in: run.rows_in,
+        rows_out: run.rows_out,
+        bytes_written: run.bytes_written,
+        tables_total: tablesTotal,
+        tables_synced: tablesSynced,
+        tables_failed: tablesFailed,
+      });
+    }
+
+    runPoints.reverse();
+    const tables = [...tableFreshness.values()].sort(
+      (a, b) =>
+        a.table_schema.localeCompare(b.table_schema) || a.table_name.localeCompare(b.table_name),
+    );
+
+    const response: PipelineSyncSummaryResponse = {
+      pipeline_id: pipeline.id,
+      limit: effectiveLimit,
+      runs: runPoints,
+      tables,
+    };
+    return response;
   }),
   route(
     'post',

@@ -1186,6 +1186,30 @@ fn build_paths() -> Value {
         json!({ "post": op("dryRunPipeline", "pipelines", "Compute deterministic read plan and cost estimates (pipelines:dry_run)", true, json!([id_param.clone()]), None, "200", ref_schema("DryRunResponse")) }),
     );
     add(
+        "/api/pipelines/{id}/sync-summary",
+        json!({
+            "get": op(
+                "getPipelineSyncSummary",
+                "pipelines",
+                "Return chronological recent run trend points and deduplicated per-table freshness for a pipeline (catalog:read)",
+                true,
+                json!([
+                    id_param.clone(),
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of recent runs to include (default 8, maximum 30)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 30, "default": 8 }
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("PipelineSyncSummaryResponse"),
+            )
+        }),
+    );
+    add(
         "/api/pipelines/{id}/runs",
         json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (runs:execute)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
     );
@@ -4983,6 +5007,87 @@ fn build_schemas() -> Value {
                 "limit": { "type": "integer", "minimum": 1 },
                 "offset": { "type": "integer", "minimum": 0 },
                 "has_more": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "TableSyncStatus",
+        json!({
+            "type": "string",
+            "enum": ["committed", "failed", "running", "pending", "aborted"]
+        }),
+    );
+    add(
+        "PipelineSyncRunPoint",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "run_id",
+                "status",
+                "started_at",
+                "finished_at",
+                "duration_secs",
+                "rows_in",
+                "rows_out",
+                "bytes_written",
+                "tables_total",
+                "tables_synced",
+                "tables_failed"
+            ],
+            "properties": {
+                "run_id": { "type": "string", "format": "uuid" },
+                "status": ref_schema("RunStatus"),
+                "started_at": { "type": "string", "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "duration_secs": { "type": ["integer", "null"], "minimum": 0 },
+                "rows_in": { "type": "integer", "minimum": 0 },
+                "rows_out": { "type": "integer", "minimum": 0 },
+                "bytes_written": { "type": "integer", "minimum": 0 },
+                "tables_total": { "type": "integer", "minimum": 0 },
+                "tables_synced": { "type": "integer", "minimum": 0 },
+                "tables_failed": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "PipelineTableFreshness",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "table_schema",
+                "table_name",
+                "latest_status",
+                "last_committed_at",
+                "rows_out",
+                "bytes_written",
+                "error_kind",
+                "latest_run_id"
+            ],
+            "properties": {
+                "table_schema": { "type": "string" },
+                "table_name": { "type": "string" },
+                "latest_status": ref_schema("TableSyncStatus"),
+                "last_committed_at": { "type": ["string", "null"], "format": "date-time" },
+                "rows_out": { "type": "integer", "minimum": 0 },
+                "bytes_written": { "type": "integer", "minimum": 0 },
+                "error_kind": { "type": ["string", "null"] },
+                "latest_run_id": { "type": "string", "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "PipelineSyncSummaryResponse",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pipeline_id", "limit", "runs", "tables"],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
+                "runs": { "type": "array", "items": ref_schema("PipelineSyncRunPoint") },
+                "tables": { "type": "array", "items": ref_schema("PipelineTableFreshness") }
             }
         }),
     );

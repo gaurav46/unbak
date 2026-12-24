@@ -4402,6 +4402,83 @@ pub struct RunListResponse {
     pub has_more: bool,
 }
 
+/// Latest cross-run sync state of a single table in a pipeline sync summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TableSyncStatus {
+    /// All partitions for the table completed and the run committed to the destination.
+    Committed,
+    /// One or more partitions for the table failed (or the run failed before commit).
+    Failed,
+    /// The table is actively being processed in an in-progress run.
+    Running,
+    /// The table is planned and waiting for worker partition leases.
+    Pending,
+    /// The latest run touching this table was aborted before commit.
+    Aborted,
+}
+
+/// Chronological trend point for a single run returned by `GET /api/pipelines/{id}/sync-summary`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineSyncRunPoint {
+    /// Unique run identifier.
+    pub run_id: Uuid,
+    /// Run execution status.
+    pub status: RunStatus,
+    /// UTC timestamp when the run started.
+    pub started_at: Timestamp,
+    /// UTC timestamp when the run finished, if terminal.
+    pub finished_at: Option<Timestamp>,
+    /// Elapsed wall-clock duration in seconds when `finished_at` is present.
+    pub duration_secs: Option<u64>,
+    /// Total rows read across completed partitions.
+    pub rows_in: u64,
+    /// Total rows written across completed partitions.
+    pub rows_out: u64,
+    /// Total encoded bytes written across completed partitions.
+    pub bytes_written: u64,
+    /// Total distinct source tables represented in this run's partitions.
+    pub tables_total: u32,
+    /// Number of distinct source tables whose partitions all completed.
+    pub tables_synced: u32,
+    /// Number of distinct source tables with at least one failed partition.
+    pub tables_failed: u32,
+}
+
+/// Deduplicated per-table freshness summary derived from recent pipeline run partitions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineTableFreshness {
+    /// Source schema name.
+    pub table_schema: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Latest sync state observed for this table across recent runs.
+    pub latest_status: TableSyncStatus,
+    /// Most recent UTC timestamp when this table successfully committed, if any in the window.
+    pub last_committed_at: Option<Timestamp>,
+    /// Rows written for this table during `latest_run_id`.
+    pub rows_out: u64,
+    /// Encoded bytes written for this table during `latest_run_id`.
+    pub bytes_written: u64,
+    /// Error classification (`"data"`, `"transient"`, `"bug"`) when `latest_status` is `failed`.
+    pub error_kind: Option<String>,
+    /// Most recent run UUID that included partitions for this table.
+    pub latest_run_id: Uuid,
+}
+
+/// Response returned by `GET /api/pipelines/{id}/sync-summary`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineSyncSummaryResponse {
+    /// Owning pipeline UUID.
+    pub pipeline_id: Uuid,
+    /// Effective maximum number of recent runs included in this summary (`1..=30`).
+    pub limit: u32,
+    /// Recent run trend points ordered chronologically (oldest to newest).
+    pub runs: Vec<PipelineSyncRunPoint>,
+    /// Deduplicated per-table freshness entries sorted by `(table_schema, table_name)`.
+    pub tables: Vec<PipelineTableFreshness>,
+}
+
 /// Request body for `POST /api/pipelines/{id}/runs`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StartRunRequest {

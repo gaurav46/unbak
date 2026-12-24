@@ -5686,3 +5686,372 @@ async fn secrets_usage_refs_in_place_pqc_update_replay_rejection_and_safe_delete
     assert!(entries.iter().any(|e| e["action"] == "key.update"));
     assert!(entries.iter().any(|e| e["action"] == "key.delete"));
 }
+
+#[tokio::test]
+async fn pipeline_sync_summary_enforces_rbac_computes_trends_and_deduplicates_table_freshness() {
+    let h = setup_harness().await;
+
+    let missing_id = Uuid::new_v4();
+    // Unauthenticated callers are rejected.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/pipelines/{missing_id}/sync-summary"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Unknown pipeline returns 404.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/pipelines/{missing_id}/sync-summary"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Set up connection, sink, approved two-table policy, and pipeline.
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "sync-summary-conn",
+            "kind": "mssql-bak",
+            "config": { "bucket": "synthetic-baks" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "sync-summary-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://ch.local:8123", "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "sync-summary-policy",
+            "description": "Two-table policy for sync summary tests",
+            "environment": "lower-env",
+            "target_mode": "raw",
+            "connection_id": conn_id,
+            "sink_id": sink_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id = policy["id"].as_str().expect("policy id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [
+                    {
+                        "schema_name": "dbo",
+                        "table_name": "orders",
+                        "columns": [
+                            { "column": "order_id", "classification": "public", "action": "keep" }
+                        ],
+                        "rows": []
+                    },
+                    {
+                        "schema_name": "dbo",
+                        "table_name": "payments",
+                        "columns": [
+                            { "column": "payment_id", "classification": "public", "action": "keep" }
+                        ],
+                        "rows": []
+                    }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approved for sync summary test" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "sync-summary-pipe",
+            "connection_id": conn_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "sink_id": sink_id,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_id = pipe["id"].as_str().expect("pipe id");
+
+    // Pipeline with zero runs returns empty runs/tables and default limit 8.
+    let (st, empty_summary) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/pipelines/{pipe_id}/sync-summary"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(empty_summary["pipeline_id"], pipe_id);
+    assert_eq!(empty_summary["limit"], 8);
+    assert!(empty_summary["runs"].as_array().expect("runs").is_empty());
+    assert!(
+        empty_summary["tables"]
+            .as_array()
+            .expect("tables")
+            .is_empty()
+    );
+
+    // Run 1: both tables complete and commit.
+    let (st, run1) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run1_id = run1["id"].as_str().expect("run1 id").to_owned();
+    let run1_parts = run1["partitions"].as_array().expect("run1 partitions");
+    assert_eq!(run1_parts.len(), 2);
+
+    for _ in 0..2 {
+        let (st, leased) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/worker/lease",
+            Some(&h.operator_tok),
+            Some(json!({ "worker_id": "worker-summary-1", "lease_secs": 60 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let part = &leased["partition"];
+        let part_row_id = part["id"].as_str().expect("part row id");
+        let part_hex = part["partition_id"].as_str().expect("part hex");
+        let rows = if part["table_name"] == "orders" {
+            1000
+        } else {
+            500
+        };
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/worker/partitions/{part_row_id}/complete"),
+            Some(&h.operator_tok),
+            Some(json!({
+                "worker_id": "worker-summary-1",
+                "write_manifest": {
+                    "partition_id": part_hex,
+                    "rows_in": rows,
+                    "rows_out": rows,
+                    "bytes_written": rows * 64,
+                    "artifact_ids": [format!("art-{part_hex}")]
+                },
+                "lineage": []
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{run1_id}/commit"),
+        Some(&h.operator_tok),
+        Some(json!({
+            "commit_id": "commit-summary-1",
+            "leak_scan_passed": true,
+            "fuzzy_pages": 0
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Run 2: orders succeeds, payments fails with a permanent "data" error.
+    let (st, run2) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run2_id = run2["id"].as_str().expect("run2 id").to_owned();
+
+    for _ in 0..2 {
+        let (st, leased) = send_json(
+            &h.app,
+            Method::POST,
+            "/api/worker/lease",
+            Some(&h.operator_tok),
+            Some(json!({ "worker_id": "worker-summary-1", "lease_secs": 60 })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let part = &leased["partition"];
+        let part_row_id = part["id"].as_str().expect("part row id");
+        let part_hex = part["partition_id"].as_str().expect("part hex");
+        if part["table_name"] == "orders" {
+            let (st, _) = send_json(
+                &h.app,
+                Method::POST,
+                &format!("/api/worker/partitions/{part_row_id}/complete"),
+                Some(&h.operator_tok),
+                Some(json!({
+                    "worker_id": "worker-summary-1",
+                    "write_manifest": {
+                        "partition_id": part_hex,
+                        "rows_in": 1200,
+                        "rows_out": 1200,
+                        "bytes_written": 76800,
+                        "artifact_ids": [format!("art-{part_hex}")]
+                    },
+                    "lineage": []
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        } else {
+            let (st, _) = send_json(
+                &h.app,
+                Method::POST,
+                &format!("/api/worker/partitions/{part_row_id}/fail"),
+                Some(&h.operator_tok),
+                Some(json!({
+                    "worker_id": "worker-summary-1",
+                    "error_kind": "data",
+                    "error_detail": "synthetic schema mismatch",
+                    "retryable": false
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+    }
+
+    // Fetch summary as viewer, operator, and admin.
+    for tok in [&h.viewer_tok, &h.operator_tok, &h.admin_tok] {
+        let (st, summary) = send_json(
+            &h.app,
+            Method::GET,
+            &format!("/api/pipelines/{pipe_id}/sync-summary"),
+            Some(tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let runs = summary["runs"].as_array().expect("runs");
+        assert_eq!(runs.len(), 2);
+        // Chronological order: run1 first, run2 second.
+        assert_eq!(runs[0]["run_id"], run1_id);
+        assert_eq!(runs[0]["status"], "committed");
+        assert_eq!(runs[0]["rows_out"], 1500);
+        assert_eq!(runs[0]["tables_total"], 2);
+        assert_eq!(runs[0]["tables_synced"], 2);
+        assert_eq!(runs[0]["tables_failed"], 0);
+
+        assert_eq!(runs[1]["run_id"], run2_id);
+        assert_eq!(runs[1]["status"], "failed");
+        assert_eq!(runs[1]["rows_out"], 1200);
+        assert_eq!(runs[1]["tables_total"], 2);
+        assert_eq!(runs[1]["tables_synced"], 1);
+        assert_eq!(runs[1]["tables_failed"], 1);
+
+        let tables = summary["tables"].as_array().expect("tables");
+        assert_eq!(tables.len(), 2);
+        // Sorted by (table_schema, table_name): dbo.orders, dbo.payments.
+        assert_eq!(tables[0]["table_schema"], "dbo");
+        assert_eq!(tables[0]["table_name"], "orders");
+        assert_eq!(tables[0]["latest_run_id"], run2_id);
+        assert_eq!(tables[0]["rows_out"], 1200);
+        assert!(tables[0]["last_committed_at"].is_string());
+
+        assert_eq!(tables[1]["table_schema"], "dbo");
+        assert_eq!(tables[1]["table_name"], "payments");
+        assert_eq!(tables[1]["latest_status"], "failed");
+        assert_eq!(tables[1]["error_kind"], "data");
+        assert_eq!(tables[1]["latest_run_id"], run2_id);
+        assert_eq!(tables[1]["rows_out"], 0);
+        // Preserves last_committed_at from run1 even though run2 failed.
+        assert!(tables[1]["last_committed_at"].is_string());
+    }
+
+    // Verify limit clamping (limit=100 clamps to 30, limit=1 returns only newest run).
+    let (st, clamped) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/pipelines/{pipe_id}/sync-summary?limit=100"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(clamped["limit"], 30);
+
+    let (st, single) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/pipelines/{pipe_id}/sync-summary?limit=1"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(single["limit"], 1);
+    let single_runs = single["runs"].as_array().expect("runs");
+    assert_eq!(single_runs.len(), 1);
+    assert_eq!(single_runs[0]["run_id"], run2_id);
+}

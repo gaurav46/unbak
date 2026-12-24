@@ -43,10 +43,10 @@ use crate::models::{
     LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
     LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse,
     LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
-    Pipeline, PipelineScheduleStatus, Policy, PolicyDecisionResponse, PolicyDefinition,
-    PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob,
-    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, PushPartitionLogsRequest,
+    Pipeline, PipelineScheduleStatus, PipelineSyncSummaryResponse, Policy, PolicyDecisionResponse,
+    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
+    PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, PushPartitionLogsRequest,
     PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
     ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
     RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
@@ -1637,6 +1637,12 @@ pub const DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT: usize = 100;
 /// Maximum number of schema changes returned by a single `GET /api/schema-changes` page request.
 pub const MAX_SCHEMA_CHANGES_PAGE_LIMIT: usize = 500;
 
+/// Default number of recent runs returned by `GET /api/pipelines/{id}/sync-summary` when `limit` is omitted.
+pub const DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT: usize = 8;
+
+/// Maximum number of recent runs returned by `GET /api/pipelines/{id}/sync-summary`.
+pub const MAX_PIPELINE_SYNC_SUMMARY_LIMIT: usize = 30;
+
 /// Filter and pagination parameters for [`MetadataStore::list_schema_changes`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SchemaChangeListParams {
@@ -2248,6 +2254,13 @@ pub trait MetadataStore: Send + Sync {
 
     /// Compute a deterministic dry-run plan for a pipeline without mutating state.
     async fn dry_run_pipeline(&self, pipeline_id: Uuid) -> Result<DryRunResponse>;
+
+    /// Compute on-read sync trend points and per-table freshness for a pipeline's recent runs.
+    async fn get_pipeline_sync_summary(
+        &self,
+        pipeline_id: Uuid,
+        limit: Option<usize>,
+    ) -> Result<PipelineSyncSummaryResponse>;
 
     /// Start a run, emit deterministic `run_partitions`, and append an audit entry.
     async fn start_run(
