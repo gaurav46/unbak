@@ -243,6 +243,252 @@ describe('SnapshotPicker', () => {
     );
   });
 
+  it('shows honest placeholders while resolving a deep-linked snapshot owner', async () => {
+    let releaseCatalog: (() => void) | undefined;
+    const catalogGate = new Promise<void>((resolve) => {
+      releaseCatalog = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: 'conn-1',
+            name: 'clinical-s3',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://clinical' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: 'snap-1',
+          },
+          {
+            id: 'conn-2',
+            name: 'claims-pg',
+            kind: 'postgres',
+            config: { host: 'claims.example' },
+            secret_id: null,
+            created_at: '2026-12-02T00:00:00Z',
+            latest_snapshot_id: 'snap-claims',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/snap-claims/catalog`, async () => {
+        await catalogGate;
+        return HttpResponse.json({
+          snapshot: {
+            id: 'snap-claims',
+            connection_id: 'conn-2',
+            snapshot_key: 'claims@2026-12-05.bak',
+            database_name: 'ClaimsDB',
+            discovered_at: '2026-12-05T00:00:00Z',
+          },
+          tables: [],
+        });
+      }),
+      http.get(`${API_BASE}/connections/conn-2/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: 'snap-claims',
+            connection_id: 'conn-2',
+            snapshot_key: 'claims@2026-12-05.bak',
+            database_name: 'ClaimsDB',
+            discovered_at: '2026-12-05T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderPicker({ connectionId: null, snapshotId: 'snap-claims' });
+
+    await waitFor(() => {
+      expect(screen.getByRole('option', { name: 'Select a connection…' })).toBeDisabled();
+    });
+    expect(screen.getByLabelText('Connection')).toHaveValue('');
+    const snapSelect = screen.getByLabelText('Snapshot');
+    expect(snapSelect).toBeDisabled();
+    expect(snapSelect).toHaveTextContent('Resolving snapshot…');
+    expect(snapSelect).not.toHaveTextContent('No snapshots discovered');
+
+    releaseCatalog?.();
+    await waitFor(() => {
+      expect(screen.getByLabelText('Connection')).toHaveValue('conn-2');
+      expect(screen.getByLabelText('Snapshot')).toHaveValue('snap-claims');
+    });
+  });
+
+  it('preserves deep-linked snapshotId on 500 catalog error and recovers on Retry without replace overwrite', async () => {
+    const user = userEvent.setup();
+    const onChangeSpy = vi.fn();
+    let failCatalog = true;
+    let releaseRetry: (() => void) | undefined;
+    const retryGate = new Promise<void>((resolve) => {
+      releaseRetry = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: 'conn-1',
+            name: 'clinical-s3',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://clinical' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: 'snap-1',
+          },
+          {
+            id: 'conn-2',
+            name: 'claims-pg',
+            kind: 'postgres',
+            config: { host: 'claims.example' },
+            secret_id: null,
+            created_at: '2026-12-02T00:00:00Z',
+            latest_snapshot_id: 'snap-claims',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/snap-claims/catalog`, async () => {
+        if (failCatalog) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Catalog service temporarily unavailable' } },
+            { status: 500 },
+          );
+        }
+        await retryGate;
+        return HttpResponse.json({
+          snapshot: {
+            id: 'snap-claims',
+            connection_id: 'conn-2',
+            snapshot_key: 'claims@2026-12-05.bak',
+            database_name: 'ClaimsDB',
+            discovered_at: '2026-12-05T00:00:00Z',
+          },
+          tables: [],
+        });
+      }),
+      http.get(`${API_BASE}/connections/conn-2/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: 'snap-claims',
+            connection_id: 'conn-2',
+            snapshot_key: 'claims@2026-12-05.bak',
+            database_name: 'ClaimsDB',
+            discovered_at: '2026-12-05T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderPicker({ connectionId: null, snapshotId: 'snap-claims' }, onChangeSpy);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to load deep-linked snapshot/i);
+    expect(alert).toHaveTextContent('Catalog service temporarily unavailable');
+    expect(screen.getByRole('button', { name: 'Retry' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Switch Connection' })).toBeEnabled();
+
+    const connSelect = screen.getByLabelText('Connection');
+    expect(connSelect).toBeEnabled();
+    expect(connSelect).toHaveValue('');
+    expect(screen.getByRole('option', { name: 'Select a connection…' })).toBeDisabled();
+
+    const snapSelect = screen.getByLabelText('Snapshot');
+    expect(snapSelect).toBeDisabled();
+    expect(snapSelect).toHaveTextContent('Unable to resolve snapshot');
+    expect(snapSelect).not.toHaveTextContent('No snapshots discovered');
+
+    // Deep link and browser history must not be overwritten on error.
+    expect(onChangeSpy).not.toHaveBeenCalled();
+
+    failCatalog = false;
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => {
+      expect(screen.getByLabelText('Snapshot')).toHaveTextContent('Resolving snapshot…');
+    });
+    expect(screen.getByLabelText('Snapshot')).toBeDisabled();
+    expect(onChangeSpy).not.toHaveBeenCalled();
+
+    releaseRetry?.();
+    await waitFor(() => {
+      expect(screen.getByLabelText('Connection')).toHaveValue('conn-2');
+      expect(screen.getByLabelText('Snapshot')).toHaveValue('snap-claims');
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(onChangeSpy).toHaveBeenCalledTimes(1);
+    expect(onChangeSpy).toHaveBeenCalledWith(
+      { connectionId: 'conn-2', snapshotId: 'snap-claims' },
+      { replace: true },
+    );
+  });
+
+  it('preserves deep-linked snapshotId on 404 catalog error and switches to first connection when requested', async () => {
+    const user = userEvent.setup();
+    const onChangeSpy = vi.fn();
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: 'conn-1',
+            name: 'clinical-s3',
+            kind: 'mssql-bak',
+            config: { bucket: 's3://clinical' },
+            secret_id: null,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: 'snap-1',
+          },
+          {
+            id: 'conn-2',
+            name: 'claims-pg',
+            kind: 'postgres',
+            config: { host: 'claims.example' },
+            secret_id: null,
+            created_at: '2026-12-02T00:00:00Z',
+            latest_snapshot_id: 'snap-2',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/snap-missing/catalog`, () =>
+        HttpResponse.json(
+          { error: { code: 'not_found', message: 'Snapshot not found' } },
+          { status: 404 },
+        ),
+      ),
+      http.get(`${API_BASE}/connections/conn-1/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: 'snap-1',
+            connection_id: 'conn-1',
+            snapshot_key: 'clinical-2026-12-01.bak',
+            database_name: 'ClinicalDB',
+            discovered_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderPicker({ connectionId: null, snapshotId: 'snap-missing' }, onChangeSpy);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to load deep-linked snapshot/i);
+    expect(alert).toHaveTextContent('Snapshot not found');
+    expect(screen.getByLabelText('Snapshot')).toHaveTextContent('Unable to resolve snapshot');
+    expect(onChangeSpy).not.toHaveBeenCalled();
+
+    await user.click(screen.getByRole('button', { name: 'Switch Connection' }));
+
+    expect(onChangeSpy).toHaveBeenCalledWith(
+      { connectionId: 'conn-1', snapshotId: 'snap-1' },
+      undefined,
+    );
+    await waitFor(() => {
+      expect(screen.getByLabelText('Connection')).toHaveValue('conn-1');
+      expect(screen.getByLabelText('Snapshot')).toHaveValue('snap-1');
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
   it('recovers stale/deleted connectionId to the first valid connection without an error banner', async () => {
     const onChangeSpy = vi.fn();
     let staleSnapshotsRequested = false;
