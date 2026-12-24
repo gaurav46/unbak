@@ -520,9 +520,17 @@ fn build_paths() -> Value {
             "delete": op(
                 "deleteSampleDataset",
                 "onboarding",
-                "Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage)",
+                "Remove synthetic sample dataset records while preserving user-created resources. Returns 409 Conflict if policies or pipelines still reference sample resources unless cascade=true (connections:manage; cascade=true also requires policies:author and pipelines:manage)",
                 true,
-                json!([]),
+                json!([
+                    {
+                        "name": "cascade",
+                        "in": "query",
+                        "required": false,
+                        "description": "When true, atomically delete sample-bound policies, policy versions, approvals, and pipelines along with sample snapshots, connections, and sinks (blocked with 409 Conflict if any dependent run is active).",
+                        "schema": { "type": "boolean", "default": false }
+                    }
+                ]),
                 None,
                 "200",
                 ref_schema("DeleteSampleDatasetResponse")
@@ -2598,12 +2606,23 @@ fn build_schemas() -> Value {
         "DeleteSampleDatasetResponse",
         json!({
             "type": "object",
-            "required": ["deleted", "connections_deleted", "sinks_deleted", "snapshots_deleted"],
+            "required": [
+                "deleted",
+                "connections_deleted",
+                "sinks_deleted",
+                "snapshots_deleted",
+                "suggestions_deleted",
+                "policies_deleted",
+                "pipelines_deleted"
+            ],
             "properties": {
                 "deleted": { "type": "boolean" },
                 "connections_deleted": { "type": "integer", "minimum": 0 },
                 "sinks_deleted": { "type": "integer", "minimum": 0 },
-                "snapshots_deleted": { "type": "integer", "minimum": 0 }
+                "snapshots_deleted": { "type": "integer", "minimum": 0 },
+                "suggestions_deleted": { "type": "integer", "minimum": 0 },
+                "policies_deleted": { "type": "integer", "minimum": 0 },
+                "pipelines_deleted": { "type": "integer", "minimum": 0 }
             }
         }),
     );

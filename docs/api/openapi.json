@@ -2137,11 +2137,23 @@
           "deleted": {
             "type": "boolean"
           },
+          "pipelines_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policies_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "sinks_deleted": {
             "minimum": 0,
             "type": "integer"
           },
           "snapshots_deleted": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "suggestions_deleted": {
             "minimum": 0,
             "type": "integer"
           }
@@ -2150,7 +2162,10 @@
           "deleted",
           "connections_deleted",
           "sinks_deleted",
-          "snapshots_deleted"
+          "snapshots_deleted",
+          "suggestions_deleted",
+          "policies_deleted",
+          "pipelines_deleted"
         ],
         "type": "object"
       },
@@ -13147,6 +13162,18 @@
     "/api/onboarding/sample-dataset": {
       "delete": {
         "operationId": "deleteSampleDataset",
+        "parameters": [
+          {
+            "description": "When true, atomically delete sample-bound policies, policy versions, approvals, and pipelines along with sample snapshots, connections, and sinks (blocked with 409 Conflict if any dependent run is active).",
+            "in": "query",
+            "name": "cascade",
+            "required": false,
+            "schema": {
+              "default": false,
+              "type": "boolean"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {
@@ -13217,7 +13244,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage)",
+        "summary": "Remove synthetic sample dataset records while preserving user-created resources. Returns 409 Conflict if policies or pipelines still reference sample resources unless cascade=true (connections:manage; cascade=true also requires policies:author and pipelines:manage)",
         "tags": [
           "onboarding"
         ]

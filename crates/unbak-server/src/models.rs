@@ -1649,6 +1649,10 @@ pub struct DeleteSampleDatasetResponse {
     pub snapshots_deleted: u32,
     /// Number of sample classification suggestions deleted.
     pub suggestions_deleted: u32,
+    /// Number of sample-bound policies deleted (non-zero only when `cascade=true`).
+    pub policies_deleted: u32,
+    /// Number of sample-bound pipelines deleted (non-zero only when `cascade=true`).
+    pub pipelines_deleted: u32,
 }
 
 /// Catalog column representation returned by `GET /api/snapshots/{id}/catalog`.

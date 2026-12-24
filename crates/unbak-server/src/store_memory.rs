@@ -3300,7 +3300,6 @@ impl StoreInner {
         self.policy_version_targets.insert(pv_id, target_index);
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     fn remove_policy_version(&mut self, key: (Uuid, u32)) -> Option<PolicyVersion> {
         let prev = self.policy_versions.remove(&key)?;
         self.policy_version_key_by_id.remove(&prev.id);
@@ -8080,15 +8079,19 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
-    async fn delete_sample_dataset(&self, actor: &AuthUser) -> Result<DeleteSampleDatasetResponse> {
+    async fn delete_sample_dataset(
+        &self,
+        actor: &AuthUser,
+        cascade: bool,
+    ) -> Result<DeleteSampleDatasetResponse> {
         self.audited_write_optional(|guard| {
-            let sample_conn_ids: Vec<Uuid> = guard
+            let sample_conn_ids: BTreeSet<Uuid> = guard
                 .connections
                 .values()
                 .filter(|c| c.is_sample)
                 .map(|c| c.id)
                 .collect();
-            let sample_sink_ids: Vec<Uuid> = guard
+            let sample_sink_ids: BTreeSet<Uuid> = guard
                 .sinks
                 .values()
                 .filter(|s| s.is_sample)
@@ -8100,6 +8103,113 @@ impl MetadataStore for InMemoryStore {
                 .filter(|s| s.is_sample || sample_conn_ids.contains(&s.connection_id))
                 .map(|s| s.id)
                 .collect();
+
+            let dependent_policy_ids: BTreeSet<Uuid> = guard
+                .policies
+                .values()
+                .filter(|p| {
+                    sample_conn_ids.contains(&p.connection_id)
+                        || sample_sink_ids.contains(&p.sink_id)
+                })
+                .map(|p| p.id)
+                .collect();
+            let dependent_pipeline_ids: BTreeSet<Uuid> = guard
+                .pipelines
+                .values()
+                .filter(|pl| {
+                    sample_conn_ids.contains(&pl.connection_id)
+                        || sample_sink_ids.contains(&pl.sink_id)
+                        || dependent_policy_ids.contains(&pl.policy_id)
+                })
+                .map(|pl| pl.id)
+                .collect();
+
+            if !cascade && (!dependent_policy_ids.is_empty() || !dependent_pipeline_ids.is_empty())
+            {
+                return Err(ServerError::Conflict(format!(
+                    "cannot remove sample dataset while referenced by {} policy(ies) and {} pipeline(s); pass cascade=true to remove sample-bound dependents",
+                    dependent_policy_ids.len(),
+                    dependent_pipeline_ids.len(),
+                )));
+            }
+
+            if cascade {
+                for &pipeline_id in &dependent_pipeline_ids {
+                    if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
+                        let pipeline_name = guard
+                            .pipelines
+                            .get(&pipeline_id)
+                            .map_or("unknown", |p| p.name.as_str());
+                        return Err(ServerError::Conflict(format!(
+                            "cannot remove sample dataset while pipeline `{}` has active run `{}` ({})",
+                            pipeline_name,
+                            active_run.id,
+                            run_status_label(active_run.status),
+                        )));
+                    }
+                }
+                for &policy_id in &dependent_policy_ids {
+                    let blocking_run_id = guard
+                        .policy_versions
+                        .range((policy_id, 0)..=(policy_id, u32::MAX))
+                        .filter_map(|(_, pv)| {
+                            guard
+                                .active_runs_by_policy_version
+                                .get(&pv.id)
+                                .and_then(BTreeSet::first)
+                                .copied()
+                        })
+                        .min();
+                    if let Some(active_run) =
+                        blocking_run_id.and_then(|run_id| guard.runs.get(&run_id))
+                    {
+                        let policy_name = guard
+                            .policies
+                            .get(&policy_id)
+                            .map_or("unknown", |p| p.name.as_str());
+                        return Err(ServerError::Conflict(format!(
+                            "cannot remove sample dataset while policy `{}` has active run `{}` ({})",
+                            policy_name,
+                            active_run.id,
+                            run_status_label(active_run.status),
+                        )));
+                    }
+                }
+
+                // Delete in foreign-key order: pipelines -> approvals -> policy_versions -> policies.
+                for &pipeline_id in &dependent_pipeline_ids {
+                    if let Some(existing) = guard.pipelines.remove(&pipeline_id) {
+                        guard.unindex_pipeline(&existing);
+                        guard.active_runs_by_pipeline.remove(&pipeline_id);
+                        if let Some(run_keys) = guard.runs_by_pipeline.remove(&pipeline_id) {
+                            for (_, run_id) in run_keys {
+                                if let Some(run) = guard.runs.get_mut(&run_id) {
+                                    if run.pipeline_name.is_none() {
+                                        run.pipeline_name = Some(existing.name.clone());
+                                    }
+                                    run.pipeline_id = None;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                for &policy_id in &dependent_policy_ids {
+                    let version_keys: Vec<(Uuid, u32)> = guard
+                        .policy_versions
+                        .range((policy_id, 0)..=(policy_id, u32::MAX))
+                        .map(|(&key, _)| key)
+                        .collect();
+                    for key in version_keys {
+                        if let Some(pv) = guard.remove_policy_version(key) {
+                            guard.approvals.remove(&pv.id);
+                            guard.active_runs_by_policy_version.remove(&pv.id);
+                            guard.committed_runs_by_policy_version.remove(&pv.id);
+                        }
+                    }
+                    guard.policies.remove(&policy_id);
+                }
+            }
 
             let mut suggestions_deleted: u32 = 0;
 
@@ -8164,6 +8274,17 @@ impl MetadataStore for InMemoryStore {
                                         .remove(&change.connection_id);
                                 }
                             }
+                            if let Some(unresolved_breaking) = guard
+                                .unresolved_breaking_schema_changes_by_connection
+                                .get_mut(&change.connection_id)
+                            {
+                                unresolved_breaking.remove(&change_id);
+                                if unresolved_breaking.is_empty() {
+                                    guard
+                                        .unresolved_breaking_schema_changes_by_connection
+                                        .remove(&change.connection_id);
+                                }
+                            }
                         }
                     }
                 }
@@ -8195,10 +8316,22 @@ impl MetadataStore for InMemoryStore {
             let connections_deleted = u32::try_from(sample_conn_ids.len()).unwrap_or(u32::MAX);
             let sinks_deleted = u32::try_from(sample_sink_ids.len()).unwrap_or(u32::MAX);
             let snapshots_deleted = u32::try_from(sample_snap_ids.len()).unwrap_or(u32::MAX);
+            let policies_deleted = if cascade {
+                u32::try_from(dependent_policy_ids.len()).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
+            let pipelines_deleted = if cascade {
+                u32::try_from(dependent_pipeline_ids.len()).unwrap_or(u32::MAX)
+            } else {
+                0
+            };
             let deleted = connections_deleted > 0
                 || sinks_deleted > 0
                 || snapshots_deleted > 0
-                || suggestions_deleted > 0;
+                || suggestions_deleted > 0
+                || policies_deleted > 0
+                || pipelines_deleted > 0;
 
             let audit_event = if deleted {
                 Some(AuditEvent {
@@ -8208,10 +8341,13 @@ impl MetadataStore for InMemoryStore {
                     resource_kind: "sample_dataset".to_owned(),
                     resource_id: SAMPLE_CONNECTION_ID.to_string(),
                     metadata: json!({
+                        "cascade": cascade,
                         "connections_deleted": connections_deleted,
                         "sinks_deleted": sinks_deleted,
                         "snapshots_deleted": snapshots_deleted,
                         "suggestions_deleted": suggestions_deleted,
+                        "policies_deleted": policies_deleted,
+                        "pipelines_deleted": pipelines_deleted,
                     }),
                 })
             } else {
@@ -8225,6 +8361,8 @@ impl MetadataStore for InMemoryStore {
                     sinks_deleted,
                     snapshots_deleted,
                     suggestions_deleted,
+                    policies_deleted,
+                    pipelines_deleted,
                 },
                 audit_event,
             ))

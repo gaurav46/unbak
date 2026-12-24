@@ -72,6 +72,7 @@ import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
+import { RemoveSampleDatasetDialog } from '../components/RemoveSampleDatasetDialog';
 import { EmptyState } from '../components/EmptyState';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton } from '../components/FormControls';
@@ -156,6 +157,8 @@ export function ConnectionsSnapshotsScreen({
   const seedSampleDataset = useSeedSampleDataset();
   const deleteSampleDataset = useDeleteSampleDataset();
   const [sampleActionError, setSampleActionError] = useState<string | null>(null);
+  const [removeSampleDialogOpen, setRemoveSampleDialogOpen] = useState(false);
+  const [removeSampleError, setRemoveSampleError] = useState<string | null>(null);
 
   const connections = useMemo(
     () => connectionsQuery.data ?? overviewQuery.data?.map((entry) => entry.connection) ?? [],
@@ -166,9 +169,9 @@ export function ConnectionsSnapshotsScreen({
   const connectionsFetching = overviewQuery.isFetching || connectionsQuery.isFetching;
   const refetchConnections = () =>
     void (overviewQuery.error ? overviewQuery.refetch() : connectionsQuery.refetch());
-  const sinks = sinksQuery.data ?? [];
-  const policies = policiesQuery.data ?? [];
-  const pipelines = pipelinesQuery.data ?? [];
+  const sinks = useMemo(() => sinksQuery.data ?? [], [sinksQuery.data]);
+  const policies = useMemo(() => policiesQuery.data ?? [], [policiesQuery.data]);
+  const pipelines = useMemo(() => pipelinesQuery.data ?? [], [pipelinesQuery.data]);
 
   // Reuse the exact per-connection snapshot query keys used by ConnectionSnapshots so we reflect
   // live discovery progress without duplicate network requests.
@@ -198,8 +201,50 @@ export function ConnectionsSnapshotsScreen({
 
   const hasConnections = connections.length > 0;
   const hasSinks = sinks.length > 0;
-  const sampleSourceCount = connections.filter((conn) => conn.is_sample === true).length;
-  const sampleSinkCount = sinks.filter((sink) => sink.is_sample === true).length;
+  const sampleConnections = useMemo(
+    () => connections.filter((conn) => conn.is_sample === true),
+    [connections],
+  );
+  const sampleSinks = useMemo(() => sinks.filter((sink) => sink.is_sample === true), [sinks]);
+  const sampleConnectionIds = useMemo(
+    () => new Set(sampleConnections.map((conn) => conn.id)),
+    [sampleConnections],
+  );
+  const sampleSinkIds = useMemo(() => new Set(sampleSinks.map((sink) => sink.id)), [sampleSinks]);
+  const dependentSamplePolicies = useMemo(
+    () =>
+      policies.filter(
+        (policy) =>
+          sampleConnectionIds.has(policy.connection_id) || sampleSinkIds.has(policy.sink_id),
+      ),
+    [policies, sampleConnectionIds, sampleSinkIds],
+  );
+  const dependentSamplePolicyIds = useMemo(
+    () => new Set(dependentSamplePolicies.map((policy) => policy.id)),
+    [dependentSamplePolicies],
+  );
+  const dependentSamplePipelines = useMemo(
+    () =>
+      pipelines.filter(
+        (pipeline) =>
+          sampleConnectionIds.has(pipeline.connection_id) ||
+          sampleSinkIds.has(pipeline.sink_id) ||
+          dependentSamplePolicyIds.has(pipeline.policy_id),
+      ),
+    [pipelines, sampleConnectionIds, sampleSinkIds, dependentSamplePolicyIds],
+  );
+  const hasSampleDependents =
+    dependentSamplePolicies.length > 0 || dependentSamplePipelines.length > 0;
+  const canCascadeDeleteSample = canAuthorPolicies && canManagePipelines;
+  const missingCascadePermissionsLabel = useMemo(() => {
+    const missing: string[] = [];
+    if (!canAuthorPolicies) missing.push('policies:author');
+    if (!canManagePipelines) missing.push('pipelines:manage');
+    if (missing.length === 0) return null;
+    return `Removing sample-bound dependents requires ${missing.join(' and ')} permissions.`;
+  }, [canAuthorPolicies, canManagePipelines]);
+  const sampleSourceCount = sampleConnections.length;
+  const sampleSinkCount = sampleSinks.length;
   const sampleSnapshotCount = snapshotQueries.reduce(
     (total, query) => total + (query.data?.filter((snap) => snap.is_sample === true).length ?? 0),
     0,
@@ -207,10 +252,6 @@ export function ConnectionsSnapshotsScreen({
   const hasSampleData = sampleSourceCount > 0 || sampleSinkCount > 0;
   const isSampleBusy = seedSampleDataset.isPending || deleteSampleDataset.isPending;
 
-  const armRemoveSampleFocusRestore = useDismissFocusRestore({
-    isVisible: hasSampleData,
-    returnFocusRef: loadSampleButtonRef,
-  });
   const armEmptyStateSampleFocusRestore = useDismissFocusRestore({
     isVisible: !hasConnections,
     returnFocusRef: sourcesHeadingRef,
@@ -229,10 +270,19 @@ export function ConnectionsSnapshotsScreen({
   };
 
   const handleRemoveSampleDataset = () => {
-    armRemoveSampleFocusRestore();
     setSampleActionError(null);
-    deleteSampleDataset.mutate(undefined, {
-      onError: (err) => setSampleActionError(errorMessage(err)),
+    setRemoveSampleError(null);
+    setRemoveSampleDialogOpen(true);
+  };
+
+  const handleConfirmRemoveSampleDataset = () => {
+    setRemoveSampleError(null);
+    deleteSampleDataset.mutate(hasSampleDependents ? { cascade: true } : undefined, {
+      onSuccess: () => {
+        setRemoveSampleDialogOpen(false);
+        setRemoveSampleError(null);
+      },
+      onError: (err) => setRemoveSampleError(errorMessage(err)),
     });
   };
   const hasSnapshots = snapshotQueries.some((q) => (q.data?.length ?? 0) > 0);
@@ -1184,6 +1234,25 @@ export function ConnectionsSnapshotsScreen({
           </AsyncSection>
         </div>
       </section>
+
+      <RemoveSampleDatasetDialog
+        open={removeSampleDialogOpen}
+        sampleConnectionNames={sampleConnections.map((conn) => conn.name)}
+        sampleSinkNames={sampleSinks.map((sink) => sink.name)}
+        sampleSnapshotCount={sampleSnapshotCount}
+        dependentPolicyNames={dependentSamplePolicies.map((policy) => policy.name)}
+        dependentPipelineNames={dependentSamplePipelines.map((pipeline) => pipeline.name)}
+        canCascadeDelete={canCascadeDeleteSample}
+        missingCascadePermissionsLabel={missingCascadePermissionsLabel}
+        deleting={deleteSampleDataset.isPending}
+        error={removeSampleError}
+        returnFocusRef={loadSampleButtonRef}
+        onCancel={() => {
+          setRemoveSampleDialogOpen(false);
+          setRemoveSampleError(null);
+        }}
+        onConfirm={handleConfirmRemoveSampleDataset}
+      />
 
       <DeleteResourceDialog
         key={deleteTarget ? `${deleteTarget.kind}:${deleteTarget.id}` : 'closed'}

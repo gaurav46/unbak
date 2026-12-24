@@ -757,7 +757,7 @@ export interface paths {
         put?: never;
         /** Idempotently seed a synthetic healthcare sample dataset (1 source, 1 sink, 1 snapshot, 4 tables, 5 masked classification suggestions; connections:manage) */
         post: operations["seedSampleDataset"];
-        /** Remove all synthetic sample dataset records while preserving user-created connections, sinks, snapshots, policies, and pipelines (connections:manage) */
+        /** Remove synthetic sample dataset records while preserving user-created resources. Returns 409 Conflict if policies or pipelines still reference sample resources unless cascade=true (connections:manage; cascade=true also requires policies:author and pipelines:manage) */
         delete: operations["deleteSampleDataset"];
         options?: never;
         head?: never;
@@ -2471,8 +2471,11 @@ export interface components {
         DeleteSampleDatasetResponse: {
             connections_deleted: number;
             deleted: boolean;
+            pipelines_deleted: number;
+            policies_deleted: number;
             sinks_deleted: number;
             snapshots_deleted: number;
+            suggestions_deleted: number;
         };
         DeleteSecretResponse: {
             deleted: boolean;
@@ -8098,7 +8101,10 @@ export interface operations {
     };
     deleteSampleDataset: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description When true, atomically delete sample-bound policies, policy versions, approvals, and pipelines along with sample snapshots, connections, and sinks (blocked with 409 Conflict if any dependent run is active). */
+                cascade?: boolean;
+            };
             header?: never;
             path?: never;
             cookie?: never;

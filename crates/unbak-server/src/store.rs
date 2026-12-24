@@ -1763,10 +1763,20 @@ pub trait MetadataStore: Send + Sync {
         actor: Option<&AuthUser>,
     ) -> Result<SeedSampleDatasetResponse>;
 
-    /// Remove all synthetic sample records tagged with `is_sample = true` without modifying any
+    /// Remove synthetic sample records tagged with `is_sample = true` without modifying any
     /// user-created connections, sinks, snapshots, policies, or pipelines, and append an audit
     /// entry.
-    async fn delete_sample_dataset(&self, actor: &AuthUser) -> Result<DeleteSampleDatasetResponse>;
+    ///
+    /// When `cascade` is `false`, returns `409 Conflict` if any policy or pipeline references a
+    /// sample connection or sample sink. When `cascade` is `true`, blocks with `409 Conflict` if
+    /// any dependent pipeline or policy version has an active run, and otherwise atomically
+    /// deletes dependent sample-bound pipelines, policies (with versions and approvals), and
+    /// sample snapshots, connections, and sinks.
+    async fn delete_sample_dataset(
+        &self,
+        actor: &AuthUser,
+        cascade: bool,
+    ) -> Result<DeleteSampleDatasetResponse>;
 
     /// Return the server's currently active external KEK identifier (ADR 0008; never key bytes).
     async fn active_kek_id(&self) -> Result<String>;

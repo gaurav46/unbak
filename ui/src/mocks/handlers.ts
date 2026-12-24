@@ -4142,56 +4142,179 @@ export const handlers: HttpHandler[] = [
       suggestions_count: 5,
     };
   }),
-  route('delete', '/onboarding/sample-dataset', ({ caller }): DeleteSampleDatasetResponse => {
-    requirePermission(caller, 'connections:manage');
-    const sampleConnIds = new Set(
-      state.connections.filter((c) => c.is_sample === true).map((c) => c.id),
-    );
-    const sampleSinkIds = new Set(state.sinks.filter((s) => s.is_sample === true).map((s) => s.id));
-    const sampleSnapIds = new Set(
-      state.snapshots
-        .filter((s) => s.is_sample === true || sampleConnIds.has(s.connection_id))
-        .map((s) => s.id),
-    );
+  route(
+    'delete',
+    '/onboarding/sample-dataset',
+    async ({ caller, url }): Promise<DeleteSampleDatasetResponse> => {
+      requirePermission(caller, 'connections:manage');
+      const cascade = url.searchParams.get('cascade') === 'true';
+      if (cascade) {
+        requirePermission(caller, 'policies:author');
+        requirePermission(caller, 'pipelines:manage');
+      }
 
-    state.connections = state.connections.filter((c) => !sampleConnIds.has(c.id));
-    state.sinks = state.sinks.filter((s) => !sampleSinkIds.has(s.id));
-    state.snapshots = state.snapshots.filter((s) => !sampleSnapIds.has(s.id));
-    state.discoveryJobs = state.discoveryJobs.filter((j) => !sampleConnIds.has(j.connection_id));
-    state.suggestions = state.suggestions.filter((s) => !sampleSnapIds.has(s.snapshot_id));
-    for (const snapId of sampleSnapIds) {
-      state.catalogs.delete(snapId);
-    }
+      const sampleConnIds = new Set(
+        state.connections.filter((c) => c.is_sample === true).map((c) => c.id),
+      );
+      const sampleSinkIds = new Set(
+        state.sinks.filter((s) => s.is_sample === true).map((s) => s.id),
+      );
+      const sampleSnapIds = new Set(
+        state.snapshots
+          .filter((s) => s.is_sample === true || sampleConnIds.has(s.connection_id))
+          .map((s) => s.id),
+      );
 
-    for (const connId of sampleConnIds) {
-      emitMockEvent(caller, {
-        kind: 'connection_deleted',
-        resourceKind: 'connection',
-        resourceId: connId,
-        summary: `${caller.username} removed sample source connection`,
-        severity: 'info',
-      });
-    }
-    for (const sinkId of sampleSinkIds) {
-      emitMockEvent(caller, {
-        kind: 'sink_deleted',
-        resourceKind: 'sink',
-        resourceId: sinkId,
-        summary: `${caller.username} removed sample target sink`,
-        severity: 'info',
-      });
-    }
+      const dependentPolicies = state.policies.filter(
+        (p) => sampleConnIds.has(p.connection_id) || sampleSinkIds.has(p.sink_id),
+      );
+      const dependentPolicyIds = new Set(dependentPolicies.map((p) => p.id));
+      const dependentPipelines = state.pipelines.filter(
+        (pl) =>
+          sampleConnIds.has(pl.connection_id) ||
+          sampleSinkIds.has(pl.sink_id) ||
+          dependentPolicyIds.has(pl.policy_id),
+      );
+      const dependentPipelineIds = new Set(dependentPipelines.map((pl) => pl.id));
 
-    const connectionsDeleted = sampleConnIds.size;
-    const sinksDeleted = sampleSinkIds.size;
-    const snapshotsDeleted = sampleSnapIds.size;
-    return {
-      deleted: connectionsDeleted > 0 || sinksDeleted > 0 || snapshotsDeleted > 0,
-      connections_deleted: connectionsDeleted,
-      sinks_deleted: sinksDeleted,
-      snapshots_deleted: snapshotsDeleted,
-    };
-  }),
+      if (!cascade && (dependentPolicyIds.size > 0 || dependentPipelineIds.size > 0)) {
+        throw conflict(
+          `cannot remove sample dataset while referenced by ${dependentPolicyIds.size} policy(ies) and ${dependentPipelineIds.size} pipeline(s); pass cascade=true to remove sample-bound dependents`,
+        );
+      }
+
+      const isActiveRunStatus = (status: string) =>
+        status === 'planned' ||
+        status === 'running' ||
+        status === 'committing' ||
+        status === 'post_job';
+
+      if (cascade) {
+        for (const pipeline of dependentPipelines) {
+          const activeRun = state.runs.find(
+            (r) => r.pipeline_id === pipeline.id && isActiveRunStatus(r.status),
+          );
+          if (activeRun) {
+            throw conflict(
+              `cannot remove sample dataset while pipeline \`${pipeline.name}\` has active run \`${activeRun.id}\` (${activeRun.status})`,
+            );
+          }
+        }
+        const dependentPolicyVersionIds = new Set(
+          state.policyVersions
+            .filter((pv) => dependentPolicyIds.has(pv.policy_id))
+            .map((pv) => pv.id),
+        );
+        for (const policy of dependentPolicies) {
+          const policyVersionIds = new Set(
+            state.policyVersions.filter((pv) => pv.policy_id === policy.id).map((pv) => pv.id),
+          );
+          const activeRun = state.runs.find(
+            (r) => policyVersionIds.has(r.policy_version_id) && isActiveRunStatus(r.status),
+          );
+          if (activeRun) {
+            throw conflict(
+              `cannot remove sample dataset while policy \`${policy.name}\` has active run \`${activeRun.id}\` (${activeRun.status})`,
+            );
+          }
+        }
+
+        // Delete in foreign-key order: pipelines -> approvals -> policy_versions -> policies.
+        for (const pipeline of dependentPipelines) {
+          for (const run of state.runs) {
+            if (run.pipeline_id === pipeline.id) {
+              if (!run.pipeline_name) {
+                run.pipeline_name = pipeline.name;
+              }
+              run.pipeline_id = null;
+            }
+          }
+        }
+        state.pipelines = state.pipelines.filter((pl) => !dependentPipelineIds.has(pl.id));
+        state.approvals = state.approvals.filter(
+          (a) => !dependentPolicyVersionIds.has(a.policy_version_id),
+        );
+        state.policyVersions = state.policyVersions.filter(
+          (pv) => !dependentPolicyIds.has(pv.policy_id),
+        );
+        state.policies = state.policies.filter((p) => !dependentPolicyIds.has(p.id));
+      }
+
+      const suggestionsDeleted = state.suggestions.filter((s) =>
+        sampleSnapIds.has(s.snapshot_id),
+      ).length;
+
+      state.connections = state.connections.filter((c) => !sampleConnIds.has(c.id));
+      state.sinks = state.sinks.filter((s) => !sampleSinkIds.has(s.id));
+      state.snapshots = state.snapshots.filter((s) => !sampleSnapIds.has(s.id));
+      state.discoveryJobs = state.discoveryJobs.filter((j) => !sampleConnIds.has(j.connection_id));
+      state.suggestions = state.suggestions.filter((s) => !sampleSnapIds.has(s.snapshot_id));
+      for (const snapId of sampleSnapIds) {
+        state.catalogs.delete(snapId);
+      }
+
+      for (const connId of sampleConnIds) {
+        emitMockEvent(caller, {
+          kind: 'connection_deleted',
+          resourceKind: 'connection',
+          resourceId: connId,
+          summary: `${caller.username} removed sample source connection`,
+          severity: 'info',
+        });
+      }
+      for (const sinkId of sampleSinkIds) {
+        emitMockEvent(caller, {
+          kind: 'sink_deleted',
+          resourceKind: 'sink',
+          resourceId: sinkId,
+          summary: `${caller.username} removed sample target sink`,
+          severity: 'info',
+        });
+      }
+
+      const connectionsDeleted = sampleConnIds.size;
+      const sinksDeleted = sampleSinkIds.size;
+      const snapshotsDeleted = sampleSnapIds.size;
+      const policiesDeleted = cascade ? dependentPolicyIds.size : 0;
+      const pipelinesDeleted = cascade ? dependentPipelineIds.size : 0;
+      const deleted =
+        connectionsDeleted > 0 ||
+        sinksDeleted > 0 ||
+        snapshotsDeleted > 0 ||
+        suggestionsDeleted > 0 ||
+        policiesDeleted > 0 ||
+        pipelinesDeleted > 0;
+
+      if (deleted) {
+        await appendMockAuditEntry(state, {
+          actor_id: caller.id,
+          actor_role: primaryRoleOf(caller),
+          action: 'onboarding.sample_dataset.delete',
+          resource_kind: 'sample_dataset',
+          resource_id: [...sampleConnIds][0] ?? 'sample-dataset',
+          metadata: {
+            cascade,
+            connections_deleted: connectionsDeleted,
+            sinks_deleted: sinksDeleted,
+            snapshots_deleted: snapshotsDeleted,
+            suggestions_deleted: suggestionsDeleted,
+            policies_deleted: policiesDeleted,
+            pipelines_deleted: pipelinesDeleted,
+          },
+        });
+      }
+
+      return {
+        deleted,
+        connections_deleted: connectionsDeleted,
+        sinks_deleted: sinksDeleted,
+        snapshots_deleted: snapshotsDeleted,
+        suggestions_deleted: suggestionsDeleted,
+        policies_deleted: policiesDeleted,
+        pipelines_deleted: pipelinesDeleted,
+      };
+    },
+  ),
   route('get', '/connections/credential-keys', ({ caller }) => {
     requireAnyPermission(caller, ['connections:manage', 'keys:read']);
     return state.secrets.filter((secret) => ALLOWED_CREDENTIAL_SECRET_PURPOSES.has(secret.purpose));
