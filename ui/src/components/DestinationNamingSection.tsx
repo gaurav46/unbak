@@ -1,5 +1,5 @@
-import { AlertTriangle, CheckCircle2 } from 'lucide-react';
-import { useMemo } from 'react';
+import { AlertTriangle, Check, CheckCircle2 } from 'lucide-react';
+import { type KeyboardEvent, useMemo, useRef } from 'react';
 
 import type { DestinationNamespaceMode, Pipeline, SinkRecord } from '../api/types';
 import {
@@ -95,6 +95,39 @@ export function DestinationNamingSection({
     currentPipelineId,
   ]);
 
+  const radioRefs = useRef<Map<DestinationNamespaceMode, HTMLButtonElement>>(new Map());
+  const modeLabelId = `${idPrefix}-namespace-mode-label`;
+  const tabStopMode: DestinationNamespaceMode =
+    MODE_OPTIONS.find((opt) => opt.value === draft.mode)?.value ??
+    MODE_OPTIONS[0]?.value ??
+    'destination_defined';
+
+  const handleModeKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    if (disabled) return;
+    let nextIndex: number;
+    switch (event.key) {
+      case 'ArrowRight':
+      case 'ArrowDown':
+        nextIndex = (currentIndex + 1) % MODE_OPTIONS.length;
+        break;
+      case 'ArrowLeft':
+      case 'ArrowUp':
+        nextIndex = (currentIndex - 1 + MODE_OPTIONS.length) % MODE_OPTIONS.length;
+        break;
+      default:
+        return;
+    }
+
+    event.preventDefault();
+    const nextOption = MODE_OPTIONS[nextIndex];
+    if (!nextOption) return;
+    onChange({
+      ...draft,
+      mode: nextOption.value,
+    });
+    radioRefs.current.get(nextOption.value)?.focus();
+  };
+
   const visibleRows = previewRows.slice(0, 6);
   const hiddenRowCount = Math.max(0, previewRows.length - visibleRows.length);
 
@@ -118,20 +151,30 @@ export function DestinationNamingSection({
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
         <div className="space-y-3.5">
           <div>
-            <span className="block font-medium text-slate-700 mb-1.5">Namespace mode</span>
+            <span id={modeLabelId} className="block font-medium text-slate-700 mb-1.5">
+              Namespace mode
+            </span>
             <div
               role="radiogroup"
-              aria-label="Namespace mode"
+              aria-labelledby={modeLabelId}
               className="grid grid-cols-1 sm:grid-cols-3 gap-2"
             >
-              {MODE_OPTIONS.map((opt) => {
+              {MODE_OPTIONS.map((opt, index) => {
                 const selected = draft.mode === opt.value;
                 return (
                   <button
                     key={opt.value}
+                    ref={(el) => {
+                      if (el) {
+                        radioRefs.current.set(opt.value, el);
+                      } else {
+                        radioRefs.current.delete(opt.value);
+                      }
+                    }}
                     type="button"
                     role="radio"
                     aria-checked={selected}
+                    tabIndex={opt.value === tabStopMode ? 0 : -1}
                     disabled={disabled}
                     onClick={() =>
                       onChange({
@@ -139,14 +182,16 @@ export function DestinationNamingSection({
                         mode: opt.value,
                       })
                     }
+                    onKeyDown={(event) => handleModeKeyDown(event, index)}
                     title={opt.description}
-                    className={`rounded-lg border px-2.5 py-2 text-center text-xs font-medium transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:opacity-50 ${
+                    className={`inline-flex items-center justify-center gap-1.5 rounded-lg border px-2.5 py-2 text-center text-xs transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:opacity-50 ${
                       selected
-                        ? 'border-emerald-600 bg-emerald-50 text-emerald-800 shadow-2xs'
-                        : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
+                        ? 'border-emerald-600 bg-emerald-50 font-semibold text-emerald-800 shadow-2xs'
+                        : 'border-outline bg-white font-medium text-slate-700 hover:bg-slate-50'
                     }`}
                   >
-                    {opt.label}
+                    {selected && <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+                    <span>{opt.label}</span>
                   </button>
                 );
               })}
