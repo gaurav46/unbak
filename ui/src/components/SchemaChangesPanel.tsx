@@ -1289,10 +1289,7 @@ function BulkTriageBar({
           >
             {isPipelineGateUnknown ? (
               <>
-                <AlertTriangle
-                  className="h-3.5 w-3.5 text-amber-700 shrink-0"
-                  aria-hidden="true"
-                />
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-700 shrink-0" aria-hidden="true" />
                 <span>
                   Pipeline drift gates could not be verified for {selectedBlockingBreakingCount}{' '}
                   selected breaking {selectedBlockingBreakingCount === 1 ? 'change' : 'changes'}

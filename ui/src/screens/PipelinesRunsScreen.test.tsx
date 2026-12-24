@@ -8609,6 +8609,10 @@ describe('PipelinesRunsScreen', () => {
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
 
     const assertFreshnessSwitch = async (container: HTMLElement) => {
+      const scheduledTab = within(container).queryByRole('tab', { name: /^scheduled$/i });
+      if (scheduledTab && scheduledTab.getAttribute('aria-selected') !== 'true') {
+        await user.click(scheduledTab);
+      }
       const toggle = within(container).getByRole('switch', { name: /pre-run schema check/i });
       const thumb = toggle.querySelector('span[aria-hidden="true"]');
       const limitSelect = within(container).getByLabelText(/freshness limit/i);

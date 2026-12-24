@@ -146,7 +146,6 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
 
   const isRetrying = systemStatusQuery.isFetching || workersQuery.isFetching;
 
-
   const fleetDetailText = systemStatusQuery.isError
     ? 'Retry to refresh tracked workers'
     : !status

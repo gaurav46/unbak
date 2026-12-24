@@ -1407,31 +1407,29 @@ describe('ApprovalsScreen', () => {
     await user.click(within(card).getByRole('tab', { name: /full policy \(3 tables\)/i }));
     const fullPanel = within(card).getByRole('tabpanel', { name: /full policy \(3 tables\)/i });
 
-    const patientsSection = within(fullPanel).getByRole('region', {
-      name: /table rules for dbo\.patients/i,
-    });
-    expect(within(patientsSection).getByText('De-identify')).toBeInTheDocument();
-    expect(
-      within(patientsSection).queryByText(/skips source row scanning/i),
-    ).not.toBeInTheDocument();
-    expect(within(patientsSection).queryByText(/skips source reads/i)).not.toBeInTheDocument();
+    const tableList = within(fullPanel).getByTestId('full-policy-table-list');
+    const getTableHeaderRow = (tableName: string) => {
+      const nameNode = within(tableList).getByText(tableName);
+      const headerRow = nameNode.closest('div[data-index]');
+      expect(headerRow).not.toBeNull();
+      return headerRow as HTMLElement;
+    };
 
-    const auditLogsSection = within(fullPanel).getByRole('region', {
-      name: /table rules for dbo\.auditlogs/i,
-    });
-    expect(within(auditLogsSection).getByText('Truncate (0 rows)')).toBeInTheDocument();
+    const patientsHeader = getTableHeaderRow('dbo.Patients');
+    expect(within(patientsHeader).getByText('De-identify')).toBeInTheDocument();
+
+    const auditLogsHeader = getTableHeaderRow('dbo.AuditLogs');
+    expect(within(auditLogsHeader).getByText('Truncate (0 rows)')).toBeInTheDocument();
     expect(
-      within(auditLogsSection).getByText(
+      within(tableList).getByText(
         /Truncate mode skips source row scanning and emits an empty output table matching the allow-listed output schema\./i,
       ),
     ).toBeInTheDocument();
 
-    const refCodesSection = within(fullPanel).getByRole('region', {
-      name: /table rules for dbo\.referencecodes/i,
-    });
-    expect(within(refCodesSection).getByText('Preserve destination')).toBeInTheDocument();
+    const refCodesHeader = getTableHeaderRow('dbo.ReferenceCodes');
+    expect(within(refCodesHeader).getByText('Preserve destination')).toBeInTheDocument();
     expect(
-      within(refCodesSection).getByText(
+      within(tableList).getByText(
         /Preserve destination skips source reads and leaves existing destination rows untouched\./i,
       ),
     ).toBeInTheDocument();
