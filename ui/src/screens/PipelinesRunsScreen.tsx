@@ -41,6 +41,7 @@ import {
 } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
+import { VirtualizedList } from '../components/VirtualizedList';
 import {
   isRunActive,
   useAbortRun,
@@ -4194,6 +4195,10 @@ const COMPLIANCE_TABLE_GRID_COLS =
 const PARTITION_ROW_ESTIMATE_PX = 44;
 const COMPLIANCE_ROW_ESTIMATE_PX = 32;
 const LINEAGE_ITEM_ESTIMATE_PX = 24;
+const LINEAGE_INITIAL_RECT = { width: 760, height: 280 } as const;
+const getLineageItemKey = (edge: LineageEdge): string => edge.id;
+const renderLineageItem = (edge: LineageEdge): string =>
+  `${edge.source_table}.${edge.source_column} → ${edge.dest_table}.${edge.dest_column} (${edge.rule})`;
 
 interface RunPartitionRowProps {
   partition: RunPartition;
@@ -4733,18 +4738,6 @@ const ColumnLineageList = memo(function ColumnLineageList({
   entries,
   isPrinting,
 }: ColumnLineageListProps) {
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-
-  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
-  const rowVirtualizer = useVirtualizer({
-    count: entries.length,
-    getScrollElement: () => scrollContainerRef.current,
-    estimateSize: () => LINEAGE_ITEM_ESTIMATE_PX,
-    overscan: 6,
-    initialRect: { width: 760, height: 280 },
-    observeElementRect: observeElementRectWithFallback,
-  });
-
   if (isPrinting) {
     return (
       <ul className="space-y-1 text-xs font-mono text-slate-700">
@@ -4757,43 +4750,20 @@ const ColumnLineageList = memo(function ColumnLineageList({
     );
   }
 
-  const virtualItems = rowVirtualizer.getVirtualItems();
-  const totalHeight = rowVirtualizer.getTotalSize();
-
   return (
-    <ScrollableRegion
-      ref={scrollContainerRef}
+    <VirtualizedList
+      items={entries}
+      estimateSize={LINEAGE_ITEM_ESTIMATE_PX}
+      overscan={6}
+      initialRect={LINEAGE_INITIAL_RECT}
+      getItemKey={getLineageItemKey}
       axis="both"
       ariaLabel="Column lineage list"
       className="max-h-[320px] rounded-lg border border-slate-200 p-2 print:max-h-none print:overflow-visible print:border-0 print:p-0"
-    >
-      <ul
-        className="text-xs font-mono text-slate-700"
-        style={{ height: `${totalHeight}px`, position: 'relative' }}
-      >
-        {virtualItems.map((virtualItem) => {
-          const e = entries[virtualItem.index];
-          if (!e) return null;
-          return (
-            <li
-              key={e.id}
-              data-index={virtualItem.index}
-              style={{
-                position: 'absolute',
-                top: 0,
-                left: 0,
-                width: '100%',
-                height: `${virtualItem.size}px`,
-                transform: `translateY(${virtualItem.start}px)`,
-              }}
-              className="flex items-center whitespace-nowrap pr-2"
-            >
-              {e.source_table}.{e.source_column} → {e.dest_table}.{e.dest_column} ({e.rule})
-            </li>
-          );
-        })}
-      </ul>
-    </ScrollableRegion>
+      listClassName="text-xs font-mono text-slate-700"
+      itemClassName="flex items-center whitespace-nowrap pr-2"
+      renderItem={renderLineageItem}
+    />
   );
 });
 

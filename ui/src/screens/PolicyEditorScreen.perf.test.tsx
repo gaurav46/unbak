@@ -706,6 +706,11 @@ describe('PolicyEditorScreen table sidebar virtualization (1,000 tables)', () =>
     // Viewport (480px / 36px ~= 14 rows) + overscan (8 * 2 = 16) stays well under 40 mounted rows.
     expect(mountedRows.length).toBeGreaterThan(0);
     expect(mountedRows.length).toBeLessThanOrEqual(40);
+    for (const row of mountedRows) {
+      const idx = Number(row.getAttribute('data-index'));
+      expect(row).toHaveAttribute('aria-setsize', '1000');
+      expect(row).toHaveAttribute('aria-posinset', String(idx + 1));
+    }
     // Sidebar DOM rows remain untouched during column edits.
     expect(sidebarMutations).toBe(0);
     expect(within(tableSidebar).getAllByRole('listitem')).toEqual(initialRowNodes);
@@ -717,6 +722,10 @@ describe('PolicyEditorScreen table sidebar virtualization (1,000 tables)', () =>
     expect(
       within(tableSidebar).getByRole('button', { name: 'dbo.SyntheticLargeTable_0999' }),
     ).toBeInTheDocument();
+    const filteredRows = within(tableSidebar).getAllByRole('listitem');
+    expect(filteredRows).toHaveLength(1);
+    expect(filteredRows[0]).toHaveAttribute('aria-setsize', '1');
+    expect(filteredRows[0]).toHaveAttribute('aria-posinset', '1');
   });
 
   it('skips PolicyTableSidebarList re-renders via React.memo when unrelated parent state updates and synchronizes scroll on search and external selection', () => {
@@ -808,10 +817,22 @@ describe('PolicyEditorScreen table sidebar virtualization (1,000 tables)', () =>
     // External selection of index 500 scrolls the sidebar container down.
     fireEvent.click(screen.getByRole('button', { name: 'External select 0500' }));
     expect(scrollRegion.scrollTop).toBeGreaterThan(0);
+    fireEvent.scroll(scrollRegion);
+    const scrolledRows = within(scrollRegion).getAllByRole('listitem');
+    expect(scrolledRows.length).toBeGreaterThan(0);
+    for (const row of scrolledRows) {
+      const idx = Number(row.getAttribute('data-index'));
+      expect(row).toHaveAttribute('aria-setsize', '1000');
+      expect(row).toHaveAttribute('aria-posinset', String(idx + 1));
+    }
 
-    // Changing search resets scroll offset back to 0.
+    // Changing search resets scroll offset back to 0 and updates ARIA setsize/posinset.
     fireEvent.click(screen.getByRole('button', { name: 'Search 0000' }));
     expect(scrollRegion.scrollTop).toBe(0);
+    const searchedRows = within(scrollRegion).getAllByRole('listitem');
+    expect(searchedRows).toHaveLength(1);
+    expect(searchedRows[0]).toHaveAttribute('aria-setsize', '1');
+    expect(searchedRows[0]).toHaveAttribute('aria-posinset', '1');
 
     // Re-scrolling and toggling atRiskOnly also resets scroll offset to 0.
     scrollRegion.scrollTop = 200;
