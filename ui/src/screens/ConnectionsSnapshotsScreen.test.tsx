@@ -5008,4 +5008,22 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(reloadBtn).toHaveFocus();
     });
   });
+
+  it('highlights the matching Target Sink row when deep-linked via /connections?sinkId=<id>', async () => {
+    const icebergSinkId = '00000000-0000-4000-8003-000000000002';
+    window.history.replaceState(null, '', `/connections?sinkId=${icebergSinkId}`);
+    try {
+      renderAppAs('casey.admin', 'connections');
+      const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+      const icebergLabel = await within(sinksSection).findByText('iceberg-lake');
+      const clickhouseLabel = await within(sinksSection).findByText('clickhouse-lower-env');
+
+      const icebergRow = icebergLabel.closest('[data-selected="true"]');
+      expect(icebergRow).not.toBeNull();
+      expect(icebergRow).toHaveClass('ring-indigo-500/70');
+      expect(clickhouseLabel.closest('[data-selected="true"]')).toBeNull();
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
 });

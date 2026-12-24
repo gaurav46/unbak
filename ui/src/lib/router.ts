@@ -12,6 +12,7 @@ const MAX_ROUTE_PARAM_LENGTH = 256;
 
 interface RouteParams {
   connectionId?: string;
+  sinkId?: string;
   snapshotId?: string;
   policyId?: string;
   versionId?: string;
@@ -61,7 +62,7 @@ const PATH_TO_SCREEN: Record<string, ScreenId> = {
 };
 
 const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]> = {
-  connections: ['connectionId'],
+  connections: ['connectionId', 'sinkId'],
   catalog: ['connectionId', 'snapshotId', 'table', 'view'],
   classifications: ['tab', 'connectionId', 'snapshotId', 'table', 'column'],
   policies: ['policyId', 'table', 'panel'],

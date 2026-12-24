@@ -1067,4 +1067,15 @@ describe('canUserReceiveEvent RBAC parity', () => {
     ).map((t) => t.filter.queryKey);
     expect(snapshotKeys).toContainEqual(['governance', 'readiness']);
   });
+
+  it('invalidates keys, connections credential-keys, and audit on key realtime events', () => {
+    for (const kind of ['key_created', 'key_updated', 'key_deleted', 'key_rotated'] as const) {
+      const keys = resolveRealtimeInvalidations(
+        makeEvent({ kind, screen: 'keys', resource_kind: 'key' }),
+      ).map((t) => t.filter.queryKey);
+      expect(keys).toContainEqual(['keys']);
+      expect(keys).toContainEqual(['connections', 'credential-keys']);
+      expect(keys).toContainEqual(['audit']);
+    }
+  });
 });
