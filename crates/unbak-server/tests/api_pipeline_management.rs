@@ -1870,6 +1870,23 @@ async fn start_run_selected_tables_filters_planning_targets_keys_and_validates()
         "unknown table in selected_tables should return 400: {unknown_body}"
     );
 
+    // 3b. Reject selected_tables exceeding the policy's table count with HTTP 400.
+    let (st, oversized_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "selected_tables": ["public.orders", "public.payments", "public.orders"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "oversized selected_tables should return 400: {oversized_body}"
+    );
+
     // 4. Selective run plans partitions, destination targets, and key_versions only for public.orders.
     let (st, selective_body) = send_json(
         &fx.app,

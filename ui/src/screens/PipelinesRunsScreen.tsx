@@ -2246,10 +2246,9 @@ function RunOptionsModal({
       ? partitionValidation.value
       : DEFAULT_PARTITION_COUNT;
   const plannedPartitionsTotal = selectedCount * effectivePartitionCount;
+  const hasInitialTableScope = Boolean(initialSelectedTables?.length);
   const submitDisabled =
-    !partitionValidation.valid ||
-    noTablesSelected ||
-    (policyVersionQuery.isLoading && Boolean(initialSelectedTables?.length));
+    !partitionValidation.valid || noTablesSelected || (hasInitialTableScope && !hasLoadedTables);
 
   const toggleTable = (tableName: string) => {
     const next = new Set(effectiveSelectedTables);
@@ -2462,11 +2461,16 @@ function RunOptionsModal({
             {policyVersionQuery.isError && (
               <div
                 role="alert"
-                className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
+                className={
+                  hasInitialTableScope
+                    ? 'flex items-center justify-between gap-2 rounded-lg border border-rose-600 bg-rose-50 px-3 py-2 text-[11px] text-rose-800'
+                    : 'flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900'
+                }
               >
                 <span>
-                  Unable to load policy tables: {errorMessage(policyVersionQuery.error)}. You can
-                  still start a full-pipeline run.
+                  {hasInitialTableScope
+                    ? `Unable to verify policy tables for the requested table refresh: ${errorMessage(policyVersionQuery.error)}. Retry loading policy tables before starting this selective run.`
+                    : `Unable to load policy tables: ${errorMessage(policyVersionQuery.error)}. You can still start a full-pipeline run.`}
                 </span>
                 <OutlinedButton
                   type="button"
@@ -2588,7 +2592,9 @@ function RunOptionsModal({
               icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
               className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
             >
-              {isStrictSubset ? 'Start Selective Run' : 'Start Run'}
+              {isStrictSubset || (hasInitialTableScope && !hasLoadedTables)
+                ? 'Start Selective Run'
+                : 'Start Run'}
             </ActionButton>
           </div>
         </div>

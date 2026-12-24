@@ -1102,8 +1102,17 @@ fn validate_selected_tables(
         .map(|t| qualified_table_name(&t.schema_name, &t.table_name))
         .collect();
 
-    let mut seen = HashSet::with_capacity(requested.len());
-    let mut validated = Vec::with_capacity(requested.len());
+    if requested.len() > allowed.len() {
+        return Err(ServerError::BadRequest(format!(
+            "selected_tables contains {} entries, exceeding the {} tables in policy version {}",
+            requested.len(),
+            allowed.len(),
+            pv.version
+        )));
+    }
+
+    let mut seen = HashSet::new();
+    let mut validated = Vec::new();
     for table_id in requested {
         if !seen.insert(table_id.clone()) {
             return Err(ServerError::BadRequest(format!(

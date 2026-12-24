@@ -8032,4 +8032,120 @@ describe('PipelinesRunsScreen', () => {
     const historyBadge = await screen.findByTestId(`run-scope-badge-${selectiveRunId}`);
     expect(historyBadge.textContent).toBe('1 of 2 tables');
   });
+
+  it('disables submit when Refresh table cannot verify policy tables due to a policy fetch error', async () => {
+    const committedRunId = '00000000-0000-4000-800c-000000009200';
+    const committedRun = {
+      id: committedRunId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8003-000000000002',
+      snapshot_id: null,
+      status: 'committed',
+      read_mode: 'selective',
+      stage_id: 'stage-9200',
+      commit_id: 'commit-9200',
+      key_versions: {},
+      rows_in: 1000,
+      rows_out: 1000,
+      bytes_written: 60000,
+      triggered_by: '00000000-0000-4000-8000-000000000002',
+      started_at: '2026-04-01T00:00:00Z',
+      finished_at: '2026-04-01T00:02:00Z',
+      partitions_total: 1,
+      partitions_completed: 1,
+      data_committed: true,
+      post_job_results: [],
+      destination_targets: [],
+      policy_tables_total: 2,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000009201',
+          run_id: committedRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-1',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#0',
+            rows_in: 1000,
+            rows_out: 1000,
+            bytes_written: 60000,
+            artifact_ids: ['a1'],
+          },
+          started_at: '2026-04-01T00:00:05Z',
+          finished_at: '2026-04-01T00:01:00Z',
+        },
+      ],
+    };
+
+    let failPolicyFetch = true;
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([committedRun]))),
+      http.get(`${API_BASE}/runs/:id`, () => HttpResponse.json(committedRun)),
+      http.get(`${API_BASE}/policies/:policyId/export`, () => {
+        if (failPolicyFetch) {
+          return HttpResponse.json(
+            { error: { code: 'not_found', message: 'policy version unavailable' } },
+            { status: 404 },
+          );
+        }
+        return HttpResponse.json({
+          policy_id: '00000000-0000-4000-8002-000000000001',
+          version: {
+            version: 2,
+            status: 'approved',
+            created_by: 'riley.operator',
+            created_at: '2026-04-08T09:00:00Z',
+            definition: {
+              tables: [
+                { schema_name: 'dbo', table_name: 'Patients', columns: [], row_rules: [] },
+                { schema_name: 'dbo', table_name: 'Encounters', columns: [], row_rules: [] },
+              ],
+            },
+          },
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const runsTable = await screen.findByRole('table', { name: /run history/i });
+    const committedRow = within(runsTable)
+      .getAllByRole('row')
+      .find((row) => /committed/i.test(row.textContent ?? ''));
+    expect(committedRow).toBeDefined();
+    await user.click(within(committedRow!).getAllByRole('button')[0]!);
+
+    const refreshBtn = await screen.findByRole('button', {
+      name: /^refresh table dbo\.Patients$/i,
+    });
+    await user.click(refreshBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert.textContent).toMatch(
+      /unable to verify policy tables for the requested table refresh/i,
+    );
+
+    const submitBtn = within(dialog).getByRole('button', { name: /start selective run/i });
+    expect(submitBtn).toBeDisabled();
+
+    // Retrying once policy version loads re-enables the selective run submission.
+    failPolicyFetch = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+    const countLabel = await within(dialog).findByTestId('run-options-table-count');
+    expect(countLabel.textContent).toBe('1 of 2 tables selected');
+    expect(within(dialog).getByRole('button', { name: /start selective run/i })).toBeEnabled();
+  });
 });
