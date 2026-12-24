@@ -43,6 +43,9 @@ export type SchemaChangeSeverity = Schemas['SchemaChangeSeverity'];
 export type SchemaChangeStatus = Schemas['SchemaChangeStatus'];
 export type SchemaChange = Schemas['SchemaChange'];
 export type ResolveSchemaChangeRequest = Schemas['ResolveSchemaChangeRequest'];
+export type ApplyDriftColumnOverride = Schemas['ApplyDriftColumnOverride'];
+export type ApplySchemaChangesToDraftRequest = Schemas['ApplySchemaChangesToDraftRequest'];
+export type ApplySchemaChangesToDraftResponse = Schemas['ApplySchemaChangesToDraftResponse'];
 export type DriftPolicy = Schemas['DriftPolicy'];
 
 export type ClassificationLabel = Schemas['ClassificationLabel'];

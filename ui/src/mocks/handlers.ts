@@ -85,6 +85,8 @@ import type {
   RealtimeEventRouteContext,
   RecommendedColumnRule,
   ResetPasswordRequest,
+  ApplyDriftColumnOverride,
+  ApplySchemaChangesToDraftRequest,
   ResolveSchemaChangeRequest,
   RetryFailedPartitionsRequest,
   ReviewClassificationRequest,
@@ -6683,6 +6685,304 @@ export const handlers: HttpHandler[] = [
     });
     return { ...change };
   }),
+  route(
+    'post',
+    '/schema-changes/apply-to-draft',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'policies:author');
+      const body = await jsonBody<ApplySchemaChangesToDraftRequest>(request);
+      if (!Array.isArray(body.schema_change_ids) || body.schema_change_ids.length === 0) {
+        throw validation('schema_change_ids must contain at least one schema change ID');
+      }
+      const policy = findPolicy(body.policy_id);
+      if (policy.archived_at) {
+        throw conflict(`archived policy \`${policy.name}\` cannot be modified`);
+      }
+
+      const dedupedIds: string[] = [];
+      const seenIds = new Set<string>();
+      for (const id of body.schema_change_ids) {
+        if (!seenIds.has(id)) {
+          seenIds.add(id);
+          dedupedIds.push(id);
+        }
+      }
+
+      const changes = dedupedIds.map((id) => {
+        const ch = state.schemaChanges.find((c) => c.id === id);
+        if (!ch) throw notFound('schema_change', id);
+        if (ch.status === 'resolved') {
+          throw validation(`schema change \`${id}\` is already resolved`);
+        }
+        return ch;
+      });
+
+      const firstConnId = changes[0]?.connection_id;
+      for (const ch of changes) {
+        if (ch.connection_id !== firstConnId) {
+          throw validation(
+            'schema_change_ids cannot mix schema changes from different source connections',
+          );
+        }
+        if (ch.connection_id !== policy.connection_id) {
+          throw validation(
+            `schema change \`${ch.id}\` belongs to a different source connection than target policy \`${policy.name}\``,
+          );
+        }
+      }
+
+      const baseVersion =
+        policy.latest_approved_version ??
+        (policy.latest_version > 0 ? policy.latest_version : null);
+      if (baseVersion === null) {
+        throw conflict(`policy \`${policy.name}\` has no existing version to clone`);
+      }
+      const basePv = findVersion(policy.id, baseVersion);
+      const definition: PolicyDefinition = structuredClone(basePv.definition);
+
+      const overridesByCol = new Map<string, ApplyDriftColumnOverride>();
+      for (const ov of body.column_overrides ?? []) {
+        const key = `${ov.schema_name.trim()}.${ov.table_name.trim()}.${ov.column_name.trim()}`;
+        if (overridesByCol.has(key)) {
+          throw validation(`duplicate column override for \`${key}\``);
+        }
+        overridesByCol.set(key, ov);
+      }
+
+      const resolveMockDefaultAction = (
+        label: ClassificationLabel | null,
+        logicalType: string,
+        columnName: string,
+      ): ColumnAction => {
+        if (!label) return 'drop';
+        if (label === 'public') return 'keep';
+        if (label === 'secret' || label === 'free_text_possible_phi') return 'drop';
+        if (label === 'phi.direct') return 'tokenize';
+        if (label === 'pii') {
+          const lower = columnName.toLowerCase();
+          if (
+            policy.environment === 'lower-env' &&
+            (lower.includes('email') ||
+              lower.includes('name') ||
+              lower.includes('address') ||
+              lower.includes('street') ||
+              lower.includes('city'))
+          ) {
+            return 'fake';
+          }
+          return 'tokenize';
+        }
+        if (label === 'phi.quasi') {
+          const lowerType = logicalType.toLowerCase();
+          return lowerType.includes('date') || lowerType.includes('timestamp')
+            ? 'date_shift'
+            : 'generalize';
+        }
+        return 'redact';
+      };
+
+      const lookupClassification = (
+        snapshotId: string,
+        schemaName: string,
+        tableName: string,
+        colName: string,
+      ): ClassificationLabel | null => {
+        const tableRef = `${schemaName}.${tableName}`;
+        const catalogTables = state.catalogs.get(snapshotId)?.tables ?? [];
+        const tbl = catalogTables.find(
+          (t) => t.schema_name === schemaName && t.table_name === tableName,
+        );
+        const col = tbl?.columns.find((c) => c.name === colName);
+        if (col?.classification_label) {
+          return col.classification_label as ClassificationLabel;
+        }
+        const sug = state.suggestions.find(
+          (s) =>
+            s.snapshot_id === snapshotId && s.table_ref === tableRef && s.column_name === colName,
+        );
+        return sug ? sug.suggested_label : null;
+      };
+
+      const buildAddedRule = (
+        snapshotId: string,
+        schemaName: string,
+        tableName: string,
+        colName: string,
+        logicalType: string,
+      ): PolicyColumnRule => {
+        const detected = lookupClassification(snapshotId, schemaName, tableName, colName);
+        const ov = overridesByCol.get(`${schemaName}.${tableName}.${colName}`);
+        if (ov) {
+          return {
+            column: colName,
+            classification:
+              ov.classification ??
+              detected ??
+              (policy.environment === 'lower-env' ? 'confidential' : null),
+            action: ov.action,
+            entity_type: null,
+            key_name: ov.key_name ?? null,
+            ...(ov.transform_params ? { transform_params: ov.transform_params } : {}),
+          };
+        }
+        return {
+          column: colName,
+          classification: detected ?? (policy.environment === 'lower-env' ? 'confidential' : null),
+          action: resolveMockDefaultAction(detected, logicalType, colName),
+          entity_type: null,
+          key_name: null,
+        };
+      };
+
+      for (const ch of changes) {
+        if (ch.change_kind === 'column_added' && ch.column_name) {
+          const rule = buildAddedRule(
+            ch.snapshot_id,
+            ch.schema_name,
+            ch.table_name,
+            ch.column_name,
+            ch.new_logical_type ?? ch.new_native_type ?? 'utf8',
+          );
+          const tbl = definition.tables.find(
+            (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+          );
+          if (tbl) {
+            const idx = tbl.columns.findIndex((c) => c.column === ch.column_name);
+            if (idx >= 0) tbl.columns[idx] = rule;
+            else tbl.columns.push(rule);
+          } else {
+            definition.tables.push({
+              schema_name: ch.schema_name,
+              table_name: ch.table_name,
+              mode: 'de_identify',
+              entity_type: null,
+              entity_key_column: null,
+              columns: [rule],
+              rows: [],
+            });
+          }
+        } else if (ch.change_kind === 'table_added') {
+          const catTbl = (state.catalogs.get(ch.snapshot_id)?.tables ?? []).find(
+            (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+          );
+          const newCols = (catTbl?.columns ?? []).map((c) =>
+            buildAddedRule(ch.snapshot_id, ch.schema_name, ch.table_name, c.name, c.logical_type),
+          );
+          if (newCols.length === 0) {
+            throw validation(
+              `table \`${ch.schema_name}.${ch.table_name}\` has no catalog columns in snapshot`,
+            );
+          }
+          const existingTbl = definition.tables.find(
+            (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+          );
+          if (existingTbl) {
+            for (const colRule of newCols) {
+              const idx = existingTbl.columns.findIndex((c) => c.column === colRule.column);
+              if (idx < 0) existingTbl.columns.push(colRule);
+            }
+          } else {
+            definition.tables.push({
+              schema_name: ch.schema_name,
+              table_name: ch.table_name,
+              mode: 'de_identify',
+              entity_type: null,
+              entity_key_column: null,
+              columns: newCols,
+              rows: [],
+            });
+          }
+        } else if (ch.change_kind === 'column_removed' && ch.column_name) {
+          const tblIdx = definition.tables.findIndex(
+            (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+          );
+          if (tblIdx >= 0) {
+            const tbl = definition.tables[tblIdx]!;
+            tbl.columns = tbl.columns.filter((c) => c.column !== ch.column_name);
+            for (const row of tbl.rows ?? []) {
+              if (row.column_overrides && ch.column_name in row.column_overrides) {
+                delete row.column_overrides[ch.column_name];
+              }
+            }
+            if (tbl.columns.length === 0) {
+              definition.tables.splice(tblIdx, 1);
+            }
+          }
+        } else if (ch.change_kind === 'table_removed') {
+          definition.tables = definition.tables.filter(
+            (t) => !(t.schema_name === ch.schema_name && t.table_name === ch.table_name),
+          );
+        } else if (ch.column_name) {
+          const ov = overridesByCol.get(`${ch.schema_name}.${ch.table_name}.${ch.column_name}`);
+          if (ov) {
+            const tbl = definition.tables.find(
+              (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+            );
+            const col = tbl?.columns.find((c) => c.column === ch.column_name);
+            if (col) {
+              col.action = ov.action;
+              if (ov.classification) col.classification = ov.classification;
+              if (ov.key_name !== undefined) col.key_name = ov.key_name;
+              if (ov.transform_params !== undefined) col.transform_params = ov.transform_params;
+            }
+          }
+        }
+      }
+
+      const problem = validatePolicyDefinition(policy.environment, definition);
+      if (problem) throw validation(problem);
+
+      policy.latest_version += 1;
+      policy.latest_version_state = 'draft';
+      const created = {
+        id: nextMockId(MOCK_ID_KIND.policyVersion),
+        policy_id: policy.id,
+        version: policy.latest_version,
+        definition,
+        definition_hash: definitionHash(definition),
+        state: 'draft' as const,
+        author_id: caller.id,
+        created_at: new Date().toISOString(),
+        submitted_at: null,
+        finalized_at: null,
+      };
+      state.policyVersions.push(created);
+
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'schema_change.apply_to_draft',
+        resource_kind: 'policy_version',
+        resource_id: created.id,
+        metadata: {
+          policy_id: policy.id,
+          policy_name: policy.name,
+          version: created.version,
+          base_version: baseVersion,
+          definition_hash: created.definition_hash,
+          schema_change_ids: dedupedIds,
+        },
+      });
+
+      emitMockEvent(caller, {
+        kind: 'policy_version_created',
+        resourceKind: 'policy_version',
+        resourceId: created.id,
+        parentId: policy.id,
+        summary: `${caller.username} staged draft policy "${policy.name}" v${created.version} from ${dedupedIds.length} schema ${dedupedIds.length === 1 ? 'change' : 'changes'}`,
+        severity: 'info',
+      });
+
+      return {
+        policy_id: policy.id,
+        policy_name: policy.name,
+        base_version: baseVersion,
+        draft_version: enrichMockPolicyVersion(created),
+        applied_schema_change_ids: dedupedIds,
+      };
+    },
+    { status: 201 },
+  ),
 
   // --- pipelines and runs ---------------------------------------------------------------------
   route('get', '/pipelines', ({ request, caller }) => {

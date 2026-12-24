@@ -1416,6 +1416,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/schema-changes/apply-to-draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clone a policy's latest approved definition, apply selected schema drift changes with safe defaults or overrides into a new Draft PolicyVersion, and record a linked audit event (policies:author) */
+        post: operations["applySchemaChangesToDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/schema-changes/{id}/resolve": {
         parameters: {
             query?: never;
@@ -1978,6 +1995,29 @@ export interface components {
             revoked_at?: string | null;
             scopes?: components["schemas"]["Permission"][] | null;
             status: components["schemas"]["ApiTokenStatus"];
+        };
+        ApplyDriftColumnOverride: {
+            action: components["schemas"]["ColumnAction"];
+            classification?: components["schemas"]["ClassificationLabel"] | null;
+            column_name: string;
+            key_name?: string | null;
+            schema_name: string;
+            table_name: string;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
+        ApplySchemaChangesToDraftRequest: {
+            column_overrides?: components["schemas"]["ApplyDriftColumnOverride"][];
+            /** Format: uuid */
+            policy_id: string;
+            schema_change_ids: string[];
+        };
+        ApplySchemaChangesToDraftResponse: {
+            applied_schema_change_ids: string[];
+            base_version: number | null;
+            draft_version: components["schemas"]["PolicyVersion"];
+            /** Format: uuid */
+            policy_id: string;
+            policy_name: string;
         };
         /** @enum {string} */
         ApprovalDecision: "approved" | "rejected";
@@ -11608,6 +11648,91 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SchemaChange"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    applySchemaChangesToDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApplySchemaChangesToDraftRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApplySchemaChangesToDraftResponse"];
+                };
+            };
+            /** @description Empty schema_change_ids, mixed source connections, invalid column override, or lower-env governance violation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */

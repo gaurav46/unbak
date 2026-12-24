@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronUp,
   ExternalLink,
+  FilePlus2,
   GitCompareArrows,
   Search,
   ShieldAlert,
@@ -16,11 +17,14 @@ import { errorMessage } from '../api/client';
 import {
   useBulkResolveSchemaChanges,
   usePipelines,
+  usePolicies,
   useResolveSchemaChange,
   useSchemaChanges,
 } from '../api/hooks';
 import type {
+  ApplySchemaChangesToDraftResponse,
   DriftPolicy,
+  Policy,
   SchemaChange,
   SchemaChangeKind,
   SchemaChangeSeverity,
@@ -30,6 +34,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { ApplyDriftToDraftDrawer } from './ApplyDriftToDraftDrawer';
 import { AsyncSection } from './AsyncSection';
 import { DetailPopover } from './DetailPopover';
 import { EmptyState } from './EmptyState';
@@ -193,6 +198,19 @@ export function SchemaChangesPanel({
   const [prunedSelectionNotice, setPrunedSelectionNotice] = useState<string | null>(null);
   const [confirmBreakingBulk, setConfirmBreakingBulk] = useState(false);
 
+  const [applyDrawerState, setApplyDrawerState] = useState<{
+    openKey: number;
+    changes: readonly SchemaChange[];
+    fromBulk: boolean;
+  } | null>(null);
+  const [stagedDraftBanner, setStagedDraftBanner] = useState<{
+    policyId: string;
+    policyName: string;
+    draftVersion: number;
+    appliedCount: number;
+    tableKey?: string;
+  } | null>(null);
+
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const triageNoteInputRef = useRef<HTMLInputElement | null>(null);
@@ -212,8 +230,47 @@ export function SchemaChangesPanel({
     enabled: canReadCatalog && Boolean(connectionId || snapshotId),
   });
   const pipelinesQuery = usePipelines(canReadCatalog);
+  const policiesQuery = usePolicies(canReadCatalog && canAuthorPolicies);
   const resolveMutation = useResolveSchemaChange();
   const bulkResolveMutation = useBulkResolveSchemaChanges();
+
+  const activePolicies = useMemo(
+    () => (policiesQuery.data ?? []).filter((p) => !p.archived_at && p.latest_version > 0),
+    [policiesQuery.data],
+  );
+
+  const resolveCandidatePolicies = (
+    changes: readonly SchemaChange[],
+  ): { policies: Policy[]; defaultPolicyId: string | null; mixedConnections: boolean } => {
+    if (changes.length === 0) {
+      return { policies: [], defaultPolicyId: null, mixedConnections: false };
+    }
+    const connIds = new Set(changes.map((c) => c.connection_id));
+    if (connIds.size > 1) {
+      return { policies: [], defaultPolicyId: null, mixedConnections: true };
+    }
+    const targetConnId = changes[0]!.connection_id;
+    const impactedOrder: string[] = [];
+    const impactedSet = new Set<string>();
+    for (const ch of changes) {
+      for (const pol of ch.affected_policies) {
+        if (!impactedSet.has(pol.policy_id)) {
+          impactedSet.add(pol.policy_id);
+          impactedOrder.push(pol.policy_id);
+        }
+      }
+    }
+    const matching = activePolicies.filter((p) => p.connection_id === targetConnId);
+    matching.sort((a, b) => {
+      const aImpacted = impactedSet.has(a.id) ? 0 : 1;
+      const bImpacted = impactedSet.has(b.id) ? 0 : 1;
+      if (aImpacted !== bImpacted) return aImpacted - bImpacted;
+      return a.name.localeCompare(b.name);
+    });
+    const defaultPolicyId =
+      impactedOrder.find((id) => matching.some((p) => p.id === id)) ?? matching[0]?.id ?? null;
+    return { policies: matching, defaultPolicyId, mixedConnections: false };
+  };
 
   const allChanges = useMemo(() => changesQuery.data ?? [], [changesQuery.data]);
 
@@ -314,6 +371,54 @@ export function SchemaChangesPanel({
     }
     return parts;
   }, [selectedBreakingCount, selectedAcknowledgedCount]);
+
+  const bulkCandidateTarget = useMemo(
+    () => resolveCandidatePolicies(activeSelectedChanges),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeSelectedChanges, activePolicies],
+  );
+
+  const activeDrawerTarget = useMemo(
+    () =>
+      applyDrawerState
+        ? resolveCandidatePolicies(applyDrawerState.changes)
+        : { policies: [], defaultPolicyId: null, mixedConnections: false },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [applyDrawerState, activePolicies],
+  );
+
+  const handleOpenApplyDrawer = (changes: readonly SchemaChange[], fromBulk: boolean) => {
+    setActionError(null);
+    setApplyDrawerState((prev) => ({
+      openKey: (prev?.openKey ?? 0) + 1,
+      changes,
+      fromBulk,
+    }));
+  };
+
+  const handleDraftStaged = (
+    result: ApplySchemaChangesToDraftResponse,
+    firstTableKey: string | undefined,
+  ) => {
+    const wasBulk = Boolean(applyDrawerState?.fromBulk);
+    setApplyDrawerState(null);
+    if (wasBulk) {
+      armBulkFocusRestore();
+      setSelectedIds(new Set());
+      setBulkNote('');
+      setConfirmBreakingBulk(false);
+    }
+    setStagedDraftBanner({
+      policyId: result.policy_id,
+      policyName: result.policy_name,
+      draftVersion: result.draft_version.version,
+      appliedCount: result.applied_schema_change_ids.length,
+      tableKey: firstTableKey,
+    });
+    announce(
+      `Staged Draft v${result.draft_version.version} on ${result.policy_name} from ${result.applied_schema_change_ids.length} schema ${result.applied_schema_change_ids.length === 1 ? 'change' : 'changes'}`,
+    );
+  };
 
   const applyFilterChange = (nextPatch: Partial<SchemaChangeFilters>) => {
     const nextFilters: SchemaChangeFilters = {
@@ -742,6 +847,51 @@ export function SchemaChangesPanel({
             {actionError}
           </div>
         )}
+
+        {stagedDraftBanner && (
+          <div
+            data-testid="staged-draft-banner"
+            role="status"
+            className="rounded-lg border border-emerald-300 bg-emerald-50 px-3.5 py-2.5 text-xs text-emerald-950 flex flex-wrap items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
+              <span>
+                Staged{' '}
+                <span className="font-mono font-semibold">
+                  Draft v{stagedDraftBanner.draftVersion}
+                </span>{' '}
+                on <span className="font-semibold">{stagedDraftBanner.policyName}</span> from{' '}
+                {stagedDraftBanner.appliedCount} schema{' '}
+                {stagedDraftBanner.appliedCount === 1 ? 'change' : 'changes'}. Four-eyes approval is
+                required before runs use it.
+              </span>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              {onOpenPolicy && (
+                <OutlinedButton
+                  tone="primary"
+                  onClick={() =>
+                    onOpenPolicy(stagedDraftBanner.policyId, stagedDraftBanner.tableKey)
+                  }
+                  className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                >
+                  <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                  {`Open Draft v${stagedDraftBanner.draftVersion} in Policy Editor`}
+                </OutlinedButton>
+              )}
+              <button
+                type="button"
+                aria-label="Dismiss staged draft notice"
+                onClick={() => setStagedDraftBanner(null)}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+                Dismiss
+              </button>
+            </div>
+          </div>
+        )}
       </div>
 
       {/* Inline Bulk Action Bar */}
@@ -778,6 +928,25 @@ export function SchemaChangesPanel({
 
             <div className="flex flex-wrap items-center gap-2">
               <ActionButton
+                tone="primary"
+                disabled={
+                  isBulkPending ||
+                  bulkCandidateTarget.mixedConnections ||
+                  bulkCandidateTarget.policies.length === 0
+                }
+                disabledReason={
+                  bulkCandidateTarget.mixedConnections
+                    ? 'Cannot apply schema changes from multiple source connections into a single policy draft.'
+                    : bulkCandidateTarget.policies.length === 0
+                      ? 'No active policy with an existing version exists on this source connection.'
+                      : undefined
+                }
+                onClick={() => handleOpenApplyDrawer(activeSelectedChanges, true)}
+                className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
+              >
+                {`Apply to Draft Policy (${activeSelectedIds.length})`}
+              </ActionButton>
+              <ActionButton
                 tone="outlined-primary"
                 pending={bulkPendingStatus === 'acknowledged'}
                 pendingLabel="Acknowledging…"
@@ -799,7 +968,7 @@ export function SchemaChangesPanel({
                 {`Acknowledge (${eligibleAcknowledgeIds.length})`}
               </ActionButton>
               <ActionButton
-                tone="primary"
+                tone="outlined-primary"
                 pending={bulkPendingStatus === 'resolved'}
                 pendingLabel="Resolving…"
                 disabled={isBulkPending || (requiresBreakingConfirmation && !confirmBreakingBulk)}
@@ -1161,17 +1330,37 @@ export function SchemaChangesPanel({
                               </div>
                             ) : (
                               <div className="inline-flex flex-col items-end gap-1.5">
-                                {primaryPolicy && onOpenPolicy && (
-                                  <OutlinedButton
-                                    ref={setRowActionRef(`${change.id}:open-policy`)}
-                                    tone="primary"
-                                    onClick={() => onOpenPolicy(primaryPolicy.policy_id, tableKey)}
-                                    className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
-                                  >
-                                    <ExternalLink className="h-3 w-3" aria-hidden="true" />
-                                    Open in Policy
-                                  </OutlinedButton>
-                                )}
+                                <div className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
+                                  {canAuthorPolicies &&
+                                    isTriageable &&
+                                    activePolicies.some(
+                                      (p) => p.connection_id === change.connection_id,
+                                    ) && (
+                                      <OutlinedButton
+                                        ref={setRowActionRef(`${change.id}:apply-draft`)}
+                                        tone="primary"
+                                        disabled={isBulkPending}
+                                        onClick={() => handleOpenApplyDrawer([change], false)}
+                                        className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                                      >
+                                        <FilePlus2 className="h-3 w-3" aria-hidden="true" />
+                                        Apply to Draft
+                                      </OutlinedButton>
+                                    )}
+                                  {primaryPolicy && onOpenPolicy && (
+                                    <OutlinedButton
+                                      ref={setRowActionRef(`${change.id}:open-policy`)}
+                                      tone="primary"
+                                      onClick={() =>
+                                        onOpenPolicy(primaryPolicy.policy_id, tableKey)
+                                      }
+                                      className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                                    >
+                                      <ExternalLink className="h-3 w-3" aria-hidden="true" />
+                                      Open in Policy
+                                    </OutlinedButton>
+                                  )}
+                                </div>
                                 {canAuthorPolicies && isTriageable && (
                                   <div className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
                                     {change.status === 'unresolved' && (
@@ -1223,6 +1412,16 @@ export function SchemaChangesPanel({
           </AsyncSection>
         )}
       </div>
+      <ApplyDriftToDraftDrawer
+        open={Boolean(applyDrawerState)}
+        openKey={applyDrawerState?.openKey ?? 0}
+        changes={applyDrawerState?.changes ?? []}
+        candidatePolicies={activeDrawerTarget.policies}
+        defaultPolicyId={activeDrawerTarget.defaultPolicyId}
+        snapshotId={snapshotId}
+        onClose={() => setApplyDrawerState(null)}
+        onStaged={handleDraftStaged}
+      />
     </section>
   );
 }

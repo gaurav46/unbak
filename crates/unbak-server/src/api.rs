@@ -33,12 +33,12 @@ use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
 use crate::models::{
-    AbortRunRequest, ActiveSessionSummary, ApiTokenSummary, ApprovalDecisionRequest,
-    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogResponse,
-    ChangePasswordRequest, ChangePasswordResponse, ClassificationRecord,
-    ClassificationRulePackRecord, ClassificationSuggestion, ClonePipelineRequest,
-    ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
+    AbortRunRequest, ActiveSessionSummary, ApiTokenSummary, ApplySchemaChangesToDraftRequest,
+    ApplySchemaChangesToDraftResponse, ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry,
+    AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleRequest,
+    BulkPipelineScheduleResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
+    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
+    ClonePipelineRequest, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
     CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
     ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
     CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
@@ -575,6 +575,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/snapshots/{id}/catalog", get(get_catalog))
         .route("/api/schema-changes", get(list_schema_changes))
+        .route(
+            "/api/schema-changes/apply-to-draft",
+            post(apply_schema_changes_to_draft),
+        )
         .route(
             "/api/schema-changes/{id}/resolve",
             post(resolve_schema_change),
@@ -2366,6 +2370,38 @@ async fn resolve_schema_change(
         .resolve_schema_change(&user, change_id, req)
         .await?;
     Ok(Json(updated))
+}
+
+async fn apply_schema_changes_to_draft(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<ApplySchemaChangesToDraftRequest>,
+) -> Result<(StatusCode, Json<ApplySchemaChangesToDraftResponse>)> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let staged = state
+        .store
+        .apply_schema_changes_to_draft(&user, req)
+        .await?;
+    let count = staged.applied_schema_change_ids.len();
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PolicyVersionCreated,
+        "policy_version",
+        staged.draft_version.id.to_string(),
+        Some(staged.policy_id.to_string()),
+        format!(
+            "{} staged draft policy \"{}\" v{} from {} schema {}",
+            user.profile.username,
+            staged.policy_name,
+            staged.draft_version.version,
+            count,
+            if count == 1 { "change" } else { "changes" },
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok((StatusCode::CREATED, Json(staged)))
 }
 
 async fn upsert_doc(
