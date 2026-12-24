@@ -13,10 +13,11 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use unbak_server::events::RealtimeEventKind;
 use unbak_server::models::{
-    AuditVerifyResponse, CatalogColumnDto, CatalogTableDto, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, DiscoveryJob, DriftPolicy, DryRunResponse,
-    LeaseDiscoveryJobResponse, LoginResponse, Pipeline, Policy, PolicyVersion, Role, Run,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    ApplySchemaChangesToDraftResponse, AuditListResponse, AuditVerifyResponse, CatalogColumnDto,
+    CatalogTableDto, ColumnAction, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    DiscoveryJob, DriftPolicy, DryRunResponse, LeaseDiscoveryJobResponse, LoginResponse, Pipeline,
+    Policy, PolicyVersion, PolicyVersionState, Role, Run, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
 };
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
@@ -727,4 +728,618 @@ async fn schema_drift_ledger_pipeline_gates_idempotent_retry_and_auto_resolve() 
     let verified: AuditVerifyResponse = serde_json::from_value(verify_val).expect("verify");
     assert!(verified.chain_valid);
     assert!(verified.pqc_signatures_valid);
+}
+
+#[tokio::test]
+async fn apply_schema_changes_to_draft_lifecycle_and_guardrails() {
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState::new(store.clone());
+    let app = build_router(state);
+
+    let viewer_tok = create_and_login(
+        &app,
+        &store,
+        "viewer.apply",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::Viewer],
+    )
+    .await;
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "steward.apply",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::DataSteward],
+    )
+    .await;
+    let approver_tok = create_and_login(
+        &app,
+        &store,
+        "approver.apply",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::Approver],
+    )
+    .await;
+    let dual_tok = create_and_login(
+        &app,
+        &store,
+        "dual.apply",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::DataSteward, Role::Approver],
+    )
+    .await;
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.apply",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::Operator],
+    )
+    .await;
+    let admin_tok = create_and_login(
+        &app,
+        &store,
+        "admin.apply",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::Admin],
+    )
+    .await;
+
+    // Create two connections and one sink so we can verify mixed-connection rejection.
+    let (status, conn1_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "apply-conn-1",
+            "kind": "mssql_bak",
+            "config": { "path": "/backups/apply1.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn1_id: Uuid = serde_json::from_value(conn1_val["id"].clone()).expect("conn1_id");
+
+    let (status, conn2_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "apply-conn-2",
+            "kind": "mssql_bak",
+            "config": { "path": "/backups/apply2.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn2_id: Uuid = serde_json::from_value(conn2_val["id"].clone()).expect("conn2_id");
+
+    let (status, sink_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "apply-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://127.0.0.1:8123", "database": "apply_deid" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink_val["id"].clone()).expect("sink_id");
+
+    let make_col = |name: &str, logical: &str, native: &str, cls: Option<&str>| CatalogColumnDto {
+        id: Uuid::new_v4(),
+        name: name.to_owned(),
+        ordinal: 0,
+        native_type: native.to_owned(),
+        logical_type: logical.to_owned(),
+        nullable: true,
+        is_primary_key: name == "patient_id",
+        unsupported_reason: None,
+        description: None,
+        classification_label: cls.map(str::to_owned),
+    };
+
+    // Baseline snapshot on conn1.
+    let snap1_tables = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "Patients".to_owned(),
+        primary_key: vec!["patient_id".to_owned()],
+        estimated_rows: Some(100),
+        estimated_bytes: Some(16_384),
+        description: None,
+        columns: vec![
+            make_col("patient_id", "int64", "bigint", Some("phi.direct")),
+            make_col("legacy_fax", "utf8", "varchar(32)", Some("pii")),
+        ],
+        foreign_keys: Vec::new(),
+    }];
+    run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn1_id,
+        "worker-apply-1",
+        "apply-snap-1",
+        snap1_tables,
+    )
+    .await;
+
+    // Create & approve policy v1 on conn1 (lower-env).
+    let (status, policy_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "apply-drift-policy",
+            "description": "Synthetic policy for apply-to-draft test",
+            "connection_id": conn1_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let policy: Policy = serde_json::from_value(policy_val).expect("policy");
+
+    let (status, pv1_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{}/versions", policy.id),
+        Some(&steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "Patients",
+                    "columns": [
+                        { "column": "patient_id", "action": "tokenize", "classification": "phi.direct", "key_name": "patient-key" },
+                        { "column": "legacy_fax", "action": "redact", "classification": "pii" }
+                    ],
+                    "rows": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let pv1: PolicyVersion = serde_json::from_value(pv1_val).expect("pv1");
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/policies/{}/versions/{}/submit",
+            policy.id, pv1.version
+        ),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/policies/{}/versions/{}/approve",
+            policy.id, pv1.version
+        ),
+        Some(&approver_tok),
+        Some(json!({ "comment": "Initial v1 approval" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Snapshot 2 on conn1: remove legacy_fax, add unclassified loyalty_tier, add PII referral_email, add new table dbo.AuditNotes.
+    let snap2_tables = vec![
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Patients".to_owned(),
+            primary_key: vec!["patient_id".to_owned()],
+            estimated_rows: Some(120),
+            estimated_bytes: Some(20_480),
+            description: None,
+            columns: vec![
+                make_col("patient_id", "int64", "bigint", Some("phi.direct")),
+                make_col("loyalty_tier", "utf8", "varchar(32)", None),
+                make_col("referral_email", "utf8", "varchar(128)", Some("pii")),
+            ],
+            foreign_keys: Vec::new(),
+        },
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "AuditNotes".to_owned(),
+            primary_key: vec!["note_id".to_owned()],
+            estimated_rows: Some(50),
+            estimated_bytes: Some(8_192),
+            description: None,
+            columns: vec![
+                make_col("note_id", "int64", "bigint", Some("public")),
+                make_col(
+                    "free_notes",
+                    "utf8",
+                    "varchar(max)",
+                    Some("free_text_possible_phi"),
+                ),
+            ],
+            foreign_keys: Vec::new(),
+        },
+    ];
+    let (_, _, snap2) = run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn1_id,
+        "worker-apply-1",
+        "apply-snap-2",
+        snap2_tables,
+    )
+    .await;
+
+    // Also create a schema change on conn2 to verify mixed-connection rejection.
+    run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn2_id,
+        "worker-apply-2",
+        "conn2-snap-1",
+        vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Orders".to_owned(),
+            primary_key: vec!["order_id".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1024),
+            description: None,
+            columns: vec![make_col("order_id", "int64", "bigint", Some("public"))],
+            foreign_keys: Vec::new(),
+        }],
+    )
+    .await;
+    let (_, _, conn2_snap2) = run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn2_id,
+        "worker-apply-2",
+        "conn2-snap-2",
+        vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Orders".to_owned(),
+            primary_key: vec!["order_id".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1024),
+            description: None,
+            columns: vec![
+                make_col("order_id", "int64", "bigint", Some("public")),
+                make_col("promo_code", "utf8", "varchar(32)", None),
+            ],
+            foreign_keys: Vec::new(),
+        }],
+    )
+    .await;
+
+    let (status, conn1_changes_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes?snapshot_id={}", snap2.snapshot.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let conn1_changes: Vec<SchemaChange> =
+        serde_json::from_value(conn1_changes_val).expect("conn1_changes");
+    let removed_fax = conn1_changes
+        .iter()
+        .find(|c| {
+            c.change_kind == SchemaChangeKind::ColumnRemoved
+                && c.column_name.as_deref() == Some("legacy_fax")
+        })
+        .expect("removed_fax");
+    let added_loyalty = conn1_changes
+        .iter()
+        .find(|c| {
+            c.change_kind == SchemaChangeKind::ColumnAdded
+                && c.column_name.as_deref() == Some("loyalty_tier")
+        })
+        .expect("added_loyalty");
+    let added_email = conn1_changes
+        .iter()
+        .find(|c| {
+            c.change_kind == SchemaChangeKind::ColumnAdded
+                && c.column_name.as_deref() == Some("referral_email")
+        })
+        .expect("added_email");
+    let added_table = conn1_changes
+        .iter()
+        .find(|c| c.change_kind == SchemaChangeKind::TableAdded && c.table_name == "AuditNotes")
+        .expect("added_table");
+
+    let (status, conn2_changes_val) = send_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/schema-changes?snapshot_id={}",
+            conn2_snap2.snapshot.id
+        ),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let conn2_changes: Vec<SchemaChange> =
+        serde_json::from_value(conn2_changes_val).expect("conn2_changes");
+    let conn2_change = conn2_changes.first().expect("conn2_change");
+
+    // 1. Viewer lacks policies:author -> 403 Forbidden.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/apply-to-draft",
+        Some(&viewer_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": [added_loyalty.id],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 2. Empty schema_change_ids -> 422.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/apply-to-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 3. Mixed source connections -> 422.
+    let (status, mixed_err) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/apply-to-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": [added_loyalty.id, conn2_change.id],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        mixed_err
+            .to_string()
+            .contains("different source connections"),
+        "expected mixed connection error, got {mixed_err}"
+    );
+
+    // 4. Lower-env guard still forbids `keep` override on sensitive PII/PHI column.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/apply-to-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": [added_email.id],
+            "column_overrides": [{
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "column_name": "referral_email",
+                "action": "keep",
+                "classification": "phi.direct"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // 5. Stage a Draft v2 with dual-role user applying removed_fax, added_loyalty (no override -> safe Drop),
+    //    added_email (classified PII -> safe Fake in lower-env), and added_table (AuditNotes).
+    let (status, staged_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/apply-to-draft",
+        Some(&dual_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": [removed_fax.id, added_loyalty.id, added_email.id, added_table.id],
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "unexpected response: {staged_val}"
+    );
+    let staged: ApplySchemaChangesToDraftResponse =
+        serde_json::from_value(staged_val).expect("staged response");
+    assert_eq!(staged.policy_id, policy.id);
+    assert_eq!(staged.base_version, Some(1));
+    assert_eq!(staged.draft_version.version, 2);
+    assert_eq!(staged.draft_version.state, PolicyVersionState::Draft);
+    assert_eq!(staged.applied_schema_change_ids.len(), 4);
+
+    let patients_tbl = staged
+        .draft_version
+        .definition
+        .tables
+        .iter()
+        .find(|t| t.schema_name == "dbo" && t.table_name == "Patients")
+        .expect("Patients table");
+    // legacy_fax removed
+    assert!(
+        !patients_tbl
+            .columns
+            .iter()
+            .any(|c| c.column == "legacy_fax"),
+        "stale legacy_fax rule should be pruned"
+    );
+    // loyalty_tier (unclassified) defaults to explicit exclusion (`drop`), never raw `keep`
+    let loyalty_rule = patients_tbl
+        .columns
+        .iter()
+        .find(|c| c.column == "loyalty_tier")
+        .expect("loyalty_tier rule");
+    assert_eq!(loyalty_rule.action, ColumnAction::Drop);
+    // referral_email (pii + email in lower-env) defaults to `fake`
+    let email_rule = patients_tbl
+        .columns
+        .iter()
+        .find(|c| c.column == "referral_email")
+        .expect("referral_email rule");
+    assert_eq!(email_rule.action, ColumnAction::Fake);
+
+    // AuditNotes table added with safe defaults (note_id=public->keep, free_notes=free_text_possible_phi->drop)
+    let notes_tbl = staged
+        .draft_version
+        .definition
+        .tables
+        .iter()
+        .find(|t| t.schema_name == "dbo" && t.table_name == "AuditNotes")
+        .expect("AuditNotes table");
+    let free_notes_rule = notes_tbl
+        .columns
+        .iter()
+        .find(|c| c.column == "free_notes")
+        .expect("free_notes rule");
+    assert_eq!(free_notes_rule.action, ColumnAction::Drop);
+
+    // 5b. Verify explicit per-column override works on a follow-up draft v3 (e.g. overriding loyalty_tier -> redact).
+    let (status, staged_override_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/apply-to-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": [added_loyalty.id],
+            "column_overrides": [{
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "column_name": "loyalty_tier",
+                "action": "redact"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let staged_override: ApplySchemaChangesToDraftResponse =
+        serde_json::from_value(staged_override_val).expect("staged_override");
+    assert_eq!(staged_override.draft_version.version, 3);
+    let override_loyalty = staged_override
+        .draft_version
+        .definition
+        .tables
+        .iter()
+        .find(|t| t.schema_name == "dbo" && t.table_name == "Patients")
+        .expect("Patients table in v3")
+        .columns
+        .iter()
+        .find(|c| c.column == "loyalty_tier")
+        .expect("loyalty_tier in v3");
+    assert_eq!(override_loyalty.action, ColumnAction::Redact);
+
+    // 6. Verify audit log entry links the new draft PolicyVersion to applied schema_change_ids.
+    let (status, audit_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?action=schema_change.apply_to_draft",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let audit_resp: AuditListResponse = serde_json::from_value(audit_val).expect("audit_resp");
+    assert_eq!(audit_resp.entries.len(), 2);
+    let entry = audit_resp
+        .entries
+        .iter()
+        .find(|e| e.resource_id == staged.draft_version.id.to_string())
+        .expect("audit entry for v2 draft");
+    assert_eq!(entry.resource_kind, "policy_version");
+    assert_eq!(
+        entry.metadata["schema_change_ids"].as_array().map(Vec::len),
+        Some(4)
+    );
+
+    // 7. Submit v2 and verify four-eyes blocks self-approval by dual_tok, while distinct approver_tok
+    //    succeeds and auto-resolves the addressed schema changes.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{}/versions/2/submit", policy.id),
+        Some(&dual_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{}/versions/2/approve", policy.id),
+        Some(&dual_tok),
+        Some(json!({ "comment": "Self-approval attempt" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "enforce_four_eyes must reject self-approval of staged drift draft"
+    );
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{}/versions/2/approve", policy.id),
+        Some(&approver_tok),
+        Some(json!({ "comment": "Peer-approved staged drift draft" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, post_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes?snapshot_id={}", snap2.snapshot.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let post_changes: Vec<SchemaChange> = serde_json::from_value(post_val).expect("post_changes");
+    for cid in [
+        removed_fax.id,
+        added_loyalty.id,
+        added_email.id,
+        added_table.id,
+    ] {
+        let ch = post_changes.iter().find(|c| c.id == cid).expect("change");
+        assert_eq!(
+            ch.status,
+            SchemaChangeStatus::Resolved,
+            "expected schema change {:?} ({:?}) to auto-resolve after peer approval",
+            ch.column_name.as_deref().unwrap_or(&ch.table_name),
+            ch.change_kind
+        );
+    }
 }

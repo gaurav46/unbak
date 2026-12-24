@@ -711,7 +711,6 @@ describe('Schema drift ledger UI', () => {
 
   it('omits the green No unresolved drift badge when no snapshot is selected', async () => {
     server.use(http.get(`${API_BASE}/connections`, () => HttpResponse.json([])));
-
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'catalog');
 
@@ -1234,5 +1233,104 @@ describe('Schema drift ledger UI', () => {
     await waitFor(() => {
       expect(selectAll).toHaveFocus();
     });
+  });
+
+  it('stages a draft policy from bulk-selected added columns with transform override and opens the draft in Policy Editor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('preferred_pronouns')).toBeInTheDocument();
+
+    // Select both non-breaking added columns.
+    await user.click(screen.getByLabelText(/select dbo\.patients preferred_pronouns/i));
+    await user.click(screen.getByLabelText(/select dbo\.encounters telehealth_url/i));
+
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    const applyBtn = within(bulkBar).getByRole('button', {
+      name: /^apply to draft policy \(2\)$/i,
+    });
+    expect(applyBtn).toBeEnabled();
+    await user.click(applyBtn);
+
+    // Slide-over drawer opens; select Lower-Env Clinical De-ID from the target policy selector.
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const policySelect = within(dialog).getByLabelText(/target policy/i);
+    await user.selectOptions(policySelect, POLICY_CLINICAL);
+
+    expect(within(dialog).getByTestId('apply-drift-target-summary')).toHaveTextContent(
+      'Target: Lower-Env Clinical De-ID -> Draft v4',
+    );
+    expect(within(dialog).getByTestId('apply-drift-four-eyes-banner')).toHaveTextContent(
+      /creates draft v4\. four-eyes approval is still required/i,
+    );
+
+    const pronounsSelect = within(dialog).getByLabelText(
+      /transform for dbo\.patients\.preferred_pronouns/i,
+    );
+    const telehealthSelect = within(dialog).getByLabelText(
+      /transform for dbo\.encounters\.telehealth_url/i,
+    );
+    expect(pronounsSelect).toHaveValue('drop');
+    expect(telehealthSelect).toHaveValue('drop');
+
+    // Override preferred_pronouns transform to redact.
+    await user.selectOptions(pronounsSelect, 'redact');
+    expect(pronounsSelect).toHaveValue('redact');
+
+    // Stage Draft v4.
+    await user.click(within(dialog).getByRole('button', { name: /^stage draft v4$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /apply drift to draft policy/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    // Bulk selection clears and confirmation banner links to Policy Editor.
+    expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    const banner = await screen.findByTestId('staged-draft-banner');
+    expect(banner).toHaveTextContent(
+      /staged draft v4 on lower-env clinical de-id from 2 schema changes/i,
+    );
+
+    await user.click(
+      within(banner).getByRole('button', { name: /open draft v4 in policy editor/i }),
+    );
+    expect(
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' }),
+    ).toBeInTheDocument();
+    expect(
+      await screen.findByRole('button', { name: /submit v4 for approval/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('supports per-row Apply to Draft for breaking ColumnRemoved changes and hides Apply actions for viewers without policies:author', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const legacyRow = (await screen.findByText('legacy_mrn')).closest('tr');
+    expect(legacyRow).not.toBeNull();
+
+    await user.click(within(legacyRow!).getByRole('button', { name: /^apply to draft$/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const previewRow = within(dialog).getByTestId('apply-drift-row-legacy_mrn');
+    expect(previewRow).toHaveTextContent('Remove rule');
+    expect(previewRow).toHaveTextContent(/removes stale/i);
+
+    await user.click(within(dialog).getByRole('button', { name: /^stage draft v4$/i }));
+    expect(await screen.findByTestId('staged-draft-banner')).toHaveTextContent(
+      /staged draft v4 on lower-env clinical de-id from 1 schema change/i,
+    );
+
+    unmount();
+
+    // Viewer without policies:author cannot see Apply to Draft buttons.
+    renderAppAs('pat.viewer', 'catalog');
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /apply to draft/i })).not.toBeInTheDocument();
   });
 });

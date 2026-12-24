@@ -1884,6 +1884,55 @@ pub struct ResolveSchemaChangeRequest {
     pub note: Option<String>,
 }
 
+/// Optional per-column transform override supplied when staging schema drift into a draft policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApplyDriftColumnOverride {
+    /// Source schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Source column name.
+    pub column_name: String,
+    /// Explicit transformation action selected by the steward.
+    pub action: ColumnAction,
+    /// Optional classification label override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<ClassificationLabel>,
+    /// Optional logical key reference name (never key bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters overriding heuristic defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+}
+
+/// Request body for `POST /api/schema-changes/apply-to-draft`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplySchemaChangesToDraftRequest {
+    /// Target policy UUID whose latest approved definition will be cloned into a new `Draft` version.
+    pub policy_id: Uuid,
+    /// Non-empty list of schema change UUIDs from the same source connection to apply.
+    pub schema_change_ids: Vec<Uuid>,
+    /// Optional per-column transform overrides reviewed by the steward.
+    #[serde(default)]
+    pub column_overrides: Vec<ApplyDriftColumnOverride>,
+}
+
+/// Response returned by `POST /api/schema-changes/apply-to-draft`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApplySchemaChangesToDraftResponse {
+    /// Target policy UUID.
+    pub policy_id: Uuid,
+    /// Target policy display name.
+    pub policy_name: String,
+    /// Policy version number whose definition was cloned as the baseline, if any.
+    pub base_version: Option<u32>,
+    /// Newly staged `Draft` policy version (still requires four-eyes approval before runs use it).
+    pub draft_version: PolicyVersion,
+    /// Deduplicated list of applied schema change UUIDs linked in the audit log.
+    pub applied_schema_change_ids: Vec<Uuid>,
+}
+
 /// Kind of object documented in `doc_entries`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

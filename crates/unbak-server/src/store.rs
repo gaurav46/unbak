@@ -29,17 +29,18 @@ use crate::events::{
 };
 use crate::models::{
     AbortRunRequest, ActiveSessionSummary, AffectedPolicyRef, ApiTokenSummary,
-    ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry, AuditListResponse,
-    AuditVerifyResponse, BulkPipelineScheduleRequest, BulkPipelineScheduleResponse,
-    CatalogColumnDto, CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationRecord,
-    ClassificationRulePackRecord, ClassificationSuggestion, ClonePipelineRequest,
-    ClonePolicyRequest, ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
-    ComplianceReport, Connection, ConnectionOverview, CreateApiTokenRequest,
-    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
-    CreateNotificationChannelRequest, CreatePipelineRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateTransformPresetRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse, ApprovalDecisionRequest,
+    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
+    CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
+    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
+    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport, Connection,
+    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
     DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
@@ -2088,6 +2089,16 @@ pub trait MetadataStore: Send + Sync {
         change_id: Uuid,
         req: ResolveSchemaChangeRequest,
     ) -> Result<SchemaChange>;
+
+    /// Clone the latest approved policy definition for `req.policy_id`, apply the selected schema
+    /// drift changes (with safe classification-recommended defaults or explicit exclusion and
+    /// optional steward overrides), persist a new `Draft` policy version, and record a linked
+    /// ML-DSA-65 signed audit entry.
+    async fn apply_schema_changes_to_draft(
+        &self,
+        actor: &AuthUser,
+        req: ApplySchemaChangesToDraftRequest,
+    ) -> Result<ApplySchemaChangesToDraftResponse>;
 
     /// Upsert a data-dictionary entry and append an audit entry.
     async fn upsert_doc(&self, actor: &AuthUser, req: UpsertDocRequest) -> Result<DocEntry>;

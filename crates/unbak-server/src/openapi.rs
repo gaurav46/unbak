@@ -684,6 +684,24 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/schema-changes/apply-to-draft",
+        json!({
+            "post": with_400_response(
+                op(
+                    "applySchemaChangesToDraft",
+                    "catalog",
+                    "Clone a policy's latest approved definition, apply selected schema drift changes with safe defaults or overrides into a new Draft PolicyVersion, and record a linked audit event (policies:author)",
+                    true,
+                    json!([]),
+                    Some(req_body("ApplySchemaChangesToDraftRequest")),
+                    "201",
+                    ref_schema("ApplySchemaChangesToDraftResponse")
+                ),
+                "Empty schema_change_ids, mixed source connections, invalid column override, or lower-env governance violation"
+            )
+        }),
+    );
+    add(
         "/api/schema-changes/{id}/resolve",
         json!({
             "post": op(
@@ -4238,6 +4256,58 @@ fn build_schemas() -> Value {
             "properties": {
                 "status": ref_schema("SchemaChangeStatus"),
                 "note": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ApplyDriftColumnOverride",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name", "column_name", "action"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "column_name": { "type": "string" },
+                "action": ref_schema("ColumnAction"),
+                "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "anyOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ApplySchemaChangesToDraftRequest",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "schema_change_ids"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "schema_change_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "format": "uuid" }
+                },
+                "column_overrides": {
+                    "type": "array",
+                    "items": ref_schema("ApplyDriftColumnOverride")
+                }
+            }
+        }),
+    );
+    add(
+        "ApplySchemaChangesToDraftResponse",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "policy_name", "base_version", "draft_version", "applied_schema_change_ids"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_name": { "type": "string" },
+                "base_version": { "type": ["integer", "null"], "minimum": 1 },
+                "draft_version": ref_schema("PolicyVersion"),
+                "applied_schema_change_ids": {
+                    "type": "array",
+                    "items": { "type": "string", "format": "uuid" }
+                }
             }
         }),
     );

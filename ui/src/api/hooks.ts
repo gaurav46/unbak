@@ -47,6 +47,7 @@ import type {
   PolicySubsetEstimateRequest,
   PolicyVersionState,
   ResetPasswordRequest,
+  ApplySchemaChangesToDraftRequest,
   ResolveSchemaChangeRequest,
   RetryFailedPartitionsRequest,
   ReviewClassificationRequest,
@@ -615,6 +616,23 @@ export function useBulkResolveSchemaChanges() {
       ]);
 
       return { succeededIds, failures };
+    },
+  });
+}
+
+export function useApplySchemaChangesToDraft() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: ApplySchemaChangesToDraftRequest) =>
+      apiCall('post', '/schema-changes/apply-to-draft', { body }),
+    onSuccess: (data) => {
+      void queryClient.invalidateQueries({ queryKey: ['policies'] });
+      void queryClient.invalidateQueries({
+        queryKey: ['policies', data.policy_id, 'versions-list'],
+      });
+      void queryClient.invalidateQueries({ queryKey: ['policies', data.policy_id, 'versions'] });
+      void queryClient.invalidateQueries({ queryKey: ['schema-changes'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });
 }
