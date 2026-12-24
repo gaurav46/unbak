@@ -17,7 +17,7 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { actionSupportsKeyName } from '../lib/transformParams';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
-import { ModalDialog } from './ModalDialog';
+import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 
@@ -297,14 +297,13 @@ function RecommendedRulesDrawerContent({
   };
 
   return (
-    <ModalDialog
+    <SlideOverDrawer
       open
       onClose={onClose}
       labelledBy={titleId}
       initialFocusRef={closeBtnRef}
       dialogTestId="recommended-rules-drawer"
-      backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/25"
-      className="flex h-full w-full max-w-[480px] flex-col border-l border-slate-200 bg-white shadow-2xl"
+      widthClassName="max-w-[480px]"
       header={
         <>
           {/* Header */}
@@ -630,6 +629,6 @@ function RecommendedRulesDrawerContent({
           );
         })
       )}
-    </ModalDialog>
+    </SlideOverDrawer>
   );
 }

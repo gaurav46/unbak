@@ -35,7 +35,8 @@ import {
   type SubsetTableSummary,
 } from '../lib/subsetGraph';
 import { Checkbox, FieldError, Select, TextInput } from './FormControls';
-import { restoreFocusOrFallback } from './LiveStatusRegion';
+import { LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
+import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 
@@ -179,7 +180,12 @@ interface CascadePreviewBodyProps {
   preview: SubsetGraphPreview;
   subsetting: PolicySubsettingConfig;
   estimate: PolicySubsetEstimateResponse | null;
+  estimateError?: unknown;
+  isEstimateError?: boolean;
+  isEstimateLoading?: boolean;
   isEstimating: boolean;
+  isEstimatePlaceholderData?: boolean;
+  onRetryEstimate?: () => void;
   editable: boolean;
   firstCycleBreakBtnRef: React.RefObject<HTMLButtonElement | null>;
   onRemoveVirtualFkByName: (name: string) => void;
@@ -189,7 +195,12 @@ interface CascadePreviewBodyProps {
 function CascadePreviewBody({
   preview,
   estimate,
+  estimateError = null,
+  isEstimateError = false,
+  isEstimateLoading = false,
   isEstimating,
+  isEstimatePlaceholderData = false,
+  onRetryEstimate,
   editable,
   firstCycleBreakBtnRef,
   onRemoveVirtualFkByName,
@@ -198,6 +209,9 @@ function CascadePreviewBody({
   const [viewMode, setViewMode] = useState<CascadeViewMode>('waves');
   const [sortField, setSortField] = useState<TableSortField>('source_rows');
   const [sortDir, setSortDir] = useState<SortDirection>('desc');
+
+  const hasEstimateError = Boolean(isEstimateError || estimateError);
+  const isShowingPreviousEstimate = isEstimating && isEstimatePlaceholderData;
 
   const estimateByTable = useMemo(() => {
     const map = new Map<string, TableSubsetEstimate>();
@@ -214,6 +228,7 @@ function CascadePreviewBody({
       role: SubsetPreviewRole;
       samplePercent?: number;
       isUnionTarget?: boolean;
+      hasEstimate: boolean;
       source_rows: number | null;
       estimated_output_rows: number | null;
       row_retention_pct: number | null;
@@ -231,6 +246,7 @@ function CascadePreviewBody({
           role: step.role,
           samplePercent: step.samplePercent,
           isUnionTarget: step.isUnionTarget,
+          hasEstimate: Boolean(est),
           source_rows: est?.source_rows ?? null,
           estimated_output_rows: est?.estimated_output_rows ?? null,
           row_retention_pct: est?.row_retention_pct ?? null,
@@ -288,6 +304,38 @@ function CascadePreviewBody({
       setSortField(field);
       setSortDir(field === 'table' || field === 'wave' ? 'asc' : 'desc');
     }
+  };
+
+  const ariaSortFor = (field: TableSortField): 'ascending' | 'descending' | 'none' => {
+    if (sortField !== field) return 'none';
+    return sortDir === 'asc' ? 'ascending' : 'descending';
+  };
+
+  const sortButtonClass = (field: TableSortField, align: 'left' | 'right'): string => {
+    const base =
+      align === 'right'
+        ? 'inline-flex items-center justify-end gap-1'
+        : 'inline-flex items-center gap-1';
+    return sortField === field
+      ? `${base} font-semibold text-indigo-700`
+      : `${base} hover:text-slate-900`;
+  };
+
+  const renderVolumeCell = (formatted: string | null, hasEstimate: boolean) => {
+    if (formatted !== null) {
+      return formatted;
+    }
+    if (hasEstimate && !hasEstimateError) {
+      return 'Unknown';
+    }
+    return (
+      <>
+        <span aria-hidden="true" className="text-slate-400">
+          -
+        </span>
+        <span className="sr-only">Estimate unavailable</span>
+      </>
+    );
   };
 
   const renderSortIcon = (field: TableSortField) => {
@@ -420,10 +468,35 @@ function CascadePreviewBody({
         </div>
       ) : (
         <>
+          {hasEstimateError && (
+            <QueryErrorBanner
+              error={estimateError}
+              title="Unable to estimate subset volume."
+              fallback="Could not estimate subset volume for this policy. Your policy edits are preserved."
+              onRetry={onRetryEstimate ?? (() => {})}
+              isRetrying={isEstimating}
+              testId="subset-estimate-error"
+            />
+          )}
+
+          {isEstimateLoading && !estimate && !hasEstimateError && (
+            <div
+              data-testid="subset-volume-loading"
+              className="flex min-h-9 flex-wrap items-center rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs"
+            >
+              <LoadingStatus className="text-xs text-slate-600">
+                Estimating subset volume…
+              </LoadingStatus>
+            </div>
+          )}
+
           {estimate && (
             <div
               data-testid="subset-volume-summary"
-              className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs"
+              data-stale={isShowingPreviousEstimate ? 'true' : undefined}
+              className={`flex min-h-9 flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-slate-200 px-3.5 py-2 text-xs transition-opacity ${
+                isShowingPreviousEstimate ? 'bg-slate-50/80 opacity-75' : 'bg-white'
+              }`}
             >
               <div className="text-slate-600">
                 Source:{' '}
@@ -464,7 +537,13 @@ function CascadePreviewBody({
                 </span>
               </div>
               {isEstimating && (
-                <span className="ml-auto text-[11px] text-slate-500">Updating…</span>
+                <span
+                  role="status"
+                  aria-live="polite"
+                  className="ml-auto text-[11px] font-medium text-slate-500"
+                >
+                  {isShowingPreviousEstimate ? 'Updating (previous estimate)…' : 'Updating…'}
+                </span>
               )}
             </div>
           )}
@@ -559,66 +638,88 @@ function CascadePreviewBody({
               <table className="w-full border-collapse text-left text-xs">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/80 text-[11px] font-semibold text-slate-600">
-                    <th className="px-3 py-2">
+                    <th scope="col" aria-sort={ariaSortFor('table')} className="px-3 py-2">
                       <button
                         type="button"
                         onClick={() => handleSort('table')}
-                        className="inline-flex items-center gap-1 hover:text-slate-900"
+                        className={sortButtonClass('table', 'left')}
                       >
                         Table {renderSortIcon('table')}
                       </button>
                     </th>
-                    <th className="px-2.5 py-2">
+                    <th scope="col" aria-sort={ariaSortFor('wave')} className="px-2.5 py-2">
                       <button
                         type="button"
                         onClick={() => handleSort('wave')}
-                        className="inline-flex items-center gap-1 hover:text-slate-900"
+                        className={sortButtonClass('wave', 'left')}
                       >
                         Wave {renderSortIcon('wave')}
                       </button>
                     </th>
-                    <th className="px-2.5 py-2">Role</th>
-                    <th className="px-2.5 py-2 text-right">
+                    <th scope="col" className="px-2.5 py-2">
+                      Role
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('source_rows')}
+                      className="px-2.5 py-2 text-right"
+                    >
                       <button
                         type="button"
                         onClick={() => handleSort('source_rows')}
-                        className="inline-flex items-center justify-end gap-1 hover:text-slate-900"
+                        className={sortButtonClass('source_rows', 'right')}
                       >
                         Source rows {renderSortIcon('source_rows')}
                       </button>
                     </th>
-                    <th className="px-2.5 py-2 text-right">
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('estimated_output_rows')}
+                      className="px-2.5 py-2 text-right"
+                    >
                       <button
                         type="button"
                         onClick={() => handleSort('estimated_output_rows')}
-                        className="inline-flex items-center justify-end gap-1 hover:text-slate-900"
+                        className={sortButtonClass('estimated_output_rows', 'right')}
                       >
                         Est. output rows {renderSortIcon('estimated_output_rows')}
                       </button>
                     </th>
-                    <th className="px-2.5 py-2 text-right">
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('row_retention_pct')}
+                      className="px-2.5 py-2 text-right"
+                    >
                       <button
                         type="button"
                         onClick={() => handleSort('row_retention_pct')}
-                        className="inline-flex items-center justify-end gap-1 hover:text-slate-900"
+                        className={sortButtonClass('row_retention_pct', 'right')}
                       >
                         Retention {renderSortIcon('row_retention_pct')}
                       </button>
                     </th>
-                    <th className="px-2.5 py-2 text-right">
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('source_bytes')}
+                      className="px-2.5 py-2 text-right"
+                    >
                       <button
                         type="button"
                         onClick={() => handleSort('source_bytes')}
-                        className="inline-flex items-center justify-end gap-1 hover:text-slate-900"
+                        className={sortButtonClass('source_bytes', 'right')}
                       >
                         Source bytes {renderSortIcon('source_bytes')}
                       </button>
                     </th>
-                    <th className="px-3 py-2 text-right">
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('estimated_output_bytes')}
+                      className="px-3 py-2 text-right"
+                    >
                       <button
                         type="button"
                         onClick={() => handleSort('estimated_output_bytes')}
-                        className="inline-flex items-center justify-end gap-1 hover:text-slate-900"
+                        className={sortButtonClass('estimated_output_bytes', 'right')}
                       >
                         Est. output bytes {renderSortIcon('estimated_output_bytes')}
                       </button>
@@ -649,25 +750,40 @@ function CascadePreviewBody({
                           </span>
                         </td>
                         <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
-                          {row.source_rows != null ? formatNumber(row.source_rows) : 'Unknown'}
+                          {renderVolumeCell(
+                            row.source_rows != null ? formatNumber(row.source_rows) : null,
+                            row.hasEstimate,
+                          )}
                         </td>
                         <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-900">
-                          {row.estimated_output_rows != null
-                            ? `${approx}${formatNumber(row.estimated_output_rows)}`
-                            : 'Unknown'}
+                          {renderVolumeCell(
+                            row.estimated_output_rows != null
+                              ? `${approx}${formatNumber(row.estimated_output_rows)}`
+                              : null,
+                            row.hasEstimate,
+                          )}
                         </td>
                         <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
-                          {row.row_retention_pct != null
-                            ? `${row.row_retention_pct.toFixed(1)}%`
-                            : 'Unknown'}
+                          {renderVolumeCell(
+                            row.row_retention_pct != null
+                              ? `${row.row_retention_pct.toFixed(1)}%`
+                              : null,
+                            row.hasEstimate,
+                          )}
                         </td>
                         <td className="px-2.5 py-2 text-right font-mono tabular-nums text-slate-700">
-                          {row.source_bytes != null ? formatBytes(row.source_bytes) : 'Unknown'}
+                          {renderVolumeCell(
+                            row.source_bytes != null ? formatBytes(row.source_bytes) : null,
+                            row.hasEstimate,
+                          )}
                         </td>
                         <td className="px-3 py-2 text-right font-mono tabular-nums text-slate-900">
-                          {row.estimated_output_bytes != null
-                            ? `${approx}${formatBytes(row.estimated_output_bytes)}`
-                            : 'Unknown'}
+                          {renderVolumeCell(
+                            row.estimated_output_bytes != null
+                              ? `${approx}${formatBytes(row.estimated_output_bytes)}`
+                              : null,
+                            row.hasEstimate,
+                          )}
                         </td>
                       </tr>
                     );
@@ -684,7 +800,13 @@ function CascadePreviewBody({
 
 interface CascadePreviewConnectedProps extends Omit<
   CascadePreviewBodyProps,
-  'estimate' | 'isEstimating'
+  | 'estimate'
+  | 'estimateError'
+  | 'isEstimateError'
+  | 'isEstimateLoading'
+  | 'isEstimating'
+  | 'isEstimatePlaceholderData'
+  | 'onRetryEstimate'
 > {
   policyId: string;
   snapshotId: string | null;
@@ -747,7 +869,12 @@ function CascadePreviewConnected({
       preview={preview}
       subsetting={subsetting}
       estimate={estimateQuery.data ?? null}
+      estimateError={estimateQuery.error}
+      isEstimateError={estimateQuery.isError}
+      isEstimateLoading={estimateQuery.isLoading}
       isEstimating={estimateQuery.isFetching}
+      isEstimatePlaceholderData={estimateQuery.isPlaceholderData}
+      onRetryEstimate={() => void estimateQuery.refetch()}
       editable={editable}
       firstCycleBreakBtnRef={firstCycleBreakBtnRef}
       onRemoveVirtualFkByName={onRemoveVirtualFkByName}

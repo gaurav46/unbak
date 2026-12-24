@@ -27,15 +27,11 @@ RUN cargo chef prepare --recipe-path recipe.json
 
 # Cook external dependencies into stage filesystem layers (not BuildKit cache mounts)
 # so type=gha,mode=max exports and restores compiled crates across ephemeral runners.
-FROM chef AS cacher-server
+FROM chef AS cacher
 COPY --from=planner /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked --bin unbak-server --recipe-path recipe.json
+RUN cargo chef cook --release --locked --bin unbak-server --bin unbak-worker --recipe-path recipe.json
 
-FROM chef AS cacher-worker
-COPY --from=planner /src/recipe.json recipe.json
-RUN cargo chef cook --release --locked --bin unbak-worker --recipe-path recipe.json
-
-FROM cacher-server AS build-server
+FROM cacher AS build-server
 # Copy workspace manifests, crates, and SQL migrations (embedded by unbak-server).
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
@@ -43,16 +39,18 @@ COPY migrations ./migrations
 RUN mkdir -p /out \
     && cargo build --release --locked --bin unbak-server \
     && cp /src/target/release/unbak-server /out/unbak-server \
-    && strip /out/unbak-server
+    && strip /out/unbak-server \
+    && rm -rf /src/target
 
-FROM cacher-worker AS build-worker
+FROM cacher AS build-worker
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
 RUN mkdir -p /out \
     && cargo build --release --locked --bin unbak-worker \
     && cp /src/target/release/unbak-worker /out/unbak-worker \
-    && strip /out/unbak-worker
+    && strip /out/unbak-worker \
+    && rm -rf /src/target
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS unbak-server
 

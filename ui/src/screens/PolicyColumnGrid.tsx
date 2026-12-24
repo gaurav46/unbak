@@ -1,5 +1,5 @@
-import type { ReactNode, RefObject } from 'react';
-import type { VirtualItem } from '@tanstack/react-virtual';
+import { useRef, type ReactNode, type RefObject } from 'react';
+import { useVirtualizer, type Rect } from '@tanstack/react-virtual';
 import { KeyRound, Search } from 'lucide-react';
 import type {
   ClassificationLabel,
@@ -29,6 +29,8 @@ import {
   applyRuleActionChange,
   summarizeColumnParams,
 } from '../lib/transformParams';
+import { observeElementRectWithFallback } from '../lib/virtualizer';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 export function defaultColumnAction(
   label: ClassificationLabel | null,
@@ -52,6 +54,7 @@ interface PolicyColumnFilterBarProps {
   afterSelectsControls?: ReactNode;
   hasActiveFilters: boolean;
   onClearFilters: () => void;
+  clearFocusReturnRef?: RefObject<HTMLElement | null>;
   onOpenKeys?: () => void;
 }
 
@@ -66,12 +69,25 @@ export function PolicyColumnFilterBar({
   afterSelectsControls,
   hasActiveFilters,
   onClearFilters,
+  clearFocusReturnRef,
   onOpenKeys,
 }: PolicyColumnFilterBarProps) {
+  const defaultClearFocusRef = useRef<HTMLSelectElement | null>(null);
+  const armClearFocusRestore = useDismissFocusRestore({
+    isVisible: hasActiveFilters,
+    returnFocusRef: clearFocusReturnRef ?? defaultClearFocusRef,
+  });
+
+  const handleClearFilters = () => {
+    armClearFocusRestore();
+    onClearFilters();
+  };
+
   return (
     <div className="flex flex-wrap items-center gap-2">
       {leadingControls}
       <Select
+        ref={defaultClearFocusRef}
         aria-label="Filter by classification"
         value={classificationFilter}
         onChange={(e) => onChangeClassificationFilter(e.target.value as ClassificationFilterValue)}
@@ -113,7 +129,7 @@ export function PolicyColumnFilterBar({
       {hasActiveFilters && (
         <button
           type="button"
-          onClick={onClearFilters}
+          onClick={handleClearFilters}
           className="text-xs font-medium text-indigo-800 hover:underline px-1 py-1"
         >
           Clear filters
@@ -149,14 +165,14 @@ export interface PolicyColumnGridRow {
 }
 
 interface PolicyColumnGridProps {
-  scrollContainerRef: RefObject<HTMLDivElement | null>;
   scrollContainerTestId: string;
   scrollContainerAriaLabel: string;
   scrollContainerClassName: string;
   tableAriaLabelledBy: string;
   rowCount: number;
-  virtualRows: readonly VirtualItem[];
-  totalHeight: number;
+  estimateRowHeight: number;
+  initialRect: Rect;
+  overscan?: number;
   getRow: (index: number) => PolicyColumnGridRow | undefined;
   allVisibleSelected: boolean;
   someVisibleSelected: boolean;
@@ -199,14 +215,14 @@ const GRID_LAYOUTS = {
 } as const;
 
 export function PolicyColumnGrid({
-  scrollContainerRef,
   scrollContainerTestId,
   scrollContainerAriaLabel,
   scrollContainerClassName,
   tableAriaLabelledBy,
   rowCount,
-  virtualRows,
-  totalHeight,
+  estimateRowHeight,
+  initialRect,
+  overscan = 8,
   getRow,
   allVisibleSelected,
   someVisibleSelected,
@@ -224,6 +240,20 @@ export function PolicyColumnGrid({
   onConfigureColumn,
   onPreviewColumn,
 }: PolicyColumnGridProps) {
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
+  const rowVirtualizer = useVirtualizer({
+    count: rowCount,
+    getScrollElement: () => scrollContainerRef.current,
+    estimateSize: () => estimateRowHeight,
+    overscan,
+    initialRect,
+    observeElementRect: observeElementRectWithFallback,
+  });
+
+  const virtualRows = rowVirtualizer.getVirtualItems();
+  const totalHeight = rowVirtualizer.getTotalSize();
+
   const hasTableColumn = Boolean(tableColumn);
   const hasKeyNameColumn = Boolean(keyNameColumn);
   const layoutGroup =

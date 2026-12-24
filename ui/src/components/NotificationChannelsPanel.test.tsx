@@ -827,12 +827,27 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       ),
     ).toBeInTheDocument();
 
-    // Reopen modal and Clear SMTP
+    // Reopen modal and Clear SMTP via inline confirmation guard
     await user.click(within(smtpRegion).getByRole('button', { name: /configure smtp/i }));
     const clearModal = await screen.findByRole('dialog', {
       name: /configure workspace smtp relay/i,
     });
     await user.click(within(clearModal).getByRole('button', { name: /clear smtp/i }));
+    const confirmGroup = within(clearModal).getByRole('group', {
+      name: /confirm clear workspace smtp relay/i,
+    });
+    expect(within(confirmGroup).getByText(/affects 1 active email channel/i)).toBeInTheDocument();
+    // Cancelling inline confirmation keeps modal open without clearing
+    await user.click(within(confirmGroup).getByRole('button', { name: /^cancel$/i }));
+    expect(
+      screen.getByRole('dialog', { name: /configure workspace smtp relay/i }),
+    ).toBeInTheDocument();
+    // Confirming clear deletes the SMTP relay and closes the modal
+    await user.click(within(clearModal).getByRole('button', { name: /clear smtp/i }));
+    const confirmGroupAgain = within(clearModal).getByRole('group', {
+      name: /confirm clear workspace smtp relay/i,
+    });
+    await user.click(within(confirmGroupAgain).getByRole('button', { name: /confirm clear/i }));
     await waitFor(() => {
       expect(
         screen.queryByRole('dialog', { name: /configure workspace smtp relay/i }),
@@ -840,6 +855,211 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     });
 
     expect(await within(smtpRegion).findByText(/^not configured$/i)).toBeInTheDocument();
+  });
+
+  it('shows SMTP relay error state with Retry and disables Configure SMTP when GET /api/notifications/smtp fails', async () => {
+    const user = userEvent.setup();
+    let shouldFail = true;
+    server.use(
+      http.get(`${API_BASE}/notifications/smtp`, () => {
+        if (shouldFail) {
+          return HttpResponse.json({ error: 'smtp store unavailable' }, { status: 500 });
+        }
+        return HttpResponse.json({
+          configured: true,
+          host: 'smtp.corp.example.com',
+          port: 587,
+          tls_mode: 'starttls',
+          from_address: 'alerts@unbak.example.com',
+          username: 'alerts-relay',
+          secret_id: null,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    expect(await within(smtpRegion).findByText(/could not load smtp relay/i)).toBeInTheDocument();
+    expect(within(smtpRegion).queryByText(/^not configured$/i)).not.toBeInTheDocument();
+
+    const configureBtn = within(smtpRegion).getByRole('button', { name: /configure smtp/i });
+    expect(configureBtn).toBeDisabled();
+
+    shouldFail = false;
+    await user.click(within(smtpRegion).getByRole('button', { name: /^retry$/i }));
+
+    expect(await within(smtpRegion).findByText(/^configured$/i)).toBeInTheDocument();
+    expect(configureBtn).toBeEnabled();
+  });
+
+  it('traps Tab and closes only CreateSecretDialog on Escape when nested over the SMTP modal', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    await within(smtpRegion).findByText(/^configured$/i);
+
+    await user.click(within(smtpRegion).getByRole('button', { name: /configure smtp/i }));
+    const smtpModal = await screen.findByRole('dialog', {
+      name: /configure workspace smtp relay/i,
+    });
+    const newSecretBtn = within(smtpModal).getByRole('button', { name: /\+ new secret/i });
+    await user.click(newSecretBtn);
+
+    const secretDialog = await screen.findByRole('dialog', {
+      name: /new smtp relay credential secret/i,
+    });
+    const secretNameInput = within(secretDialog).getByLabelText(/secret name/i);
+    expect(secretNameInput).toHaveFocus();
+
+    // Tab stays inside CreateSecretDialog rather than escaping to the underlying SMTP modal.
+    await user.keyboard('{Tab}');
+    expect(secretDialog.contains(document.activeElement)).toBe(true);
+
+    // Pressing Escape dismisses only CreateSecretDialog and restores focus to + New Secret.
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /new smtp relay credential secret/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      screen.getByRole('dialog', { name: /configure workspace smtp relay/i }),
+    ).toBeInTheDocument();
+    expect(newSecretBtn).toHaveFocus();
+  });
+
+  it('shows secret lookup error banner with Retry inside the SMTP modal when GET /api/keys fails', async () => {
+    const user = userEvent.setup();
+    let failKeys = true;
+    server.use(
+      http.get(`${API_BASE}/keys`, () => {
+        if (failKeys) {
+          return HttpResponse.json({ error: 'key service down' }, { status: 500 });
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000077',
+            name: 'smtp-prod-relay',
+            purpose: 'smtp_credential',
+            version: 1,
+            created_at: '2026-12-01T10:00:00Z',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    await within(smtpRegion).findByText(/^configured$/i);
+
+    await user.click(within(smtpRegion).getByRole('button', { name: /configure smtp/i }));
+    const smtpModal = await screen.findByRole('dialog', {
+      name: /configure workspace smtp relay/i,
+    });
+
+    expect(
+      await within(smtpModal).findByText(/could not load smtp credential secrets/i),
+    ).toBeInTheDocument();
+    expect(within(smtpModal).queryByLabelText(/smtp password secret/i)).not.toBeInTheDocument();
+
+    failKeys = false;
+    await user.click(within(smtpModal).getByRole('button', { name: /^retry$/i }));
+
+    const secretSelect = await within(smtpModal).findByLabelText(/smtp password secret/i);
+    expect(
+      within(secretSelect).getByRole('option', { name: /smtp-prod-relay \(v1\)/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('locks SMTP host, port, and password secret controls for users without keys:manage when a secret is bound', async () => {
+    const user = userEvent.setup();
+    const baseSession = issueMockSession('casey.admin');
+    const limitedSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: baseSession.user.permissions.filter((p) => p !== 'keys:manage'),
+      },
+    };
+    server.use(
+      http.get(`${API_BASE}/notifications/smtp`, () =>
+        HttpResponse.json({
+          configured: true,
+          host: 'smtp.corp.example.com',
+          port: 587,
+          tls_mode: 'starttls',
+          from_address: 'alerts@unbak.example.com',
+          username: 'alerts-relay',
+          secret_id: '00000000-0000-4000-8013-000000000088',
+        }),
+      ),
+    );
+
+    render(<App initialScreen="security" initialSession={limitedSession} />);
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    await within(smtpRegion).findByText(/^configured$/i);
+    await user.click(within(smtpRegion).getByRole('button', { name: /configure smtp/i }));
+
+    const smtpModal = await screen.findByRole('dialog', {
+      name: /configure workspace smtp relay/i,
+    });
+    expect(within(smtpModal).getByLabelText(/smtp host/i)).toBeDisabled();
+    expect(within(smtpModal).getByLabelText(/^port$/i)).toBeDisabled();
+    expect(within(smtpModal).getByLabelText(/smtp password secret/i)).toBeDisabled();
+    expect(within(smtpModal).getByRole('button', { name: /\+ new secret/i })).toBeDisabled();
+    expect(
+      within(smtpModal).getByText(/host, port, and password secret require/i),
+    ).toHaveTextContent(/keys:manage.*admin role/i);
+
+    // Changing TLS mode does not mutate the locked port value
+    await user.selectOptions(within(smtpModal).getByLabelText(/tls mode/i), 'tls');
+    expect(within(smtpModal).getByLabelText(/^port$/i)).toHaveValue(587);
+  });
+
+  it('commits valid email recipients once and leaves only uncommitted invalid tokens in the draft input', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /^email$/i }));
+
+    const recipientsInput = within(formRegion).getByLabelText(/^recipients$/i);
+    await user.click(recipientsInput);
+    await user.paste('valid@corp.example, invalid');
+    await user.keyboard('{Enter}');
+
+    // valid@corp.example is committed once as a chip, and only "invalid" remains in the input
+    expect(within(formRegion).getAllByText('valid@corp.example')).toHaveLength(1);
+    expect(recipientsInput).toHaveValue('invalid');
+    expect(
+      within(formRegion).getByText(/"invalid" is not a valid email address\./i),
+    ).toBeInTheDocument();
+  });
+
+  it('mentions email, Slack, and HTTPS webhook channels in the empty state description', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/notifications/channels`, () => HttpResponse.json([])));
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    expect(
+      await within(channelsRegion).findByText(
+        /add an email alert channel, slack incoming webhook, or hmac-signed https endpoint/i,
+      ),
+    ).toBeInTheDocument();
   });
 
   it('creates an email channel with recipient chips, validates RFC 5322 addresses, and sends an SMTP test delivery', async () => {

@@ -15,6 +15,13 @@ import {
   focusFieldById,
 } from './FormControls';
 import { ModalDialog } from './ModalDialog';
+import {
+  SshCredentialFields,
+  createEmptySshCredential,
+  validateAndSerializeSshCredential,
+  type SshCredentialMode,
+  type SshCredentialValue,
+} from './SshCredentialFields';
 
 const SECRET_PURPOSES = [
   {
@@ -69,6 +76,7 @@ export type SecretPurposeValue = (typeof SECRET_PURPOSES)[number]['value'];
 export interface CreateSecretDialogProps {
   open: boolean;
   defaultPurpose?: SecretPurposeValue;
+  defaultSshCredentialMode?: SshCredentialMode;
   allowedPurposes?: readonly SecretPurposeValue[];
   title?: string;
   onClose: () => void;
@@ -83,6 +91,7 @@ export interface CreateSecretDialogProps {
 export function CreateSecretDialog({
   open,
   defaultPurpose = 'connection_credential',
+  defaultSshCredentialMode = 'ssh_key',
   allowedPurposes,
   title = 'New Envelope-Encrypted Secret',
   onClose,
@@ -101,16 +110,21 @@ export function CreateSecretDialog({
   const activeKekId = keyMetadata.data?.active_kek_id ?? '';
   const [name, setName] = useState('');
   const [purpose, setPurpose] = useState<string>(effectiveDefaultPurpose);
-  const [prevSyncKey, setPrevSyncKey] = useState<string>(`${open}:${effectiveDefaultPurpose}`);
+  const [prevSyncKey, setPrevSyncKey] = useState<string>(
+    `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}`,
+  );
   const [kekId, setKekId] = useState('');
   const [kekIdTouched, setKekIdTouched] = useState(false);
   const [secretValue, setSecretValue] = useState('');
+  const [sshCredential, setSshCredential] = useState<SshCredentialValue>(() =>
+    createEmptySshCredential(defaultSshCredentialMode),
+  );
   const [sealing, setSealing] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{ name?: string; secretValue?: string }>({});
   const [serverError, setServerError] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
-  const syncKey = `${open}:${effectiveDefaultPurpose}`;
+  const syncKey = `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}`;
   if (syncKey !== prevSyncKey) {
     setPrevSyncKey(syncKey);
     if (open) {
@@ -119,11 +133,13 @@ export function CreateSecretDialog({
       setKekId('');
       setKekIdTouched(false);
       setSecretValue('');
+      setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
       setFieldErrors({});
       setServerError(null);
     } else {
       setName('');
       setSecretValue('');
+      setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
     }
   }
 
@@ -131,14 +147,13 @@ export function CreateSecretDialog({
   const isSubmitting = createKey.isPending || sealing;
   const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
-  const isMultiLineSecret =
-    purpose === 'backup_cert' ||
-    purpose === 'ssh_tunnel_credential' ||
-    purpose === 'tls_client_cert';
+  const isMultiLineCertificate = purpose === 'backup_cert' || purpose === 'tls_client_cert';
+  const isSshTunnelCredential = purpose === 'ssh_tunnel_credential';
 
   const handleClose = () => {
     setName('');
     setSecretValue('');
+    setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
     onClose();
   };
 
@@ -147,19 +162,35 @@ export function CreateSecretDialog({
     const trimmedName = name.trim();
     const trimmedKek = displayedKekId.trim();
     const nextFieldErrors: { name?: string; secretValue?: string } = {};
+    let focusTargetId = 'secret-value';
+    let secretPayload: string | null = null;
+
     if (!trimmedName) {
       nextFieldErrors.name = 'Secret name is required.';
     }
-    if (!isServerGenerated && !secretValue.trim()) {
-      nextFieldErrors.secretValue =
-        purpose === 'ssh_tunnel_credential'
-          ? 'Enter the SSH private key or bastion password to envelope-encrypt.'
-          : 'Enter the credential or certificate secret to envelope-encrypt.';
+    if (!isServerGenerated) {
+      if (isSshTunnelCredential) {
+        const sshValidation = validateAndSerializeSshCredential(sshCredential, { required: true });
+        if (sshValidation.error) {
+          nextFieldErrors.secretValue = sshValidation.error;
+          focusTargetId =
+            sshValidation.errorField === 'password'
+              ? 'create-ssh-credential-password'
+              : 'create-ssh-credential-private-key';
+        } else {
+          secretPayload = sshValidation.payload;
+        }
+      } else if (!secretValue.trim()) {
+        nextFieldErrors.secretValue =
+          'Enter the credential or certificate secret to envelope-encrypt.';
+      } else {
+        secretPayload = secretValue;
+      }
     }
     if (nextFieldErrors.name || nextFieldErrors.secretValue) {
       setFieldErrors(nextFieldErrors);
       setServerError(null);
-      focusFieldById(nextFieldErrors.name ? 'secret-name' : 'secret-value');
+      focusFieldById(nextFieldErrors.name ? 'secret-name' : focusTargetId);
       return;
     }
 
@@ -167,7 +198,7 @@ export function CreateSecretDialog({
     setServerError(null);
     let pqcEncryptedSecret: PqcEncryptedEnvelope | null = null;
 
-    if (!isServerGenerated) {
+    if (!isServerGenerated && secretPayload !== null) {
       try {
         setSealing(true);
         const { kemKey, challenges } = await acquirePqcChallengeContext();
@@ -176,7 +207,7 @@ export function CreateSecretDialog({
           trimmedName,
           purpose,
           challenges[0]!.challenge,
-          secretValue,
+          secretPayload,
         );
       } catch (err) {
         setServerError(errorMessage(err));
@@ -199,6 +230,7 @@ export function CreateSecretDialog({
         onSuccess: (created) => {
           setName('');
           setSecretValue('');
+          setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
           setFieldErrors({});
           setServerError(null);
           onCreated(created);
@@ -300,6 +332,8 @@ export function CreateSecretDialog({
           value={purpose}
           onChange={(e) => {
             setPurpose(e.target.value);
+            setSecretValue('');
+            setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
             setFieldErrors({});
             setServerError(null);
           }}
@@ -348,6 +382,20 @@ export function CreateSecretDialog({
           </span>{' '}
           (AES-256-GCM). Plaintext is never returned.
         </p>
+      ) : isSshTunnelCredential ? (
+        <SshCredentialFields
+          idPrefix="create-ssh-credential"
+          variant="create"
+          value={sshCredential}
+          onChange={(next) => {
+            setSshCredential(next);
+            if (fieldErrors.secretValue) {
+              setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+            }
+          }}
+          error={fieldErrors.secretValue}
+          disabled={isSubmitting}
+        />
       ) : (
         <FormField
           id="secret-value"
@@ -355,13 +403,13 @@ export function CreateSecretDialog({
           hint={
             <span className="flex items-center gap-1">
               <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
-              Envelope-encrypted before storage (ADR 0008); plaintext is never shown again.
+              Encrypted in your browser before storage; plaintext is never shown again.
             </span>
           }
           error={fieldErrors.secretValue}
         >
           {(controlProps) =>
-            isMultiLineSecret ? (
+            isMultiLineCertificate ? (
               <TextArea
                 {...controlProps}
                 rows={5}
@@ -375,11 +423,9 @@ export function CreateSecretDialog({
                   }
                 }}
                 placeholder={
-                  purpose === 'ssh_tunnel_credential'
-                    ? '-----BEGIN OPENSSH PRIVATE KEY-----\n…\n-----END OPENSSH PRIVATE KEY-----\n(or bastion SSH password)'
-                    : purpose === 'tls_client_cert'
-                      ? '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'
-                      : '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'
+                  purpose === 'tls_client_cert'
+                    ? '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----'
+                    : '-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'
                 }
                 className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
               />
