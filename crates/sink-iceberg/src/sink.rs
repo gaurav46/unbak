@@ -3,7 +3,8 @@
 //! commits on [`LakeCatalog`], and clean `abort` rollback (ADR 0004, ADR 0010).
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use arrow_schema::Schema;
@@ -49,6 +50,16 @@ pub const MAX_TARGET_FILE_SIZE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// `(channel_capacity + 1) * max_batch_bytes + max_row_group_bytes + PARQUET_WRITER_OVERHEAD_BYTES + max_batch_bytes <= worker_byte_budget`
 /// (`36 MiB + 16 MiB + 4 KiB + 4 MiB = 56 MiB + 4 KiB <= 64 MiB`) with ~8 MiB headroom.
 pub const DEFAULT_MAX_ROW_GROUP_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of blocking worker tasks used to inspect uncached Parquet artifacts
+/// concurrently during distributed [`IcebergSink::commit`].
+const MAX_COMMIT_INSPECT_CONCURRENCY: usize = 16;
+
+fn commit_inspect_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .clamp(1, MAX_COMMIT_INSPECT_CONCURRENCY)
+}
 
 /// Configuration for [`IcebergSink`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -711,17 +722,42 @@ impl Sink for IcebergSink {
         let metadata_dir = meta.table_location.join("metadata");
         let base_meta_path = PathBuf::from(&meta.base_metadata_location);
 
+        let (mut resolved_entries, uncached_tasks) =
+            partition_commit_artifacts(&writes, &staged_files);
+        if !uncached_tasks.is_empty() {
+            let inspected = inspect_uncached_artifacts(
+                ctx,
+                uncached_tasks,
+                data_dir,
+                Arc::new(meta.iceberg_schema.clone()),
+            )
+            .await?;
+            for (slot_idx, entry) in inspected {
+                if let Some(slot) = resolved_entries.get_mut(slot_idx) {
+                    *slot = Some(entry);
+                }
+            }
+        }
+        let added_files: Vec<DataFileEntry> = resolved_entries
+            .into_iter()
+            .map(|opt| opt.ok_or_else(|| Error::bug("missing inspected DataFileEntry slot")))
+            .collect::<Result<Vec<_>>>()?;
+
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
         let meta_for_build = Arc::clone(&meta);
         let run_for_build = run_segment;
+        let partitions_committed = writes.len();
 
         let (snapshot_id, manifest_path, new_meta_path, new_meta_location) =
             tokio::task::spawn_blocking(move || {
-                build_snapshot_files_blocking(
+                write_snapshot_files_blocking(
                     &meta_for_build,
-                    &staged_files,
-                    &writes,
+                    &added_files,
+                    partitions_committed,
                     &run_for_build,
-                    &data_dir,
                     &metadata_dir,
                     &base_meta_path,
                 )
@@ -912,23 +948,26 @@ fn extract_remote_table_root(metadata_location: &str) -> Option<String> {
     None
 }
 
-fn build_snapshot_files_blocking(
-    meta: &StageMeta,
-    staged_files: &BTreeMap<PartitionId, Arc<[DataFileEntry]>>,
+fn partition_commit_artifacts(
     writes: &[PartitionWrite],
-    run_id: &str,
-    data_dir: &Path,
-    metadata_dir: &Path,
-    base_meta_path: &Path,
-) -> Result<(i64, PathBuf, PathBuf, String)> {
-    let canonical_data_dir = std::fs::canonicalize(data_dir)?;
-    let mut added_files = Vec::new();
+    staged_files: &BTreeMap<PartitionId, Arc<[DataFileEntry]>>,
+) -> (Vec<Option<DataFileEntry>>, Vec<(usize, PathBuf)>) {
+    let total_artifacts: usize = writes.iter().map(|w| w.artifact_ids.len()).sum();
+    let mut resolved_entries = vec![None; total_artifacts];
+    let mut uncached_tasks = Vec::new();
+    let mut slot_idx: usize = 0;
+
     for write in writes {
         if let Some(staged) = staged_files.get(&write.partition_id) {
             let staged_paths: Vec<&str> = staged.iter().map(|e| e.file_path.as_str()).collect();
             let write_paths: Vec<&str> = write.artifact_ids.iter().map(String::as_str).collect();
             if staged_paths == write_paths {
-                added_files.extend(staged.iter().cloned());
+                for entry in staged.iter() {
+                    if let Some(slot) = resolved_entries.get_mut(slot_idx) {
+                        *slot = Some(entry.clone());
+                    }
+                    slot_idx = slot_idx.saturating_add(1);
+                }
                 continue;
             }
         }
@@ -936,13 +975,109 @@ fn build_snapshot_files_blocking(
         // Distributed-worker fallback: inspect Parquet files written by other workers after
         // verifying every path stays strictly under `<table_location>/data/`.
         for artifact in &write.artifact_ids {
-            let candidate = PathBuf::from(artifact);
-            ensure_path_within_canonical_dir(&candidate, &canonical_data_dir)?;
-            let entry = inspect_parquet_file(&candidate, &meta.iceberg_schema)?;
-            added_files.push(entry);
+            uncached_tasks.push((slot_idx, PathBuf::from(artifact)));
+            slot_idx = slot_idx.saturating_add(1);
         }
     }
 
+    (resolved_entries, uncached_tasks)
+}
+
+async fn inspect_uncached_artifacts(
+    ctx: &Ctx,
+    uncached_tasks: Vec<(usize, PathBuf)>,
+    data_dir: PathBuf,
+    iceberg_schema: Arc<IcebergSchema>,
+) -> Result<Vec<(usize, DataFileEntry)>> {
+    if ctx.is_cancelled() {
+        return Err(Error::Cancelled);
+    }
+    if uncached_tasks.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let data_dir_for_canon = data_dir.clone();
+    let canonical_data_dir = Arc::new(
+        tokio::task::spawn_blocking(move || {
+            std::fs::canonicalize(&data_dir_for_canon).map_err(Error::Io)
+        })
+        .await
+        .map_err(|_| {
+            Error::transient(
+                "IcebergSink::commit",
+                "data directory canonicalization task aborted",
+            )
+        })??,
+    );
+
+    let worker_count = uncached_tasks
+        .len()
+        .min(commit_inspect_concurrency())
+        .max(1);
+    let tasks = Arc::new(uncached_tasks);
+    let data_dir = Arc::new(data_dir);
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let failed = Arc::new(AtomicBool::new(false));
+
+    let mut join_set = tokio::task::JoinSet::new();
+    for _ in 0..worker_count {
+        let tasks = Arc::clone(&tasks);
+        let next_idx = Arc::clone(&next_idx);
+        let failed = Arc::clone(&failed);
+        let data_dir = Arc::clone(&data_dir);
+        let canonical_data_dir = Arc::clone(&canonical_data_dir);
+        let schema = Arc::clone(&iceberg_schema);
+        let cancel = ctx.cancel().clone();
+
+        join_set.spawn_blocking(move || {
+            let mut local_entries = Vec::new();
+            loop {
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+                if failed.load(Ordering::Acquire) {
+                    return Ok(local_entries);
+                }
+                let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                let Some((slot_idx, candidate)) = tasks.get(idx) else {
+                    break;
+                };
+                match ensure_path_within_canonical_dir(candidate, &data_dir, &canonical_data_dir)
+                    .and_then(|()| inspect_parquet_file(candidate, &schema))
+                {
+                    Ok(entry) => local_entries.push((*slot_idx, entry)),
+                    Err(err) => {
+                        failed.store(true, Ordering::Release);
+                        return Err(err);
+                    }
+                }
+            }
+            Ok(local_entries)
+        });
+    }
+
+    let mut inspected = Vec::with_capacity(tasks.len());
+    while let Some(joined) = join_set.join_next().await {
+        let batch = joined.map_err(|_| {
+            Error::transient("IcebergSink::commit", "artifact inspection task aborted")
+        })??;
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        inspected.extend(batch);
+    }
+
+    Ok(inspected)
+}
+
+fn write_snapshot_files_blocking(
+    meta: &StageMeta,
+    added_files: &[DataFileEntry],
+    partitions_committed: usize,
+    run_id: &str,
+    metadata_dir: &Path,
+    base_meta_path: &Path,
+) -> Result<(i64, PathBuf, PathBuf, String)> {
     let base_meta = TableMetadataV2::load_from_file(base_meta_path)?;
     let mut prior_files: Vec<DataFileEntry> = base_meta
         .load_current_manifest()?
@@ -956,7 +1091,7 @@ fn build_snapshot_files_blocking(
     total_files.extend(added_files.iter().cloned());
 
     let next_seq = base_meta.next_sequence_number()?;
-    let snap_id = deterministic_snapshot_id(&base_meta.table_uuid, next_seq, run_id, &added_files);
+    let snap_id = deterministic_snapshot_id(&base_meta.table_uuid, next_seq, run_id, added_files);
     let manifest = SnapshotManifest {
         format_version: crate::metadata::ICEBERG_FORMAT_VERSION,
         snapshot_id: snap_id,
@@ -973,10 +1108,10 @@ fn build_snapshot_files_blocking(
         snapshot_id: snap_id,
         sequence_number: next_seq,
         manifest_list_path: &manifest_path_str,
-        added_files: &added_files,
+        added_files,
         total_files: &total_files,
         run_id,
-        partitions_committed: writes.len(),
+        partitions_committed,
         timestamp_ms,
     })?;
 
@@ -991,7 +1126,29 @@ fn path_to_utf8(path: &Path, context: &'static str) -> Result<String> {
         .ok_or_else(|| Error::data(context, "filesystem path is not valid UTF-8"))
 }
 
-fn ensure_path_within_canonical_dir(candidate: &Path, canonical_dir: &Path) -> Result<()> {
+fn is_direct_child_of(candidate: &Path, dir: &Path) -> bool {
+    let Ok(relative) = candidate.strip_prefix(dir) else {
+        return false;
+    };
+    let mut components = relative.components();
+    matches!(
+        (components.next(), components.next()),
+        (Some(Component::Normal(_)), None)
+    )
+}
+
+fn ensure_path_within_canonical_dir(
+    candidate: &Path,
+    data_dir: &Path,
+    canonical_dir: &Path,
+) -> Result<()> {
+    if is_direct_child_of(candidate, canonical_dir) || is_direct_child_of(candidate, data_dir) {
+        let meta = std::fs::symlink_metadata(candidate)?;
+        if meta.file_type().is_file() {
+            return Ok(());
+        }
+    }
+
     let canonical_file = std::fs::canonicalize(candidate)?;
     if !canonical_file.starts_with(canonical_dir) {
         return Err(Error::data(
@@ -1005,7 +1162,7 @@ fn ensure_path_within_canonical_dir(candidate: &Path, canonical_dir: &Path) -> R
 #[cfg(test)]
 fn ensure_path_within_dir(candidate: &Path, expected_dir: &Path) -> Result<()> {
     let canonical_dir = std::fs::canonicalize(expected_dir)?;
-    ensure_path_within_canonical_dir(candidate, &canonical_dir)
+    ensure_path_within_canonical_dir(candidate, expected_dir, &canonical_dir)
 }
 
 fn validate_batch_schema(expected: &Schema, actual: &Schema) -> Result<()> {
@@ -2283,6 +2440,299 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ensure_path_within_dir_fast_path_and_escape_protection() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-iceberg-path-fastpath-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data_dir = dir.join("dbo").join("tbl").join("data");
+        let nested_dir = data_dir.join("sub");
+        std::fs::create_dir_all(&nested_dir).expect("mkdir");
+
+        let direct_file = data_dir.join("part-0.parquet");
+        let nested_file = nested_dir.join("part-1.parquet");
+        let outside_file = dir.join("outside.parquet");
+        std::fs::write(&direct_file, b"ok").expect("write direct");
+        std::fs::write(&nested_file, b"ok").expect("write nested");
+        std::fs::write(&outside_file, b"out").expect("write outside");
+
+        // Direct regular file child succeeds via fast path; nested file succeeds via fallback.
+        ensure_path_within_dir(&direct_file, &data_dir).expect("direct child allowed");
+        ensure_path_within_dir(&nested_file, &data_dir).expect("nested child allowed");
+
+        // Missing file returns Error::Io.
+        let missing = data_dir.join("missing.parquet");
+        assert!(matches!(
+            ensure_path_within_dir(&missing, &data_dir),
+            Err(Error::Io(_))
+        ));
+
+        // `..` traversal escaping data_dir returns Error::InvalidInput.
+        let traversal = data_dir
+            .join("..")
+            .join("..")
+            .join("..")
+            .join("outside.parquet");
+        assert!(matches!(
+            ensure_path_within_dir(&traversal, &data_dir),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+
+            let escaping_link = data_dir.join("escape_link.parquet");
+            symlink(&outside_file, &escaping_link).expect("symlink outside");
+            assert!(matches!(
+                ensure_path_within_dir(&escaping_link, &data_dir),
+                Err(Error::InvalidInput { .. })
+            ));
+
+            let internal_link = data_dir.join("internal_link.parquet");
+            symlink(&direct_file, &internal_link).expect("symlink inside");
+            ensure_path_within_dir(&internal_link, &data_dir)
+                .expect("symlink pointing inside data_dir allowed");
+
+            // Symlinked warehouse root: direct child under non-canonical data_dir still passes.
+            let linked_root = dir.join("linked_warehouse");
+            symlink(dir.join("dbo"), &linked_root).expect("symlink warehouse");
+            let non_canonical_data_dir = linked_root.join("tbl").join("data");
+            let non_canonical_file = non_canonical_data_dir.join("part-0.parquet");
+            ensure_path_within_dir(&non_canonical_file, &non_canonical_data_dir)
+                .expect("direct child under symlinked data_dir allowed");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn distributed_commit_parallel_inspection_matches_cached_and_order_independent() {
+        use futures::stream;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, RunId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-iceberg-parallel-determinism-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let (target, arrow_schema) = make_int64_target("parallel_det");
+        let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(RunId::new("det-run"), budget, CancellationToken::new());
+
+        let worker_catalog = Arc::new(InMemorySqlCatalog::new("det_lake").expect("catalog"));
+        let worker_sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::clone(&worker_catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("worker sink");
+        let worker_handle = worker_sink
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare");
+        let initial_entry = worker_catalog
+            .load_table("dbo", "parallel_det")
+            .await
+            .expect("load")
+            .expect("initial table");
+
+        let mut writes = Vec::new();
+        for ordinal in 0..24_u32 {
+            let part = make_range_partition(&target.table, ordinal);
+            let base = i64::from(ordinal) * 10;
+            let batch = make_int64_batch(&arrow_schema, vec![base, base + 1, base + 2]);
+            let write = worker_sink
+                .write(
+                    &ctx,
+                    &worker_handle,
+                    &part,
+                    Box::pin(stream::iter(vec![Ok(batch)])),
+                )
+                .await
+                .expect("write");
+            writes.push(write);
+        }
+
+        // 1. Cached commit via worker_sink (baseline reference).
+        let cached_info = worker_sink
+            .commit(&ctx, worker_handle, writes.clone())
+            .await
+            .expect("cached commit");
+        let cached_entry = worker_catalog
+            .load_table("dbo", "parallel_det")
+            .await
+            .expect("load")
+            .expect("committed");
+        let cached_meta =
+            TableMetadataV2::load_from_file(Path::new(&cached_entry.metadata_location))
+                .expect("cached meta");
+        let cached_manifest = cached_meta
+            .load_current_manifest()
+            .expect("manifest")
+            .expect("some manifest");
+
+        // 2. Uncached distributed commit with reversed writes on a separate catalog pointing at
+        // the exact same initial metadata location.
+        let coord_catalog = Arc::new(InMemorySqlCatalog::new("det_lake").expect("catalog"));
+        coord_catalog
+            .create_table("dbo", "parallel_det", &initial_entry.metadata_location)
+            .await
+            .expect("seed coord catalog");
+        let coord_sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::clone(&coord_catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("coord sink");
+        let coord_handle = coord_sink
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("coord prepare");
+
+        let mut reversed_writes = writes;
+        reversed_writes.reverse();
+        let dist_info = coord_sink
+            .commit(&ctx, coord_handle, reversed_writes)
+            .await
+            .expect("distributed commit");
+        let dist_entry = coord_catalog
+            .load_table("dbo", "parallel_det")
+            .await
+            .expect("load")
+            .expect("dist committed");
+        let dist_meta = TableMetadataV2::load_from_file(Path::new(&dist_entry.metadata_location))
+            .expect("dist meta");
+        let dist_manifest = dist_meta
+            .load_current_manifest()
+            .expect("manifest")
+            .expect("some manifest");
+
+        assert_eq!(dist_info.commit_id, cached_info.commit_id);
+        assert_eq!(dist_manifest.snapshot_id, cached_manifest.snapshot_id);
+        assert_eq!(dist_manifest.data_files, cached_manifest.data_files);
+        assert_eq!(dist_manifest.data_files.len(), 24);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn distributed_commit_fails_fast_on_corrupt_file_and_cancellation() {
+        use futures::stream;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, RunId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-iceberg-parallel-failfast-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let (target, arrow_schema) = make_int64_target("parallel_fail");
+        let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("fail-run"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let catalog = Arc::new(InMemorySqlCatalog::new("fail_lake").expect("catalog"));
+
+        let worker_sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("worker");
+        let worker_handle = worker_sink
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare");
+        let before_meta = catalog
+            .load_table("dbo", "parallel_fail")
+            .await
+            .expect("load")
+            .expect("entry")
+            .metadata_location;
+
+        let mut writes = Vec::new();
+        for ordinal in 0..8_u32 {
+            let part = make_range_partition(&target.table, ordinal);
+            let batch = make_int64_batch(&arrow_schema, vec![i64::from(ordinal)]);
+            writes.push(
+                worker_sink
+                    .write(
+                        &ctx,
+                        &worker_handle,
+                        &part,
+                        Box::pin(stream::iter(vec![Ok(batch)])),
+                    )
+                    .await
+                    .expect("write"),
+            );
+        }
+
+        // 1. Cancelled context aborts distributed commit before inspecting files.
+        let coord_sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("coord");
+        let coord_handle = coord_sink
+            .prepare(&ctx, &target, WriteMode::Raw)
+            .await
+            .expect("coord prepare");
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        let cancel_ctx = Ctx::new(RunId::new("fail-run"), Arc::clone(&budget), cancelled);
+        let cancel_err = coord_sink
+            .commit(&cancel_ctx, coord_handle.clone(), writes.clone())
+            .await
+            .expect_err("cancelled commit must fail");
+        assert!(matches!(cancel_err, Error::Cancelled));
+
+        // 2. Corrupt Parquet artifact fails fast with InvalidInput and leaves catalog untouched.
+        let data_dir = dir.join("dbo").join("parallel_fail").join("data");
+        let corrupt_path = data_dir.join("corrupt.parquet");
+        std::fs::write(&corrupt_path, b"not-a-parquet-file").expect("write corrupt");
+        let mut corrupt_writes = writes.clone();
+        corrupt_writes[4].artifact_ids = vec![corrupt_path.to_str().expect("utf8").to_owned()];
+        let corrupt_err = coord_sink
+            .commit(&ctx, coord_handle.clone(), corrupt_writes)
+            .await
+            .expect_err("corrupt parquet must fail");
+        assert!(matches!(corrupt_err, Error::InvalidInput { .. }));
+
+        // 3. Direct call to inspect_uncached_artifacts with cancelled token returns Cancelled.
+        let schema = IcebergTypeMapper
+            .build_iceberg_schema(&target, WriteMode::Raw)
+            .expect("schema");
+        let inspect_err = inspect_uncached_artifacts(
+            &cancel_ctx,
+            vec![(0, corrupt_path)],
+            data_dir,
+            Arc::new(schema),
+        )
+        .await
+        .expect_err("cancelled inspect must fail");
+        assert!(matches!(inspect_err, Error::Cancelled));
+
+        let after_meta = catalog
+            .load_table("dbo", "parallel_fail")
+            .await
+            .expect("load")
+            .expect("entry")
+            .metadata_location;
+        assert_eq!(
+            before_meta, after_meta,
+            "catalog metadata must remain unchanged"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
