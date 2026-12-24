@@ -1,0 +1,608 @@
+#!/usr/bin/env python3
+"""Prune superseded GitHub Actions caches on refs/heads/main.
+
+Retention policy (applied exclusively to caches scoped to ``refs/heads/main``):
+- Keep the newest 2 ``v0-rust-rust-workspace-*`` entries.
+- Keep the newest 2 ``codeql-overlay-base-database-*`` entries.
+- Keep the latest ``index-ci-containers`` revision (deleting older revisions and
+  legacy ``index-ci-unbak-server`` / ``index-ci-unbak-worker`` indexes once
+  ``index-ci-containers`` exists).
+- Keep any ``buildkit-blob-1-*`` entry accessed or created during or after the
+  latest successful ``main`` container build; delete older blobs only when both
+  a ``index-ci-containers`` anchor and a valid build start cutoff exist.
+- Never delete protected caches (``nightly``, ``playwright``, ``node-cache``,
+  ``rust-fuzz`` / ``v0-rust-fuzz-``, ``unbak-testdata-p0``) or any unmanaged key.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any
+
+DEFAULT_API_URL = "https://api.github.com"
+DEFAULT_REF = "refs/heads/main"
+DEFAULT_CI_WORKFLOW = "ci.yml"
+DEFAULT_RUST_KEEP = 2
+DEFAULT_CODEQL_KEEP = 2
+API_VERSION = "2022-11-28"
+PER_PAGE = 100
+MAX_CACHE_PAGES = 20
+RUNS_PER_PAGE = 10
+REQUEST_TIMEOUT_SECONDS = 15
+
+REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+ISO_FRAC_RE = re.compile(r"(\.\d+)")
+
+RUST_WORKSPACE_PREFIX = "v0-rust-rust-workspace-"
+CODEQL_OVERLAY_PREFIX = "codeql-overlay-base-database-"
+BUILDKIT_INDEX_KEY = "index-ci-containers"
+BUILDKIT_LEGACY_INDEX_KEYS = ("index-ci-unbak-server", "index-ci-unbak-worker")
+BUILDKIT_BLOB_PREFIX = "buildkit-blob-1-"
+CONTAINER_JOB_PREFIX = "Containers · build"
+
+PROTECTED_KEY_TOKENS = (
+    "nightly",
+    "playwright",
+    "node-cache",
+    "rust-fuzz",
+    "-fuzz-",
+    "unbak-testdata-p0",
+)
+
+JsonFetcher = Callable[[str, str, int], dict[str, Any]]
+CacheDeleter = Callable[[str, str, int], int]
+
+
+@dataclass(frozen=True)
+class CacheEntry:
+    """Normalized GitHub Actions cache record."""
+
+    id: int
+    ref: str
+    key: str
+    created_at: datetime
+    last_accessed_at: datetime
+    size_in_bytes: int
+    version: str = ""
+
+
+@dataclass
+class PrunePlan:
+    """Planned cache retention and deletion decisions."""
+
+    keep: list[CacheEntry] = field(default_factory=list)
+    delete: list[CacheEntry] = field(default_factory=list)
+    skipped_reasons: list[str] = field(default_factory=list)
+
+    @property
+    def delete_bytes(self) -> int:
+        return sum(entry.size_in_bytes for entry in self.delete)
+
+    @property
+    def keep_bytes(self) -> int:
+        return sum(entry.size_in_bytes for entry in self.keep)
+
+
+def parse_iso_timestamp(value: str) -> datetime:
+    """Parse an ISO-8601 UTC timestamp, supporting up to nanosecond fractional digits."""
+    cleaned = value.strip()
+    if not cleaned:
+        raise ValueError("empty timestamp")
+    if cleaned.endswith(("Z", "z")):
+        cleaned = cleaned[:-1] + "+00:00"
+
+    def _normalize_fraction(match: re.Match[str]) -> str:
+        digits = match.group(1)[1:]
+        return "." + digits[:6].ljust(6, "0")
+
+    cleaned = ISO_FRAC_RE.sub(_normalize_fraction, cleaned, count=1)
+    dt = datetime.fromisoformat(cleaned)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def is_protected_cache_key(key: str) -> bool:
+    """Return True if a cache key belongs to a protected long-lived cache class."""
+    lowered = key.lower()
+    return any(token in lowered for token in PROTECTED_KEY_TOKENS)
+
+
+def is_buildkit_index_key(key: str) -> bool:
+    """Return True if key is the shared CI BuildKit cache index."""
+    return key == BUILDKIT_INDEX_KEY or key.startswith(f"{BUILDKIT_INDEX_KEY}-")
+
+
+def is_legacy_buildkit_index_key(key: str) -> bool:
+    """Return True if key is a superseded per-target CI BuildKit cache index."""
+    return any(
+        key == prefix or key.startswith(f"{prefix}-")
+        for prefix in BUILDKIT_LEGACY_INDEX_KEYS
+    )
+
+
+def _sort_newest_first(entries: Sequence[CacheEntry]) -> list[CacheEntry]:
+    """Order cache entries newest-first by created_at, last_accessed_at, and id."""
+    return sorted(
+        entries,
+        key=lambda e: (e.created_at, e.last_accessed_at, e.id),
+        reverse=True,
+    )
+
+
+def parse_cache_entries(raw_caches: Sequence[Mapping[str, Any]]) -> list[CacheEntry]:
+    """Parse raw GitHub Actions cache dicts into normalized CacheEntry objects."""
+    entries: list[CacheEntry] = []
+    for item in raw_caches:
+        cache_id = item.get("id")
+        ref = item.get("ref")
+        key = item.get("key")
+        created_raw = item.get("created_at")
+        accessed_raw = item.get("last_accessed_at") or created_raw
+        size_raw = item.get("size_in_bytes", 0)
+        version = item.get("version", "")
+
+        if (
+            not isinstance(cache_id, int)
+            or isinstance(cache_id, bool)
+            or not isinstance(ref, str)
+            or not isinstance(key, str)
+            or not isinstance(created_raw, str)
+            or not isinstance(accessed_raw, str)
+        ):
+            continue
+
+        try:
+            created_at = parse_iso_timestamp(created_raw)
+            last_accessed_at = parse_iso_timestamp(accessed_raw)
+        except ValueError:
+            continue
+
+        size_in_bytes = size_raw if isinstance(size_raw, int) and not isinstance(size_raw, bool) and size_raw >= 0 else 0
+        entries.append(
+            CacheEntry(
+                id=cache_id,
+                ref=ref,
+                key=key,
+                created_at=created_at,
+                last_accessed_at=last_accessed_at,
+                size_in_bytes=size_in_bytes,
+                version=version if isinstance(version, str) else "",
+            )
+        )
+    return entries
+
+
+def plan_prune(
+    entries: Sequence[CacheEntry],
+    *,
+    target_ref: str = DEFAULT_REF,
+    rust_keep: int = DEFAULT_RUST_KEEP,
+    codeql_keep: int = DEFAULT_CODEQL_KEEP,
+    buildkit_cutoff: datetime | None = None,
+) -> PrunePlan:
+    """Compute which cache entries to keep and which superseded entries to delete."""
+    if rust_keep < 1:
+        raise ValueError("rust_keep must be >= 1")
+    if codeql_keep < 1:
+        raise ValueError("codeql_keep must be >= 1")
+
+    plan = PrunePlan()
+
+    rust_entries: list[CacheEntry] = []
+    codeql_entries: list[CacheEntry] = []
+    buildkit_indexes: list[CacheEntry] = []
+    legacy_buildkit_indexes: list[CacheEntry] = []
+    buildkit_blobs: list[CacheEntry] = []
+
+    for entry in entries:
+        if entry.ref != target_ref:
+            plan.keep.append(entry)
+            continue
+        if is_protected_cache_key(entry.key):
+            plan.keep.append(entry)
+            continue
+
+        if entry.key.startswith(RUST_WORKSPACE_PREFIX):
+            rust_entries.append(entry)
+        elif entry.key.startswith(CODEQL_OVERLAY_PREFIX):
+            codeql_entries.append(entry)
+        elif is_buildkit_index_key(entry.key):
+            buildkit_indexes.append(entry)
+        elif is_legacy_buildkit_index_key(entry.key):
+            legacy_buildkit_indexes.append(entry)
+        elif entry.key.startswith(BUILDKIT_BLOB_PREFIX):
+            buildkit_blobs.append(entry)
+        else:
+            plan.keep.append(entry)
+
+    # 1. Keep newest N v0-rust-rust-workspace-* entries.
+    sorted_rust = _sort_newest_first(rust_entries)
+    plan.keep.extend(sorted_rust[:rust_keep])
+    plan.delete.extend(sorted_rust[rust_keep:])
+
+    # 2. Keep newest N codeql-overlay-base-database-* entries.
+    sorted_codeql = _sort_newest_first(codeql_entries)
+    plan.keep.extend(sorted_codeql[:codeql_keep])
+    plan.delete.extend(sorted_codeql[codeql_keep:])
+
+    # 3. Keep latest index-ci-containers revision; delete older revisions and
+    #    legacy per-target indexes once index-ci-containers exists.
+    sorted_indexes = _sort_newest_first(buildkit_indexes)
+    if sorted_indexes:
+        plan.keep.append(sorted_indexes[0])
+        plan.delete.extend(sorted_indexes[1:])
+        plan.delete.extend(_sort_newest_first(legacy_buildkit_indexes))
+    else:
+        plan.keep.extend(legacy_buildkit_indexes)
+        if buildkit_blobs or legacy_buildkit_indexes:
+            plan.skipped_reasons.append(
+                "No index-ci-containers entry found on target ref; skipping BuildKit index/blob pruning."
+            )
+
+    # 4. Keep buildkit-blob-1-* entries accessed or created at/after the latest
+    #    successful main container build start.
+    if buildkit_blobs:
+        if not sorted_indexes:
+            plan.keep.extend(buildkit_blobs)
+        elif buildkit_cutoff is None:
+            plan.keep.extend(buildkit_blobs)
+            plan.skipped_reasons.append(
+                "No successful main container build cutoff timestamp available; skipping BuildKit blob pruning."
+            )
+        else:
+            cutoff_utc = (
+                buildkit_cutoff.replace(tzinfo=timezone.utc)
+                if buildkit_cutoff.tzinfo is None
+                else buildkit_cutoff.astimezone(timezone.utc)
+            )
+            for blob in _sort_newest_first(buildkit_blobs):
+                if blob.last_accessed_at >= cutoff_utc or blob.created_at >= cutoff_utc:
+                    plan.keep.append(blob)
+                else:
+                    plan.delete.append(blob)
+
+    return plan
+
+
+def _default_fetch_json(url: str, token: str, timeout: int) -> dict[str, Any]:
+    """Fetch a JSON object from the GitHub REST API without logging credentials."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": API_VERSION,
+            "User-Agent": "unbak-ci-cache-pruner",
+        },
+        method="GET",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        raw = resp.read().decode("utf-8")
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("expected JSON object from GitHub API")
+    return data
+
+
+def _default_delete_request(url: str, token: str, timeout: int) -> int:
+    """Issue a DELETE request to the GitHub REST API and return the HTTP status code."""
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": API_VERSION,
+            "User-Agent": "unbak-ci-cache-pruner",
+        },
+        method="DELETE",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310
+        return int(resp.status)
+
+
+def list_caches(
+    api_url: str,
+    repo: str,
+    token: str,
+    *,
+    ref: str = DEFAULT_REF,
+    fetcher: JsonFetcher = _default_fetch_json,
+    timeout: int = REQUEST_TIMEOUT_SECONDS,
+) -> list[CacheEntry]:
+    """List all GitHub Actions caches for a given ref across paginated responses."""
+    base = api_url.rstrip("/")
+    raw_caches: list[Mapping[str, Any]] = []
+    for page in range(1, MAX_CACHE_PAGES + 1):
+        query = urllib.parse.urlencode(
+            {
+                "ref": ref,
+                "per_page": PER_PAGE,
+                "page": page,
+                "sort": "last_accessed_at",
+                "direction": "desc",
+            }
+        )
+        url = f"{base}/repos/{repo}/actions/caches?{query}"
+        payload = fetcher(url, token, timeout)
+        page_items = payload.get("actions_caches")
+        if not isinstance(page_items, list):
+            raise ValueError("expected 'actions_caches' list in caches API response")
+        for item in page_items:
+            if isinstance(item, Mapping):
+                raw_caches.append(item)
+        total_count = payload.get("total_count")
+        if len(page_items) < PER_PAGE:
+            break
+        if isinstance(total_count, int) and len(raw_caches) >= total_count:
+            break
+    return parse_cache_entries(raw_caches)
+
+
+def find_latest_main_container_build_start(
+    api_url: str,
+    repo: str,
+    token: str,
+    *,
+    workflow: str = DEFAULT_CI_WORKFLOW,
+    branch: str = "main",
+    fetcher: JsonFetcher = _default_fetch_json,
+    timeout: int = REQUEST_TIMEOUT_SECONDS,
+) -> datetime | None:
+    """Return the earliest started_at among successful container jobs in the latest successful main push CI run."""
+    base = api_url.rstrip("/")
+    runs_query = urllib.parse.urlencode(
+        {
+            "branch": branch,
+            "event": "push",
+            "status": "success",
+            "per_page": RUNS_PER_PAGE,
+        }
+    )
+    runs_url = f"{base}/repos/{repo}/actions/workflows/{workflow}/runs?{runs_query}"
+    payload = fetcher(runs_url, token, timeout)
+    runs = payload.get("workflow_runs")
+    if not isinstance(runs, list):
+        raise ValueError("expected 'workflow_runs' list in workflow runs API response")
+
+    for run in runs:
+        if not isinstance(run, Mapping):
+            continue
+        run_id = run.get("id")
+        if not isinstance(run_id, int) or isinstance(run_id, bool):
+            continue
+        jobs_url = f"{base}/repos/{repo}/actions/runs/{run_id}/jobs?per_page={PER_PAGE}"
+        jobs_payload = fetcher(jobs_url, token, timeout)
+        jobs = jobs_payload.get("jobs")
+        if not isinstance(jobs, list):
+            continue
+
+        started_times: list[datetime] = []
+        for job in jobs:
+            if not isinstance(job, Mapping):
+                continue
+            name = job.get("name")
+            conclusion = job.get("conclusion")
+            started_raw = job.get("started_at")
+            if (
+                isinstance(name, str)
+                and name.startswith(CONTAINER_JOB_PREFIX)
+                and conclusion == "success"
+                and isinstance(started_raw, str)
+            ):
+                try:
+                    started_times.append(parse_iso_timestamp(started_raw))
+                except ValueError:
+                    continue
+
+        if started_times:
+            return min(started_times)
+
+    return None
+
+
+def _format_mib(num_bytes: int) -> str:
+    return f"{num_bytes / (1024 * 1024):.1f} MiB"
+
+
+def prune_main_caches(
+    *,
+    repo: str,
+    token: str,
+    api_url: str = DEFAULT_API_URL,
+    ref: str = DEFAULT_REF,
+    rust_keep: int = DEFAULT_RUST_KEEP,
+    codeql_keep: int = DEFAULT_CODEQL_KEEP,
+    buildkit_cutoff: datetime | None = None,
+    dry_run: bool = False,
+    fetcher: JsonFetcher = _default_fetch_json,
+    deleter: CacheDeleter = _default_delete_request,
+    timeout: int = REQUEST_TIMEOUT_SECONDS,
+) -> tuple[PrunePlan, list[int], list[str]]:
+    """Query main caches, plan pruning, and execute deletions unless dry_run is True.
+
+    Returns ``(plan, deleted_ids, warnings)``.
+    """
+    if not REPO_RE.match(repo):
+        raise ValueError(f"invalid repository {repo!r}")
+    if not token.strip():
+        raise ValueError("GITHUB_TOKEN must be non-empty")
+    if not api_url.startswith(("https://", "http://")):
+        raise ValueError(f"unsupported API URL scheme: {api_url!r}")
+
+    clean_token = token.strip()
+    entries = list_caches(
+        api_url,
+        repo,
+        clean_token,
+        ref=ref,
+        fetcher=fetcher,
+        timeout=timeout,
+    )
+
+    warnings: list[str] = []
+    resolved_cutoff = buildkit_cutoff
+    if resolved_cutoff is None and any(is_buildkit_index_key(e.key) for e in entries if e.ref == ref):
+        try:
+            branch = ref.removeprefix("refs/heads/")
+            resolved_cutoff = find_latest_main_container_build_start(
+                api_url,
+                repo,
+                clean_token,
+                branch=branch,
+                fetcher=fetcher,
+                timeout=timeout,
+            )
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError) as exc:
+            warnings.append(
+                f"Failed to resolve latest successful main container build start ({exc}); skipping BuildKit blob pruning."
+            )
+
+    plan = plan_prune(
+        entries,
+        target_ref=ref,
+        rust_keep=rust_keep,
+        codeql_keep=codeql_keep,
+        buildkit_cutoff=resolved_cutoff,
+    )
+    warnings.extend(plan.skipped_reasons)
+
+    deleted_ids: list[int] = []
+    if dry_run:
+        return plan, deleted_ids, warnings
+
+    base = api_url.rstrip("/")
+    for entry in plan.delete:
+        delete_url = f"{base}/repos/{repo}/actions/caches/{entry.id}"
+        try:
+            deleter(delete_url, clean_token, timeout)
+            deleted_ids.append(entry.id)
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                warnings.append(f"Cache id={entry.id} ({entry.key}) already deleted (HTTP 404).")
+            else:
+                warnings.append(
+                    f"Failed to delete cache id={entry.id} ({entry.key}): HTTP {exc.code}."
+                )
+        except (urllib.error.URLError, TimeoutError) as exc:
+            warnings.append(f"Failed to delete cache id={entry.id} ({entry.key}): {exc}.")
+
+    return plan, deleted_ids, warnings
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Prune superseded GitHub Actions caches on refs/heads/main."
+    )
+    parser.add_argument(
+        "--repo",
+        default=None,
+        help="GitHub repository in 'owner/name' format (defaults to GITHUB_REPOSITORY).",
+    )
+    parser.add_argument(
+        "--ref",
+        default=DEFAULT_REF,
+        help=f"Git ref to prune (default: {DEFAULT_REF}).",
+    )
+    parser.add_argument(
+        "--api-url",
+        default=None,
+        help=f"GitHub REST API base URL (defaults to GITHUB_API_URL or {DEFAULT_API_URL}).",
+    )
+    parser.add_argument(
+        "--rust-keep",
+        type=int,
+        default=DEFAULT_RUST_KEEP,
+        help=f"Number of newest v0-rust-rust-workspace-* caches to retain (default: {DEFAULT_RUST_KEEP}).",
+    )
+    parser.add_argument(
+        "--codeql-keep",
+        type=int,
+        default=DEFAULT_CODEQL_KEEP,
+        help=f"Number of newest codeql-overlay-base-database-* caches to retain (default: {DEFAULT_CODEQL_KEEP}).",
+    )
+    parser.add_argument(
+        "--buildkit-cutoff",
+        default=None,
+        help="Optional ISO-8601 UTC timestamp override for retaining buildkit-blob-1-* entries.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print planned deletions without deleting any caches.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+    fetcher: JsonFetcher = _default_fetch_json,
+    deleter: CacheDeleter = _default_delete_request,
+) -> int:
+    environ = os.environ if env is None else env
+    args = parse_args(argv)
+
+    repo = args.repo or environ.get("GITHUB_REPOSITORY", "")
+    token = environ.get("GITHUB_TOKEN", "")
+    api_url = args.api_url or environ.get("GITHUB_API_URL") or DEFAULT_API_URL
+    env_dry_run = environ.get("DRY_RUN", "").strip().lower() in {"1", "true", "yes"}
+    dry_run = bool(args.dry_run or env_dry_run)
+
+    cutoff: datetime | None = None
+    if args.buildkit_cutoff:
+        try:
+            cutoff = parse_iso_timestamp(args.buildkit_cutoff)
+        except ValueError as exc:
+            print(f"ERROR: invalid --buildkit-cutoff {args.buildkit_cutoff!r}: {exc}", file=sys.stderr)
+            return 1
+
+    try:
+        plan, deleted_ids, warnings = prune_main_caches(
+            repo=repo,
+            token=token,
+            api_url=api_url,
+            ref=args.ref,
+            rust_keep=args.rust_keep,
+            codeql_keep=args.codeql_keep,
+            buildkit_cutoff=cutoff,
+            dry_run=dry_run,
+            fetcher=fetcher,
+            deleter=deleter,
+        )
+    except (ValueError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        print(f"ERROR: cache prune failed: {exc}", file=sys.stderr)
+        return 1
+
+    for warning in warnings:
+        print(f"::warning::{warning}")
+
+    mode = "DRY RUN" if dry_run else "PRUNE"
+    print(
+        f"[{mode}] ref={args.ref} keep={len(plan.keep)} ({_format_mib(plan.keep_bytes)}) "
+        f"planned_delete={len(plan.delete)} ({_format_mib(plan.delete_bytes)}) "
+        f"deleted={len(deleted_ids)}"
+    )
+    for entry in plan.delete:
+        verb = "would delete" if dry_run else "delete"
+        print(
+            f"  - {verb}: id={entry.id} key={entry.key} "
+            f"size={_format_mib(entry.size_in_bytes)} "
+            f"created={entry.created_at.isoformat()} accessed={entry.last_accessed_at.isoformat()}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
