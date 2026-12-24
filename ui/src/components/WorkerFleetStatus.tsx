@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -101,8 +101,18 @@ export interface WorkerFleetHeaderControlProps {
  */
 export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderControlProps) {
   const [open, setOpen] = useState(false);
+  const [alignLeft, setAlignLeft] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+  const updatePopoverAlignment = () => {
+    const containerRect = containerRef.current?.getBoundingClientRect();
+    const triggerRect = triggerRef.current?.getBoundingClientRect();
+    const rect = containerRect && containerRect.width > 0 ? containerRect : triggerRect;
+    if (!rect || rect.width === 0) return;
+    // Popover width is 460px on sm+; align to left edge if right-alignment would clip left.
+    setAlignLeft(rect.right < 472);
+  };
 
   const systemStatusQuery = useSystemStatus({ active: open });
   const workersQuery = useSystemWorkers({ enabled: open, active: open });
@@ -119,6 +129,14 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
     containerRef,
     triggerRef,
   });
+
+  useEffect(() => {
+    if (!open) return;
+    window.addEventListener('resize', updatePopoverAlignment);
+    return () => {
+      window.removeEventListener('resize', updatePopoverAlignment);
+    };
+  }, [open]);
 
   const display = deriveSystemStatusDisplay({
     status: systemStatusQuery.data,
@@ -157,6 +175,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
         aria-controls={open ? 'system-status-popover' : undefined}
         onClick={() => {
           if (!open) {
+            updatePopoverAlignment();
             refreshLiveClock(5_000);
           }
           setOpen((prev) => !prev);
@@ -205,7 +224,9 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
           role="dialog"
           aria-label="System Status"
           data-testid="system-status-popover"
-          className="fixed left-3 right-3 top-16 z-50 sm:absolute sm:left-auto sm:right-0 sm:top-11 sm:w-[460px] sm:max-w-[calc(100vw-2rem)] rounded-2xl border border-slate-200 bg-white p-4 shadow-xl"
+          className={`fixed left-3 right-3 top-16 z-50 sm:absolute sm:top-11 sm:w-[460px] sm:max-w-[calc(100vw-2rem)] rounded-2xl border border-slate-200 bg-white p-4 shadow-xl ${
+            alignLeft ? 'sm:left-0 sm:right-auto' : 'sm:left-auto sm:right-0'
+          }`}
         >
           <div className="flex items-center justify-between gap-3 border-b border-slate-200 pb-3">
             <h2 className="text-sm font-semibold text-on-surface">System Status</h2>
