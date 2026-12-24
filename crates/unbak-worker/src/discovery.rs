@@ -3,12 +3,18 @@
 //! Keeps source I/O (`source-mssql-bak`, `source-postgres`) and `unbak-classify` sampling strictly
 //! inside the data-plane worker so `unbak-server` never reads backup files or raw sample values.
 
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use arrow_array::RecordBatch;
+use arrow_array::{
+    Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+    UInt8Array,
+};
+use arrow_schema::DataType;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use source_mssql_bak::{BakReader, MssqlBakSource};
@@ -16,11 +22,13 @@ use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use unbak_classify::{Classifier, ClassifierConfig, RulePack, SampleMasker};
 use unbak_core::{
-    BudgetPermit, ByteBudget, Catalog, Ctx, Projection, RunId, SampleRequest, Source, TableMeta,
+    BudgetPermit, ByteBudget, Catalog, Ctx, Projection, RunId, SampleRequest, Sensitive, Source,
+    TableMeta,
 };
 use unbak_server::models::{
-    CatalogColumnDto, CatalogFkDto, CatalogTableDto, CompleteDiscoveryJobRequest, Connection,
-    LeasedDiscoveryJob, ReportedClassificationSuggestion,
+    CatalogColumnDto, CatalogFkDto, CatalogTableDto, ClassificationLabel,
+    CompleteDiscoveryJobRequest, Connection, LeasedDiscoveryJob, MAX_PREVIEW_ROWS,
+    ReportedClassificationSuggestion, ReportedTableSampleRows,
 };
 use uuid::Uuid;
 
@@ -133,7 +141,7 @@ pub async fn discover_and_classify_source_with_concurrency(
     let masker = SampleMasker::new();
 
     let requested_concurrency = max_table_concurrency.clamp(1, MAX_DISCOVERY_TABLE_CONCURRENCY);
-    let suggestions = sample_and_classify_tables(
+    let (suggestions, table_samples) = sample_and_classify_tables(
         ctx,
         source,
         &catalog.tables,
@@ -153,6 +161,7 @@ pub async fn discover_and_classify_source_with_concurrency(
         backup_lsn,
         tables,
         suggestions,
+        table_samples,
     })
 }
 
@@ -175,13 +184,18 @@ impl Drop for CancelOnDrop {
     }
 }
 
+type TableDiscoveryOutput = (
+    Vec<ReportedClassificationSuggestion>,
+    Option<ReportedTableSampleRows>,
+);
+
 async fn sample_and_classify_single_table(
     ctx: &Ctx,
     source: &dyn Source,
     table: &TableMeta,
     classifier: &Arc<Classifier>,
     masker: &SampleMasker,
-) -> Result<(Vec<ReportedClassificationSuggestion>, usize)> {
+) -> Result<(TableDiscoveryOutput, usize)> {
     if ctx.is_cancelled() {
         return Err(WorkerError::Core(unbak_core::Error::Cancelled));
     }
@@ -191,7 +205,7 @@ async fn sample_and_classify_single_table(
     let permit_bytes: usize = permits
         .iter()
         .fold(0usize, |acc, p| acc.saturating_add(p.bytes()));
-    let suggestions = classify_and_mask_table_blocking(
+    let output = classify_and_mask_table_blocking(
         Arc::clone(classifier),
         masker.clone(),
         table.clone(),
@@ -200,7 +214,7 @@ async fn sample_and_classify_single_table(
         ctx.cancel().clone(),
     )
     .await?;
-    Ok((suggestions, permit_bytes))
+    Ok((output, permit_bytes))
 }
 
 fn compute_budget_gated_concurrency(
@@ -248,12 +262,16 @@ async fn sample_and_classify_tables(
     classifier: &Arc<Classifier>,
     masker: &SampleMasker,
     requested_concurrency: usize,
-) -> Result<Vec<ReportedClassificationSuggestion>> {
+) -> Result<(
+    Vec<ReportedClassificationSuggestion>,
+    Vec<ReportedTableSampleRows>,
+)> {
     if tables.is_empty() {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     }
 
     let mut suggestions = Vec::new();
+    let mut table_samples = Vec::new();
     let mut next_idx = 0usize;
     let mut run_concurrency = 1usize;
 
@@ -264,9 +282,12 @@ async fn sample_and_classify_tables(
         while next_idx < tables.len() {
             let table = &tables[next_idx];
             let peak_before = ctx.budget().stats().peak_in_use;
-            let (table_suggestions, permit_bytes) =
+            let ((table_suggestions, maybe_rows), permit_bytes) =
                 sample_and_classify_single_table(ctx, source, table, classifier, masker).await?;
             suggestions.extend(table_suggestions);
+            if let Some(rows) = maybe_rows {
+                table_samples.push(rows);
+            }
             next_idx += 1;
 
             let peak_after = ctx.budget().stats().peak_in_use;
@@ -290,24 +311,26 @@ async fn sample_and_classify_tables(
     }
 
     if next_idx >= tables.len() {
-        return Ok(suggestions);
+        return Ok((suggestions, table_samples));
     }
 
     if run_concurrency <= 1 {
         for table in &tables[next_idx..] {
-            let (table_suggestions, _) =
+            let ((table_suggestions, maybe_rows), _) =
                 sample_and_classify_single_table(ctx, source, table, classifier, masker).await?;
             suggestions.extend(table_suggestions);
+            if let Some(rows) = maybe_rows {
+                table_samples.push(rows);
+            }
         }
-        return Ok(suggestions);
+        return Ok((suggestions, table_samples));
     }
 
     let remaining = &tables[next_idx..];
     let child_ctx = ctx.child();
     let _cancel_guard = CancelOnDrop(child_ctx.cancel().clone());
 
-    let mut ordered_results: Vec<Option<Vec<ReportedClassificationSuggestion>>> =
-        vec![None; remaining.len()];
+    let mut ordered_results: Vec<Option<TableDiscoveryOutput>> = vec![None; remaining.len()];
     let mut in_flight = FuturesUnordered::new();
     let mut cursor = 0usize;
     let mut first_err: Option<WorkerError> = None;
@@ -326,7 +349,7 @@ async fn sample_and_classify_tables(
                 let res =
                     sample_and_classify_single_table(task_ctx, source, table, classifier, masker)
                         .await
-                        .map(|(s, _)| s);
+                        .map(|(out, _)| out);
                 (rel_idx, res)
             });
         }
@@ -336,9 +359,9 @@ async fn sample_and_classify_tables(
         };
 
         match res {
-            Ok(table_suggestions) => {
+            Ok(table_out) => {
                 if first_err.is_none() {
-                    ordered_results[rel_idx] = Some(table_suggestions);
+                    ordered_results[rel_idx] = Some(table_out);
                 }
             }
             Err(err) => {
@@ -368,11 +391,14 @@ async fn sample_and_classify_tables(
         return Err(WorkerError::Core(unbak_core::Error::Cancelled));
     }
 
-    for table_suggestions in ordered_results.into_iter().flatten() {
+    for (table_suggestions, maybe_rows) in ordered_results.into_iter().flatten() {
         suggestions.extend(table_suggestions);
+        if let Some(rows) = maybe_rows {
+            table_samples.push(rows);
+        }
     }
 
-    Ok(suggestions)
+    Ok((suggestions, table_samples))
 }
 
 async fn resolve_classifier(custom_rule_packs: &[RulePack]) -> Result<Arc<Classifier>> {
@@ -421,7 +447,7 @@ async fn classify_and_mask_table_blocking(
     batches: Vec<RecordBatch>,
     permits: Vec<BudgetPermit>,
     cancel: CancellationToken,
-) -> Result<Vec<ReportedClassificationSuggestion>> {
+) -> Result<TableDiscoveryOutput> {
     tokio::task::spawn_blocking(move || {
         // Keep ByteBudget permits attached to the blocking task so they cannot be released early
         // if the caller future is dropped before `batches` are freed.
@@ -438,11 +464,14 @@ fn classify_and_mask_table(
     table: TableMeta,
     batches: Vec<RecordBatch>,
     cancel: &CancellationToken,
-) -> Result<Vec<ReportedClassificationSuggestion>> {
+) -> Result<TableDiscoveryOutput> {
     if cancel.is_cancelled() {
         drop(batches);
         return Err(WorkerError::Core(unbak_core::Error::Cancelled));
     }
+
+    let table_ref = format!("{}.{}", table.id.schema, table.id.name);
+    let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
 
     let mut table_suggestions = Vec::new();
     let mut single_col_table = TableMeta {
@@ -471,6 +500,18 @@ fn classify_and_mask_table(
             .then_with(|| a.suggested_label.cmp(&b.suggested_label))
             .then_with(|| a.detector.cmp(&b.detector))
     });
+
+    // Track highest-confidence detected label per column so row-aligned table samples mask
+    // sensitive columns before leaving the worker.
+    let mut best_label_by_col: BTreeMap<String, (f32, ClassificationLabel)> = BTreeMap::new();
+    for suggestion in &table_suggestions {
+        let entry = best_label_by_col
+            .entry(suggestion.column.clone())
+            .or_insert((suggestion.score, suggestion.suggested_label));
+        if suggestion.score > entry.0 {
+            *entry = (suggestion.score, suggestion.suggested_label);
+        }
+    }
 
     let mut reported = Vec::with_capacity(table_suggestions.len());
     for suggestion in table_suggestions {
@@ -513,8 +554,118 @@ fn classify_and_mask_table(
         });
     }
 
+    let table_sample_rows =
+        capture_masked_table_rows(&table_ref, &col_names, &batches, &best_label_by_col, masker);
+
     drop(batches);
-    Ok(reported)
+    Ok((reported, table_sample_rows))
+}
+
+fn capture_masked_table_rows(
+    table_ref: &str,
+    col_names: &[String],
+    batches: &[RecordBatch],
+    best_label_by_col: &BTreeMap<String, (f32, ClassificationLabel)>,
+    masker: &SampleMasker,
+) -> Option<ReportedTableSampleRows> {
+    if col_names.is_empty() {
+        return None;
+    }
+    let mut masked_rows: Vec<Vec<Option<String>>> = Vec::new();
+    for batch in batches {
+        if masked_rows.len() >= MAX_PREVIEW_ROWS {
+            break;
+        }
+        let schema = batch.schema();
+        let col_indices: Vec<Option<usize>> = col_names
+            .iter()
+            .map(|name| schema.index_of(name).ok())
+            .collect();
+        let take_rows = batch
+            .num_rows()
+            .min(MAX_PREVIEW_ROWS.saturating_sub(masked_rows.len()));
+        for row_idx in 0..take_rows {
+            let mut tuple = Vec::with_capacity(col_names.len());
+            for (ci, col_name) in col_names.iter().enumerate() {
+                let cell = col_indices[ci]
+                    .and_then(|arr_idx| format_batch_cell(batch.column(arr_idx).as_ref(), row_idx))
+                    .map(|raw| match best_label_by_col.get(col_name) {
+                        Some((_, label)) if *label != ClassificationLabel::Public => {
+                            masker.mask_value(&Sensitive::new(raw.as_str()), *label)
+                        }
+                        _ => raw,
+                    });
+                tuple.push(cell);
+            }
+            masked_rows.push(tuple);
+        }
+    }
+    if masked_rows.is_empty() {
+        None
+    } else {
+        Some(ReportedTableSampleRows {
+            table_ref: table_ref.to_owned(),
+            columns: col_names.to_vec(),
+            masked_rows,
+        })
+    }
+}
+
+fn format_batch_cell(array: &dyn Array, index: usize) -> Option<String> {
+    if index >= array.len() || array.is_null(index) {
+        return None;
+    }
+    match array.data_type() {
+        DataType::Utf8 => array
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .map(|a| a.value(index).to_owned()),
+        DataType::LargeUtf8 => array
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .map(|a| a.value(index).to_owned()),
+        DataType::Boolean => array
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .map(|a| a.value(index).to_string()),
+        DataType::Int8 => array
+            .as_any()
+            .downcast_ref::<Int8Array>()
+            .map(|a| a.value(index).to_string()),
+        DataType::Int16 => array
+            .as_any()
+            .downcast_ref::<Int16Array>()
+            .map(|a| a.value(index).to_string()),
+        DataType::Int32 => array
+            .as_any()
+            .downcast_ref::<Int32Array>()
+            .map(|a| a.value(index).to_string()),
+        DataType::Int64 => array
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .map(|a| a.value(index).to_string()),
+        DataType::UInt8 => array
+            .as_any()
+            .downcast_ref::<UInt8Array>()
+            .map(|a| a.value(index).to_string()),
+        DataType::Float32 => array
+            .as_any()
+            .downcast_ref::<Float32Array>()
+            .map(|a| a.value(index).to_string()),
+        DataType::Float64 => array
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .map(|a| a.value(index).to_string()),
+        DataType::Date32 => array
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .map(|a| a.value(index).to_string()),
+        DataType::Timestamp(_, _) => array
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .map(|a| a.value(index).to_string()),
+        _ => None,
+    }
 }
 
 /// Poll `client` once for a pending discovery job, execute it under `budget`, `cancel`, and
@@ -1306,7 +1457,7 @@ mod tests {
             })
             .collect();
 
-        let actual = classify_and_mask_table(
+        let (actual, sample_rows) = classify_and_mask_table(
             &classifier,
             &masker,
             table.clone(),
@@ -1316,6 +1467,13 @@ mod tests {
         .expect("classify_and_mask_table");
 
         assert_eq!(actual.len(), expected.len());
+        let sample_rows = sample_rows.expect("row-aligned masked table samples captured");
+        assert_eq!(
+            sample_rows.table_ref,
+            format!("{}.{}", table.id.schema, table.id.name)
+        );
+        assert_eq!(sample_rows.columns.len(), table.columns.len());
+        assert_eq!(sample_rows.masked_rows.len(), batch.num_rows());
         for (a, e) in actual.iter().zip(expected.iter()) {
             assert_eq!(a.table_ref, e.table_ref);
             assert_eq!(a.column_name, e.column_name);

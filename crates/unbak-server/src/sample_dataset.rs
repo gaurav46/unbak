@@ -663,3 +663,157 @@ pub fn build_sample_suggestions(
 
     results
 }
+
+/// Row-aligned synthetic sample table payload: `(table_ref, columns, masked_rows, unmasked_rows)`.
+pub type SampleTableRowsEntry = (
+    String,
+    Vec<String>,
+    Vec<Vec<Option<String>>>,
+    Sensitive<Zeroizing<Vec<Vec<Option<String>>>>>,
+);
+
+/// Build up to [`crate::models::MAX_PREVIEW_ROWS`] (25) deterministic, row-aligned synthetic
+/// sample tuples (both masked and unmasked) for each seeded sample catalog table.
+#[must_use]
+pub fn build_sample_table_rows(tables: &[CatalogTableDto]) -> Vec<SampleTableRowsEntry> {
+    use crate::models::MAX_PREVIEW_ROWS;
+
+    let masker = SampleMasker::new();
+    let mut entries = Vec::with_capacity(tables.len());
+
+    let first_names = [
+        "Elena", "Marcus", "Priya", "David", "Sofia", "Liam", "Hannah", "Omar", "Chloe", "Mateo",
+        "Nadia", "Ethan", "Zara", "Lucas", "Maya", "Noah", "Amara", "Leo", "Tessa", "Caleb",
+        "Avery", "Julian", "Mei", "Sam", "Iris",
+    ];
+    let last_names = [
+        "Vargas", "Chen", "Nair", "Kowalski", "Alvarez", "OConnor", "Brooks", "Hassan", "Patel",
+        "Morales", "Kim", "Rivera", "Singh", "Foster", "Bennett", "Cruz", "Diaz", "Price", "Reed",
+        "Ward", "Bell", "Gomez", "Ross", "Wood", "Cole",
+    ];
+    let zips = [
+        "94107", "90210", "10016", "60611", "98101", "02115", "78701", "30308", "80202", "85004",
+    ];
+
+    for table in tables {
+        let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+        let col_names: Vec<String> = table.columns.iter().map(|c| c.name.clone()).collect();
+        let mut unmasked_rows: Vec<Vec<Option<String>>> = Vec::with_capacity(MAX_PREVIEW_ROWS);
+        let mut masked_rows: Vec<Vec<Option<String>>> = Vec::with_capacity(MAX_PREVIEW_ROWS);
+
+        for row_idx in 0..MAX_PREVIEW_ROWS {
+            let mut raw_row = Vec::with_capacity(table.columns.len());
+            let mut mask_row = Vec::with_capacity(table.columns.len());
+            let fname = first_names[row_idx % first_names.len()];
+            let lname = last_names[row_idx % last_names.len()];
+
+            for col in &table.columns {
+                let lower = col.name.to_ascii_lowercase();
+                let (raw_val, mask_label): (Option<String>, Option<ClassificationLabel>) =
+                    match lower.as_str() {
+                        "patient_id" => (Some((10_421 + row_idx).to_string()), None),
+                        "encounter_id" => (Some((50_100 + row_idx).to_string()), None),
+                        "lab_result_id" => (Some((80_200 + row_idx).to_string()), None),
+                        "claim_id" => (Some((90_300 + row_idx).to_string()), None),
+                        "mrn" => (
+                            Some(format!(
+                                "MRN-{:04}-{:04}",
+                                4100 + row_idx * 17,
+                                1000 + row_idx * 37
+                            )),
+                            Some(ClassificationLabel::PhiDirect),
+                        ),
+                        "full_name" => (
+                            Some(format!("{fname} {lname}")),
+                            Some(ClassificationLabel::PhiDirect),
+                        ),
+                        "first_name" => {
+                            (Some(fname.to_owned()), Some(ClassificationLabel::PhiDirect))
+                        }
+                        "last_name" => {
+                            (Some(lname.to_owned()), Some(ClassificationLabel::PhiDirect))
+                        }
+                        "ssn" => (
+                            Some(format!(
+                                "{:03}-{:02}-{:04}",
+                                100 + (row_idx * 13) % 800,
+                                10 + (row_idx * 7) % 89,
+                                1000 + (row_idx * 173) % 8999
+                            )),
+                            Some(ClassificationLabel::PhiDirect),
+                        ),
+                        "date_of_birth" | "dob" => {
+                            let year = 1955 + (row_idx * 3) % 45;
+                            let month = 1 + (row_idx * 5) % 12;
+                            let day = 1 + (row_idx * 7) % 28;
+                            (
+                                Some(format!("{year:04}-{month:02}-{day:02}")),
+                                Some(ClassificationLabel::PhiQuasi),
+                            )
+                        }
+                        "email" => (
+                            Some(format!(
+                                "{}.{}@example.org",
+                                fname.to_ascii_lowercase(),
+                                lname.to_ascii_lowercase()
+                            )),
+                            Some(ClassificationLabel::Pii),
+                        ),
+                        "zip_code" => (
+                            Some(zips[row_idx % zips.len()].to_owned()),
+                            Some(ClassificationLabel::PhiQuasi),
+                        ),
+                        "clinical_notes" => (
+                            Some(format!(
+                                "Follow-up visit #{} for patient {} {}",
+                                row_idx + 1,
+                                fname,
+                                lname
+                            )),
+                            Some(ClassificationLabel::FreeTextPossiblePhi),
+                        ),
+                        _ if col.logical_type == "TimestampMicrosecond" => {
+                            let day = 1 + (row_idx % 28);
+                            (
+                                Some(format!("2026-01-{day:02}T09:{:02}:00Z", row_idx % 60)),
+                                None,
+                            )
+                        }
+                        _ if col.logical_type == "Date32" => {
+                            let day = 1 + (row_idx % 28);
+                            (Some(format!("2026-01-{day:02}")), None)
+                        }
+                        _ if col.logical_type == "Int64" || col.logical_type == "Int32" => {
+                            (Some((1000 + row_idx * 10).to_string()), None)
+                        }
+                        _ if col.logical_type == "Float64" || col.logical_type == "Float32" => (
+                            Some(format!("{:.2}", 120.5 + (row_idx as f64) * 14.25)),
+                            None,
+                        ),
+                        _ => (Some(format!("{}_{}", col.name, row_idx + 1)), None),
+                    };
+
+                let masked_val = match (&raw_val, mask_label) {
+                    (Some(v), Some(label)) => {
+                        Some(masker.mask_value(&Sensitive::new(v.as_str()), label))
+                    }
+                    (Some(v), None) => Some(v.clone()),
+                    (None, _) => None,
+                };
+                raw_row.push(raw_val);
+                mask_row.push(masked_val);
+            }
+            unmasked_rows.push(raw_row);
+            masked_rows.push(mask_row);
+        }
+
+        entries.push((
+            table_ref,
+            col_names,
+            masked_rows,
+            Sensitive::new(Zeroizing::new(unmasked_rows)),
+        ));
+    }
+
+    entries
+}

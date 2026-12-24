@@ -9,9 +9,9 @@ use std::sync::Arc;
 
 use arrow_array::{
     Array, ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, StringArray, TimestampMicrosecondArray, UInt8Array,
+    Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray, UInt8Array,
 };
-use arrow_schema::DataType;
+use arrow_schema::{DataType, Field, Schema};
 use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
@@ -31,9 +31,10 @@ use uuid::Uuid;
 use crate::error::{Result, ServerError};
 use crate::models::{
     CatalogColumnDto, ClassificationLabel, ColumnAction, ColumnPreviewResult, MAX_PREVIEW_COLUMNS,
-    MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_SAMPLES, PathRuleParam,
-    PolicyColumnRule, PolicyEnvironment, PolicyPreviewRequest, PolicyPreviewResponse,
-    PolicyTableRule, PreviewSamplePair, PreviewSampleSource, RowColumnOverride, TransformParams,
+    MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_ROW_FILTER_BYTES,
+    MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PathRuleParam, PolicyColumnRule, PolicyEnvironment,
+    PolicyPreviewRequest, PolicyPreviewResponse, PolicyTableRule, PreviewRow, PreviewRowCell,
+    PreviewSamplePair, PreviewSampleSource, RowColumnOverride, TransformParams,
 };
 
 /// Default ephemeral key reference name when a keyed action has no explicit `key_name`.
@@ -63,8 +64,30 @@ pub struct PolicyPreviewContext {
     pub catalog_classifications: BTreeMap<String, ClassificationLabel>,
     /// Cached samples keyed by column name (masked by default; unmasked only when authorized & audited).
     pub column_samples: BTreeMap<String, ColumnCachedSamples>,
+    /// Optional row-aligned cached table samples (masked by default; unmasked only when authorized & audited).
+    pub table_rows: Option<TableCachedRows>,
     /// Hash-chained audit entry ID recorded when `use_unmasked` accessed stored unmasked samples.
     pub audit_entry_id: Option<Uuid>,
+}
+
+/// Row-aligned cached sample tuples resolved from the control-plane store for a table.
+pub struct TableCachedRows {
+    /// Whether these row tuples are masked or audited unmasked values.
+    pub source: PreviewSampleSource,
+    /// Ordered column names corresponding to each tuple position in `rows`.
+    pub columns: Vec<String>,
+    /// Up to [`MAX_PREVIEW_ROWS`] row-aligned tuples, zeroized on drop and redacted from `Debug`.
+    pub rows: Sensitive<Zeroizing<Vec<Vec<Option<String>>>>>,
+}
+
+impl std::fmt::Debug for TableCachedRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TableCachedRows")
+            .field("source", &self.source)
+            .field("columns", &self.columns)
+            .field("row_count", &self.rows.expose_secret().len())
+            .finish()
+    }
 }
 
 /// Cached samples resolved from the control-plane store for a single column.
@@ -247,6 +270,20 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
         }
     }
 
+    if let Some(ref filter_expr) = req.row_filter {
+        if filter_expr.len() > MAX_PREVIEW_ROW_FILTER_BYTES {
+            return Err(ServerError::Validation(format!(
+                "row_filter exceeds maximum length of {MAX_PREVIEW_ROW_FILTER_BYTES} bytes"
+            )));
+        }
+        let trimmed = filter_expr.trim();
+        if !trimmed.is_empty() {
+            RowPredicate::parse(trimmed).map_err(|err| {
+                ServerError::Validation(format!("invalid row_filter predicate: {err}"))
+            })?;
+        }
+    }
+
     if let Some(idx) = req.row_rule_index
         && idx >= table_rule.rows.len()
     {
@@ -288,10 +325,11 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
     Ok(())
 }
 
-/// Execute a stateless column preview for `req` against pre-loaded `ctx`.
+/// Execute a stateless column/table preview for `req` against pre-loaded `ctx`.
 ///
 /// # Errors
-/// Returns [`ServerError::Validation`] if `req` fails [`validate_preview_request`].
+/// Returns [`ServerError::Validation`] if `req` fails [`validate_preview_request`] or if
+/// `req.row_filter` cannot be evaluated against the table's cached/synthetic row schema.
 pub fn execute_policy_preview(
     req: &PolicyPreviewRequest,
     ctx: &PolicyPreviewContext,
@@ -310,16 +348,505 @@ pub fn execute_policy_preview(
     };
 
     let table_ref = format!("{}.{}", table_rule.schema_name, table_rule.table_name);
-    let mut results = Vec::with_capacity(target_columns.len());
+    let row_filter_trimmed = req
+        .row_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // Preserve legacy single-column behavior when `req.column` is set, no `row_filter` is active,
+    // no row-aligned `table_rows` are cached, and per-column `column_samples` are available.
+    if let Some(filter_col) = req.column.as_deref()
+        && row_filter_trimmed.is_none()
+        && ctx
+            .table_rows
+            .as_ref()
+            .is_none_or(|t| t.rows.expose_secret().is_empty())
+        && ctx.column_samples.contains_key(filter_col)
+    {
+        let mut results = Vec::with_capacity(target_columns.len());
+        for col_rule in &target_columns {
+            results.push(preview_single_column(
+                ctx,
+                table_rule,
+                &table_ref,
+                col_rule,
+                req.row_rule_index,
+            )?);
+        }
+        let sample_source = results
+            .first()
+            .map_or(PreviewSampleSource::Synthetic, |c| c.sample_source);
+        let row_count = results.first().map_or(0, |c| c.samples.len());
+        let rows = (0..row_count)
+            .map(|row_index| {
+                let mut cells = BTreeMap::new();
+                for col_res in &results {
+                    if let Some(pair) = col_res.samples.get(row_index) {
+                        cells.insert(
+                            col_res.column.clone(),
+                            PreviewRowCell {
+                                input: Some(pair.input.clone()),
+                                output: pair.output.clone(),
+                                overridden: req.row_rule_index.is_some(),
+                                dropped: col_res.dropped,
+                            },
+                        );
+                    }
+                }
+                PreviewRow {
+                    row_index,
+                    excluded: false,
+                    cells,
+                }
+            })
+            .collect();
+        return Ok(PolicyPreviewResponse {
+            policy_id: ctx.policy_id,
+            snapshot_id: ctx.snapshot_id,
+            schema_name: table_rule.schema_name.clone(),
+            table_name: table_rule.table_name.clone(),
+            sample_source,
+            total_cached_rows: row_count,
+            matched_rows: row_count,
+            rows,
+            columns: results,
+            audit_entry_id: ctx.audit_entry_id,
+        });
+    }
+
+    execute_row_aligned_preview(
+        req,
+        ctx,
+        table_rule,
+        &table_ref,
+        &target_columns,
+        row_filter_trimmed,
+    )
+}
+
+fn execute_row_aligned_preview(
+    req: &PolicyPreviewRequest,
+    ctx: &PolicyPreviewContext,
+    table_rule: &PolicyTableRule,
+    table_ref: &str,
+    target_columns: &[&PolicyColumnRule],
+    row_filter_trimmed: Option<&str>,
+) -> Result<PolicyPreviewResponse> {
+    let (sample_source, source_col_names, source_rows) = resolve_source_table_rows(ctx, table_rule);
+    let total_cached_rows = source_rows.len();
+
+    let source_col_index: BTreeMap<&str, usize> = source_col_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect();
+
+    let source_batch = if total_cached_rows > 0 && !source_col_names.is_empty() {
+        Some(build_source_record_batch(
+            ctx,
+            &source_col_names,
+            &source_rows,
+        )?)
+    } else {
+        None
+    };
+
+    // Apply optional `row_filter` predicate against source rows BEFORE transformation.
+    let filtered_indices: Vec<usize> = if let Some(filter_expr) = row_filter_trimmed {
+        let predicate = RowPredicate::parse(filter_expr).map_err(|err| {
+            ServerError::Validation(format!("invalid row_filter predicate: {err}"))
+        })?;
+        if let Some(ref batch) = source_batch {
+            let mask = predicate.evaluate_mask(batch).map_err(|err| {
+                ServerError::Validation(format!("row_filter evaluation failed: {err}"))
+            })?;
+            (0..batch.num_rows())
+                .filter(|&i| !mask.is_null(i) && mask.value(i))
+                .collect()
+        } else {
+            Vec::new()
+        }
+    } else {
+        (0..total_cached_rows).collect()
+    };
+    let matched_rows = filtered_indices.len();
+
+    let filtered_rows: Vec<&Vec<Option<String>>> =
+        filtered_indices.iter().map(|&i| &source_rows[i]).collect();
+
+    let filtered_batch = if matched_rows > 0 && !source_col_names.is_empty() {
+        Some(build_source_record_batch_refs(
+            ctx,
+            &source_col_names,
+            &filtered_rows,
+        )?)
+    } else {
+        None
+    };
+
+    // Evaluate `table_rule.rows` (`exclude_when` and `when` conditional overrides) on filtered source rows.
+    let mut excluded_flags = vec![false; matched_rows];
+    let mut per_row_overrides: Vec<BTreeMap<String, RowColumnOverride>> =
+        vec![BTreeMap::new(); matched_rows];
+
+    if let Some(ref batch) = filtered_batch {
+        for (rule_idx, rr) in table_rule.rows.iter().enumerate() {
+            if let Some(excl) = rr
+                .exclude_when
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && let Ok(pred) = RowPredicate::parse(excl)
+                && let Ok(mask) = pred.evaluate_mask(batch)
+            {
+                for (r, flag) in excluded_flags.iter_mut().enumerate() {
+                    if !mask.is_null(r) && mask.value(r) {
+                        *flag = true;
+                    }
+                }
+            }
+
+            if !rr.column_overrides.is_empty() {
+                if req.row_rule_index == Some(rule_idx) {
+                    // Explicit single-row-rule preview applies override to all matched rows.
+                    for row_ovs in &mut per_row_overrides {
+                        for (col_name, ov) in &rr.column_overrides {
+                            row_ovs.insert(col_name.clone(), ov.clone());
+                        }
+                    }
+                } else if let Some(when_str) =
+                    rr.when.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && let Ok(pred) = RowPredicate::parse(when_str)
+                    && let Ok(mask) = pred.evaluate_mask(batch)
+                {
+                    for (r, row_ovs) in per_row_overrides.iter_mut().enumerate() {
+                        if !mask.is_null(r) && mask.value(r) {
+                            for (col_name, ov) in &rr.column_overrides {
+                                row_ovs.insert(col_name.clone(), ov.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Derive consistent row-level entity keys so sibling columns in the same `link_group`
+    // (and `date_shift` columns) share identical entity context on each aligned row.
+    let entity_key_col_idx = table_rule
+        .entity_key_column
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|name| source_col_index.get(name).copied());
+
+    let row_entity_keys: Vec<Option<Sensitive<String>>> = filtered_indices
+        .iter()
+        .enumerate()
+        .map(|(r, &orig_idx)| {
+            let from_col = entity_key_col_idx
+                .and_then(|ci| filtered_rows[r].get(ci))
+                .and_then(|v| v.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match from_col {
+                Some(v) => Some(Sensitive::new(v.to_owned())),
+                None => Some(Sensitive::new(format!("preview-entity-{orig_idx}"))),
+            }
+        })
+        .collect();
+
+    let mut preview_rows: Vec<PreviewRow> = filtered_indices
+        .iter()
+        .enumerate()
+        .map(|(r, &orig_idx)| PreviewRow {
+            row_index: orig_idx,
+            excluded: excluded_flags[r],
+            cells: BTreeMap::new(),
+        })
+        .collect();
+
+    let mut column_results = Vec::with_capacity(target_columns.len());
 
     for col_rule in target_columns {
-        results.push(preview_single_column(
+        let catalog_col = ctx.catalog_columns.get(&col_rule.column);
+        let raw_logical_type = catalog_col
+            .map(|c| c.logical_type.as_str())
+            .unwrap_or("utf8");
+        let (logical_type, type_warning) = parse_logical_type(raw_logical_type);
+
+        let catalog_label = ctx.catalog_classifications.get(&col_rule.column).copied();
+        let effective_classification = if ctx.environment == PolicyEnvironment::LowerEnv {
+            catalog_label.or(col_rule.classification)
+        } else {
+            col_rule.classification.or(catalog_label)
+        };
+
+        let mut warnings = Vec::new();
+        if let Some(w) = type_warning {
+            warnings.push(w);
+        }
+        if let Some(reason) = catalog_col.and_then(|c| c.unsupported_reason.as_ref()) {
+            warnings.push(format!("Source column type is unsupported: {reason}"));
+        }
+        if ctx.environment == PolicyEnvironment::LowerEnv
+            && let (Some(supplied), Some(expected)) = (col_rule.classification, catalog_label)
+            && supplied != expected
+        {
+            warnings.push(format!(
+                "lower-env classification `{}` conflicts with reviewed catalog classification `{}`",
+                supplied.as_str(),
+                expected.as_str()
+            ));
+        }
+
+        let explicit_override: Option<&RowColumnOverride> = req
+            .row_rule_index
+            .and_then(|idx| table_rule.rows.get(idx))
+            .and_then(|rr| rr.column_overrides.get(&col_rule.column));
+
+        let (base_key_name, used_fallback_key) = effective_key_name_for_action(col_rule);
+        if used_fallback_key && explicit_override.is_none() {
+            warnings.push(format!(
+                "Action `{}` on `{table_ref}.{}` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`",
+                col_rule.action.as_str(),
+                col_rule.column,
+            ));
+        }
+        let entity_type = resolve_entity_type(col_rule, table_rule);
+        let compiler_rule = to_policy_column_rule(
+            col_rule,
+            &logical_type,
+            &entity_type,
+            base_key_name.as_deref(),
+        );
+
+        let (header_action, header_key_name, header_rule) = if let Some(ov) = explicit_override {
+            let (ov_key_name, ov_used_fallback) =
+                effective_key_name_for_parts(ov.action(), ov.key_name());
+            if ov_used_fallback {
+                warnings.push(format!(
+                    "Conditional override `{}` on `{table_ref}.{}` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`",
+                    ov.action().as_str(),
+                    col_rule.column,
+                ));
+            }
+            let ov_rule = to_policy_rule_from_parts(
+                ov.action(),
+                ov.transform_params(),
+                &col_rule.column,
+                &logical_type,
+                &entity_type,
+                ov_key_name.as_deref(),
+            );
+            (ov.action(), ov_key_name, ov_rule)
+        } else {
+            (
+                col_rule.action,
+                base_key_name.clone(),
+                compiler_rule.clone(),
+            )
+        };
+
+        collect_compiler_warnings(
             ctx,
             table_rule,
-            &table_ref,
             col_rule,
+            &logical_type,
+            effective_classification,
+            &compiler_rule,
             req.row_rule_index,
-        )?);
+            &mut warnings,
+        );
+
+        if let ColumnRule::Fake {
+            link_group: Some(ref group),
+            ..
+        } = header_rule
+        {
+            for sibling in &table_rule.columns {
+                if sibling.column == col_rule.column || sibling.action != ColumnAction::Fake {
+                    continue;
+                }
+                let sibling_group = sibling
+                    .transform_params
+                    .as_ref()
+                    .and_then(|p| p.link_group.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if sibling_group != Some(group.as_str()) {
+                    continue;
+                }
+                let (sibling_key, _) = effective_key_name_for_action(sibling);
+                if sibling_key != header_key_name {
+                    warnings.push(format!(
+                        "Link group `{group}` has mismatched `key_name` with sibling column `{}`",
+                        sibling.column
+                    ));
+                    break;
+                }
+                let sibling_entity = resolve_entity_type(sibling, table_rule);
+                if sibling_entity != entity_type {
+                    warnings.push(format!(
+                        "Link group `{group}` has mismatched `entity_type` with sibling column `{}`",
+                        sibling.column
+                    ));
+                    break;
+                }
+            }
+        }
+
+        // Gather raw optional cell inputs for this column across all filtered rows.
+        let col_idx_opt = source_col_index.get(col_rule.column.as_str()).copied();
+        let fallback_synth: Vec<String> = if col_idx_opt.is_none() {
+            match header_action {
+                ColumnAction::JsonMask => synthesize_json_preview_samples(),
+                ColumnAction::XmlMask => synthesize_xml_preview_samples(),
+                _ => synthesize_preview_samples(
+                    &col_rule.column,
+                    &logical_type,
+                    effective_classification,
+                ),
+            }
+        } else {
+            Vec::new()
+        };
+
+        let raw_opt_inputs: Vec<Option<String>> = (0..matched_rows)
+            .map(|r| {
+                if let Some(ci) = col_idx_opt {
+                    filtered_rows[r].get(ci).cloned().flatten()
+                } else if !fallback_synth.is_empty() {
+                    Some(fallback_synth[r % fallback_synth.len()].clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        // Evaluate base rows and any per-row conditional overrides.
+        let mut cell_outputs: Vec<Option<String>> = vec![None; matched_rows];
+        let mut cell_overridden: Vec<bool> = vec![false; matched_rows];
+        let mut cell_dropped: Vec<bool> = vec![false; matched_rows];
+
+        // Partition non-null rows into base-rule rows vs overridden rows.
+        let mut base_row_positions: Vec<usize> = Vec::new();
+        let mut base_inputs: Vec<String> = Vec::new();
+        let mut base_entity_keys: Vec<Option<Sensitive<String>>> = Vec::new();
+
+        for r in 0..matched_rows {
+            if let Some(ov) = per_row_overrides[r].get(&col_rule.column) {
+                cell_overridden[r] = true;
+                if ov.action() == ColumnAction::Drop {
+                    cell_dropped[r] = true;
+                    continue;
+                }
+                if let Some(ref val) = raw_opt_inputs[r] {
+                    let (ov_key_name, _) = effective_key_name_for_parts(ov.action(), ov.key_name());
+                    let ov_rule = to_policy_rule_from_parts(
+                        ov.action(),
+                        ov.transform_params(),
+                        &col_rule.column,
+                        &logical_type,
+                        &entity_type,
+                        ov_key_name.as_deref(),
+                    );
+                    let one_input = [val.clone()];
+                    let one_ek = [row_entity_keys[r]
+                        .as_ref()
+                        .map(|s| Sensitive::new(s.expose_secret().clone()))];
+                    let pairs = apply_preview_transform_with_entity_keys(
+                        ctx.policy_id,
+                        table_ref,
+                        &col_rule.column,
+                        &logical_type,
+                        &entity_type,
+                        &ov_rule,
+                        ov_key_name.as_deref(),
+                        &one_input,
+                        &one_ek,
+                        &mut warnings,
+                    )?;
+                    if let Some(pair) = pairs.into_iter().next() {
+                        cell_outputs[r] = pair.output;
+                    }
+                }
+            } else if header_action == ColumnAction::Drop {
+                cell_dropped[r] = true;
+            } else if let Some(ref val) = raw_opt_inputs[r] {
+                base_row_positions.push(r);
+                base_inputs.push(val.clone());
+                base_entity_keys.push(
+                    row_entity_keys[r]
+                        .as_ref()
+                        .map(|s| Sensitive::new(s.expose_secret().clone())),
+                );
+            }
+        }
+
+        if !base_inputs.is_empty() {
+            let pairs = apply_preview_transform_with_entity_keys(
+                ctx.policy_id,
+                table_ref,
+                &col_rule.column,
+                &logical_type,
+                &entity_type,
+                &header_rule,
+                header_key_name.as_deref(),
+                &base_inputs,
+                &base_entity_keys,
+                &mut warnings,
+            )?;
+            for (pos, pair) in base_row_positions.into_iter().zip(pairs) {
+                cell_outputs[pos] = pair.output;
+            }
+        }
+
+        let mut col_samples = Vec::with_capacity(matched_rows);
+        for r in 0..matched_rows {
+            let input_opt = raw_opt_inputs[r].clone();
+            let output_opt = cell_outputs[r].clone();
+            preview_rows[r].cells.insert(
+                col_rule.column.clone(),
+                PreviewRowCell {
+                    input: input_opt.clone(),
+                    output: output_opt.clone(),
+                    overridden: cell_overridden[r],
+                    dropped: cell_dropped[r],
+                },
+            );
+            col_samples.push(PreviewSamplePair {
+                input: input_opt.unwrap_or_else(|| "NULL".to_owned()),
+                output: output_opt,
+            });
+        }
+
+        let col_sample_source = if ctx.table_rows.is_some() && col_idx_opt.is_some() {
+            sample_source
+        } else if !matches!(
+            header_action,
+            ColumnAction::JsonMask | ColumnAction::XmlMask
+        ) {
+            ctx.column_samples
+                .get(&col_rule.column)
+                .filter(|c| !c.values.expose_secret().is_empty())
+                .map_or(PreviewSampleSource::Synthetic, |c| c.source)
+        } else {
+            PreviewSampleSource::Synthetic
+        };
+
+        column_results.push(ColumnPreviewResult {
+            column: col_rule.column.clone(),
+            action: header_action,
+            classification: effective_classification,
+            logical_type: raw_logical_type.to_owned(),
+            key_name: header_key_name,
+            sample_source: col_sample_source,
+            samples: col_samples,
+            dropped: header_action == ColumnAction::Drop,
+            warnings,
+        });
     }
 
     Ok(PolicyPreviewResponse {
@@ -327,9 +854,229 @@ pub fn execute_policy_preview(
         snapshot_id: ctx.snapshot_id,
         schema_name: table_rule.schema_name.clone(),
         table_name: table_rule.table_name.clone(),
-        columns: results,
+        sample_source,
+        total_cached_rows,
+        matched_rows,
+        rows: preview_rows,
+        columns: column_results,
         audit_entry_id: ctx.audit_entry_id,
     })
+}
+
+fn resolve_source_table_rows(
+    ctx: &PolicyPreviewContext,
+    table_rule: &PolicyTableRule,
+) -> (PreviewSampleSource, Vec<String>, Vec<Vec<Option<String>>>) {
+    if let Some(ref cached) = ctx.table_rows {
+        let rows_ref = cached.rows.expose_secret();
+        if !rows_ref.is_empty() && !cached.columns.is_empty() {
+            let capped: Vec<Vec<Option<String>>> =
+                rows_ref.iter().take(MAX_PREVIEW_ROWS).cloned().collect();
+            return (cached.source, cached.columns.clone(), capped);
+        }
+    }
+
+    // Fallback: synthesize deterministic row-aligned tuples across all allow-listed & catalog columns.
+    let mut col_names: Vec<String> = Vec::new();
+    let mut seen = BTreeSet::new();
+    for col in &table_rule.columns {
+        if seen.insert(col.column.clone()) {
+            col_names.push(col.column.clone());
+        }
+    }
+    if let Some(ek) = table_rule
+        .entity_key_column
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && seen.insert(ek.to_owned())
+    {
+        col_names.push(ek.to_owned());
+    }
+    for cat_name in ctx.catalog_columns.keys() {
+        if seen.insert(cat_name.clone()) {
+            col_names.push(cat_name.clone());
+        }
+    }
+
+    let target_col_set: BTreeSet<&str> = table_rule
+        .columns
+        .iter()
+        .map(|c| c.column.as_str())
+        .collect();
+    let mut per_col_vals: Vec<Vec<String>> = Vec::with_capacity(col_names.len());
+    let mut row_count = 0usize;
+    for name in &col_names {
+        let col_rule = table_rule.columns.iter().find(|c| c.column == *name);
+        let raw_type = ctx
+            .catalog_columns
+            .get(name)
+            .map_or("utf8", |c| c.logical_type.as_str());
+        let (logical_type, _) = parse_logical_type(raw_type);
+        let label = ctx
+            .catalog_classifications
+            .get(name)
+            .copied()
+            .or_else(|| col_rule.and_then(|c| c.classification));
+        let vals = match col_rule.map(|c| c.action) {
+            Some(ColumnAction::JsonMask) => synthesize_json_preview_samples(),
+            Some(ColumnAction::XmlMask) => synthesize_xml_preview_samples(),
+            _ => {
+                if let Some(cached_col) = ctx.column_samples.get(name) {
+                    let cached_vals = cached_col.values.expose_secret();
+                    if !cached_vals.is_empty() {
+                        cached_vals
+                            .iter()
+                            .take(MAX_PREVIEW_SAMPLES)
+                            .cloned()
+                            .collect()
+                    } else {
+                        synthesize_preview_samples(name, &logical_type, label)
+                    }
+                } else {
+                    synthesize_preview_samples(name, &logical_type, label)
+                }
+            }
+        };
+        if target_col_set.contains(name.as_str()) {
+            row_count = row_count.max(vals.len());
+        }
+        per_col_vals.push(vals);
+    }
+
+    let synth_count = row_count.clamp(1, MAX_PREVIEW_SAMPLES);
+    let mut rows = Vec::with_capacity(synth_count);
+    for r in 0..synth_count {
+        let mut tuple = Vec::with_capacity(col_names.len());
+        for col_vals in &per_col_vals {
+            let val = if col_vals.is_empty() {
+                None
+            } else {
+                Some(col_vals[r % col_vals.len()].clone())
+            };
+            tuple.push(val);
+        }
+        rows.push(tuple);
+    }
+
+    (PreviewSampleSource::Synthetic, col_names, rows)
+}
+
+fn build_source_record_batch(
+    ctx: &PolicyPreviewContext,
+    col_names: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Result<RecordBatch> {
+    let refs: Vec<&Vec<Option<String>>> = rows.iter().collect();
+    build_source_record_batch_refs(ctx, col_names, &refs)
+}
+
+fn build_source_record_batch_refs(
+    ctx: &PolicyPreviewContext,
+    col_names: &[String],
+    rows: &[&Vec<Option<String>>],
+) -> Result<RecordBatch> {
+    let mut fields = Vec::with_capacity(col_names.len());
+    let mut arrays: Vec<ArrayRef> = Vec::with_capacity(col_names.len());
+
+    for (ci, col_name) in col_names.iter().enumerate() {
+        let raw_type = ctx
+            .catalog_columns
+            .get(col_name)
+            .map_or("utf8", |c| c.logical_type.as_str());
+        let (logical_type, _) = parse_logical_type(raw_type);
+        let col_vals: Vec<Option<&str>> = rows
+            .iter()
+            .map(|r| r.get(ci).and_then(|v| v.as_deref()))
+            .collect();
+        let array = build_nullable_typed_array(&col_vals, &logical_type);
+        fields.push(Field::new(col_name, array.data_type().clone(), true));
+        arrays.push(array);
+    }
+
+    let schema = Arc::new(Schema::new(fields));
+    RecordBatch::try_new(schema, arrays)
+        .map_err(|err| ServerError::Internal(format!("preview batch construction failed: {err}")))
+}
+
+fn build_nullable_typed_array(values: &[Option<&str>], logical_type: &LogicalType) -> ArrayRef {
+    let all_non_null_parse =
+        |pred: fn(&str) -> bool| -> bool { values.iter().all(|v| v.is_none_or(pred)) };
+    match logical_type {
+        LogicalType::Boolean if all_non_null_parse(|s| s.parse::<bool>().is_ok()) => {
+            let vals: Vec<Option<bool>> = values
+                .iter()
+                .map(|v| v.and_then(|s| s.parse::<bool>().ok()))
+                .collect();
+            Arc::new(BooleanArray::from(vals))
+        }
+        LogicalType::Int64 if all_non_null_parse(|s| s.parse::<i64>().is_ok()) => {
+            let vals: Vec<Option<i64>> = values
+                .iter()
+                .map(|v| v.and_then(|s| s.parse::<i64>().ok()))
+                .collect();
+            Arc::new(Int64Array::from(vals))
+        }
+        LogicalType::Int32 if all_non_null_parse(|s| s.parse::<i32>().is_ok()) => {
+            let vals: Vec<Option<i32>> = values
+                .iter()
+                .map(|v| v.and_then(|s| s.parse::<i32>().ok()))
+                .collect();
+            Arc::new(Int32Array::from(vals))
+        }
+        LogicalType::Int16 if all_non_null_parse(|s| s.parse::<i16>().is_ok()) => {
+            let vals: Vec<Option<i16>> = values
+                .iter()
+                .map(|v| v.and_then(|s| s.parse::<i16>().ok()))
+                .collect();
+            Arc::new(Int16Array::from(vals))
+        }
+        LogicalType::Int8 if all_non_null_parse(|s| s.parse::<i8>().is_ok()) => {
+            let vals: Vec<Option<i8>> = values
+                .iter()
+                .map(|v| v.and_then(|s| s.parse::<i8>().ok()))
+                .collect();
+            Arc::new(Int8Array::from(vals))
+        }
+        LogicalType::UInt8 if all_non_null_parse(|s| s.parse::<u8>().is_ok()) => {
+            let vals: Vec<Option<u8>> = values
+                .iter()
+                .map(|v| v.and_then(|s| s.parse::<u8>().ok()))
+                .collect();
+            Arc::new(UInt8Array::from(vals))
+        }
+        LogicalType::Float64 if all_non_null_parse(|s| s.parse::<f64>().is_ok()) => {
+            let vals: Vec<Option<f64>> = values
+                .iter()
+                .map(|v| v.and_then(|s| s.parse::<f64>().ok()))
+                .collect();
+            Arc::new(Float64Array::from(vals))
+        }
+        LogicalType::Float32 if all_non_null_parse(|s| s.parse::<f32>().is_ok()) => {
+            let vals: Vec<Option<f32>> = values
+                .iter()
+                .map(|v| v.and_then(|s| s.parse::<f32>().ok()))
+                .collect();
+            Arc::new(Float32Array::from(vals))
+        }
+        LogicalType::Date32 if all_non_null_parse(|s| parse_iso_date_days(s).is_some()) => {
+            let vals: Vec<Option<i32>> = values
+                .iter()
+                .map(|v| v.and_then(parse_iso_date_days))
+                .collect();
+            Arc::new(Date32Array::from(vals))
+        }
+        LogicalType::TimestampMicrosecond | LogicalType::TimestampNanosecond
+            if all_non_null_parse(|s| parse_iso_timestamp_micros(s).is_some()) =>
+        {
+            let vals: Vec<Option<i64>> = values
+                .iter()
+                .map(|v| v.and_then(parse_iso_timestamp_micros))
+                .collect();
+            Arc::new(TimestampMicrosecondArray::from(vals))
+        }
+        _ => Arc::new(StringArray::from(values.to_vec())),
+    }
 }
 
 fn preview_single_column(
@@ -1065,6 +1812,34 @@ fn apply_preview_transform(
     inputs: &[String],
     warnings: &mut Vec<String>,
 ) -> Result<Vec<PreviewSamplePair>> {
+    let entity_keys = preview_entity_keys(inputs);
+    apply_preview_transform_with_entity_keys(
+        policy_id,
+        table_ref,
+        column,
+        logical_type,
+        entity_type,
+        rule,
+        effective_key_name,
+        inputs,
+        &entity_keys,
+        warnings,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_preview_transform_with_entity_keys(
+    policy_id: Uuid,
+    table_ref: &str,
+    column: &str,
+    logical_type: &LogicalType,
+    entity_type: &EntityType,
+    rule: &ColumnRule,
+    effective_key_name: Option<&str>,
+    inputs: &[String],
+    entity_keys: &[Option<Sensitive<String>>],
+    warnings: &mut Vec<String>,
+) -> Result<Vec<PreviewSamplePair>> {
     if inputs.is_empty() {
         return Ok(Vec::new());
     }
@@ -1137,13 +1912,12 @@ fn apply_preview_transform(
                 key_name,
             )?;
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
-            let entity_keys = preview_entity_keys(inputs);
             let out = fake_array_with_link_group(
                 column,
                 arr.as_ref(),
                 *kind,
                 entity_type,
-                &entity_keys,
+                entity_keys,
                 link_group.as_deref(),
                 &key,
             )
@@ -1159,14 +1933,13 @@ fn apply_preview_transform(
         } => {
             let key_name = effective_key_name.unwrap_or(DEFAULT_PREVIEW_KEY_NAME);
             let key = derive_ephemeral_preview_key(policy_id, table_ref, column, key_name)?;
-            let entity_keys = preview_entity_keys(inputs);
             match build_temporal_array(inputs, logical_type) {
                 Some(arr) => {
                     let out = date_shift_array(
                         column,
                         arr.as_ref(),
                         entity_type,
-                        &entity_keys,
+                        entity_keys,
                         &key,
                         *max_days,
                         *generalize_over_89,
@@ -1265,7 +2038,6 @@ fn apply_preview_transform(
                 }
             }
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
-            let entity_keys = preview_entity_keys(inputs);
             match mask_semi_structured_array(
                 column,
                 arr.as_ref(),
@@ -1273,7 +2045,7 @@ fn apply_preview_transform(
                 path_rules,
                 *on_parse_error,
                 entity_type,
-                Some(&entity_keys),
+                Some(entity_keys),
                 &keys,
                 DEFAULT_REFERENCE_DATE_DAYS,
                 None,
@@ -1910,6 +2682,7 @@ mod tests {
             catalog_columns,
             catalog_classifications,
             column_samples,
+            table_rows: None,
             audit_entry_id: None,
         }
     }
@@ -1938,6 +2711,7 @@ mod tests {
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2044,6 +2818,7 @@ mod tests {
                 },
                 column: Some(col_name.to_owned()),
                 row_rule_index: None,
+                row_filter: None,
                 use_unmasked: false,
                 reason: None,
             };
@@ -2105,6 +2880,7 @@ mod tests {
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2152,6 +2928,7 @@ mod tests {
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2185,6 +2962,7 @@ mod tests {
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2236,6 +3014,7 @@ mod tests {
                 },
                 column: Some(col_name.to_owned()),
                 row_rule_index: None,
+                row_filter: None,
                 use_unmasked: false,
                 reason: None,
             };
@@ -2307,6 +3086,7 @@ mod tests {
             },
             column: None,
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2326,6 +3106,7 @@ mod tests {
             },
             column: None,
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2345,6 +3126,7 @@ mod tests {
             },
             column: None,
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2364,6 +3146,7 @@ mod tests {
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: true,
             reason: Some("a".repeat(MAX_PREVIEW_REASON_BYTES + 1)),
         };
@@ -2380,6 +3163,7 @@ mod tests {
             catalog_columns: BTreeMap::new(),
             catalog_classifications: BTreeMap::new(),
             column_samples: BTreeMap::new(),
+            table_rows: None,
             audit_entry_id: None,
         };
 
@@ -2416,6 +3200,7 @@ mod tests {
             },
             column: None,
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2498,6 +3283,7 @@ mod tests {
             },
             column: Some("clinical_payload".to_owned()),
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2549,6 +3335,7 @@ mod tests {
             },
             column: Some("cda_document".to_owned()),
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2623,6 +3410,7 @@ mod tests {
             },
             column: Some("mrn".to_owned()),
             row_rule_index: Some(0),
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -2676,5 +3464,214 @@ mod tests {
             execute_policy_preview(&oob_req, &ctx),
             Err(ServerError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn row_aligned_preview_filters_source_rows_and_evaluates_link_group_and_row_rules() {
+        use crate::models::{PolicyRowRule, ReportedTableSampleRows, RowColumnOverride};
+
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        ctx.catalog_columns.insert(
+            "state".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                name: "state".to_owned(),
+                native_type: "char(2)".to_owned(),
+                logical_type: "Utf8".to_owned(),
+                nullable: false,
+                is_primary_key: false,
+                ordinal: 5,
+                unsupported_reason: None,
+                classification_label: None,
+                description: None,
+            },
+        );
+        ctx.catalog_columns.insert(
+            "first_name".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                name: "first_name".to_owned(),
+                native_type: "nvarchar(64)".to_owned(),
+                logical_type: "Utf8".to_owned(),
+                nullable: false,
+                is_primary_key: false,
+                ordinal: 6,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        );
+        ctx.catalog_columns.insert(
+            "last_name".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                name: "last_name".to_owned(),
+                native_type: "nvarchar(64)".to_owned(),
+                logical_type: "Utf8".to_owned(),
+                nullable: false,
+                is_primary_key: false,
+                ordinal: 7,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        );
+
+        let mut rows = Vec::new();
+        for i in 0..30 {
+            let state = if i % 3 == 0 { "CA" } else { "NY" };
+            rows.push(vec![
+                Some((10_000 + i).to_string()),
+                Some(format!("First{i}")),
+                Some(format!("Last{i}")),
+                Some(state.to_owned()),
+            ]);
+        }
+        ctx.table_rows = Some(TableCachedRows {
+            source: PreviewSampleSource::CatalogMasked,
+            columns: vec![
+                "patient_id".to_owned(),
+                "first_name".to_owned(),
+                "last_name".to_owned(),
+                "state".to_owned(),
+            ],
+            rows: Sensitive::new(Zeroizing::new(rows)),
+        });
+
+        let table_rule = PolicyTableRule {
+            mode: crate::models::TableMode::DeIdentify,
+            schema_name: "dbo".to_owned(),
+            table_name: "Patients".to_owned(),
+            entity_type: Some("patient".to_owned()),
+            entity_key_column: Some("patient_id".to_owned()),
+            columns: vec![
+                PolicyColumnRule {
+                    column: "patient_id".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                },
+                PolicyColumnRule {
+                    column: "first_name".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Fake,
+                    entity_type: None,
+                    key_name: Some("patient-key-v1".to_owned()),
+                    transform_params: Some(TransformParams {
+                        kind: Some(FakeKind::FirstName),
+                        link_group: Some("person".to_owned()),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                },
+                PolicyColumnRule {
+                    column: "last_name".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Fake,
+                    entity_type: None,
+                    key_name: Some("patient-key-v1".to_owned()),
+                    transform_params: Some(TransformParams {
+                        kind: Some(FakeKind::LastName),
+                        link_group: Some("person".to_owned()),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                },
+                PolicyColumnRule {
+                    column: "state".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                },
+            ],
+            rows: vec![
+                PolicyRowRule {
+                    exclude_when: Some("patient_id = 10000".to_owned()),
+                    when: None,
+                    column_overrides: BTreeMap::new(),
+                },
+                PolicyRowRule {
+                    exclude_when: None,
+                    when: Some("patient_id = 10003".to_owned()),
+                    column_overrides: BTreeMap::from([(
+                        "last_name".to_owned(),
+                        RowColumnOverride::Action(ColumnAction::Null),
+                    )]),
+                },
+            ],
+        };
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: table_rule.clone(),
+            column: None,
+            row_rule_index: None,
+            row_filter: Some("state = 'CA'".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("row-aligned preview succeeds");
+        // Capped at MAX_PREVIEW_ROWS (25), of which indices 0,3,6,9,12,15,18,21,24 (9 rows) are CA.
+        assert_eq!(resp.total_cached_rows, MAX_PREVIEW_ROWS);
+        assert_eq!(resp.matched_rows, 9);
+        assert_eq!(resp.rows.len(), 9);
+        assert_eq!(resp.sample_source, PreviewSampleSource::CatalogMasked);
+
+        // Row 0 (`patient_id = 10000`) is marked excluded by `exclude_when`.
+        assert!(resp.rows[0].excluded);
+        assert!(!resp.rows[1].excluded);
+
+        // Row 1 (`patient_id = 10003`) has `last_name` overridden to `null`.
+        let overridden_cell = resp.rows[1].cells.get("last_name").expect("last_name cell");
+        assert!(overridden_cell.overridden);
+        assert_eq!(overridden_cell.output, None);
+
+        // Debug redaction: sample values never leak into Debug output.
+        let debug_resp = format!("{resp:?}");
+        assert!(!debug_resp.contains("First0"), "leaked input: {debug_resp}");
+        let debug_ctx = format!("{ctx:?}");
+        assert!(!debug_ctx.contains("First0"), "leaked ctx: {debug_ctx}");
+        let reported = ReportedTableSampleRows {
+            table_ref: "dbo.Patients".to_owned(),
+            columns: vec!["first_name".to_owned()],
+            masked_rows: vec![vec![Some("SecretSampleVal".to_owned())]],
+        };
+        let debug_rep = format!("{reported:?}");
+        assert!(
+            !debug_rep.contains("SecretSampleVal"),
+            "leaked reported row: {debug_rep}"
+        );
+
+        // Invalid row_filter syntax returns Validation error.
+        let mut bad_req = req;
+        bad_req.row_filter = Some("state = 'CA".to_owned());
+        assert!(matches!(
+            execute_policy_preview(&bad_req, &ctx),
+            Err(ServerError::Validation(_))
+        ));
+
+        // Synthetic fallback when table_rows is None.
+        let mut synth_ctx = sample_context(PolicyEnvironment::LowerEnv);
+        synth_ctx.table_rows = None;
+        let synth_req = PolicyPreviewRequest {
+            snapshot_id: synth_ctx.snapshot_id,
+            table_rule,
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        let synth_resp =
+            execute_policy_preview(&synth_req, &synth_ctx).expect("synthetic preview succeeds");
+        assert_eq!(synth_resp.sample_source, PreviewSampleSource::Synthetic);
+        assert!(!synth_resp.rows.is_empty());
     }
 }

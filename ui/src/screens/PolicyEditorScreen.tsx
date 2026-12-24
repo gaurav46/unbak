@@ -120,6 +120,8 @@ import { ScrollableRegion } from '../components/ScrollableRegion';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { SubsettingPanel } from '../components/SubsettingPanel';
+import { TablePreviewPanel } from '../components/TablePreviewPanel';
+import { Tabs, type TabItem } from '../components/Tabs';
 import { VirtualizedList, type VirtualizedListHandle } from '../components/VirtualizedList';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
@@ -3315,6 +3317,9 @@ function PolicyVersionEditor({
           ) : activeKey && activeRule ? (
             <TableRuleEditor
               key={activeKey}
+              policyId={policy.id}
+              snapshotId={snapshot?.id ?? null}
+              canAuthor={canAuthor}
               rule={activeRule}
               catalog={activeCatalog}
               unresolvedChanges={unresolvedDriftByTable.get(activeKey) ?? []}
@@ -3502,6 +3507,9 @@ function PolicyVersionEditor({
 }
 
 interface TableRuleEditorProps {
+  policyId: string;
+  snapshotId: string | null;
+  canAuthor: boolean;
   rule: PolicyTableRule;
   catalog: CatalogTable | undefined;
   unresolvedChanges: readonly SchemaChange[];
@@ -3661,7 +3669,17 @@ function resolveActiveSecretId(
 const TABLE_GRID_INITIAL_RECT = { width: 800, height: 420 };
 const ALL_COLUMNS_GRID_INITIAL_RECT = { width: 920, height: 460 };
 
+type TableRuleTabId = 'rules' | 'preview';
+
+const TABLE_RULE_TABS: readonly TabItem<TableRuleTabId>[] = [
+  { id: 'rules', label: 'Rules' },
+  { id: 'preview', label: 'Table Preview' },
+];
+
 function TableRuleEditor({
+  policyId,
+  snapshotId,
+  canAuthor,
   rule,
   catalog,
   unresolvedChanges,
@@ -3689,6 +3707,7 @@ function TableRuleEditor({
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
   );
+  const [activeSubTab, setActiveSubTab] = useState<TableRuleTabId>('rules');
   const [filter, setFilter] = useState('');
   const [classificationFilter, setClassificationFilter] = useState<ClassificationFilterValue>('');
   const [allowStateFilter, setAllowStateFilter] = useState<AllowStateFilter>('all');
@@ -4059,8 +4078,39 @@ function TableRuleEditor({
   const preservedLockBadgeClass =
     'inline-flex items-center gap-1 rounded-full border border-slate-300 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700';
 
+  const handleUpdatePreviewColumn = useCallback(
+    (columnName: string, patch: Partial<PolicyColumnRule>) => {
+      onChange({
+        ...rule,
+        columns: rule.columns.map((c) => (c.column === columnName ? { ...c, ...patch } : c)),
+      });
+    },
+    [onChange, rule],
+  );
+
   return (
-    <>
+    <Tabs
+      variant="segmented"
+      ariaLabel={`Views for ${tableKey(rule)}`}
+      tabs={TABLE_RULE_TABS}
+      activeTab={activeSubTab}
+      onTabChange={setActiveSubTab}
+      className="space-y-3"
+      renderPanel={(tabId) =>
+        tabId === 'preview' ? (
+          <TablePreviewPanel
+            policyId={policyId}
+            snapshotId={snapshotId}
+            environment={environment}
+            tableRule={rule}
+            presets={transformPresets}
+            editable={rulesEditable}
+            canAuthor={canAuthor}
+            canPreview={canPreview}
+            onUpdateColumn={handleUpdatePreviewColumn}
+          />
+        ) : (
+          <div className="space-y-4">
       <section
         aria-labelledby="table-mode-heading"
         className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-2.5"
@@ -4580,7 +4630,10 @@ function TableRuleEditor({
           </div>
         )}
       </section>
-    </>
+          </div>
+        )
+      }
+    />
   );
 }
 

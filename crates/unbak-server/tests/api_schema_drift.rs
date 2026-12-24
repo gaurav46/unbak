@@ -156,6 +156,7 @@ async fn run_discovery(
         backup_lsn: Some("lsn-1".to_owned()),
         tables,
         suggestions: Vec::new(),
+        table_samples: Vec::new(),
     };
     let (status, complete_val) = send_json(
         app,
