@@ -90,6 +90,7 @@ impl fmt::Debug for ScrambleScratch {
 struct DeterministicByteStream<'a> {
     prefix: &'a FramedHmacPrefix,
     value_bytes: &'a [u8],
+    value_prefix: Option<FramedHmacPrefix>,
     counter: u32,
     block: Zeroizing<[u8; 32]>,
     pos: usize,
@@ -100,6 +101,7 @@ impl<'a> DeterministicByteStream<'a> {
         Self {
             prefix,
             value_bytes,
+            value_prefix: None,
             counter: 0,
             block: Zeroizing::new([0_u8; 32]),
             pos: 32,
@@ -108,8 +110,11 @@ impl<'a> DeterministicByteStream<'a> {
 
     fn next_byte(&mut self) -> u8 {
         if self.pos >= 32 {
+            let value_prefix = self
+                .value_prefix
+                .get_or_insert_with(|| self.prefix.with_part(self.value_bytes));
             let ctr_bytes = self.counter.to_be_bytes();
-            let digest = self.prefix.finalize_with(&[self.value_bytes, &ctr_bytes]);
+            let digest = value_prefix.finalize_with(&[&ctr_bytes]);
             self.block.copy_from_slice(&digest);
             self.counter = self.counter.wrapping_add(1);
             self.pos = 0;
@@ -371,6 +376,129 @@ mod tests {
         assert_eq!(format!("{scratch:?}"), "ScrambleScratch(<redacted>)");
         scratch.clear_output_and_zeroize();
         assert_eq!(scratch.as_str(), "");
+    }
+
+    fn reference_scramble_str(
+        value: &str,
+        preserve_case: bool,
+        prefix: &FramedHmacPrefix,
+    ) -> String {
+        let value_bytes = value.as_bytes();
+        let mut counter: u32 = 0;
+        let mut block = [0_u8; 32];
+        let mut pos = 32_usize;
+        let mut next = || -> Result<u8> {
+            if pos >= 32 {
+                let ctr_bytes = counter.to_be_bytes();
+                block = prefix.finalize_with(&[value_bytes, &ctr_bytes]);
+                counter = counter.wrapping_add(1);
+                pos = 0;
+            }
+            let b = block[pos];
+            pos += 1;
+            Ok(b)
+        };
+        let mut out = String::with_capacity(value.len());
+        for ch in value.chars() {
+            out.push(scramble_char(ch, preserve_case, &mut next).expect("reference scramble"));
+        }
+        out
+    }
+
+    fn make_ascii_string(len: usize) -> String {
+        let pattern = "AbCdEf0123456789-XyZ_";
+        let mut s = String::with_capacity(len);
+        while s.len() < len {
+            let rem = len - s.len();
+            s.push_str(&pattern[..rem.min(pattern.len())]);
+        }
+        s
+    }
+
+    #[test]
+    fn deterministic_byte_stream_is_lazy_and_bit_exact_with_reference_across_blocks() {
+        let key = random_test_key();
+        let prefix = FramedHmacPrefix::new(&key, DOMAIN_CHAR_SCRAMBLE)
+            .with_part(EntityType::Patient.domain_tag().as_bytes());
+
+        let inputs = [
+            String::new(),
+            "--- !!! ...".to_owned(),
+            make_ascii_string(64),
+            make_ascii_string(512),
+            make_ascii_string(4096),
+            "café-日本語-Ελλάδα-٠١٢٣-🎉".repeat(32),
+        ];
+
+        for input in &inputs {
+            let value_bytes = input.as_bytes();
+            let mut stream = DeterministicByteStream::new(&prefix, value_bytes);
+            assert!(
+                stream.value_prefix.is_none(),
+                "value_prefix must stay lazily uninitialized before first byte is drawn"
+            );
+
+            // Compare 6 full 32-byte HMAC blocks (192 bytes) against uncached finalize_with.
+            for block_idx in 0_u32..6 {
+                let expected = prefix.finalize_with(&[value_bytes, &block_idx.to_be_bytes()]);
+                let mut actual = [0_u8; 32];
+                for byte in &mut actual {
+                    *byte = stream.next_byte();
+                }
+                assert!(stream.value_prefix.is_some());
+                assert_eq!(
+                    actual,
+                    expected,
+                    "block {block_idx} mismatch for input len {}",
+                    value_bytes.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn keyed_character_scramble_is_bit_exact_on_multiblock_empty_punctuation_and_unicode_inputs() {
+        let key = random_test_key();
+        let entity = EntityType::Patient;
+        let prefix = FramedHmacPrefix::new(&key, DOMAIN_CHAR_SCRAMBLE)
+            .with_part(entity.domain_tag().as_bytes());
+
+        let inputs = [
+            String::new(),
+            "--- !!! ... \t\n @#$%^&*()_+={}[]|;:',.<>?/".to_owned(),
+            "Ab1-Cd2".to_owned(),
+            make_ascii_string(64),
+            make_ascii_string(512),
+            make_ascii_string(4096),
+            "café-9876".to_owned(),
+            "日本語-0123-Ελλάδα-Кириллица-٠١٢٣".to_owned(),
+            "café-日本語-Ω9-🎉 ".repeat(40),
+        ];
+
+        for input in &inputs {
+            for preserve_case in [true, false] {
+                let actual = character_scramble_str(input, preserve_case, &entity, Some(&key))
+                    .expect("deterministic scramble");
+                let expected = reference_scramble_str(input, preserve_case, &prefix);
+                assert_eq!(
+                    actual,
+                    expected,
+                    "bit-exact mismatch for input len {} (preserve_case={preserve_case})",
+                    input.len()
+                );
+            }
+        }
+
+        // Empty and punctuation-only inputs should remain identical without drawing stream bytes.
+        let punct = "--- !!! ... \t\n @#$%";
+        assert_eq!(
+            character_scramble_str("", true, &entity, Some(&key)).expect("empty"),
+            ""
+        );
+        assert_eq!(
+            character_scramble_str(punct, true, &entity, Some(&key)).expect("punct"),
+            punct
+        );
     }
 
     proptest! {
