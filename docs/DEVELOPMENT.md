@@ -470,6 +470,7 @@ cd fuzz && cargo +nightly fuzz run --target x86_64-unknown-linux-gnu mssql_xpres
 Manual benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]]` targets (`harness = false`) so they stay separate from `#[ignore]` Docker and factory integration tests:
 
 ```bash
+cargo bench -p source-mssql-bak --bench columnstore_rle_decode
 cargo bench -p source-mssql-bak --bench decode_throughput
 cargo bench -p source-mssql-bak --bench metadata_scan
 cargo bench -p source-mssql-bak --bench selective_planning
