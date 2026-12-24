@@ -4,7 +4,7 @@ import type { PolicyColumnRule, PolicyTableRule } from '../api/types';
 import { FormField, OutlinedButton, TextInput, focusFieldById } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { LoadingStatus } from './LiveStatusRegion';
-import { ModalDialog } from './ModalDialog';
+import { SlideOverDrawer } from './SlideOverDrawer';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { useColumnPreview } from './useColumnPreview';
 import { useSession } from '../context/SessionContext';
@@ -96,15 +96,14 @@ export function ColumnPreviewDrawer({
   };
 
   return (
-    <ModalDialog
+    <SlideOverDrawer
       open
       onClose={onClose}
       labelledBy={titleId}
       initialFocusRef={closeButtonRef}
       preventClose={isUnmaskFormActive}
       dialogTestId="column-preview-drawer"
-      backdropClassName="fixed inset-0 z-50 flex justify-end bg-slate-900/25"
-      className="flex h-full w-full max-w-[400px] flex-col border-l border-slate-200 bg-white shadow-2xl"
+      widthClassName="max-w-[400px]"
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
@@ -396,6 +395,6 @@ export function ColumnPreviewDrawer({
           )}
         </InlineDisclosure>
       )}
-    </ModalDialog>
+    </SlideOverDrawer>
   );
 }

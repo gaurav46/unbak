@@ -1,0 +1,55 @@
+name: Cache prune
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Report planned cache deletions without deleting entries"
+        required: false
+        type: boolean
+        default: false
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-prune-main
+  cancel-in-progress: false
+
+env:
+  # This repository uses SHA-256 object IDs. actions/checkout runs `git init` with Git's default
+  # (SHA-1), which cannot parse 64-character commit IDs; make every `git init` use SHA-256.
+  GIT_DEFAULT_HASH: sha256
+
+jobs:
+  prune-main-caches:
+    name: Prune superseded main caches
+    if: >-
+      github.event_name == 'schedule' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main' &&
+       github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prune superseded main caches
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: python3 .github/scripts/prune_main_caches.py

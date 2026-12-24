@@ -440,8 +440,8 @@ jobs:
           context: .
           target: ${{ matrix.target }}
           push: false
-          cache-from: type=gha,scope=ci-${{ matrix.target }}
-          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && format('type=gha,mode=max,scope=ci-{0}', matrix.target) || '' }}
+          cache-from: type=gha,scope=ci-containers
+          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=ci-containers' || '' }}
 
   dco:
     name: DCO sign-off

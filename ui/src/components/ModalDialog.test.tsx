@@ -510,4 +510,110 @@ describe('ModalDialog', () => {
     expect(bodyRegion).toHaveAttribute('tabindex', '0');
     expect(bodyRegion).toHaveClass('flex-1', 'min-h-0', 'overflow-y-auto');
   });
+
+  it('scopes Escape, Tab focus trap, and backdrop clicks to the topmost nested dialog', async () => {
+    const user = userEvent.setup();
+
+    function NestedHarness() {
+      const [outerOpen, setOuterOpen] = useState(false);
+      const [innerOpen, setInnerOpen] = useState(false);
+
+      return (
+        <div>
+          <button type="button" onClick={() => setOuterOpen(true)}>
+            Open outer
+          </button>
+          <ModalDialog
+            open={outerOpen}
+            onClose={() => setOuterOpen(false)}
+            labelledBy="outer-dialog-title"
+          >
+            <h2 id="outer-dialog-title">Outer Dialog</h2>
+            <button type="button" onClick={() => setInnerOpen(true)}>
+              Open inner
+            </button>
+            <button type="button">Outer trailing</button>
+          </ModalDialog>
+          <ModalDialog
+            open={innerOpen}
+            onClose={() => setInnerOpen(false)}
+            labelledBy="inner-dialog-title"
+          >
+            <h2 id="inner-dialog-title">Inner Dialog</h2>
+            <button type="button">Inner first</button>
+            <button type="button">Inner second</button>
+          </ModalDialog>
+        </div>
+      );
+    }
+
+    render(<NestedHarness />);
+
+    const openOuterBtn = screen.getByRole('button', { name: /open outer/i });
+    await user.click(openOuterBtn);
+
+    const openInnerBtn = screen.getByRole('button', { name: /open inner/i });
+    expect(openInnerBtn).toHaveFocus();
+
+    await user.click(openInnerBtn);
+    const innerFirst = screen.getByRole('button', { name: /inner first/i });
+    const innerSecond = screen.getByRole('button', { name: /inner second/i });
+    expect(innerFirst).toHaveFocus();
+
+    // Tab and Shift+Tab cycle strictly inside the topmost (inner) dialog.
+    await user.keyboard('{Tab}');
+    expect(innerSecond).toHaveFocus();
+    await user.keyboard('{Tab}');
+    expect(innerFirst).toHaveFocus();
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(innerSecond).toHaveFocus();
+
+    // Clicking the underlying outer backdrop is ignored while inner dialog is topmost.
+    const backdrops = screen.getAllByRole('presentation');
+    fireEvent.mouseDown(backdrops[0]!);
+    expect(screen.getByRole('dialog', { name: /outer dialog/i })).toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: /inner dialog/i })).toBeInTheDocument();
+
+    // Pressing Escape closes only the inner dialog and restores focus to Open inner inside outer dialog.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /inner dialog/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog', { name: /outer dialog/i })).toBeInTheDocument();
+    expect(openInnerBtn).toHaveFocus();
+
+    // Pressing Escape again now closes the outer dialog and restores focus to Open outer.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /outer dialog/i })).not.toBeInTheDocument();
+    expect(openOuterBtn).toHaveFocus();
+  });
+
+  it('invokes onPreventedClose on Escape and backdrop click when preventClose is true', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    const onPreventedClose = vi.fn();
+
+    render(
+      <ModalDialog
+        open
+        onClose={onClose}
+        preventClose
+        onPreventedClose={onPreventedClose}
+        labelledBy="guarded-title"
+      >
+        <h2 id="guarded-title">Guarded Modal</h2>
+        <button type="button">Action</button>
+      </ModalDialog>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /guarded modal/i });
+    const backdrop = dialog.parentElement;
+    expect(backdrop).not.toBeNull();
+
+    await user.keyboard('{Escape}');
+    expect(onPreventedClose).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.mouseDown(backdrop!);
+    expect(onPreventedClose).toHaveBeenCalledTimes(2);
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });

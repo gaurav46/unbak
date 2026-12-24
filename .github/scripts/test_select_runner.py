@@ -373,11 +373,11 @@ class CiWorkflowRoutingTest(unittest.TestCase):
         self.assertEqual(len(build_push_steps), 1)
         self.assertEqual(
             build_push_steps[0]["with"]["cache-from"],
-            "type=gha,scope=ci-${{ matrix.target }}",
+            "type=gha,scope=ci-containers",
         )
         self.assertEqual(
             build_push_steps[0]["with"]["cache-to"],
-            "${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && format('type=gha,mode=max,scope=ci-{0}', matrix.target) || '' }}",
+            "${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=ci-containers' || '' }}",
         )
 
         for job_name in ("helm", "workflows"):

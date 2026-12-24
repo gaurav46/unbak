@@ -85,9 +85,9 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `/api/worker/probes/{job_id}/complete`, and `/api/worker/probes/{job_id}/fail`. KEK-wrapped
   `WrappedSecret` envelopes delivered by `unbak-server` are first validated against
   `ALLOWED_CREDENTIAL_SECRET_PURPOSES` (`connection_credential`, `sink_credential`, `backup_cert`,
-  `connection_auth`, `ssh_tunnel_credential`) via `is_allowed_credential_secret_purpose` (and
-  `is_allowed_ssh_tunnel_secret_purpose` for `wrapped_ssh_tunnel_secret`) in
-  `unwrap_lease_credentials`
+  `connection_auth`, `ssh_tunnel_credential`, `tls_client_cert`) via
+  `is_allowed_credential_secret_purpose` / `is_allowed_ssh_tunnel_secret_purpose` /
+  `is_allowed_tls_client_secret_purpose` in `unbak-server`, so `tokenization` or `kek` secrets
   (`crates/unbak-worker/src/probes.rs`) before KEK unwrapping — rejecting non-credential purposes
   (such as de-identification or signing keys) fail-closed — and then unwrapped locally via
   `--kek-file` (or the `UNBAK_KEK_FILE` environment fallback) into zeroizing `SecretBytes` buffers
@@ -99,3 +99,13 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   metadata addresses), and confines local `file://` backup and warehouse
   probes to `--allowed-backup-dir` (collapsing confinement and I/O failures into
   `UNIFORM_LOCAL_PROBE_ERROR` to prevent filesystem existence oracles).
+- **Pure-Rust SSH bastion tunneling (`ssh.rs`):** `crates/unbak-worker/src/ssh.rs` (`russh` +
+  `aws-lc-rs`, zero OpenSSL) provides bastion tunneling for `postgres` sources and `clickhouse`
+  sinks: `SshTunnelCredentials` wraps zeroizing PEM private-key, passphrase, and password buffers
+  unwrapped strictly inside `unbak-worker` from `ssh_tunnel_credential` secrets; `SshTunnelSession`
+  enforces strict constant-time SHA-256 bastion host-key verification (no TOFU and no implicit
+  `~/.ssh/known_hosts` trust) and opens `direct-tcpip` channels with inactivity and keepalive
+  timeouts; and `SshLoopbackForwarder` exposes
+  an ephemeral `127.0.0.1:0` loopback listener backed by SSH `direct-tcpip` channels (for HTTP(S)
+  clients such as ClickHouse probes and `ClickHouseSink`) with automatic teardown on drop or
+  [`tokio_util::sync::CancellationToken`] cancellation.

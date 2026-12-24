@@ -1,8 +1,74 @@
 import { useCallback, useState } from 'react';
-import { fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PolicyDiffEntry } from '../lib/policyDiff';
 import { PolicyDiffTable } from './PolicyDiffTable';
+
+interface FakeResizeObserverRecord {
+  observer: ResizeObserver;
+  callback: ResizeObserverCallback;
+  observed: Set<Element>;
+}
+
+function installControllableResizeObserver(): {
+  triggerAll: () => void;
+} {
+  const records: FakeResizeObserverRecord[] = [];
+  class FakeResizeObserver implements ResizeObserver {
+    private readonly record: FakeResizeObserverRecord;
+
+    constructor(callback: ResizeObserverCallback) {
+      this.record = { observer: this, callback, observed: new Set() };
+      records.push(this.record);
+    }
+
+    observe(target: Element): void {
+      this.record.observed.add(target);
+    }
+
+    unobserve(target: Element): void {
+      this.record.observed.delete(target);
+    }
+
+    disconnect(): void {
+      this.record.observed.clear();
+    }
+  }
+  vi.stubGlobal('ResizeObserver', FakeResizeObserver);
+
+  return {
+    triggerAll: () => {
+      for (const record of records) {
+        if (record.observed.size === 0) continue;
+        const entries = Array.from(record.observed).map(
+          (target) =>
+            ({
+              target,
+              contentRect: target.getBoundingClientRect(),
+              borderBoxSize: [],
+              contentBoxSize: [],
+              devicePixelContentBoxSize: [],
+            }) satisfies ResizeObserverEntry,
+        );
+        record.callback(entries, record.observer);
+      }
+    },
+  };
+}
+
+function makeDomRect(width: number, height: number): DOMRect {
+  return {
+    width,
+    height,
+    top: 0,
+    right: width,
+    bottom: height,
+    left: 0,
+    x: 0,
+    y: 0,
+    toJSON: () => ({}),
+  } satisfies DOMRect;
+}
 
 function buildDiffEntries(count: number): PolicyDiffEntry[] {
   return Array.from({ length: count }, (_, idx) => ({
@@ -19,6 +85,11 @@ function getEntryPreviewKey(entry: PolicyDiffEntry): string {
 }
 
 describe('PolicyDiffTable', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
   it('renders emptyMessage when entries is empty', () => {
     render(
       <PolicyDiffTable
@@ -182,5 +253,154 @@ describe('PolicyDiffTable', () => {
     fireEvent.click(btn1);
     expect(btn1).toHaveAttribute('aria-pressed', 'false');
     expect(renderedTargets).toEqual(['column col_0001:false']);
+  });
+
+  it('omits minHeight on measured rows and shrinks row heights after content replacement', () => {
+    installControllableResizeObserver();
+
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.getAttribute('role') === 'row' && this.hasAttribute('data-index')) {
+        const text = this.textContent ?? '';
+        const naturalHeight = text.includes('very-long-wrapped-transform-rule') ? 112 : 40;
+        const lockedMinHeight = Number.parseFloat(this.style.minHeight) || 0;
+        return makeDomRect(920, Math.max(naturalHeight, lockedMinHeight));
+      }
+      return makeDomRect(920, 420);
+    });
+
+    const tallEntries: PolicyDiffEntry[] = [
+      {
+        changeType: 'changed',
+        table: 'dbo.Patients',
+        target: 'column notes',
+        before: 'keep (public)',
+        after: 'very-long-wrapped-transform-rule with multiple parameters and path rules',
+      },
+      {
+        changeType: 'added',
+        table: 'dbo.Patients',
+        target: 'column dob',
+        before: null,
+        after: 'date_shift (phi.direct)',
+      },
+    ];
+
+    const shortEntries: PolicyDiffEntry[] = [
+      {
+        changeType: 'changed',
+        table: 'dbo.Patients',
+        target: 'column notes',
+        before: 'keep (public)',
+        after: 'redact (phi.direct)',
+      },
+      {
+        changeType: 'added',
+        table: 'dbo.Patients',
+        target: 'column dob',
+        before: null,
+        after: 'date_shift (phi.direct)',
+      },
+    ];
+
+    const { rerender } = render(
+      <PolicyDiffTable
+        entries={tallEntries}
+        ariaLabel="Shrink on replace diff"
+        keyPrefix="v4:approved"
+        testId="shrink-replace-diff"
+      />,
+    );
+
+    const scrollRegion = screen.getByTestId('shrink-replace-diff');
+    const table = within(scrollRegion).getByRole('table', { name: 'Shrink on replace diff' });
+    const rowGroups = within(table).getAllByRole('rowgroup');
+    const initialRows = scrollRegion.querySelectorAll<HTMLDivElement>('[role="row"][data-index]');
+    expect(initialRows).toHaveLength(2);
+    for (const row of initialRows) {
+      expect(row.style.minHeight).toBe('');
+    }
+    expect(initialRows[1]?.style.transform).toBe('translateY(112px)');
+    expect(rowGroups[1]?.style.height).toBe('152px');
+
+    // Replace with shorter entries under the same mounted table (exercises getItemKey).
+    rerender(
+      <PolicyDiffTable
+        entries={shortEntries}
+        ariaLabel="Shrink on replace diff"
+        keyPrefix="v4:approved"
+        testId="shrink-replace-diff"
+      />,
+    );
+
+    const updatedRows = scrollRegion.querySelectorAll<HTMLDivElement>('[role="row"][data-index]');
+    expect(updatedRows).toHaveLength(2);
+    for (const row of updatedRows) {
+      expect(row.style.minHeight).toBe('');
+    }
+    expect(updatedRows[1]?.style.transform).toBe('translateY(40px)');
+    expect(rowGroups[1]?.style.height).toBe('80px');
+  });
+
+  it('shrinks wrapped row heights when the viewport widens', () => {
+    const resizeObserver = installControllableResizeObserver();
+    let viewportWidth = 680;
+
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.getAttribute('role') === 'row' && this.hasAttribute('data-index')) {
+        const index = this.getAttribute('data-index');
+        const naturalHeight = index === '0' ? (viewportWidth < 1000 ? 108 : 44) : 40;
+        const lockedMinHeight = Number.parseFloat(this.style.minHeight) || 0;
+        return makeDomRect(viewportWidth, Math.max(naturalHeight, lockedMinHeight));
+      }
+      return makeDomRect(viewportWidth, 420);
+    });
+
+    const entries: PolicyDiffEntry[] = [
+      {
+        changeType: 'changed',
+        table: 'dbo.CheckoutEvents',
+        target: 'column payload · path $.customer.billing_address.postal_code',
+        before: 'truncate_prefix(3) · keep_country_code=true',
+        after: 'redact_full("[POSTAL]") · preserve_length=false',
+      },
+      {
+        changeType: 'added',
+        table: 'dbo.Users',
+        target: 'column date_of_birth',
+        before: null,
+        after: 'generalize_year_only',
+      },
+    ];
+
+    render(
+      <PolicyDiffTable
+        entries={entries}
+        ariaLabel="Viewport widen diff"
+        testId="viewport-widen-diff"
+      />,
+    );
+
+    const scrollRegion = screen.getByTestId('viewport-widen-diff');
+    const table = within(scrollRegion).getByRole('table', { name: 'Viewport widen diff' });
+    const rowGroups = within(table).getAllByRole('rowgroup');
+    const initialRows = scrollRegion.querySelectorAll<HTMLDivElement>('[role="row"][data-index]');
+    expect(initialRows[0]?.style.minHeight).toBe('');
+    expect(initialRows[1]?.style.transform).toBe('translateY(108px)');
+    expect(rowGroups[1]?.style.height).toBe('148px');
+
+    // Widen the viewport so wrapped text reflows onto fewer lines.
+    viewportWidth = 1280;
+    act(() => {
+      resizeObserver.triggerAll();
+    });
+
+    const widenedRows = scrollRegion.querySelectorAll<HTMLDivElement>('[role="row"][data-index]');
+    expect(widenedRows[0]?.style.minHeight).toBe('');
+    expect(widenedRows[1]?.style.transform).toBe('translateY(44px)');
+    expect(rowGroups[1]?.style.height).toBe('84px');
   });
 });

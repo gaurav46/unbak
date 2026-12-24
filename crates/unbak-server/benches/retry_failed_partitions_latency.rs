@@ -85,6 +85,10 @@ fn build_failed_run(
         partitions_completed: 0,
         data_committed: false,
         post_job_results: Vec::new(),
+        destination_namespace_mode: None,
+        destination_namespace_format: None,
+        destination_table_prefix: None,
+        destination_targets: Vec::new(),
         partitions: stored_parts,
     };
     (run, keys)

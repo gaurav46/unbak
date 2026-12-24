@@ -75,7 +75,7 @@ rustc --version   # rustc 1.100.1
 | `crates/unbak-cli` | The `unbak` CLI |
 | `crates/unbak-testkit` | Factory cache, oracle diffing, canary scanner |
 | `ui/` | React + TypeScript + Vite console ([ui/README.md](../ui/README.md)) |
-| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue, `0006_audit_log_filter_indexes` B-tree filter indexes on `audit_log`, `0007_runs_list_indexes` runs list indexes, `0008_pipeline_delete_run_history` nullable `runs.pipeline_id` for preserved history, `0009_pipeline_schedule_state` UTC cron schedule state, `0010_schema_changes` schema drift change records, `0011_custom_rule_packs` custom classification rule packs, `0012_policy_archive` soft-archive metadata on `policies`, `0013_pipeline_failure_thresholds` failure streak tracking and auto-pause thresholds, `0014_pipeline_schedule_timezone` optional IANA schedule timezone, `0015_run_logs` bounded per-run structured logs, `0016_transform_presets` workspace custom transform presets, `0017_discovery_jobs_cancelled_status` `cancelled` terminal status on `discovery_jobs`, `0018_api_token_scopes_and_last_used` permission-subset `scopes` and `last_used_at` on `api_tokens`, `0019_run_partition_timing` nullable `started_at` and `finished_at` timestamps on `run_partitions`, `0020_pipeline_post_job_scripts` post-commit SQL scripts, `post_job` run status, `data_committed`, and `run_post_job_executions`, `0021_partition_retry_backoff` per-pipeline retry policy and `run_partitions.next_attempt_at`) |
+| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue, `0006_audit_log_filter_indexes` B-tree filter indexes on `audit_log`, `0007_runs_list_indexes` runs list indexes, `0008_pipeline_delete_run_history` nullable `runs.pipeline_id` for preserved history, `0009_pipeline_schedule_state` UTC cron schedule state, `0010_schema_changes` schema drift change records, `0011_custom_rule_packs` custom classification rule packs, `0012_policy_archive` soft-archive metadata on `policies`, `0013_pipeline_failure_thresholds` failure streak tracking and auto-pause thresholds, `0014_pipeline_schedule_timezone` optional IANA schedule timezone, `0015_run_logs` bounded per-run structured logs, `0016_transform_presets` workspace custom transform presets, `0017_discovery_jobs_cancelled_status` `cancelled` terminal status on `discovery_jobs`, `0018_api_token_scopes_and_last_used` permission-subset `scopes` and `last_used_at` on `api_tokens`, `0019_run_partition_timing` nullable `started_at` and `finished_at` timestamps on `run_partitions`, `0020_pipeline_post_job_scripts` post-commit SQL scripts, `post_job` run status, `data_committed`, and `run_post_job_executions`, `0021_partition_retry_backoff` per-pipeline retry policy and `run_partitions.next_attempt_at`, `0022_pipeline_pre_run_freshness` pre-run schema freshness gate settings, deferred discovery tracking, and `discovery_jobs.trigger_source`, `0023_pipeline_destination_naming` per-pipeline destination namespace mode, format, table prefix, and run destination target snapshots) |
 | `deploy/` | Docker Compose dev stack and Helm chart ([deploy/README.md](../deploy/README.md)) |
 | `testdata/factory/` | Synthetic SQL Server backup factory and committed oracles ([testdata/README.md](../testdata/README.md)) |
 | `fuzz/` | `cargo-fuzz` targets (a separate workspace) |
@@ -183,21 +183,32 @@ from the file so it never appears in shell history):
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login
 ```
 
-Server flags: `--bind`, `--cors-origin` (repeatable), `--bootstrap-admin-user` +
-`--bootstrap-admin-password-file` (paired; provisions an `admin` + `operator` + `data_steward`
-account), `--bootstrap-approver-user` + `--bootstrap-approver-password-file` (paired;
-provisions an initial `approver` account with `policies:approve` and `samples:unmask` under strict
-separation of duties), `--bootstrap-worker-user` + `--bootstrap-worker-password-file` (paired;
-provisions a worker account with the built-in `operator` role: `catalog:read`, `connections:manage`,
-`pipelines:manage`, `pipelines:dry_run`, `runs:execute`, and `notifications:manage`), `--allowed-backup-dir`
-(explicit allowed directory prefix for absolute local `mssql-bak` connection paths), and
+Server flags (18): `--bind` (default `127.0.0.1:8080`), `--cors-origin` (repeatable),
+`--bootstrap-admin-user` + `--bootstrap-admin-password-file` (paired; provisions an `admin` +
+`operator` + `data_steward` account), `--bootstrap-approver-user` +
+`--bootstrap-approver-password-file` (paired; provisions an initial `approver` account with
+`policies:approve` and `samples:unmask` under strict separation of duties),
+`--bootstrap-worker-user` + `--bootstrap-worker-password-file` (paired; provisions a worker account
+with the built-in `operator` role: `catalog:read`, `connections:manage`, `pipelines:manage`,
+`pipelines:dry_run`, `runs:execute`, and `notifications:manage`), `--allowed-backup-dir` (explicit
+allowed directory prefix for absolute local `mssql-bak` connection paths),
 `--probe-allow-private-networks` (allows control-plane pre-flight hostname checks and outbound
 notification webhooks to target RFC 1918, CGNAT, and IPv6 ULA private networks while keeping
 loopback, link-local, and cloud metadata addresses blocked; live data-plane probes are governed
-independently by `unbak-worker --allow-private-probe-networks`), and `--probe-allow-loopback`
+independently by `unbak-worker --allow-private-probe-networks`), `--probe-allow-loopback`
 (dev-only: allows control-plane pre-flight checks and outbound notification webhooks to target
 `127.0.0.0/8`, `::1`, and `localhost` when running natively against local services; pair with
-`unbak-worker --allow-loopback-probes` and never enable in production). Passing only one flag from any bootstrap pair returns a CLI argument error.
+`unbak-worker --allow-loopback-probes` and never enable in production), `--smtp-host` +
+`--smtp-from` (paired; optional workspace SMTP relay hostname and verified `From:` address for
+outbound `email` notification channels), `--smtp-port` (default `587` for STARTTLS; use `465` for
+implicit TLS), `--smtp-tls-mode` (`starttls` default or `tls`), `--smtp-username` (optional SMTP
+auth username; requires `--smtp-host`), `--smtp-password-file` (optional path to SMTP relay
+password file, encrypted at rest in `unbak-keys` under purpose `smtp_credential`; requires
+`--smtp-host`), and `--seed-sample-dataset` (default `false`; seeds the built-in synthetic
+healthcare sample dataset — source connection, target sink, discovered snapshot, 4 catalog tables,
+and 5 masked classification suggestions — at startup). Passing only one flag from any bootstrap
+pair or the `--smtp-host` / `--smtp-from` pair (or passing `--smtp-username` or
+`--smtp-password-file` without `--smtp-host`) returns a CLI argument error.
 Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
 `unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` /
 `FileKekProvider::from_env()`, falling back to `EphemeralKekProvider` only when `UNBAK_KEK_FILE` is
@@ -459,6 +470,7 @@ cd fuzz && cargo +nightly fuzz run --target x86_64-unknown-linux-gnu mssql_xpres
 Manual benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]]` targets (`harness = false`) so they stay separate from `#[ignore]` Docker and factory integration tests:
 
 ```bash
+cargo bench -p source-mssql-bak --bench columnstore_rle_decode
 cargo bench -p source-mssql-bak --bench decode_throughput
 cargo bench -p source-mssql-bak --bench metadata_scan
 cargo bench -p source-mssql-bak --bench selective_planning
