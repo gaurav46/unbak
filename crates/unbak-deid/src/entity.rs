@@ -38,6 +38,9 @@ pub const DOMAIN_FAKE_LINKED: &[u8] = b"unbak:fake-linked:v1";
 /// Domain-separation tag for per-entity date shifting.
 pub const DOMAIN_DATE_SHIFT: &[u8] = b"unbak:date-shift:v1";
 
+/// Domain-separation tag for keyed deterministic character scrambling.
+pub const DOMAIN_CHAR_SCRAMBLE: &[u8] = b"unbak:char-scramble:v1";
+
 /// 1-byte presence tag marking a `NULL` entity key (cannot collide with any non-null key string).
 pub const ENTITY_KEY_ABSENT_TAG: &[u8] = &[0x00];
 

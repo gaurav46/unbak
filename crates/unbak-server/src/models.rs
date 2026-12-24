@@ -13,7 +13,7 @@ use uuid::Uuid;
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
-pub use unbak_policy::{FakeKind, GeneralizeMode, ParseErrorFallback};
+pub use unbak_policy::{FakeKind, GeneralizeMode, NoMatchFallback, ParseErrorFallback};
 use unbak_types::LogicalType;
 
 /// Granular control-plane permissions evaluated deny-by-default (ADR 0006 & ADR 0012).
@@ -1884,6 +1884,55 @@ pub struct ResolveSchemaChangeRequest {
     pub note: Option<String>,
 }
 
+/// Optional per-column transform override supplied when staging schema drift into a draft policy.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApplyDriftColumnOverride {
+    /// Source schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Source column name.
+    pub column_name: String,
+    /// Explicit transformation action selected by the steward.
+    pub action: ColumnAction,
+    /// Optional classification label override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub classification: Option<ClassificationLabel>,
+    /// Optional logical key reference name (never key bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters overriding heuristic defaults.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+}
+
+/// Request body for `POST /api/schema-changes/apply-to-draft`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ApplySchemaChangesToDraftRequest {
+    /// Target policy UUID whose latest approved definition will be cloned into a new `Draft` version.
+    pub policy_id: Uuid,
+    /// Non-empty list of schema change UUIDs from the same source connection to apply.
+    pub schema_change_ids: Vec<Uuid>,
+    /// Optional per-column transform overrides reviewed by the steward.
+    #[serde(default)]
+    pub column_overrides: Vec<ApplyDriftColumnOverride>,
+}
+
+/// Response returned by `POST /api/schema-changes/apply-to-draft`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApplySchemaChangesToDraftResponse {
+    /// Target policy UUID.
+    pub policy_id: Uuid,
+    /// Target policy display name.
+    pub policy_name: String,
+    /// Policy version number whose definition was cloned as the baseline, if any.
+    pub base_version: Option<u32>,
+    /// Newly staged `Draft` policy version (still requires four-eyes approval before runs use it).
+    pub draft_version: PolicyVersion,
+    /// Deduplicated list of applied schema change UUIDs linked in the audit log.
+    pub applied_schema_change_ids: Vec<Uuid>,
+}
+
 /// Kind of object documented in `doc_entries`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2192,6 +2241,10 @@ pub enum ColumnAction {
     JsonMask,
     /// Path-targeted XML document masking (`XPath` sub-rules).
     XmlMask,
+    /// In-place character-class scrambling (letters to letters, digits to digits, preserving punctuation).
+    CharacterScramble,
+    /// Ordered regular expression masking with per-capture-group leaf sub-generators.
+    RegexMask,
 }
 
 impl ColumnAction {
@@ -2209,6 +2262,8 @@ impl ColumnAction {
             Self::Cast => "cast",
             Self::JsonMask => "json_mask",
             Self::XmlMask => "xml_mask",
+            Self::CharacterScramble => "character_scramble",
+            Self::RegexMask => "regex_mask",
         }
     }
 }
@@ -2307,14 +2362,40 @@ impl LogicalTypeParam {
 pub struct PathRuleParam {
     /// `JSONPath` (for `json_mask`, e.g. `$.patient.ssn`) or `XPath` (for `xml_mask`, e.g. `/record/patient/ssn`).
     pub path: String,
-    /// Leaf scalar transformation action (`json_mask` and `xml_mask` cannot be nested).
+    /// Leaf scalar transformation action (`json_mask`, `xml_mask`, and `regex_mask` cannot be nested).
     pub action: ColumnAction,
-    /// Optional logical key reference name for keyed leaf actions (`tokenize`, `fake`, `date_shift`).
+    /// Optional logical key reference name for keyed leaf actions (`tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_name: Option<String>,
     /// Optional typed transform parameters for the leaf `action`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transform_params: Option<Box<TransformParams>>,
+}
+
+/// Leaf transform configuration for a single top-level unnamed capture group inside
+/// [`RegexRuleParam::groups`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RegexCaptureGroupParam {
+    /// Leaf scalar transformation action (`regex_mask`, `json_mask`, and `xml_mask` cannot be nested).
+    pub action: ColumnAction,
+    /// Optional logical key reference name for keyed leaf actions (`tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters for the leaf `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<Box<TransformParams>>,
+}
+
+/// Single ordered regex masking rule inside [`TransformParams::regex_rules`] for
+/// [`ColumnAction::RegexMask`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RegexRuleParam {
+    /// Linear-time Rust `regex` pattern string containing zero or more top-level unnamed capture groups.
+    pub pattern: String,
+    /// Ordered leaf transforms corresponding 1-to-1 with each top-level unnamed capture group in `pattern`.
+    pub groups: Vec<RegexCaptureGroupParam>,
 }
 
 /// Typed transform parameters for a [`PolicyColumnRule`] or [`TransformPresetRecord`].
@@ -2327,6 +2408,8 @@ pub struct PathRuleParam {
 /// - `generalize`: `mode`
 /// - `cast`: `target_type`
 /// - `json_mask` / `xml_mask`: `path_rules`, `on_parse_error`
+/// - `character_scramble`: `preserve_case`, `consistent`
+/// - `regex_mask`: `regex_rules`, `replace_all`, `on_no_match`
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TransformParams {
@@ -2364,6 +2447,21 @@ pub struct TransformParams {
     /// Fallback behavior when a non-null JSON or XML cell fails to parse (default: `null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_parse_error: Option<ParseErrorFallback>,
+    /// Preserve letter casing for `character_scramble` (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_case: Option<bool>,
+    /// Enable keyed deterministic HMAC-SHA256 mode for `character_scramble` (default: `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistent: Option<bool>,
+    /// Ordered regex masking rules with per-capture-group leaf sub-generators for `regex_mask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regex_rules: Option<Vec<RegexRuleParam>>,
+    /// Replace all non-overlapping matches (`true`, default) or only the first match (`false`) for `regex_mask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace_all: Option<bool>,
+    /// Fallback behavior when no ordered rule in `regex_rules` matches a non-null cell (default: `null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_no_match: Option<NoMatchFallback>,
 }
 
 impl TransformParams {
@@ -2381,6 +2479,11 @@ impl TransformParams {
             && self.target_type.is_none()
             && self.path_rules.is_none()
             && self.on_parse_error.is_none()
+            && self.preserve_case.is_none()
+            && self.consistent.is_none()
+            && self.regex_rules.is_none()
+            && self.replace_all.is_none()
+            && self.on_no_match.is_none()
     }
 }
 
@@ -3028,11 +3131,17 @@ pub struct ApprovalQueueEntry {
 /// Maximum number of sample values evaluated per column in `POST /api/policies/{id}/preview`.
 pub const MAX_PREVIEW_SAMPLES: usize = 10;
 
+/// Maximum number of row-aligned sample tuples cached per table and returned by `POST /api/policies/{id}/preview`.
+pub const MAX_PREVIEW_ROWS: usize = 25;
+
 /// Maximum number of columns allowed in a single `POST /api/policies/{id}/preview` request.
 pub const MAX_PREVIEW_COLUMNS: usize = 64;
 
 /// Maximum byte length of `PolicyPreviewRequest.reason` to bound hash-chained audit metadata.
 pub const MAX_PREVIEW_REASON_BYTES: usize = 1024;
+
+/// Maximum byte length of `PolicyPreviewRequest.row_filter` predicate expression.
+pub const MAX_PREVIEW_ROW_FILTER_BYTES: usize = 1024;
 
 /// Maximum byte length of identifier and key reference fields in `PolicyPreviewRequest`.
 pub const MAX_PREVIEW_IDENTIFIER_BYTES: usize = 256;
@@ -3065,6 +3174,10 @@ pub struct PolicyPreviewRequest {
     /// evaluate against sample values.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub row_rule_index: Option<usize>,
+    /// Optional `unbak-policy` `RowPredicate` expression applied to cached source rows before
+    /// transformations (for example, `state = 'CA'`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_filter: Option<String>,
     /// Opt in to transforming stored unmasked catalog samples (requires `samples:unmask` and `reason`).
     #[serde(default)]
     pub use_unmasked: bool,
@@ -3132,6 +3245,58 @@ impl fmt::Debug for ColumnPreviewResult {
     }
 }
 
+/// A single cell in a row-aligned multi-column preview record.
+///
+/// Custom [`fmt::Debug`] redacts both source and transformed values so sample data never leaks to logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviewRowCell {
+    /// Source sample value prior to transformation (`None` for SQL `NULL`).
+    pub input: Option<String>,
+    /// Protected output value produced by `unbak-deid`, or `None` for `NULL` / dropped columns.
+    pub output: Option<String>,
+    /// `true` when a conditional `table_rule.rows` `when` override modified this cell's transform.
+    #[serde(default)]
+    pub overridden: bool,
+    /// `true` when the effective action for this cell is `drop`.
+    #[serde(default)]
+    pub dropped: bool,
+}
+
+impl fmt::Debug for PreviewRowCell {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreviewRowCell")
+            .field("input", &"<redacted>")
+            .field("output", &"<redacted>")
+            .field("overridden", &self.overridden)
+            .field("dropped", &self.dropped)
+            .finish()
+    }
+}
+
+/// A single row-aligned multi-column preview record.
+///
+/// Custom [`fmt::Debug`] redacts cell values so sample data never leaks to logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviewRow {
+    /// 0-based index in the underlying cached/synthetic source row table prior to filtering.
+    pub row_index: usize,
+    /// `true` when a `table_rule.rows` `exclude_when` predicate matched this source row.
+    #[serde(default)]
+    pub excluded: bool,
+    /// Cell values keyed by column name.
+    pub cells: BTreeMap<String, PreviewRowCell>,
+}
+
+impl fmt::Debug for PreviewRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreviewRow")
+            .field("row_index", &self.row_index)
+            .field("excluded", &self.excluded)
+            .field("column_count", &self.cells.len())
+            .finish()
+    }
+}
+
 /// Response returned by `POST /api/policies/{id}/preview`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyPreviewResponse {
@@ -3143,6 +3308,15 @@ pub struct PolicyPreviewResponse {
     pub schema_name: String,
     /// Source table name.
     pub table_name: String,
+    /// Origin of the table-level row samples (`catalog_masked`, `catalog_unmasked`, or `synthetic`).
+    pub sample_source: PreviewSampleSource,
+    /// Total number of cached (or synthesized) source rows available prior to `row_filter`.
+    pub total_cached_rows: usize,
+    /// Number of source rows matching `row_filter` (equals `total_cached_rows` when unfiltered).
+    pub matched_rows: usize,
+    /// Row-aligned multi-column preview records (capped at [`MAX_PREVIEW_ROWS`]).
+    #[serde(default)]
+    pub rows: Vec<PreviewRow>,
     /// Preview results for each evaluated column.
     pub columns: Vec<ColumnPreviewResult>,
     /// Hash-chained audit entry ID recorded when `use_unmasked` accessed stored unmasked samples.
@@ -4941,6 +5115,30 @@ pub struct ReportedClassificationSuggestion {
     pub masked_samples: Vec<String>,
 }
 
+/// Row-aligned masked sample tuples reported by a worker for a discovered table.
+///
+/// Never carries raw unmasked PHI/PII. Custom [`fmt::Debug`] redacts cell contents.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReportedTableSampleRows {
+    /// Schema-qualified table name (`schema.table`).
+    pub table_ref: String,
+    /// Ordered column names corresponding to each tuple position in `masked_rows`.
+    pub columns: Vec<String>,
+    /// Up to [`MAX_PREVIEW_ROWS`] row-aligned masked sample tuples (`None` for SQL `NULL`).
+    #[serde(default)]
+    pub masked_rows: Vec<Vec<Option<String>>>,
+}
+
+impl fmt::Debug for ReportedTableSampleRows {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReportedTableSampleRows")
+            .field("table_ref", &self.table_ref)
+            .field("columns", &self.columns)
+            .field("row_count", &self.masked_rows.len())
+            .finish()
+    }
+}
+
 /// Request body for `POST /api/worker/discovery/{job_id}/complete`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompleteDiscoveryJobRequest {
@@ -4957,6 +5155,9 @@ pub struct CompleteDiscoveryJobRequest {
     /// Masked classification suggestions derived from bounded worker sampling.
     #[serde(default)]
     pub suggestions: Vec<ReportedClassificationSuggestion>,
+    /// Row-aligned masked sample tuples captured per discovered table (capped at [`MAX_PREVIEW_ROWS`]).
+    #[serde(default)]
+    pub table_samples: Vec<ReportedTableSampleRows>,
 }
 
 /// Response returned by `POST /api/worker/discovery/{job_id}/complete`.

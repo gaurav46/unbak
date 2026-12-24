@@ -145,6 +145,118 @@
         ],
         "type": "object"
       },
+      "ApplyDriftColumnOverride": {
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClassificationLabel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "column_name": {
+            "type": "string"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "transform_params": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "column_name",
+          "action"
+        ],
+        "type": "object"
+      },
+      "ApplySchemaChangesToDraftRequest": {
+        "properties": {
+          "column_overrides": {
+            "items": {
+              "$ref": "#/components/schemas/ApplyDriftColumnOverride"
+            },
+            "type": "array"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "schema_change_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "policy_id",
+          "schema_change_ids"
+        ],
+        "type": "object"
+      },
+      "ApplySchemaChangesToDraftResponse": {
+        "properties": {
+          "applied_schema_change_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "base_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "draft_version": {
+            "$ref": "#/components/schemas/PolicyVersion"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_id",
+          "policy_name",
+          "base_version",
+          "draft_version",
+          "applied_schema_change_ids"
+        ],
+        "type": "object"
+      },
       "ApprovalDecision": {
         "enum": [
           "approved",
@@ -1053,7 +1165,9 @@
           "generalize",
           "cast",
           "json_mask",
-          "xml_mask"
+          "xml_mask",
+          "character_scramble",
+          "regex_mask"
         ],
         "type": "string"
       },
@@ -1310,6 +1424,12 @@
           "suggestions": {
             "items": {
               "$ref": "#/components/schemas/ReportedClassificationSuggestion"
+            },
+            "type": "array"
+          },
+          "table_samples": {
+            "items": {
+              "$ref": "#/components/schemas/ReportedTableSampleRows"
             },
             "type": "array"
           },
@@ -3265,6 +3385,15 @@
         ],
         "type": "string"
       },
+      "NoMatchFallback": {
+        "enum": [
+          "null",
+          "redact",
+          "fail_run",
+          "keep"
+        ],
+        "type": "string"
+      },
       "NotificationChannel": {
         "properties": {
           "created_at": {
@@ -4235,6 +4364,13 @@
               "null"
             ]
           },
+          "row_filter": {
+            "maxLength": 1024,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "row_rule_index": {
             "minimum": 0,
             "type": [
@@ -4276,9 +4412,22 @@
             },
             "type": "array"
           },
+          "matched_rows": {
+            "minimum": 0,
+            "type": "integer"
+          },
           "policy_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/PreviewRow"
+            },
+            "type": "array"
+          },
+          "sample_source": {
+            "$ref": "#/components/schemas/PreviewSampleSource"
           },
           "schema_name": {
             "type": "string"
@@ -4292,6 +4441,10 @@
           },
           "table_name": {
             "type": "string"
+          },
+          "total_cached_rows": {
+            "minimum": 0,
+            "type": "integer"
           }
         },
         "required": [
@@ -4299,6 +4452,10 @@
           "snapshot_id",
           "schema_name",
           "table_name",
+          "sample_source",
+          "total_cached_rows",
+          "matched_rows",
+          "rows",
           "columns",
           "audit_entry_id"
         ],
@@ -5160,6 +5317,58 @@
         ],
         "type": "object"
       },
+      "PreviewRow": {
+        "properties": {
+          "cells": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PreviewRowCell"
+            },
+            "type": "object"
+          },
+          "excluded": {
+            "type": "boolean"
+          },
+          "row_index": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "row_index",
+          "excluded",
+          "cells"
+        ],
+        "type": "object"
+      },
+      "PreviewRowCell": {
+        "properties": {
+          "dropped": {
+            "type": "boolean"
+          },
+          "input": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "output": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "overridden": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "input",
+          "output",
+          "overridden",
+          "dropped"
+        ],
+        "type": "object"
+      },
       "PreviewSamplePair": {
         "properties": {
           "input": {
@@ -5776,6 +5985,56 @@
         ],
         "type": "object"
       },
+      "RegexCaptureGroupParam": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "RegexRuleParam": {
+        "additionalProperties": false,
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/RegexCaptureGroupParam"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "pattern": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern",
+          "groups"
+        ],
+        "type": "object"
+      },
       "ReportProbeProgressRequest": {
         "properties": {
           "steps": {
@@ -5861,6 +6120,36 @@
           "rule",
           "dest_table",
           "dest_column"
+        ],
+        "type": "object"
+      },
+      "ReportedTableSampleRows": {
+        "properties": {
+          "columns": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "masked_rows": {
+            "items": {
+              "items": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": "array"
+            },
+            "type": "array"
+          },
+          "table_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "table_ref",
+          "columns"
         ],
         "type": "object"
       },
@@ -7399,6 +7688,12 @@
       "TransformParams": {
         "additionalProperties": false,
         "properties": {
+          "consistent": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "format_preserving": {
             "type": [
               "boolean",
@@ -7461,6 +7756,16 @@
               }
             ]
           },
+          "on_no_match": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NoMatchFallback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "on_parse_error": {
             "oneOf": [
               {
@@ -7484,6 +7789,33 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "preserve_case": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "regex_rules": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/RegexRuleParam"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replace_all": {
+            "type": [
+              "boolean",
+              "null"
             ]
           },
           "target_type": {
@@ -18172,6 +18504,105 @@
           }
         ],
         "summary": "List persisted schema drift records with optional connection, snapshot, status, severity, and pagination filters (catalog:read)",
+        "tags": [
+          "catalog"
+        ]
+      }
+    },
+    "/api/schema-changes/apply-to-draft": {
+      "post": {
+        "operationId": "applySchemaChangesToDraft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplySchemaChangesToDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplySchemaChangesToDraftResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Empty schema_change_ids, mixed source connections, invalid column override, or lower-env governance violation"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Clone a policy's latest approved definition, apply selected schema drift changes with safe defaults or overrides into a new Draft PolicyVersion, and record a linked audit event (policies:author)",
         "tags": [
           "catalog"
         ]

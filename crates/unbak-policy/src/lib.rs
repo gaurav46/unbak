@@ -9,6 +9,7 @@ pub mod error;
 pub mod model;
 pub mod path;
 pub mod predicate;
+pub mod regex_mask;
 pub mod semi_structured;
 pub mod subset;
 
@@ -19,9 +20,9 @@ pub use compiler::{
 pub use error::{PolicyError, Result};
 pub use model::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CycleBreakEdge, EntityBinding, EntityType,
-    EnvironmentTag, FakeKind, GeneralizeMode, LookupTableMode, MAX_LINK_GROUP_LEN,
-    ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RowRule, SubsetTarget,
-    SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey, validate_link_group,
+    EnvironmentTag, FakeKind, GeneralizeMode, LookupTableMode, MAX_LINK_GROUP_LEN, NoMatchFallback,
+    ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule,
+    SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey, validate_link_group,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,
@@ -30,6 +31,13 @@ pub use path::{
 pub use predicate::{
     BoundPredicate, CompareOp, CompiledInList, CompiledRegex, Literal, MAX_PREDICATE_BYTES,
     MAX_PREDICATE_DEPTH, MAX_PREDICATE_TOKENS, MAX_RLIKE_REGEX_BYTES, PredicateExpr, RowPredicate,
+};
+pub use regex_mask::{
+    MAX_REGEX_CAPTURE_GROUPS, MAX_REGEX_COMPILED_SIZE_BYTES, MAX_REGEX_PATTERN_BYTES,
+    MAX_REGEX_RULES, RegexMaskValidationError, compile_and_inspect_regex_pattern,
+    find_top_level_capture_group_indices, validate_lower_env_no_match_fallback,
+    validate_lower_env_regex_mask_rule, validate_lower_env_regex_sub_rule,
+    validate_regex_group_leaf_action, validate_regex_rules_bounds,
 };
 pub use semi_structured::{
     SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,

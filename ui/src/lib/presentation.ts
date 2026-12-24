@@ -22,6 +22,8 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   cast: 'Cast',
   json_mask: 'JSON Mask',
   xml_mask: 'XML Mask',
+  character_scramble: 'Character Scramble',
+  regex_mask: 'Regex Mask',
 };
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {

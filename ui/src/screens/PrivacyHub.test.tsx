@@ -186,6 +186,10 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
           snapshot_id: 'snap-1',
           schema_name: 'dbo',
           table_name: 'Patients',
+          sample_source: 'catalog_masked',
+          total_cached_rows: 1,
+          matched_rows: 1,
+          rows: [],
           columns: [
             {
               column: 'first_name',
@@ -314,6 +318,10 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
           snapshot_id: 'snap-1',
           schema_name: 'dbo',
           table_name: 'Patients',
+          sample_source: 'catalog_masked',
+          total_cached_rows: 0,
+          matched_rows: 0,
+          rows: [],
           columns: [
             {
               column: 'first_name',

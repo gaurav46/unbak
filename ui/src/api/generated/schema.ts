@@ -1433,6 +1433,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/schema-changes/apply-to-draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Clone a policy's latest approved definition, apply selected schema drift changes with safe defaults or overrides into a new Draft PolicyVersion, and record a linked audit event (policies:author) */
+        post: operations["applySchemaChangesToDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/schema-changes/{id}/resolve": {
         parameters: {
             query?: never;
@@ -1996,6 +2013,29 @@ export interface components {
             scopes?: components["schemas"]["Permission"][] | null;
             status: components["schemas"]["ApiTokenStatus"];
         };
+        ApplyDriftColumnOverride: {
+            action: components["schemas"]["ColumnAction"];
+            classification?: components["schemas"]["ClassificationLabel"] | null;
+            column_name: string;
+            key_name?: string | null;
+            schema_name: string;
+            table_name: string;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
+        ApplySchemaChangesToDraftRequest: {
+            column_overrides?: components["schemas"]["ApplyDriftColumnOverride"][];
+            /** Format: uuid */
+            policy_id: string;
+            schema_change_ids: string[];
+        };
+        ApplySchemaChangesToDraftResponse: {
+            applied_schema_change_ids: string[];
+            base_version: number | null;
+            draft_version: components["schemas"]["PolicyVersion"];
+            /** Format: uuid */
+            policy_id: string;
+            policy_name: string;
+        };
         /** @enum {string} */
         ApprovalDecision: "approved" | "rejected";
         ApprovalDecisionRequest: {
@@ -2218,7 +2258,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask";
         ColumnPreviewResult: {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
@@ -2269,6 +2309,7 @@ export interface components {
             database_name?: string | null;
             snapshot_key: string;
             suggestions?: components["schemas"]["ReportedClassificationSuggestion"][];
+            table_samples?: components["schemas"]["ReportedTableSampleRows"][];
             tables: components["schemas"]["CatalogTableDto"][];
             worker_id: string;
         };
@@ -2753,6 +2794,8 @@ export interface components {
         };
         /** @enum {string} */
         LookupTableMode: "full" | "referenced_only";
+        /** @enum {string} */
+        NoMatchFallback: "null" | "redact" | "fail_run" | "keep";
         NotificationChannel: {
             /** Format: date-time */
             created_at: string;
@@ -2980,6 +3023,7 @@ export interface components {
         PolicyPreviewRequest: {
             column?: string | null;
             reason?: string | null;
+            row_filter?: string | null;
             row_rule_index?: number | null;
             /** Format: uuid */
             snapshot_id?: string | null;
@@ -2990,12 +3034,16 @@ export interface components {
             /** Format: uuid */
             audit_entry_id: string | null;
             columns: components["schemas"]["ColumnPreviewResult"][];
+            matched_rows: number;
             /** Format: uuid */
             policy_id: string;
+            rows: components["schemas"]["PreviewRow"][];
+            sample_source: components["schemas"]["PreviewSampleSource"];
             schema_name: string;
             /** Format: uuid */
             snapshot_id: string | null;
             table_name: string;
+            total_cached_rows: number;
         };
         PolicyPrivacySummaryRequest: {
             definition?: components["schemas"]["PolicyDefinition"] | null;
@@ -3200,6 +3248,19 @@ export interface components {
             retired_signing_keys: components["schemas"]["PqcKeySummary"][];
             token_signing: components["schemas"]["PqcKeySummary"];
         };
+        PreviewRow: {
+            cells: {
+                [key: string]: components["schemas"]["PreviewRowCell"];
+            };
+            excluded: boolean;
+            row_index: number;
+        };
+        PreviewRowCell: {
+            dropped: boolean;
+            input: string | null;
+            output: string | null;
+            overridden: boolean;
+        };
         PreviewSamplePair: {
             input: string;
             output: string | null;
@@ -3336,6 +3397,15 @@ export interface components {
             script_name: string;
             status: components["schemas"]["PostJobScriptStatus"];
         };
+        RegexCaptureGroupParam: {
+            action: components["schemas"]["ColumnAction"];
+            key_name?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
+        RegexRuleParam: {
+            groups: components["schemas"]["RegexCaptureGroupParam"][];
+            pattern: string;
+        };
         ReportProbeProgressRequest: {
             steps: components["schemas"]["ProbeStepResult"][];
             worker_id: string;
@@ -3355,6 +3425,11 @@ export interface components {
             rule: string;
             source_column: string;
             source_table: string;
+        };
+        ReportedTableSampleRows: {
+            columns: string[];
+            masked_rows?: (string | null)[][];
+            table_ref: string;
         };
         ResetPasswordRequest: {
             /** Format: password */
@@ -3730,6 +3805,7 @@ export interface components {
             ssh_tunnel_secret_id?: string | null;
         };
         TransformParams: {
+            consistent?: boolean | null;
             format_preserving?: boolean | null;
             generalize_over_89?: boolean | null;
             keep_last?: number | null;
@@ -3738,8 +3814,12 @@ export interface components {
             mask_char?: string | null;
             max_days?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
+            on_no_match?: components["schemas"]["NoMatchFallback"] | null;
             on_parse_error?: components["schemas"]["ParseErrorFallback"] | null;
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
+            preserve_case?: boolean | null;
+            regex_rules?: components["schemas"]["RegexRuleParam"][] | null;
+            replace_all?: boolean | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;
         };
         TransformPresetRecord: {
@@ -11768,6 +11848,91 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SchemaChange"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    applySchemaChangesToDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ApplySchemaChangesToDraftRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApplySchemaChangesToDraftResponse"];
+                };
+            };
+            /** @description Empty schema_change_ids, mixed source connections, invalid column override, or lower-env governance violation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */

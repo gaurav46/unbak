@@ -238,6 +238,51 @@ impl ParseErrorFallback {
     }
 }
 
+/// Fallback behavior when no regex pattern matches a non-null row during [`ColumnRule::RegexMask`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoMatchFallback {
+    /// Emit SQL `NULL` for the unmatched row (default; safe for `lower-env`).
+    #[default]
+    Null,
+    /// Emit a fully redacted string for the unmatched row (forbidden on `secret` in `lower-env`).
+    Redact,
+    /// Fail the pipeline run with a value-free no-match error.
+    FailRun,
+    /// Pass the unmasked raw value through unchanged (forbidden on `phi.direct`,
+    /// `free_text_possible_phi`, and `secret` in `lower-env`).
+    Keep,
+}
+
+impl NoMatchFallback {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Redact => "redact",
+            Self::FailRun => "fail_run",
+            Self::Keep => "keep",
+        }
+    }
+}
+
+/// A single ordered regex rule inside [`ColumnRule::RegexMask`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegexMaskRule {
+    /// Regular expression pattern compiled with the linear-time Rust `regex` engine.
+    /// Must contain at least one top-level unnamed capture group.
+    pub pattern: String,
+    /// Ordered leaf transformation rules — one per top-level unnamed capture group in `pattern`.
+    /// Nested [`ColumnRule::RegexMask`], [`ColumnRule::JsonMask`], and [`ColumnRule::XmlMask`]
+    /// rules are forbidden.
+    pub group_rules: Vec<ColumnRule>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
 /// A single path-targeted sub-rule inside [`ColumnRule::JsonMask`] or [`ColumnRule::XmlMask`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathMaskRule {
@@ -245,7 +290,8 @@ pub struct PathMaskRule {
     /// `//patient/mrn` or `//patient/@mrn`) expression targeting leaf values.
     pub path: String,
     /// Leaf scalar transformation rule applied to every matched value.
-    /// Nested [`ColumnRule::JsonMask`] and [`ColumnRule::XmlMask`] rules are forbidden.
+    /// Nested [`ColumnRule::JsonMask`], [`ColumnRule::XmlMask`], and [`ColumnRule::RegexMask`]
+    /// rules are forbidden.
     pub rule: Box<ColumnRule>,
 }
 
@@ -266,6 +312,21 @@ pub enum ColumnRule {
         mask_char: char,
         /// Number of trailing characters left unmasked when the string is strictly longer.
         keep_last: usize,
+    },
+    /// Replace letters with letters and digits with digits in place while preserving punctuation,
+    /// whitespace, and symbols. Uses unkeyed CSPRNG by default, or keyed deterministic HMAC
+    /// derivation when `consistent` is `true`.
+    CharacterScramble {
+        /// Preserve uppercase/lowercase letter casing when `true` (default: `true`).
+        #[serde(default = "default_true")]
+        preserve_case: bool,
+        /// Produce deterministic repeatable output using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
     },
     /// Deterministic HMAC-SHA256 tokenization (optionally format-preserving).
     Tokenize {
@@ -320,6 +381,19 @@ pub enum ColumnRule {
         /// Fallback applied when a row's XML payload fails to parse.
         #[serde(default)]
         on_parse_error: ParseErrorFallback,
+    },
+    /// Ordered regex capture-group masking using linear-time regular expressions and per-group
+    /// leaf sub-generators.
+    RegexMask {
+        /// Ordered regex rules evaluated in sequence; the first matching pattern is applied.
+        regex_rules: Vec<RegexMaskRule>,
+        /// Replace every non-overlapping match of the winning pattern when `true`, or only the
+        /// first match when `false` (default: `true`).
+        #[serde(default = "default_true")]
+        replace_all: bool,
+        /// Fallback applied when no regex pattern matches a non-null cell.
+        #[serde(default)]
+        on_no_match: NoMatchFallback,
     },
 }
 

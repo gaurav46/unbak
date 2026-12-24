@@ -78,6 +78,24 @@ pub enum DeidError {
         max_steps: usize,
     },
 
+    /// No regex pattern matched a non-null cell when `on_no_match = fail_run`.
+    #[error("no regex pattern matched value in column `{column}` at row {row_index}")]
+    RegexNoMatch {
+        /// Column name.
+        column: String,
+        /// Zero-based row index within the current Arrow batch.
+        row_index: usize,
+    },
+
+    /// OS cryptographic random number generator failed during unkeyed scrambling.
+    #[error("cryptographic RNG failed during `{operation}` on column `{column}`")]
+    RngFailed {
+        /// Column name.
+        column: String,
+        /// Static operation name.
+        operation: &'static str,
+    },
+
     /// Policy evaluation or schema error.
     #[error(transparent)]
     Policy(#[from] unbak_policy::PolicyError),

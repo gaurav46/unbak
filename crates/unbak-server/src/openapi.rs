@@ -684,6 +684,24 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/schema-changes/apply-to-draft",
+        json!({
+            "post": with_400_response(
+                op(
+                    "applySchemaChangesToDraft",
+                    "catalog",
+                    "Clone a policy's latest approved definition, apply selected schema drift changes with safe defaults or overrides into a new Draft PolicyVersion, and record a linked audit event (policies:author)",
+                    true,
+                    json!([]),
+                    Some(req_body("ApplySchemaChangesToDraftRequest")),
+                    "201",
+                    ref_schema("ApplySchemaChangesToDraftResponse")
+                ),
+                "Empty schema_change_ids, mixed source connections, invalid column override, or lower-env governance violation"
+            )
+        }),
+    );
+    add(
         "/api/schema-changes/{id}/resolve",
         json!({
             "post": op(
@@ -3253,10 +3271,14 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask"] }),
     );
     add(
         "ParseErrorFallback",
+        json!({ "type": "string", "enum": ["null", "redact", "fail_run", "keep"] }),
+    );
+    add(
+        "NoMatchFallback",
         json!({ "type": "string", "enum": ["null", "redact", "fail_run", "keep"] }),
     );
     add(
@@ -3270,6 +3292,35 @@ fn build_schemas() -> Value {
                 "action": ref_schema("ColumnAction"),
                 "key_name": { "type": ["string", "null"] },
                 "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "RegexCaptureGroupParam",
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": false,
+            "properties": {
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "RegexRuleParam",
+        json!({
+            "type": "object",
+            "required": ["pattern", "groups"],
+            "additionalProperties": false,
+            "properties": {
+                "pattern": { "type": "string", "minLength": 1, "maxLength": 1024 },
+                "groups": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": ref_schema("RegexCaptureGroupParam")
+                }
             }
         }),
     );
@@ -3385,7 +3436,22 @@ fn build_schemas() -> Value {
                         { "type": "null" }
                     ]
                 },
-                "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] }
+                "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] },
+                "preserve_case": { "type": ["boolean", "null"] },
+                "consistent": { "type": ["boolean", "null"] },
+                "regex_rules": {
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 32,
+                            "items": ref_schema("RegexRuleParam")
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "replace_all": { "type": ["boolean", "null"] },
+                "on_no_match": { "oneOf": [ref_schema("NoMatchFallback"), { "type": "null" }] }
             }
         }),
     );
@@ -3810,6 +3876,7 @@ fn build_schemas() -> Value {
                 "table_rule": ref_schema("PolicyTableRule"),
                 "column": { "type": ["string", "null"] },
                 "row_rule_index": { "type": ["integer", "null"], "minimum": 0 },
+                "row_filter": { "type": ["string", "null"], "maxLength": 1024 },
                 "use_unmasked": { "type": "boolean" },
                 "reason": { "type": ["string", "null"] }
             }
@@ -3823,6 +3890,34 @@ fn build_schemas() -> Value {
             "properties": {
                 "input": { "type": "string" },
                 "output": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PreviewRowCell",
+        json!({
+            "type": "object",
+            "required": ["input", "output", "overridden", "dropped"],
+            "properties": {
+                "input": { "type": ["string", "null"] },
+                "output": { "type": ["string", "null"] },
+                "overridden": { "type": "boolean" },
+                "dropped": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "PreviewRow",
+        json!({
+            "type": "object",
+            "required": ["row_index", "excluded", "cells"],
+            "properties": {
+                "row_index": { "type": "integer", "minimum": 0 },
+                "excluded": { "type": "boolean" },
+                "cells": {
+                    "type": "object",
+                    "additionalProperties": ref_schema("PreviewRowCell")
+                }
             }
         }),
     );
@@ -3863,6 +3958,10 @@ fn build_schemas() -> Value {
                 "snapshot_id",
                 "schema_name",
                 "table_name",
+                "sample_source",
+                "total_cached_rows",
+                "matched_rows",
+                "rows",
                 "columns",
                 "audit_entry_id"
             ],
@@ -3871,6 +3970,10 @@ fn build_schemas() -> Value {
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "schema_name": { "type": "string" },
                 "table_name": { "type": "string" },
+                "sample_source": ref_schema("PreviewSampleSource"),
+                "total_cached_rows": { "type": "integer", "minimum": 0 },
+                "matched_rows": { "type": "integer", "minimum": 0 },
+                "rows": { "type": "array", "items": ref_schema("PreviewRow") },
                 "columns": { "type": "array", "items": ref_schema("ColumnPreviewResult") },
                 "audit_entry_id": { "type": ["string", "null"], "format": "uuid" }
             }
@@ -4238,6 +4341,58 @@ fn build_schemas() -> Value {
             "properties": {
                 "status": ref_schema("SchemaChangeStatus"),
                 "note": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ApplyDriftColumnOverride",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name", "column_name", "action"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "column_name": { "type": "string" },
+                "action": ref_schema("ColumnAction"),
+                "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "anyOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ApplySchemaChangesToDraftRequest",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "schema_change_ids"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "schema_change_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "format": "uuid" }
+                },
+                "column_overrides": {
+                    "type": "array",
+                    "items": ref_schema("ApplyDriftColumnOverride")
+                }
+            }
+        }),
+    );
+    add(
+        "ApplySchemaChangesToDraftResponse",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "policy_name", "base_version", "draft_version", "applied_schema_change_ids"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_name": { "type": "string" },
+                "base_version": { "type": ["integer", "null"], "minimum": 1 },
+                "draft_version": ref_schema("PolicyVersion"),
+                "applied_schema_change_ids": {
+                    "type": "array",
+                    "items": { "type": "string", "format": "uuid" }
+                }
             }
         }),
     );
@@ -5501,6 +5656,24 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "ReportedTableSampleRows",
+        json!({
+            "type": "object",
+            "required": ["table_ref", "columns"],
+            "properties": {
+                "table_ref": { "type": "string" },
+                "columns": { "type": "array", "items": { "type": "string" } },
+                "masked_rows": {
+                    "type": "array",
+                    "items": {
+                        "type": "array",
+                        "items": { "type": ["string", "null"] }
+                    }
+                }
+            }
+        }),
+    );
+    add(
         "CompleteDiscoveryJobRequest",
         json!({
             "type": "object",
@@ -5511,7 +5684,8 @@ fn build_schemas() -> Value {
                 "database_name": { "type": ["string", "null"] },
                 "backup_lsn": { "type": ["string", "null"] },
                 "tables": { "type": "array", "items": ref_schema("CatalogTableDto") },
-                "suggestions": { "type": "array", "items": ref_schema("ReportedClassificationSuggestion") }
+                "suggestions": { "type": "array", "items": ref_schema("ReportedClassificationSuggestion") },
+                "table_samples": { "type": "array", "items": ref_schema("ReportedTableSampleRows") }
             }
         }),
     );

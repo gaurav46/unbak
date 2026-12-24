@@ -3,9 +3,12 @@ import type {
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
+  NoMatchFallback,
   ParseErrorFallback,
   PathRuleParam,
   PolicyColumnRule,
+  RegexCaptureGroupParam,
+  RegexRuleParam,
   RowColumnOverride,
   RowColumnOverrideSpec,
   TransformParams,
@@ -44,9 +47,17 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'date_shift',
   'generalize',
   'cast',
+  'character_scramble',
 ];
 
 export const PARSE_ERROR_FALLBACKS: readonly ParseErrorFallback[] = [
+  'null',
+  'redact',
+  'fail_run',
+  'keep',
+];
+
+export const NO_MATCH_FALLBACKS: readonly NoMatchFallback[] = [
   'null',
   'redact',
   'fail_run',
@@ -66,6 +77,19 @@ export function formatParseErrorFallback(fallback: ParseErrorFallback): string {
   }
 }
 
+export function formatNoMatchFallback(fallback: NoMatchFallback): string {
+  switch (fallback) {
+    case 'null':
+      return 'Nullify (safe default)';
+    case 'redact':
+      return 'Redact entire value';
+    case 'fail_run':
+      return 'Fail run';
+    case 'keep':
+      return 'Keep raw value';
+  }
+}
+
 export function defaultPathRulesForAction(action: 'json_mask' | 'xml_mask'): PathRuleParam[] {
   return [
     {
@@ -74,6 +98,140 @@ export function defaultPathRulesForAction(action: 'json_mask' | 'xml_mask'): Pat
       transform_params: { mask_char: '*', keep_last: 4 },
     },
   ];
+}
+
+export function defaultRegexRules(): RegexRuleParam[] {
+  return [
+    {
+      pattern: '^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$',
+      groups: [
+        {
+          action: 'character_scramble',
+          transform_params: { preserve_case: true },
+        },
+        {
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 0 },
+        },
+      ],
+    },
+  ];
+}
+
+export type RegexPatternInspection =
+  { valid: true; captureGroupCount: number } | { valid: false; error: string };
+
+/**
+ * Inspect a linear-time Rust `regex` pattern string in the UI:
+ * - validates non-empty length (<= 1024 bytes) and JS RegExp syntax,
+ * - rejects lookaround (`(?=`, `(?!`, `(?<=`, `(?<!`), backreferences (`\1`–`\9`), and named groups,
+ * - counts top-level unnamed capture groups `(...)` (1..=32).
+ */
+export function inspectRegexPattern(pattern: string): RegexPatternInspection {
+  if (!pattern) {
+    return { valid: false, error: 'Regex pattern is required.' };
+  }
+  if (new TextEncoder().encode(pattern).length > 1024) {
+    return { valid: false, error: 'Regex pattern exceeds maximum of 1024 bytes.' };
+  }
+
+  let inClass = false;
+  let depth = 0;
+  let topLevelCaptures = 0;
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      const next = pattern[i + 1];
+      if (!inClass && next !== undefined && next >= '1' && next <= '9') {
+        return {
+          valid: false,
+          error: 'Backreferences (\\1–\\9) are not supported by linear-time regex.',
+        };
+      }
+      i += 1;
+      continue;
+    }
+    if (inClass) {
+      if (ch === ']') {
+        inClass = false;
+      }
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      if (pattern[i + 1] === '^') i += 1;
+      if (pattern[i + 1] === ']') i += 1;
+      continue;
+    }
+    if (ch === '(') {
+      if (pattern[i + 1] === '?') {
+        const afterQ = pattern[i + 2];
+        if (afterQ === '=' || afterQ === '!') {
+          return {
+            valid: false,
+            error: 'Lookahead assertions are not supported by linear-time regex.',
+          };
+        }
+        if (afterQ === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) {
+          return {
+            valid: false,
+            error: 'Lookbehind assertions are not supported by linear-time regex.',
+          };
+        }
+        if (afterQ === 'P' && pattern[i + 3] === '<') {
+          return {
+            valid: false,
+            error:
+              'Named capture groups (?P<name>...) are not supported; use unnamed (...) groups.',
+          };
+        }
+        if (afterQ === '<') {
+          return {
+            valid: false,
+            error: 'Named capture groups (?<name>...) are not supported; use unnamed (...) groups.',
+          };
+        }
+        // Inline flag modifier like (?i) does not open a capturing group;
+        // non-capturing group (?:...) or (?i:...) increments nesting depth.
+        depth += 1;
+      } else {
+        if (depth === 0) {
+          topLevelCaptures += 1;
+        }
+        depth += 1;
+      }
+    } else if (ch === ')') {
+      if (depth > 0) {
+        depth -= 1;
+      }
+    }
+  }
+
+  try {
+    // Validate syntax via RegExp; strip Rust inline flags like (?i) if needed for JS check.
+    const jsSafe = pattern.replace(/\(\?[imsuxU-]+:/g, '(?:').replace(/\(\?[imsuxU-]+\)/g, '');
+    new RegExp(jsSafe);
+  } catch (err: unknown) {
+    return {
+      valid: false,
+      error: err instanceof Error ? err.message : 'Invalid regular expression syntax.',
+    };
+  }
+
+  if (topLevelCaptures === 0) {
+    return {
+      valid: false,
+      error: 'Pattern must define at least one top-level unnamed capture group (...).',
+    };
+  }
+  if (topLevelCaptures > 32) {
+    return {
+      valid: false,
+      error: `Pattern defines ${topLevelCaptures} capture groups (maximum is 32).`,
+    };
+  }
+  return { valid: true, captureGroupCount: topLevelCaptures };
 }
 
 export const FAKE_KINDS: readonly FakeKind[] = [
@@ -108,8 +266,17 @@ export const SIMPLE_CAST_TYPES: readonly Extract<LogicalTypeParam, string>[] = [
   'uuid',
 ];
 
-export function actionSupportsKeyName(action: ColumnAction): boolean {
-  return action === 'tokenize' || action === 'fake' || action === 'date_shift';
+export function actionSupportsKeyName(
+  action: ColumnAction,
+  params?: TransformParams | null,
+): boolean {
+  if (action === 'tokenize' || action === 'fake' || action === 'date_shift') {
+    return true;
+  }
+  if (action === 'character_scramble') {
+    return params?.consistent === true;
+  }
+  return false;
 }
 
 export function formatFakeKind(kind: FakeKind): string {
@@ -206,15 +373,17 @@ export function sanitizeTransformParamsForAction(
       if (Array.isArray(params.path_rules)) {
         clean.path_rules = params.path_rules.map((sub) => {
           const leafAction: ColumnAction =
-            sub.action === 'json_mask' || sub.action === 'xml_mask' ? 'null' : sub.action;
+            sub.action === 'json_mask' || sub.action === 'xml_mask' || sub.action === 'regex_mask'
+              ? 'null'
+              : sub.action;
+          const subParams = sanitizeTransformParamsForAction(leafAction, sub.transform_params);
           const nextSub: PathRuleParam = {
             path: sub.path,
             action: leafAction,
           };
-          if (actionSupportsKeyName(leafAction) && sub.key_name?.trim()) {
+          if (actionSupportsKeyName(leafAction, subParams) && sub.key_name?.trim()) {
             nextSub.key_name = sub.key_name.trim();
           }
-          const subParams = sanitizeTransformParamsForAction(leafAction, sub.transform_params);
           if (subParams) {
             nextSub.transform_params = subParams;
           }
@@ -223,6 +392,45 @@ export function sanitizeTransformParamsForAction(
       }
       if (params.on_parse_error !== undefined && params.on_parse_error !== null) {
         clean.on_parse_error = params.on_parse_error;
+      }
+      break;
+    }
+    case 'character_scramble':
+      if (params.preserve_case !== undefined && params.preserve_case !== null) {
+        clean.preserve_case = params.preserve_case;
+      }
+      if (params.consistent !== undefined && params.consistent !== null) {
+        clean.consistent = params.consistent;
+      }
+      break;
+    case 'regex_mask': {
+      if (Array.isArray(params.regex_rules)) {
+        clean.regex_rules = params.regex_rules.map((rule) => ({
+          pattern: rule.pattern,
+          groups: rule.groups.map((grp) => {
+            const leafAction: ColumnAction =
+              grp.action === 'json_mask' || grp.action === 'xml_mask' || grp.action === 'regex_mask'
+                ? 'null'
+                : grp.action;
+            const subParams = sanitizeTransformParamsForAction(leafAction, grp.transform_params);
+            const nextGroup: RegexCaptureGroupParam = {
+              action: leafAction,
+            };
+            if (actionSupportsKeyName(leafAction, subParams) && grp.key_name?.trim()) {
+              nextGroup.key_name = grp.key_name.trim();
+            }
+            if (subParams) {
+              nextGroup.transform_params = subParams;
+            }
+            return nextGroup;
+          }),
+        }));
+      }
+      if (params.replace_all !== undefined && params.replace_all !== null) {
+        clean.replace_all = params.replace_all;
+      }
+      if (params.on_no_match !== undefined && params.on_no_match !== null) {
+        clean.on_no_match = params.on_no_match;
       }
       break;
     }
@@ -258,11 +466,6 @@ export function applyRuleActionChange(
   nextAction: ColumnAction,
   options?: ApplyRuleActionChangeOptions,
 ): RuleActionChangePatch {
-  const nextKeyName = actionSupportsKeyName(nextAction)
-    ? options?.keyName !== undefined
-      ? options.keyName?.trim() || null
-      : (current.key_name ?? null)
-    : null;
   const sanitized = sanitizeTransformParamsForAction(nextAction, current.transform_params);
   const nextTransformParams =
     (nextAction === 'json_mask' || nextAction === 'xml_mask') &&
@@ -271,7 +474,19 @@ export function applyRuleActionChange(
           path_rules: defaultPathRulesForAction(nextAction),
           on_parse_error: sanitized?.on_parse_error ?? 'null',
         }
-      : sanitized;
+      : nextAction === 'regex_mask' &&
+          (!sanitized?.regex_rules || sanitized.regex_rules.length === 0)
+        ? {
+            regex_rules: defaultRegexRules(),
+            replace_all: sanitized?.replace_all ?? true,
+            on_no_match: sanitized?.on_no_match ?? 'null',
+          }
+        : sanitized;
+  const nextKeyName = actionSupportsKeyName(nextAction, nextTransformParams)
+    ? options?.keyName !== undefined
+      ? options.keyName?.trim() || null
+      : (current.key_name ?? null)
+    : null;
   return {
     action: nextAction,
     key_name: nextKeyName,
@@ -345,6 +560,21 @@ export function summarizeColumnParams(
       const pathLabel = `${count} ${count === 1 ? 'path' : 'paths'}`;
       return `${pathLabel} · fallback: ${fallback}`;
     }
+    case 'character_scramble': {
+      const parts: string[] = [];
+      if (params?.consistent && col.key_name) {
+        parts.push(col.key_name);
+      }
+      parts.push(params?.consistent ? 'Consistent' : 'Random');
+      parts.push(params?.preserve_case === false ? 'Ignore case' : 'Preserve case');
+      return parts.join(' · ');
+    }
+    case 'regex_mask': {
+      const count = params?.regex_rules?.length ?? 0;
+      const fallback = params?.on_no_match ?? 'null';
+      const ruleLabel = `${count} ${count === 1 ? 'rule' : 'rules'}`;
+      return `${ruleLabel} · fallback: ${fallback}`;
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -407,6 +637,35 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   if (params.on_parse_error !== undefined && params.on_parse_error !== null) {
     parts.push(`on_parse_error=${params.on_parse_error}`);
   }
+  if (params.preserve_case !== undefined && params.preserve_case !== null) {
+    parts.push(`preserve_case=${params.preserve_case}`);
+  }
+  if (params.consistent !== undefined && params.consistent !== null) {
+    parts.push(`consistent=${params.consistent}`);
+  }
+  if (params.regex_rules && params.regex_rules.length > 0) {
+    parts.push(
+      `regex_rules=[${params.regex_rules
+        .map(
+          (r) =>
+            `/${r.pattern}/:[${r.groups
+              .map((g) => {
+                const details: string[] = [];
+                if (g.key_name?.trim()) details.push(`key=${g.key_name.trim()}`);
+                details.push(...formatTransformParamsForDiff(g.transform_params));
+                return details.length > 0 ? `${g.action}(${details.join(', ')})` : g.action;
+              })
+              .join(', ')}]`,
+        )
+        .join(', ')}]`,
+    );
+  }
+  if (params.replace_all !== undefined && params.replace_all !== null) {
+    parts.push(`replace_all=${params.replace_all}`);
+  }
+  if (params.on_no_match !== undefined && params.on_no_match !== null) {
+    parts.push(`on_no_match=${params.on_no_match}`);
+  }
   return parts;
 }
 
@@ -437,8 +696,8 @@ export function normalizeRowOverride(override: RowColumnOverride): RowColumnOver
  * transform parameters, or preset metadata are set; otherwise return the structured object.
  */
 export function compactRowOverride(spec: RowColumnOverrideSpec): RowColumnOverride {
-  const keyName = actionSupportsKeyName(spec.action) ? spec.key_name?.trim() || null : null;
   const params = sanitizeTransformParamsForAction(spec.action, spec.transform_params);
+  const keyName = actionSupportsKeyName(spec.action, params) ? spec.key_name?.trim() || null : null;
   const presetId = spec.preset_id?.trim() || null;
   if (!keyName && !params && !presetId) {
     return spec.action;

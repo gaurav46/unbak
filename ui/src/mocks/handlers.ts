@@ -22,7 +22,7 @@ import {
   validateDestinationNamingDraft,
 } from '../lib/destinationNaming';
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
-import { normalizeRowOverride } from '../lib/transformParams';
+import { actionSupportsKeyName, normalizeRowOverride } from '../lib/transformParams';
 import type {
   AbortRunRequest,
   ApiTokenStatus,
@@ -82,6 +82,8 @@ import type {
   PostJobScriptExecution,
   PostJobScriptInput,
   PqcEncryptedEnvelope,
+  PreviewRow,
+  PreviewRowCell,
   PreviewSamplePair,
   PreviewSampleSource,
   ProbeStepResult,
@@ -90,6 +92,8 @@ import type {
   RealtimeEventRouteContext,
   RecommendedColumnRule,
   ResetPasswordRequest,
+  ApplyDriftColumnOverride,
+  ApplySchemaChangesToDraftRequest,
   ResolveSchemaChangeRequest,
   RetryFailedPartitionsRequest,
   ReviewClassificationRequest,
@@ -6013,11 +6017,22 @@ export const handlers: HttpHandler[] = [
     if (body.reason && body.reason.length > 1024) {
       throw validation('reason exceeds maximum length of 1024 bytes');
     }
+    if (body.row_filter && body.row_filter.length > 1024) {
+      throw validation('row_filter exceeds maximum length of 1024 bytes');
+    }
     if (body.use_unmasked) {
       requirePermission(caller, 'samples:unmask');
       if (!body.reason?.trim()) {
         throw validation('unmasked preview requires a non-empty business reason');
       }
+    }
+
+    const parsedRowFilter =
+      body.row_filter && body.row_filter.trim().length > 0
+        ? compileMockRowPredicate(body.row_filter.trim())
+        : null;
+    if (parsedRowFilter && 'error' in parsedRowFilter) {
+      throw validation(`Invalid row_filter predicate: ${parsedRowFilter.error}`);
     }
 
     const policy = findPolicy(params.id ?? '');
@@ -6163,12 +6178,9 @@ export const handlers: HttpHandler[] = [
         }
       }
 
-      const effectiveKeyName =
-        colRule.action === 'tokenize' ||
-        colRule.action === 'fake' ||
-        colRule.action === 'date_shift'
-          ? colRule.key_name?.trim() || 'ephemeral-preview-key'
-          : null;
+      const effectiveKeyName = actionSupportsKeyName(colRule.action, colRule.transform_params)
+        ? colRule.key_name?.trim() || 'ephemeral-preview-key'
+        : null;
 
       const suggestion = snapshotId
         ? state.suggestions.find(
@@ -6230,6 +6242,15 @@ export const handlers: HttpHandler[] = [
             '<record><patient><name>John Smith</name><ssn>987-65-4321</ssn><dob>1971-11-03</dob></patient><encounter_id>ENC-4013</encounter_id></record>',
             '<record><patient><name>Maria Garcia</name><ssn>555-23-8901</ssn><dob>1992-02-28</dob></patient><encounter_id>ENC-4014</encounter_id></record>',
           ];
+        } else if (colRule.action === 'regex_mask') {
+          sampleSource = 'synthetic';
+          inputs = [
+            'ProductId:123-BuyerId:234',
+            'ProductId:456-BuyerId:789',
+            'ProductId:801-BuyerId:542',
+            'ProductId:912-BuyerId:305',
+            'Order-NoMatch-42',
+          ];
         } else if (masked && masked.length > 0) {
           sampleSource = 'catalog_masked';
           inputs = masked.slice(0, 10);
@@ -6265,6 +6286,163 @@ export const handlers: HttpHandler[] = [
       };
     });
 
+    const cachedTableRows = buildMockTableSampleRows(tableRef, Boolean(body.use_unmasked));
+    const tableSampleSource: PreviewSampleSource = cachedTableRows
+      ? body.use_unmasked
+        ? 'catalog_unmasked'
+        : 'catalog_masked'
+      : 'synthetic';
+
+    const sourceRows: Record<string, string | null>[] = (() => {
+      if (cachedTableRows) {
+        return cachedTableRows;
+      }
+      const colSynthetic = new Map<string, string[]>();
+      let maxLen = 0;
+      for (const colRule of tableRule.columns) {
+        const catCol = catalogTable?.columns.find((c) => c.name === colRule.column);
+        const logicalType = catCol?.logical_type ?? 'utf8';
+        const catalogLabel = (catCol?.classification_label ?? null) as ClassificationLabel | null;
+        const effectiveLabel: ClassificationLabel | null =
+          policy.environment === 'lower-env'
+            ? (catalogLabel ?? colRule.classification ?? null)
+            : (colRule.classification ?? catalogLabel);
+        const vals = mockSyntheticSamples(colRule.column, logicalType, effectiveLabel);
+        colSynthetic.set(colRule.column, vals);
+        maxLen = Math.max(maxLen, vals.length);
+      }
+      const rowCount = Math.min(25, Math.max(maxLen, 5));
+      return Array.from({ length: rowCount }, (_, idx) => {
+        const row: Record<string, string | null> = {};
+        for (const colRule of tableRule.columns) {
+          const vals = colSynthetic.get(colRule.column) ?? [];
+          row[colRule.column] = vals.length > 0 ? (vals[idx % vals.length] ?? null) : null;
+        }
+        return row;
+      });
+    })();
+
+    const totalCachedRows = sourceRows.length;
+    const filteredSourceRows: { rowIndex: number; values: Record<string, string | null> }[] = [];
+    for (let idx = 0; idx < sourceRows.length; idx += 1) {
+      const values = sourceRows[idx]!;
+      if (!parsedRowFilter || parsedRowFilter.evaluate(values)) {
+        filteredSourceRows.push({ rowIndex: idx, values });
+      }
+    }
+    const matchedRows = filteredSourceRows.length;
+
+    // Pre-compile table_rule.rows predicates for row-aligned evaluation.
+    const compiledRowRules = rowRules.map((rr) => {
+      const excludeFn =
+        rr.exclude_when && rr.exclude_when.trim()
+          ? compileMockRowPredicate(rr.exclude_when.trim())
+          : null;
+      const whenFn = rr.when && rr.when.trim() ? compileMockRowPredicate(rr.when.trim()) : null;
+      return {
+        rule: rr,
+        exclude: excludeFn && !('error' in excludeFn) ? excludeFn.evaluate : null,
+        when: whenFn && !('error' in whenFn) ? whenFn.evaluate : null,
+      };
+    });
+
+    const previewRows: PreviewRow[] = filteredSourceRows.map(({ rowIndex, values }) => {
+      const excluded = compiledRowRules.some((rr) => rr.exclude?.(values) === true);
+      const cells: Record<string, PreviewRowCell> = {};
+
+      for (const baseColRule of targetColumns) {
+        let effectiveColRule: PolicyColumnRule = baseColRule;
+        let overridden = false;
+        if (selectedRowRule) {
+          const rawOv = selectedRowRule.column_overrides?.[baseColRule.column];
+          if (rawOv) {
+            const ov = normalizeRowOverride(rawOv);
+            effectiveColRule = {
+              ...baseColRule,
+              action: ov.action,
+              key_name: ov.key_name ?? baseColRule.key_name ?? null,
+              transform_params: ov.transform_params ?? null,
+            };
+            overridden = true;
+          }
+        } else {
+          for (const rr of compiledRowRules) {
+            if (rr.when && rr.when(values)) {
+              const rawOv = rr.rule.column_overrides?.[baseColRule.column];
+              if (rawOv) {
+                const ov = normalizeRowOverride(rawOv);
+                effectiveColRule = {
+                  ...baseColRule,
+                  action: ov.action,
+                  key_name: ov.key_name ?? baseColRule.key_name ?? null,
+                  transform_params: ov.transform_params ?? null,
+                };
+                overridden = true;
+              }
+            }
+          }
+        }
+
+        const rawVal = values[baseColRule.column] ?? null;
+        const catCol = catalogTable?.columns.find((c) => c.name === baseColRule.column);
+        const logicalType = catCol?.logical_type ?? 'utf8';
+        const effectiveKeyName =
+          effectiveColRule.action === 'tokenize' ||
+          effectiveColRule.action === 'fake' ||
+          effectiveColRule.action === 'date_shift'
+            ? effectiveColRule.key_name?.trim() || 'ephemeral-preview-key'
+            : null;
+        const entityType =
+          effectiveColRule.entity_type?.trim() || tableRule.entity_type?.trim() || 'patient';
+
+        let outputVal: string | null = null;
+        if (
+          rawVal !== null &&
+          effectiveColRule.action !== 'drop' &&
+          effectiveColRule.action !== 'null'
+        ) {
+          // Pass rowIndex-aligned inputs so link_group fakes stay coherent across columns in the same row.
+          const dummyInputs = Array.from({ length: rowIndex + 1 }, (_, i) =>
+            i === rowIndex ? rawVal : `placeholder-${i}`,
+          );
+          const transformed = mockTransformSamples(
+            policy.id,
+            tableRef,
+            effectiveColRule.column,
+            effectiveColRule.action,
+            logicalType,
+            entityType,
+            effectiveKeyName ?? 'ephemeral-preview-key',
+            dummyInputs,
+            effectiveColRule.transform_params ?? null,
+          );
+          outputVal = transformed[rowIndex]?.output ?? null;
+        }
+
+        cells[baseColRule.column] = {
+          input: rawVal,
+          output: outputVal,
+          dropped: effectiveColRule.action === 'drop',
+          overridden,
+        };
+      }
+
+      return {
+        row_index: rowIndex,
+        excluded,
+        cells,
+      };
+    });
+
+    if (body.use_unmasked && cachedTableRows) {
+      for (const col of targetColumns) {
+        if (!accessedColumns.includes(col.column)) {
+          accessedColumns.push(col.column);
+        }
+      }
+      totalUnmasked = Math.max(totalUnmasked, previewRows.length * targetColumns.length);
+    }
+
     let auditEntryId: string | null = null;
     if (body.use_unmasked) {
       const entry = await appendMockAuditEntry(state, {
@@ -6288,6 +6466,10 @@ export const handlers: HttpHandler[] = [
       snapshot_id: snapshotId,
       schema_name: tableRule.schema_name,
       table_name: tableRule.table_name,
+      sample_source: tableSampleSource,
+      total_cached_rows: totalCachedRows,
+      matched_rows: matchedRows,
+      rows: previewRows,
       columns: results,
       audit_entry_id: auditEntryId,
     };
@@ -6892,6 +7074,304 @@ export const handlers: HttpHandler[] = [
     });
     return { ...change };
   }),
+  route(
+    'post',
+    '/schema-changes/apply-to-draft',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'policies:author');
+      const body = await jsonBody<ApplySchemaChangesToDraftRequest>(request);
+      if (!Array.isArray(body.schema_change_ids) || body.schema_change_ids.length === 0) {
+        throw validation('schema_change_ids must contain at least one schema change ID');
+      }
+      const policy = findPolicy(body.policy_id);
+      if (policy.archived_at) {
+        throw conflict(`archived policy \`${policy.name}\` cannot be modified`);
+      }
+
+      const dedupedIds: string[] = [];
+      const seenIds = new Set<string>();
+      for (const id of body.schema_change_ids) {
+        if (!seenIds.has(id)) {
+          seenIds.add(id);
+          dedupedIds.push(id);
+        }
+      }
+
+      const changes = dedupedIds.map((id) => {
+        const ch = state.schemaChanges.find((c) => c.id === id);
+        if (!ch) throw notFound('schema_change', id);
+        if (ch.status === 'resolved') {
+          throw validation(`schema change \`${id}\` is already resolved`);
+        }
+        return ch;
+      });
+
+      const firstConnId = changes[0]?.connection_id;
+      for (const ch of changes) {
+        if (ch.connection_id !== firstConnId) {
+          throw validation(
+            'schema_change_ids cannot mix schema changes from different source connections',
+          );
+        }
+        if (ch.connection_id !== policy.connection_id) {
+          throw validation(
+            `schema change \`${ch.id}\` belongs to a different source connection than target policy \`${policy.name}\``,
+          );
+        }
+      }
+
+      const baseVersion =
+        policy.latest_approved_version ??
+        (policy.latest_version > 0 ? policy.latest_version : null);
+      if (baseVersion === null) {
+        throw conflict(`policy \`${policy.name}\` has no existing version to clone`);
+      }
+      const basePv = findVersion(policy.id, baseVersion);
+      const definition: PolicyDefinition = structuredClone(basePv.definition);
+
+      const overridesByCol = new Map<string, ApplyDriftColumnOverride>();
+      for (const ov of body.column_overrides ?? []) {
+        const key = `${ov.schema_name.trim()}.${ov.table_name.trim()}.${ov.column_name.trim()}`;
+        if (overridesByCol.has(key)) {
+          throw validation(`duplicate column override for \`${key}\``);
+        }
+        overridesByCol.set(key, ov);
+      }
+
+      const resolveMockDefaultAction = (
+        label: ClassificationLabel | null,
+        logicalType: string,
+        columnName: string,
+      ): ColumnAction => {
+        if (!label) return 'drop';
+        if (label === 'public') return 'keep';
+        if (label === 'secret' || label === 'free_text_possible_phi') return 'drop';
+        if (label === 'phi.direct') return 'tokenize';
+        if (label === 'pii') {
+          const lower = columnName.toLowerCase();
+          if (
+            policy.environment === 'lower-env' &&
+            (lower.includes('email') ||
+              lower.includes('name') ||
+              lower.includes('address') ||
+              lower.includes('street') ||
+              lower.includes('city'))
+          ) {
+            return 'fake';
+          }
+          return 'tokenize';
+        }
+        if (label === 'phi.quasi') {
+          const lowerType = logicalType.toLowerCase();
+          return lowerType.includes('date') || lowerType.includes('timestamp')
+            ? 'date_shift'
+            : 'generalize';
+        }
+        return 'redact';
+      };
+
+      const lookupClassification = (
+        snapshotId: string,
+        schemaName: string,
+        tableName: string,
+        colName: string,
+      ): ClassificationLabel | null => {
+        const tableRef = `${schemaName}.${tableName}`;
+        const catalogTables = state.catalogs.get(snapshotId)?.tables ?? [];
+        const tbl = catalogTables.find(
+          (t) => t.schema_name === schemaName && t.table_name === tableName,
+        );
+        const col = tbl?.columns.find((c) => c.name === colName);
+        if (col?.classification_label) {
+          return col.classification_label as ClassificationLabel;
+        }
+        const sug = state.suggestions.find(
+          (s) =>
+            s.snapshot_id === snapshotId && s.table_ref === tableRef && s.column_name === colName,
+        );
+        return sug ? sug.suggested_label : null;
+      };
+
+      const buildAddedRule = (
+        snapshotId: string,
+        schemaName: string,
+        tableName: string,
+        colName: string,
+        logicalType: string,
+      ): PolicyColumnRule => {
+        const detected = lookupClassification(snapshotId, schemaName, tableName, colName);
+        const ov = overridesByCol.get(`${schemaName}.${tableName}.${colName}`);
+        if (ov) {
+          return {
+            column: colName,
+            classification:
+              ov.classification ??
+              detected ??
+              (policy.environment === 'lower-env' ? 'confidential' : null),
+            action: ov.action,
+            entity_type: null,
+            key_name: ov.key_name ?? null,
+            ...(ov.transform_params ? { transform_params: ov.transform_params } : {}),
+          };
+        }
+        return {
+          column: colName,
+          classification: detected ?? (policy.environment === 'lower-env' ? 'confidential' : null),
+          action: resolveMockDefaultAction(detected, logicalType, colName),
+          entity_type: null,
+          key_name: null,
+        };
+      };
+
+      for (const ch of changes) {
+        if (ch.change_kind === 'column_added' && ch.column_name) {
+          const rule = buildAddedRule(
+            ch.snapshot_id,
+            ch.schema_name,
+            ch.table_name,
+            ch.column_name,
+            ch.new_logical_type ?? ch.new_native_type ?? 'utf8',
+          );
+          const tbl = definition.tables.find(
+            (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+          );
+          if (tbl) {
+            const idx = tbl.columns.findIndex((c) => c.column === ch.column_name);
+            if (idx >= 0) tbl.columns[idx] = rule;
+            else tbl.columns.push(rule);
+          } else {
+            definition.tables.push({
+              schema_name: ch.schema_name,
+              table_name: ch.table_name,
+              mode: 'de_identify',
+              entity_type: null,
+              entity_key_column: null,
+              columns: [rule],
+              rows: [],
+            });
+          }
+        } else if (ch.change_kind === 'table_added') {
+          const catTbl = (state.catalogs.get(ch.snapshot_id)?.tables ?? []).find(
+            (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+          );
+          const newCols = (catTbl?.columns ?? []).map((c) =>
+            buildAddedRule(ch.snapshot_id, ch.schema_name, ch.table_name, c.name, c.logical_type),
+          );
+          if (newCols.length === 0) {
+            throw validation(
+              `table \`${ch.schema_name}.${ch.table_name}\` has no catalog columns in snapshot`,
+            );
+          }
+          const existingTbl = definition.tables.find(
+            (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+          );
+          if (existingTbl) {
+            for (const colRule of newCols) {
+              const idx = existingTbl.columns.findIndex((c) => c.column === colRule.column);
+              if (idx < 0) existingTbl.columns.push(colRule);
+            }
+          } else {
+            definition.tables.push({
+              schema_name: ch.schema_name,
+              table_name: ch.table_name,
+              mode: 'de_identify',
+              entity_type: null,
+              entity_key_column: null,
+              columns: newCols,
+              rows: [],
+            });
+          }
+        } else if (ch.change_kind === 'column_removed' && ch.column_name) {
+          const tblIdx = definition.tables.findIndex(
+            (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+          );
+          if (tblIdx >= 0) {
+            const tbl = definition.tables[tblIdx]!;
+            tbl.columns = tbl.columns.filter((c) => c.column !== ch.column_name);
+            for (const row of tbl.rows ?? []) {
+              if (row.column_overrides && ch.column_name in row.column_overrides) {
+                delete row.column_overrides[ch.column_name];
+              }
+            }
+            if (tbl.columns.length === 0) {
+              definition.tables.splice(tblIdx, 1);
+            }
+          }
+        } else if (ch.change_kind === 'table_removed') {
+          definition.tables = definition.tables.filter(
+            (t) => !(t.schema_name === ch.schema_name && t.table_name === ch.table_name),
+          );
+        } else if (ch.column_name) {
+          const ov = overridesByCol.get(`${ch.schema_name}.${ch.table_name}.${ch.column_name}`);
+          if (ov) {
+            const tbl = definition.tables.find(
+              (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+            );
+            const col = tbl?.columns.find((c) => c.column === ch.column_name);
+            if (col) {
+              col.action = ov.action;
+              if (ov.classification) col.classification = ov.classification;
+              if (ov.key_name !== undefined) col.key_name = ov.key_name;
+              if (ov.transform_params !== undefined) col.transform_params = ov.transform_params;
+            }
+          }
+        }
+      }
+
+      const problem = validatePolicyDefinition(policy.environment, definition);
+      if (problem) throw validation(problem);
+
+      policy.latest_version += 1;
+      policy.latest_version_state = 'draft';
+      const created = {
+        id: nextMockId(MOCK_ID_KIND.policyVersion),
+        policy_id: policy.id,
+        version: policy.latest_version,
+        definition,
+        definition_hash: definitionHash(definition),
+        state: 'draft' as const,
+        author_id: caller.id,
+        created_at: new Date().toISOString(),
+        submitted_at: null,
+        finalized_at: null,
+      };
+      state.policyVersions.push(created);
+
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'schema_change.apply_to_draft',
+        resource_kind: 'policy_version',
+        resource_id: created.id,
+        metadata: {
+          policy_id: policy.id,
+          policy_name: policy.name,
+          version: created.version,
+          base_version: baseVersion,
+          definition_hash: created.definition_hash,
+          schema_change_ids: dedupedIds,
+        },
+      });
+
+      emitMockEvent(caller, {
+        kind: 'policy_version_created',
+        resourceKind: 'policy_version',
+        resourceId: created.id,
+        parentId: policy.id,
+        summary: `${caller.username} staged draft policy "${policy.name}" v${created.version} from ${dedupedIds.length} schema ${dedupedIds.length === 1 ? 'change' : 'changes'}`,
+        severity: 'info',
+      });
+
+      return {
+        policy_id: policy.id,
+        policy_name: policy.name,
+        base_version: baseVersion,
+        draft_version: enrichMockPolicyVersion(created),
+        applied_schema_change_ids: dedupedIds,
+      };
+    },
+    { status: 201 },
+  ),
 
   // --- pipelines and runs ---------------------------------------------------------------------
   route('get', '/pipelines', ({ request, caller }) => {
@@ -9048,6 +9528,328 @@ function shiftIsoDate(value: string, offsetDays: number): string {
   return `${shiftedDate}${dateMatch[2] ?? ''}`;
 }
 
+function buildMockTableSampleRows(
+  tableRef: string,
+  useUnmasked: boolean,
+): Record<string, string | null>[] | null {
+  const firstNames = [
+    'Elena',
+    'Marcus',
+    'Priya',
+    'Daniel',
+    'Sofia',
+    'Noah',
+    'Hannah',
+    'Liam',
+    'Maya',
+    'Lucas',
+    'Chloe',
+    'Ethan',
+    'Amara',
+    'Owen',
+    'Zoe',
+    'Caleb',
+    'Nadia',
+    'Julian',
+    'Clara',
+    'Isaac',
+    'Leila',
+    'Gavin',
+    'Tessa',
+    'Mateo',
+    'Audrey',
+  ];
+  const lastNames = [
+    'Vance',
+    'Chen',
+    'Nair',
+    'Brooks',
+    'Morales',
+    'Kim',
+    'Alvarez',
+    'Patel',
+    'Okafor',
+    'Reed',
+    'Nguyen',
+    'Bennett',
+    'Rossi',
+    'Hayes',
+    'Foster',
+    'Sato',
+    'Kowalski',
+    'Silva',
+    'Diaz',
+    'Grant',
+    'Haddad',
+    'Perry',
+    'Walsh',
+    'Cruz',
+    'Lin',
+  ];
+  const zips = [
+    '94107',
+    '90210',
+    '94107',
+    '10001',
+    '98101',
+    '94107',
+    '60611',
+    '94107',
+    '02115',
+    '30309',
+  ];
+  const dobs = [
+    '1984-06-15',
+    '1971-11-03',
+    '1992-02-28',
+    '1965-08-19',
+    '1990-04-12',
+    '1934-09-22',
+    '1988-12-05',
+    '1977-03-14',
+    '1995-07-30',
+    '1982-01-18',
+  ];
+  const notes = [
+    'Annual wellness visit; vitals stable.',
+    'Follow-up lab panel requested.',
+    'Prescription refill approved.',
+    null,
+    'Routine screening completed.',
+  ];
+
+  if (tableRef === 'dbo.Patients') {
+    return Array.from({ length: 25 }, (_, i) => {
+      const id = 1001 + i;
+      const first = firstNames[i % firstNames.length]!;
+      const last = lastNames[i % lastNames.length]!;
+      const zip = zips[i % zips.length]!;
+      const dob = dobs[i % dobs.length]!;
+      const mrnSuffix = String(4821 + i * 137).slice(-4);
+      const ssnLast = String(1042 + i * 89).slice(-4);
+      const note = notes[i % notes.length] ?? null;
+      return {
+        patient_id: String(id),
+        mrn: useUnmasked ? `MRN-${8820 + i}-${mrnSuffix}` : `MRN-****-${mrnSuffix}`,
+        ssn: i % 6 === 5 ? null : useUnmasked ? `123-45-${ssnLast}` : `***-**-${ssnLast}`,
+        first_name: useUnmasked ? first : `${first[0]}***`,
+        last_name: useUnmasked ? last : `${last[0]}***`,
+        date_of_birth: dob,
+        zip_code: zip,
+        intake_notes: note,
+        org_node: '/1/2/',
+      };
+    });
+  }
+
+  if (tableRef === 'dbo.Encounters') {
+    const diagnoses = ['E11.9', 'I10', 'J06.9', 'Z00.00', 'M54.5'];
+    const facilities = ['FAC-SF', 'FAC-LA', 'FAC-NYC', 'FAC-SEA', 'FAC-CHI'];
+    return Array.from({ length: 25 }, (_, i) => ({
+      encounter_id: String(5001 + i),
+      patient_id: String(1001 + (i % 15)),
+      admit_date: `2025-${String((i % 12) + 1).padStart(2, '0')}-${String((i % 27) + 1).padStart(2, '0')}T09:15:00`,
+      diagnosis_code: diagnoses[i % diagnoses.length]!,
+      facility_code: facilities[i % facilities.length]!,
+    }));
+  }
+
+  if (tableRef === 'dbo.FeatureKeys') {
+    return Array.from({ length: 10 }, (_, i) => ({
+      key_id: String(100 + i),
+      secret_value: useUnmasked ? `sk_live_00${i}9f8a7b6c5d` : `sk_****_${i}c5d`,
+    }));
+  }
+
+  if (tableRef === 'public.claims') {
+    return Array.from({ length: 25 }, (_, i) => ({
+      claim_id: String(90001 + i),
+      member_id: useUnmasked ? `MEM-${44000 + i}` : `MEM-***${String(40 + i).slice(-2)}`,
+      service_date: `2025-${String((i % 12) + 1).padStart(2, '0')}-${String((i % 27) + 1).padStart(2, '0')}`,
+      billed_amount: String((125.5 + i * 42.25).toFixed(2)),
+    }));
+  }
+
+  return null;
+}
+
+type MockPredicateCompileResult =
+  { evaluate: (row: Record<string, string | null>) => boolean } | { error: string };
+
+function compileMockRowPredicate(input: string): MockPredicateCompileResult {
+  const trimmed = input.trim();
+  if (!trimmed) {
+    return { error: 'predicate cannot be empty' };
+  }
+  if ((trimmed.match(/'/g)?.length ?? 0) % 2 !== 0) {
+    return { error: 'unterminated string literal' };
+  }
+
+  // Split top-level OR / AND clauses (ignoring inside single quotes).
+  const splitByKeyword = (expr: string, keyword: 'OR' | 'AND'): string[] => {
+    const parts: string[] = [];
+    let current = '';
+    let inQuote = false;
+    let depth = 0;
+    const upper = expr.toUpperCase();
+    for (let i = 0; i < expr.length; i += 1) {
+      const ch = expr[i]!;
+      if (ch === "'") {
+        inQuote = !inQuote;
+        current += ch;
+        continue;
+      }
+      if (!inQuote) {
+        if (ch === '(') depth += 1;
+        else if (ch === ')') depth -= 1;
+        if (
+          depth === 0 &&
+          upper.slice(i, i + keyword.length) === keyword &&
+          (i === 0 || /\s/.test(expr[i - 1]!)) &&
+          (i + keyword.length === expr.length || /\s/.test(expr[i + keyword.length]!))
+        ) {
+          parts.push(current.trim());
+          current = '';
+          i += keyword.length - 1;
+          continue;
+        }
+      }
+      current += ch;
+    }
+    if (current.trim()) parts.push(current.trim());
+    return parts;
+  };
+
+  const compileExpr = (expr: string): MockPredicateCompileResult => {
+    let s = expr.trim();
+    if (!s) return { error: 'empty expression' };
+    while (s.startsWith('(') && s.endsWith(')')) {
+      let depth = 0;
+      let balanced = true;
+      let inQuote = false;
+      for (let i = 0; i < s.length; i += 1) {
+        if (s[i] === "'") inQuote = !inQuote;
+        if (!inQuote) {
+          if (s[i] === '(') depth += 1;
+          else if (s[i] === ')') depth -= 1;
+          if (depth === 0 && i < s.length - 1) {
+            balanced = false;
+            break;
+          }
+        }
+      }
+      if (!balanced) break;
+      s = s.slice(1, -1).trim();
+    }
+
+    const orParts = splitByKeyword(s, 'OR');
+    if (orParts.length > 1) {
+      const compiled = orParts.map(compileExpr);
+      const err = compiled.find((c): c is { error: string } => 'error' in c);
+      if (err) return err;
+      const fns = compiled.map(
+        (c) => (c as { evaluate: (r: Record<string, string | null>) => boolean }).evaluate,
+      );
+      return { evaluate: (row) => fns.some((fn) => fn(row)) };
+    }
+
+    const andParts = splitByKeyword(s, 'AND');
+    if (andParts.length > 1) {
+      const compiled = andParts.map(compileExpr);
+      const err = compiled.find((c): c is { error: string } => 'error' in c);
+      if (err) return err;
+      const fns = compiled.map(
+        (c) => (c as { evaluate: (r: Record<string, string | null>) => boolean }).evaluate,
+      );
+      return { evaluate: (row) => fns.every((fn) => fn(row)) };
+    }
+
+    if (/^NOT\s+/i.test(s)) {
+      const inner = compileExpr(s.replace(/^NOT\s+/i, ''));
+      if ('error' in inner) return inner;
+      return { evaluate: (row) => !inner.evaluate(row) };
+    }
+
+    const isNullMatch = /^([a-zA-Z_][a-zA-Z0-9_]*)\s+IS\s+(NOT\s+)?NULL$/i.exec(s);
+    if (isNullMatch) {
+      const col = isNullMatch[1]!;
+      const negated = Boolean(isNullMatch[2]);
+      return {
+        evaluate: (row) => {
+          const val = row[col] ?? null;
+          return negated ? val !== null : val === null;
+        },
+      };
+    }
+
+    const inMatch = /^([a-zA-Z_][a-zA-Z0-9_]*)\s+(NOT\s+)?IN\s*\((.+)\)$/i.exec(s);
+    if (inMatch) {
+      const col = inMatch[1]!;
+      const negated = Boolean(inMatch[2]);
+      const items = inMatch[3]!.split(',').map((item) => item.trim().replace(/^'(.*)'$/, '$1'));
+      return {
+        evaluate: (row) => {
+          const val = row[col];
+          if (val === null || val === undefined) return false;
+          const found = items.includes(val);
+          return negated ? !found : found;
+        },
+      };
+    }
+
+    const cmpMatch =
+      /^([a-zA-Z_][a-zA-Z0-9_]*)\s*(=|!=|<>|>=|<=|>|<|LIKE)\s*('([^']*)'|-?\d+(?:\.\d+)?|true|false)$/i.exec(
+        s,
+      );
+    if (!cmpMatch) {
+      return { error: `unexpected token near \`${s}\`` };
+    }
+    const col = cmpMatch[1]!;
+    const op = cmpMatch[2]!.toUpperCase();
+    const rawLit = cmpMatch[3]!;
+    const strLit = cmpMatch[4] !== undefined ? cmpMatch[4] : rawLit;
+
+    return {
+      evaluate: (row) => {
+        const val = row[col];
+        if (val === null || val === undefined) return false;
+        if (op === 'LIKE') {
+          const escaped = strLit
+            .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+            .replace(/%/g, '.*')
+            .replace(/_/g, '.');
+          return new RegExp(`^${escaped}$`, 'i').test(val);
+        }
+        const numVal = Number(val);
+        const numLit = Number(strLit);
+        const bothNumeric =
+          cmpMatch[4] === undefined && !Number.isNaN(numVal) && !Number.isNaN(numLit);
+        const lhs = bothNumeric ? numVal : val;
+        const rhs = bothNumeric ? numLit : strLit;
+        switch (op) {
+          case '=':
+            return lhs === rhs;
+          case '!=':
+          case '<>':
+            return lhs !== rhs;
+          case '>':
+            return lhs > rhs;
+          case '>=':
+            return lhs >= rhs;
+          case '<':
+            return lhs < rhs;
+          case '<=':
+            return lhs <= rhs;
+          default:
+            return false;
+        }
+      },
+    };
+  };
+
+  return compileExpr(trimmed);
+}
+
 function mockTransformSamples(
   policyId: string,
   tableRef: string,
@@ -9401,6 +10203,137 @@ function mockTransformSamples(
           });
         }
         return { input, output: xmlOut };
+      }
+      case 'character_scramble': {
+        const preserveCase = params?.preserve_case !== false;
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        let cursor = 0;
+        const scrambled = Array.from(input)
+          .map((ch) => {
+            const hex = deterministicHex(`${seed}|${cursor}`, 8);
+            const val = Number.parseInt(hex, 16);
+            cursor += 1;
+            if (ch >= '0' && ch <= '9') {
+              return String(val % 10);
+            }
+            if (ch >= 'A' && ch <= 'Z') {
+              if (preserveCase) {
+                return String.fromCharCode(65 + (val % 26));
+              }
+              const idx52 = val % 52;
+              return idx52 < 26
+                ? String.fromCharCode(65 + idx52)
+                : String.fromCharCode(97 + (idx52 - 26));
+            }
+            if (ch >= 'a' && ch <= 'z') {
+              if (preserveCase) {
+                return String.fromCharCode(97 + (val % 26));
+              }
+              const idx52 = val % 52;
+              return idx52 < 26
+                ? String.fromCharCode(65 + idx52)
+                : String.fromCharCode(97 + (idx52 - 26));
+            }
+            return ch;
+          })
+          .join('');
+        return { input, output: scrambled };
+      }
+      case 'regex_mask': {
+        const rules = params?.regex_rules ?? [];
+        const replaceAll = params?.replace_all !== false;
+        const fallback = params?.on_no_match ?? 'null';
+        let matched = false;
+        let output: string | null = input;
+
+        for (const rule of rules) {
+          let re: RegExp;
+          try {
+            re = new RegExp(rule.pattern, replaceAll ? 'gd' : 'd');
+          } catch {
+            continue;
+          }
+          const matches: RegExpExecArray[] = [];
+          if (replaceAll) {
+            let m: RegExpExecArray | null;
+            while ((m = re.exec(input)) !== null) {
+              matches.push(m);
+              if (m[0].length === 0) {
+                re.lastIndex += 1;
+              }
+            }
+          } else {
+            const m = re.exec(input);
+            if (m) matches.push(m);
+          }
+          if (matches.length === 0) continue;
+
+          matched = true;
+          let result = '';
+          let lastCopied = 0;
+          for (const m of matches) {
+            const indices = (m as RegExpExecArray & { indices?: ([number, number] | undefined)[] })
+              .indices;
+            if (!indices) {
+              result += input.slice(lastCopied, m.index + m[0].length);
+              lastCopied = m.index + m[0].length;
+              continue;
+            }
+            const matchStart = m.index;
+            const matchEnd = matchStart + m[0].length;
+            if (matchStart > lastCopied) {
+              result += input.slice(lastCopied, matchStart);
+            }
+            let innerCursor = matchStart;
+            for (let gIdx = 0; gIdx < rule.groups.length; gIdx += 1) {
+              const span = indices[gIdx + 1];
+              if (!span) continue;
+              const [gStart, gEnd] = span;
+              if (gStart < innerCursor) continue;
+              result += input.slice(innerCursor, gStart);
+              const captured = input.slice(gStart, gEnd);
+              const grp = rule.groups[gIdx]!;
+              if (grp.action === 'drop' || grp.action === 'null') {
+                // empty replacement for dropped/nullified capture group
+              } else {
+                const [res] = mockTransformSamples(
+                  policyId,
+                  tableRef,
+                  column,
+                  grp.action,
+                  'utf8',
+                  entityType,
+                  grp.key_name?.trim() || keyName,
+                  [captured],
+                  grp.transform_params ?? null,
+                );
+                result += res?.output ?? '';
+              }
+              innerCursor = gEnd;
+            }
+            if (innerCursor < matchEnd) {
+              result += input.slice(innerCursor, matchEnd);
+            }
+            lastCopied = matchEnd;
+          }
+          if (lastCopied < input.length) {
+            result += input.slice(lastCopied);
+          }
+          output = result;
+          break;
+        }
+
+        if (!matched) {
+          if (fallback === 'keep') return { input, output: input };
+          if (fallback === 'redact') {
+            return { input, output: input.replace(/[a-zA-Z0-9]/g, '*') };
+          }
+          return { input, output: null };
+        }
+        return { input, output };
       }
     }
   });

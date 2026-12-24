@@ -4,6 +4,7 @@ import type {
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
+  NoMatchFallback,
   ParseErrorFallback,
   PathRuleParam,
   PolicyColumnRule,
@@ -11,6 +12,8 @@ import type {
   PolicyExport,
   PolicyRowRule,
   PolicyTableRule,
+  RegexCaptureGroupParam,
+  RegexRuleParam,
   RowColumnOverride,
   RowColumnOverrideSpec,
   TransformParams,
@@ -18,6 +21,7 @@ import type {
 import {
   FAKE_KINDS,
   LEAF_COLUMN_ACTIONS,
+  NO_MATCH_FALLBACKS,
   PARSE_ERROR_FALLBACKS,
   SIMPLE_CAST_TYPES,
   validateLinkGroupName,
@@ -35,6 +39,8 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'cast',
   'json_mask',
   'xml_mask',
+  'character_scramble',
+  'regex_mask',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
@@ -66,6 +72,7 @@ const FAKE_KIND_SET: ReadonlySet<string> = new Set(FAKE_KINDS);
 const SIMPLE_CAST_TYPE_SET: ReadonlySet<string> = new Set(SIMPLE_CAST_TYPES);
 const LEAF_ACTION_SET: ReadonlySet<string> = new Set(LEAF_COLUMN_ACTIONS);
 const PARSE_ERROR_FALLBACK_SET: ReadonlySet<string> = new Set(PARSE_ERROR_FALLBACKS);
+const NO_MATCH_FALLBACK_SET: ReadonlySet<string> = new Set(NO_MATCH_FALLBACKS);
 const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'mask_char',
   'keep_last',
@@ -78,6 +85,11 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'target_type',
   'path_rules',
   'on_parse_error',
+  'preserve_case',
+  'consistent',
+  'regex_rules',
+  'replace_all',
+  'on_no_match',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -87,6 +99,12 @@ const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
 ]);
 const ALLOWED_PATH_RULE_KEYS: ReadonlySet<string> = new Set([
   'path',
+  'action',
+  'key_name',
+  'transform_params',
+]);
+const ALLOWED_REGEX_RULE_KEYS: ReadonlySet<string> = new Set(['pattern', 'groups']);
+const ALLOWED_REGEX_GROUP_KEYS: ReadonlySet<string> = new Set([
   'action',
   'key_name',
   'transform_params',
@@ -323,6 +341,126 @@ function validateTransformParams(
     }
     params.on_parse_error = raw.on_parse_error as ParseErrorFallback;
   }
+  if (raw.preserve_case !== undefined && raw.preserve_case !== null) {
+    if (typeof raw.preserve_case !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.preserve_case for ${context}: expected a boolean.`,
+      };
+    }
+    params.preserve_case = raw.preserve_case;
+  }
+  if (raw.consistent !== undefined && raw.consistent !== null) {
+    if (typeof raw.consistent !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.consistent for ${context}: expected a boolean.`,
+      };
+    }
+    params.consistent = raw.consistent;
+  }
+  if (raw.regex_rules !== undefined && raw.regex_rules !== null) {
+    if (!Array.isArray(raw.regex_rules) || raw.regex_rules.length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.regex_rules for ${context}: expected a non-empty array.`,
+      };
+    }
+    const regexRules: RegexRuleParam[] = [];
+    for (let idx = 0; idx < raw.regex_rules.length; idx += 1) {
+      const entry: unknown = raw.regex_rules[idx];
+      const entryCtx = `${context}.regex_rules[${idx}]`;
+      if (!isRecord(entry)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}: expected an object.`,
+        };
+      }
+      for (const k of Object.keys(entry)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(k) || !ALLOWED_REGEX_RULE_KEYS.has(k)) {
+          return {
+            ok: false,
+            error: `Unknown field "${k}" in ${entryCtx}.`,
+          };
+        }
+      }
+      if (!isNonEmptyString(entry.pattern)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.pattern: expected a non-empty string.`,
+        };
+      }
+      if (!Array.isArray(entry.groups)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.groups: expected an array.`,
+        };
+      }
+      const groups: RegexCaptureGroupParam[] = [];
+      for (let gIdx = 0; gIdx < entry.groups.length; gIdx += 1) {
+        const gEntry: unknown = entry.groups[gIdx];
+        const gCtx = `${entryCtx}.groups[${gIdx}]`;
+        if (!isRecord(gEntry)) {
+          return {
+            ok: false,
+            error: `Invalid ${gCtx}: expected an object.`,
+          };
+        }
+        for (const k of Object.keys(gEntry)) {
+          if (FORBIDDEN_OBJECT_KEYS.has(k) || !ALLOWED_REGEX_GROUP_KEYS.has(k)) {
+            return {
+              ok: false,
+              error: `Unknown field "${k}" in ${gCtx}.`,
+            };
+          }
+        }
+        if (typeof gEntry.action !== 'string' || !LEAF_ACTION_SET.has(gEntry.action)) {
+          return {
+            ok: false,
+            error: `Invalid ${gCtx}.action "${describeValue(gEntry.action)}": expected a leaf scalar action.`,
+          };
+        }
+        if (!isOptionalNullableString(gEntry.key_name)) {
+          return {
+            ok: false,
+            error: `Invalid ${gCtx}.key_name: expected a string or null.`,
+          };
+        }
+        const subParamsRes = validateTransformParams(gEntry.transform_params, gCtx);
+        if (!subParamsRes.ok) return subParamsRes;
+        const group: RegexCaptureGroupParam = {
+          action: gEntry.action as ColumnAction,
+        };
+        if (gEntry.key_name !== undefined && gEntry.key_name !== null) {
+          group.key_name = gEntry.key_name;
+        }
+        if (subParamsRes.value) {
+          group.transform_params = subParamsRes.value;
+        }
+        groups.push(group);
+      }
+      regexRules.push({ pattern: entry.pattern, groups });
+    }
+    params.regex_rules = regexRules;
+  }
+  if (raw.replace_all !== undefined && raw.replace_all !== null) {
+    if (typeof raw.replace_all !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.replace_all for ${context}: expected a boolean.`,
+      };
+    }
+    params.replace_all = raw.replace_all;
+  }
+  if (raw.on_no_match !== undefined && raw.on_no_match !== null) {
+    if (typeof raw.on_no_match !== 'string' || !NO_MATCH_FALLBACK_SET.has(raw.on_no_match)) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.on_no_match "${describeValue(raw.on_no_match)}" for ${context}.`,
+      };
+    }
+    params.on_no_match = raw.on_no_match as NoMatchFallback;
+  }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }
 
@@ -548,6 +686,12 @@ function validateRowRule(
             error: `Row override on ${tableKey}.${trimmedCol} with action "${rawOverride}" requires an override object with transform_params.path_rules.`,
           };
         }
+        if (rawOverride === 'regex_mask') {
+          return {
+            ok: false,
+            error: `Row override on ${tableKey}.${trimmedCol} with action "regex_mask" requires an override object with transform_params.regex_rules.`,
+          };
+        }
         columnOverrides[trimmedCol] = rawOverride as ColumnAction;
       } else if (isRecord(rawOverride)) {
         for (const key of Object.keys(rawOverride)) {
@@ -603,6 +747,15 @@ function validateRowRule(
           return {
             ok: false,
             error: `Row override on ${tableKey}.${trimmedCol} with action "${action}" requires transform_params.path_rules with at least one path rule.`,
+          };
+        }
+        if (
+          action === 'regex_mask' &&
+          (!paramsRes.value?.regex_rules || paramsRes.value.regex_rules.length === 0)
+        ) {
+          return {
+            ok: false,
+            error: `Row override on ${tableKey}.${trimmedCol} with action "regex_mask" requires transform_params.regex_rules with at least one regex rule.`,
           };
         }
         const spec: RowColumnOverrideSpec = {

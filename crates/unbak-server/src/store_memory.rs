@@ -49,9 +49,10 @@ use crate::events::{
     NotificationSubscriptionMask, RealtimeEventRouteContext,
 };
 use crate::models::{
-    AbortRunRequest, ActiveSessionSummary, ApiTokenStatus, ApiTokenSummary, ApprovalDecision,
-    ApprovalDecisionRequest, ApprovalQueueEntry, ApprovalRecord, AuditEntry, AuditListResponse,
-    AuditVerifyResponse, BulkPipelineScheduleError, BulkPipelineScheduleRequest,
+    AbortRunRequest, ActiveSessionSummary, ApiTokenStatus, ApiTokenSummary,
+    ApplyDriftColumnOverride, ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse,
+    ApprovalDecision, ApprovalDecisionRequest, ApprovalQueueEntry, ApprovalRecord, AuditEntry,
+    AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleError, BulkPipelineScheduleRequest,
     BulkPipelineScheduleResponse, BulkPipelineScheduleSkipped, CatalogResponse, CatalogTableDto,
     ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
     ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
@@ -82,34 +83,35 @@ use crate::models::{
     NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
     PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
     PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PlannedReadMode,
-    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
-    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
-    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
-    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
-    RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
-    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SecretUsageRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
-    StartRunRequest, SuggestionStatus, TableSyncStatus, TargetMode, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
+    PolicyExport, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
+    PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, ProbeStepStatus, PushPartitionLogItem, PushPartitionLogsRequest,
+    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
+    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
+    Run, RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition,
+    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
+    SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
+    TableSyncStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
     WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
     WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
+use crate::privacy::{is_sensitive_label, resolve_recommended_action};
 use crate::sample_dataset::{
     SAMPLE_CONNECTION_ID, SAMPLE_CONNECTION_NAME, SAMPLE_DISCOVERY_JOB_ID, SAMPLE_SINK_ID,
     SAMPLE_SINK_NAME, SAMPLE_SNAPSHOT_ID, SAMPLE_SUGGESTIONS_COUNT, SAMPLE_TABLES_COUNT,
     build_sample_catalog_tables, build_sample_connection, build_sample_discovery_job,
-    build_sample_sink, build_sample_snapshot, build_sample_suggestions,
+    build_sample_sink, build_sample_snapshot, build_sample_suggestions, build_sample_table_rows,
 };
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
@@ -2452,6 +2454,20 @@ impl CatalogHydrationSnapshot {
     }
 }
 
+struct StoredTableSampleRows {
+    columns: Vec<String>,
+    rows: Sensitive<Zeroizing<Vec<Vec<Option<String>>>>>,
+}
+
+impl std::fmt::Debug for StoredTableSampleRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredTableSampleRows")
+            .field("columns", &self.columns)
+            .field("row_count", &self.rows.expose_secret().len())
+            .finish()
+    }
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -2490,6 +2506,8 @@ struct StoreInner {
     suggestions_by_snapshot: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>>,
     classification_sample_secret_ids: BTreeMap<Uuid, Uuid>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
+    table_masked_samples: BTreeMap<(Uuid, String), StoredTableSampleRows>,
+    table_unmasked_samples: BTreeMap<(Uuid, String), StoredTableSampleRows>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
     custom_transform_presets: BTreeMap<Uuid, TransformPresetRecord>,
@@ -2799,6 +2817,8 @@ impl StoreInner {
             suggestions_by_snapshot: BTreeMap::new(),
             classification_sample_secret_ids: BTreeMap::new(),
             unmasked_samples: BTreeMap::new(),
+            table_masked_samples: BTreeMap::new(),
+            table_unmasked_samples: BTreeMap::new(),
             classifications: BTreeMap::new(),
             custom_rule_packs: BTreeMap::new(),
             custom_transform_presets: BTreeMap::new(),
@@ -6425,6 +6445,59 @@ impl InMemoryStore {
         Ok(snapshot)
     }
 
+    /// Test helper: directly seed row-aligned masked and/or unmasked sample tuples for a
+    /// discovered table without running the discovery job lifecycle.
+    /// Zeroized row-aligned table sample buffer.
+    #[cfg(any(test, feature = "test-support"))]
+    #[allow(clippy::type_complexity)]
+    pub async fn register_table_samples(
+        &self,
+        snapshot_id: Uuid,
+        table_ref: String,
+        columns: Vec<String>,
+        masked_rows: Vec<Vec<Option<String>>>,
+        unmasked_rows: Option<Sensitive<Zeroizing<Vec<Vec<Option<String>>>>>>,
+    ) -> Result<()> {
+        let mut guard = self.write()?;
+        if !guard.snapshots.contains_key(&snapshot_id) {
+            return Err(ServerError::NotFound {
+                resource: "snapshot",
+                id: snapshot_id.to_string(),
+            });
+        }
+        let capped_masked: Vec<Vec<Option<String>>> = masked_rows
+            .into_iter()
+            .take(crate::models::MAX_PREVIEW_ROWS)
+            .collect();
+        if !capped_masked.is_empty() {
+            guard.table_masked_samples.insert(
+                (snapshot_id, table_ref.clone()),
+                StoredTableSampleRows {
+                    columns: columns.clone(),
+                    rows: Sensitive::new(Zeroizing::new(capped_masked)),
+                },
+            );
+        }
+        if let Some(unmasked) = unmasked_rows {
+            let capped_unmasked: Vec<Vec<Option<String>>> = unmasked
+                .expose_secret()
+                .iter()
+                .take(crate::models::MAX_PREVIEW_ROWS)
+                .cloned()
+                .collect();
+            if !capped_unmasked.is_empty() {
+                guard.table_unmasked_samples.insert(
+                    (snapshot_id, table_ref),
+                    StoredTableSampleRows {
+                        columns,
+                        rows: Sensitive::new(Zeroizing::new(capped_unmasked)),
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// Test helper: directly seed a classification suggestion with optional unmasked samples
     /// without running the discovery job lifecycle.
     #[cfg(any(test, feature = "test-support"))]
@@ -7347,6 +7420,24 @@ impl InMemoryStore {
                 };
                 guard.insert_suggestion(record, Sensitive::new(Zeroizing::new(Vec::new())));
                 suggestions_registered = suggestions_registered.saturating_add(1);
+            }
+
+            for reported_rows in req.table_samples {
+                if reported_rows.columns.is_empty() || reported_rows.masked_rows.is_empty() {
+                    continue;
+                }
+                let capped: Vec<Vec<Option<String>>> = reported_rows
+                    .masked_rows
+                    .into_iter()
+                    .take(crate::models::MAX_PREVIEW_ROWS)
+                    .collect();
+                guard.table_masked_samples.insert(
+                    (snapshot.id, reported_rows.table_ref),
+                    StoredTableSampleRows {
+                        columns: reported_rows.columns,
+                        rows: Sensitive::new(Zeroizing::new(capped)),
+                    },
+                );
             }
 
             let (old_exp, created_at, job) = {
@@ -8318,11 +8409,28 @@ impl MetadataStore for InMemoryStore {
                 let snapshot = build_sample_snapshot(now);
                 let tables = build_sample_catalog_tables();
                 let suggestions = build_sample_suggestions(&tables);
+                let sample_table_rows = build_sample_table_rows(&tables);
                 guard.insert_snapshot(snapshot.clone());
                 guard.index_snapshot_catalog(&snapshot, &tables);
                 guard.catalog_tables.insert(snapshot.id, Arc::new(tables));
                 for (suggestion, unmasked) in suggestions {
                     guard.insert_suggestion(suggestion, unmasked);
+                }
+                for (table_ref, cols, masked_rows, unmasked_rows) in sample_table_rows {
+                    guard.table_masked_samples.insert(
+                        (snapshot.id, table_ref.clone()),
+                        StoredTableSampleRows {
+                            columns: cols.clone(),
+                            rows: Sensitive::new(Zeroizing::new(masked_rows)),
+                        },
+                    );
+                    guard.table_unmasked_samples.insert(
+                        (snapshot.id, table_ref),
+                        StoredTableSampleRows {
+                            columns: cols,
+                            rows: unmasked_rows,
+                        },
+                    );
                 }
                 created = true;
             }
@@ -8548,6 +8656,11 @@ impl MetadataStore for InMemoryStore {
 
                 if let Some(tables) = guard.catalog_tables.remove(snap_id) {
                     for table in tables.iter() {
+                        let tbl_ref = format!("{}.{}", table.schema_name, table.table_name);
+                        guard
+                            .table_masked_samples
+                            .remove(&(*snap_id, tbl_ref.clone()));
+                        guard.table_unmasked_samples.remove(&(*snap_id, tbl_ref));
                         for col in &table.columns {
                             guard.column_locations.remove(&col.id);
                             guard.classifications.remove(&col.id);
@@ -9917,6 +10030,455 @@ impl MetadataStore for InMemoryStore {
                 }),
             };
             Ok((updated, Some(audit_event)))
+        })
+        .await
+    }
+
+    async fn apply_schema_changes_to_draft(
+        &self,
+        actor: &AuthUser,
+        req: ApplySchemaChangesToDraftRequest,
+    ) -> Result<ApplySchemaChangesToDraftResponse> {
+        if req.schema_change_ids.is_empty() {
+            return Err(ServerError::Validation(
+                "schema_change_ids must contain at least one schema change ID".to_owned(),
+            ));
+        }
+
+        let mut deduped_ids = Vec::with_capacity(req.schema_change_ids.len());
+        let mut seen_ids = BTreeSet::new();
+        for change_id in req.schema_change_ids {
+            if seen_ids.insert(change_id) {
+                deduped_ids.push(change_id);
+            }
+        }
+
+        let mut overrides_by_col: BTreeMap<(String, String, String), ApplyDriftColumnOverride> =
+            BTreeMap::new();
+        for item in req.column_overrides {
+            let schema = item.schema_name.trim().to_owned();
+            let table = item.table_name.trim().to_owned();
+            let column = item.column_name.trim().to_owned();
+            if schema.is_empty() || table.is_empty() || column.is_empty() {
+                return Err(ServerError::Validation(
+                    "column_overrides entries must have non-empty schema_name, table_name, and column_name"
+                        .to_owned(),
+                ));
+            }
+            let key = (schema, table, column);
+            if overrides_by_col.contains_key(&key) {
+                return Err(ServerError::Validation(format!(
+                    "duplicate column override for `{}.{}.{}`",
+                    key.0, key.1, key.2
+                )));
+            }
+            overrides_by_col.insert(key, item);
+        }
+
+        self.audited_write(|guard| {
+            let (policy_name, policy_connection_id, environment, base_version) = {
+                let policy = guard
+                    .policies
+                    .get(&req.policy_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy",
+                        id: req.policy_id.to_string(),
+                    })?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
+                let base_ver = policy.latest_approved_version.or_else(|| {
+                    (policy.latest_version > 0).then_some(policy.latest_version)
+                });
+                (
+                    policy.name.clone(),
+                    policy.connection_id,
+                    policy.environment,
+                    base_ver,
+                )
+            };
+
+            let base_ver = base_version.ok_or_else(|| {
+                ServerError::Conflict(format!(
+                    "policy `{policy_name}` has no existing version to clone"
+                ))
+            })?;
+            let mut definition = guard
+                .policy_versions
+                .get(&(req.policy_id, base_ver))
+                .ok_or(ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{}:v{base_ver}", req.policy_id),
+                })?
+                .definition
+                .clone();
+
+            let mut changes: Vec<SchemaChange> = Vec::with_capacity(deduped_ids.len());
+            let mut first_connection_id: Option<Uuid> = None;
+            for &change_id in &deduped_ids {
+                let change = guard
+                    .schema_changes
+                    .get(&change_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "schema_change",
+                        id: change_id.to_string(),
+                    })?;
+                if change.status == SchemaChangeStatus::Resolved {
+                    return Err(ServerError::Validation(format!(
+                        "schema change `{change_id}` is already resolved"
+                    )));
+                }
+                if let Some(prev_conn) = first_connection_id {
+                    if change.connection_id != prev_conn {
+                        return Err(ServerError::Validation(
+                            "schema_change_ids cannot mix schema changes from different source connections"
+                                .to_owned(),
+                        ));
+                    }
+                } else {
+                    first_connection_id = Some(change.connection_id);
+                }
+                if change.connection_id != policy_connection_id {
+                    return Err(ServerError::Validation(format!(
+                        "schema change `{change_id}` belongs to a different source connection than target policy `{policy_name}`"
+                    )));
+                }
+                changes.push(change);
+            }
+
+            let suggest_label_for_column =
+                |snapshot_id: Uuid, table_ref: &str, col_name: &str| -> Option<ClassificationLabel> {
+                    let entries = guard.suggestions_by_snapshot.get(&snapshot_id)?;
+                    let start = (table_ref.to_owned(), col_name.to_owned(), Uuid::nil());
+                    let end = (table_ref.to_owned(), col_name.to_owned(), Uuid::max());
+                    entries
+                        .range(start..=end)
+                        .filter_map(|(_, _, sug_id)| guard.suggestions.get(sug_id))
+                        .max_by(|a, b| a.score.total_cmp(&b.score))
+                        .map(|sug| sug.suggested_label)
+                };
+
+            let build_added_column_rule =
+                |snapshot_id: Uuid,
+                 schema_name: &str,
+                 table_name: &str,
+                 col_name: &str,
+                 logical_type: &str|
+                 -> PolicyColumnRule {
+                    let catalog_label = guard.latest_classification_for_column_name(
+                        policy_connection_id,
+                        schema_name,
+                        table_name,
+                        col_name,
+                    );
+                    let table_ref = format!("{schema_name}.{table_name}");
+                    let suggested_label = catalog_label
+                        .is_none()
+                        .then(|| suggest_label_for_column(snapshot_id, &table_ref, col_name))
+                        .flatten();
+
+                    let key = (
+                        schema_name.to_owned(),
+                        table_name.to_owned(),
+                        col_name.to_owned(),
+                    );
+                    if let Some(override_spec) = overrides_by_col.get(&key) {
+                        let classification = override_spec
+                            .classification
+                            .or(catalog_label)
+                            .or(suggested_label)
+                            .or_else(|| {
+                                (environment == PolicyEnvironment::LowerEnv)
+                                    .then_some(ClassificationLabel::Confidential)
+                            });
+                        PolicyColumnRule {
+                            column: col_name.to_owned(),
+                            classification,
+                            action: override_spec.action,
+                            entity_type: None,
+                            key_name: override_spec.key_name.clone(),
+                            transform_params: override_spec.transform_params.clone(),
+                            preset_id: None,
+                        }
+                    } else if let Some(label) = catalog_label.or(suggested_label) {
+                        let action = if is_sensitive_label(label) {
+                            resolve_recommended_action(label, logical_type, col_name, environment)
+                        } else {
+                            ColumnAction::Keep
+                        };
+                        PolicyColumnRule {
+                            column: col_name.to_owned(),
+                            classification: Some(label),
+                            action,
+                            entity_type: None,
+                            key_name: None,
+                            transform_params: None,
+                            preset_id: None,
+                        }
+                    } else {
+                        // Deny-by-default: unclassified added columns default to explicit exclusion
+                        // (`drop`) rather than raw pass-through (`keep`).
+                        PolicyColumnRule {
+                            column: col_name.to_owned(),
+                            classification: (environment == PolicyEnvironment::LowerEnv)
+                                .then_some(ClassificationLabel::Confidential),
+                            action: ColumnAction::Drop,
+                            entity_type: None,
+                            key_name: None,
+                            transform_params: None,
+                            preset_id: None,
+                        }
+                    }
+                };
+
+            for change in &changes {
+                match change.change_kind {
+                    SchemaChangeKind::ColumnAdded => {
+                        let Some(col_name) = change.column_name.as_deref() else {
+                            return Err(ServerError::Validation(format!(
+                                "column_added schema change `{}` is missing column_name",
+                                change.id
+                            )));
+                        };
+                        let logical_type = change
+                            .new_logical_type
+                            .as_deref()
+                            .or(change.new_native_type.as_deref())
+                            .unwrap_or("utf8");
+                        let new_rule = build_added_column_rule(
+                            change.snapshot_id,
+                            &change.schema_name,
+                            &change.table_name,
+                            col_name,
+                            logical_type,
+                        );
+                        if let Some(table_rule) = definition.tables.iter_mut().find(|t| {
+                            t.schema_name == change.schema_name && t.table_name == change.table_name
+                        }) {
+                            if let Some(existing) =
+                                table_rule.columns.iter_mut().find(|c| c.column == col_name)
+                            {
+                                *existing = new_rule;
+                            } else {
+                                table_rule.columns.push(new_rule);
+                            }
+                        } else {
+                            definition.tables.push(PolicyTableRule {
+                                schema_name: change.schema_name.clone(),
+                                table_name: change.table_name.clone(),
+                                mode: TableMode::DeIdentify,
+                                entity_type: None,
+                                entity_key_column: None,
+                                columns: vec![new_rule],
+                                rows: Vec::new(),
+                            });
+                        }
+                    }
+                    SchemaChangeKind::TableAdded => {
+                        let catalog_cols: Vec<(String, String)> = guard
+                            .catalog_tables
+                            .get(&change.snapshot_id)
+                            .and_then(|tables| {
+                                tables.iter().find(|t| {
+                                    t.schema_name == change.schema_name
+                                        && t.table_name == change.table_name
+                                })
+                            })
+                            .map(|t| {
+                                t.columns
+                                    .iter()
+                                    .map(|c| (c.name.clone(), c.logical_type.clone()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        if catalog_cols.is_empty() {
+                            return Err(ServerError::Validation(format!(
+                                "table `{}.{}` from schema change `{}` has no catalog columns in snapshot `{}`",
+                                change.schema_name, change.table_name, change.id, change.snapshot_id
+                            )));
+                        }
+                        let mut new_cols = Vec::with_capacity(catalog_cols.len());
+                        for (col_name, logical_type) in catalog_cols {
+                            new_cols.push(build_added_column_rule(
+                                change.snapshot_id,
+                                &change.schema_name,
+                                &change.table_name,
+                                &col_name,
+                                &logical_type,
+                            ));
+                        }
+                        if let Some(table_rule) = definition.tables.iter_mut().find(|t| {
+                            t.schema_name == change.schema_name && t.table_name == change.table_name
+                        }) {
+                            for col_rule in new_cols {
+                                if let Some(existing) = table_rule
+                                    .columns
+                                    .iter_mut()
+                                    .find(|c| c.column == col_rule.column)
+                                {
+                                    let override_key = (
+                                        change.schema_name.clone(),
+                                        change.table_name.clone(),
+                                        col_rule.column.clone(),
+                                    );
+                                    if overrides_by_col.contains_key(&override_key) {
+                                        *existing = col_rule;
+                                    }
+                                } else {
+                                    table_rule.columns.push(col_rule);
+                                }
+                            }
+                        } else {
+                            definition.tables.push(PolicyTableRule {
+                                schema_name: change.schema_name.clone(),
+                                table_name: change.table_name.clone(),
+                                mode: TableMode::DeIdentify,
+                                entity_type: None,
+                                entity_key_column: None,
+                                columns: new_cols,
+                                rows: Vec::new(),
+                            });
+                        }
+                    }
+                    SchemaChangeKind::ColumnRemoved => {
+                        if let Some(col_name) = change.column_name.as_deref()
+                            && let Some(table_idx) = definition.tables.iter().position(|t| {
+                                t.schema_name == change.schema_name
+                                    && t.table_name == change.table_name
+                            })
+                        {
+                            let table_rule = &mut definition.tables[table_idx];
+                            table_rule.columns.retain(|c| c.column != col_name);
+                            for row in &mut table_rule.rows {
+                                row.column_overrides.remove(col_name);
+                            }
+                            if table_rule.columns.is_empty() {
+                                definition.tables.remove(table_idx);
+                            }
+                        }
+                    }
+                    SchemaChangeKind::TableRemoved => {
+                        definition.tables.retain(|t| {
+                            !(t.schema_name == change.schema_name
+                                && t.table_name == change.table_name)
+                        });
+                    }
+                    SchemaChangeKind::TypeChanged
+                    | SchemaChangeKind::NullabilityChanged
+                    | SchemaChangeKind::PrimaryKeyChanged => {
+                        if let Some(col_name) = change.column_name.as_deref() {
+                            let key = (
+                                change.schema_name.clone(),
+                                change.table_name.clone(),
+                                col_name.to_owned(),
+                            );
+                            if let Some(override_spec) = overrides_by_col.get(&key)
+                                && let Some(table_rule) = definition.tables.iter_mut().find(|t| {
+                                    t.schema_name == change.schema_name
+                                        && t.table_name == change.table_name
+                                })
+                                && let Some(existing) =
+                                    table_rule.columns.iter_mut().find(|c| c.column == col_name)
+                            {
+                                existing.action = override_spec.action;
+                                if let Some(cls) = override_spec.classification {
+                                    existing.classification = Some(cls);
+                                }
+                                if override_spec.key_name.is_some() {
+                                    existing.key_name = override_spec.key_name.clone();
+                                }
+                                if override_spec.transform_params.is_some() {
+                                    existing.transform_params =
+                                        override_spec.transform_params.clone();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            match environment {
+                PolicyEnvironment::ProdAnalytics => {
+                    validate_policy_definition(environment, &definition)?;
+                }
+                PolicyEnvironment::LowerEnv => {
+                    validate_policy_definition_with_lookup(
+                        environment,
+                        &definition,
+                        |schema, table, column| {
+                            guard.latest_classification_for_column_name(
+                                policy_connection_id,
+                                schema,
+                                table,
+                                column,
+                            )
+                        },
+                    )?;
+                }
+            }
+
+            let definition_hash = hash_policy_definition(&definition)?;
+            let policy = guard
+                .policies
+                .get_mut(&req.policy_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: req.policy_id.to_string(),
+                })?;
+            let next_ver = policy
+                .latest_version
+                .checked_add(1)
+                .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
+            policy.latest_version = next_ver;
+            policy.latest_version_state = Some(PolicyVersionState::Draft);
+
+            let pv = PolicyVersion {
+                id: Uuid::new_v4(),
+                policy_id: req.policy_id,
+                version: next_ver,
+                state: PolicyVersionState::Draft,
+                author_id: actor.id(),
+                author_display_name: None,
+                author_username: None,
+                definition,
+                definition_hash,
+                created_at: Timestamp::now(),
+                submitted_at: None,
+                finalized_at: None,
+            };
+            guard.insert_policy_version(pv.clone());
+            let enriched_pv = guard.enrich_policy_version(&pv);
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "schema_change.apply_to_draft".to_owned(),
+                resource_kind: "policy_version".to_owned(),
+                resource_id: pv.id.to_string(),
+                metadata: json!({
+                    "policy_id": req.policy_id,
+                    "policy_name": policy_name,
+                    "version": next_ver,
+                    "base_version": base_ver,
+                    "definition_hash": pv.definition_hash,
+                    "schema_change_ids": deduped_ids,
+                }),
+            };
+
+            Ok((
+                ApplySchemaChangesToDraftResponse {
+                    policy_id: req.policy_id,
+                    policy_name,
+                    base_version: Some(base_ver),
+                    draft_version: enriched_pv,
+                    applied_schema_change_ids: deduped_ids,
+                },
+                audit_event,
+            ))
         })
         .await
     }
@@ -11625,8 +12187,10 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<crate::preview::PolicyPreviewContext> {
         use std::collections::BTreeSet;
 
-        use crate::models::{MAX_PREVIEW_SAMPLES, PreviewSampleSource};
-        use crate::preview::{ColumnCachedSamples, PolicyPreviewContext, validate_preview_request};
+        use crate::models::{MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PreviewSampleSource};
+        use crate::preview::{
+            ColumnCachedSamples, PolicyPreviewContext, TableCachedRows, validate_preview_request,
+        };
 
         // Defense-in-depth RBAC enforcement inside the store boundary prior to any sample access
         // or audit append.
@@ -11665,6 +12229,7 @@ impl MetadataStore for InMemoryStore {
             catalog_columns,
             catalog_classifications,
             column_samples,
+            table_rows,
             unmasked_access_records,
         ) = {
             let guard = self.read()?;
@@ -11785,12 +12350,56 @@ impl MetadataStore for InMemoryStore {
                 }
             }
 
+            let mut table_rows: Option<TableCachedRows> = None;
+            if let Some(sid) = snapshot_id {
+                let table_key = (sid, table_ref.clone());
+                if req.use_unmasked
+                    && let Some(unmasked_tbl) = guard.table_unmasked_samples.get(&table_key)
+                    && !unmasked_tbl.rows.expose_secret().is_empty()
+                {
+                    let capped: Vec<Vec<Option<String>>> = unmasked_tbl
+                        .rows
+                        .expose_secret()
+                        .iter()
+                        .take(MAX_PREVIEW_ROWS)
+                        .cloned()
+                        .collect();
+                    let row_count = capped.len();
+                    for col_name in &unmasked_tbl.columns {
+                        if target_col_names.contains(col_name.as_str()) {
+                            unmasked_access_records.push((col_name.clone(), row_count));
+                        }
+                    }
+                    table_rows = Some(TableCachedRows {
+                        source: PreviewSampleSource::CatalogUnmasked,
+                        columns: unmasked_tbl.columns.clone(),
+                        rows: Sensitive::new(Zeroizing::new(capped)),
+                    });
+                } else if let Some(masked_tbl) = guard.table_masked_samples.get(&table_key)
+                    && !masked_tbl.rows.expose_secret().is_empty()
+                {
+                    let capped: Vec<Vec<Option<String>>> = masked_tbl
+                        .rows
+                        .expose_secret()
+                        .iter()
+                        .take(MAX_PREVIEW_ROWS)
+                        .cloned()
+                        .collect();
+                    table_rows = Some(TableCachedRows {
+                        source: PreviewSampleSource::CatalogMasked,
+                        columns: masked_tbl.columns.clone(),
+                        rows: Sensitive::new(Zeroizing::new(capped)),
+                    });
+                }
+            }
+
             (
                 policy.environment,
                 snapshot_id,
                 catalog_columns,
                 catalog_classifications,
                 column_samples,
+                table_rows,
                 unmasked_access_records,
             )
         };
@@ -11831,6 +12440,7 @@ impl MetadataStore for InMemoryStore {
             catalog_columns,
             catalog_classifications,
             column_samples,
+            table_rows,
             audit_entry_id,
         })
     }
@@ -22931,6 +23541,7 @@ mod tests {
                         match_rate: None,
                         masked_samples: Vec::new(),
                     }],
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -24933,6 +25544,7 @@ mod tests {
             backup_lsn: None,
             tables: vec![],
             suggestions: vec![],
+            table_samples: Vec::new(),
         };
         let completed_first = store
             .complete_discovery_job(&op, j1.id, complete_req.clone())
@@ -25203,6 +25815,7 @@ mod tests {
                     backup_lsn: None,
                     tables: vec![],
                     suggestions: vec![],
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -25767,6 +26380,7 @@ mod tests {
             },
             column: Some("email".to_owned()),
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -25821,6 +26435,7 @@ mod tests {
                     backup_lsn: None,
                     tables: vec![],
                     suggestions: vec![],
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -25853,6 +26468,7 @@ mod tests {
                         match_rate: Some(0.9),
                         masked_samples: vec!["a***@example.test".to_owned()],
                     }],
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -26211,6 +26827,7 @@ mod tests {
             },
             column: Some("email".to_owned()),
             row_rule_index: None,
+            row_filter: None,
             use_unmasked: false,
             reason: None,
         };
@@ -26254,6 +26871,7 @@ mod tests {
                         backup_lsn: None,
                         tables: vec![target_table.clone()],
                         suggestions: vec![],
+                        table_samples: Vec::new(),
                     },
                 )
                 .await
@@ -28030,6 +28648,7 @@ mod tests {
                     backup_lsn: None,
                     tables,
                     suggestions: Vec::new(),
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -28179,6 +28798,7 @@ mod tests {
                     backup_lsn: None,
                     tables: tables_a2,
                     suggestions: Vec::new(),
+                    table_samples: Vec::new(),
                 },
             )
             .await
@@ -28532,6 +29152,7 @@ mod tests {
                     backup_lsn: None,
                     tables: tables_v2,
                     suggestions: Vec::new(),
+                    table_samples: Vec::new(),
                 },
                 || async {
                     store
@@ -28607,6 +29228,7 @@ mod tests {
                 vec![(Uuid::new_v4(), "id", Some("public"))],
             )],
             suggestions: Vec::new(),
+            table_samples: Vec::new(),
         };
 
         let mut audit_count_after_first = 0usize;
@@ -28678,6 +29300,7 @@ mod tests {
                     backup_lsn: None,
                     tables: Vec::new(),
                     suggestions: Vec::new(),
+                    table_samples: Vec::new(),
                 },
                 || async {
                     store
@@ -28721,6 +29344,7 @@ mod tests {
                     backup_lsn: None,
                     tables: Vec::new(),
                     suggestions: Vec::new(),
+                    table_samples: Vec::new(),
                 },
                 || async {
                     store

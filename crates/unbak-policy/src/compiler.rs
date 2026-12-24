@@ -11,10 +11,15 @@ use unbak_types::LogicalType;
 use crate::error::{PolicyError, Result};
 use crate::model::{
     ClassificationLabel, ColumnRule, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
-    ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RowRule, TableMode, TablePolicy,
-    validate_link_group,
+    NoMatchFallback, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule,
+    RowRule, TableMode, TablePolicy, validate_link_group,
 };
 use crate::predicate::RowPredicate;
+use crate::regex_mask::{
+    RegexMaskValidationError, compile_and_inspect_regex_pattern,
+    validate_lower_env_regex_mask_rule, validate_regex_group_leaf_action,
+    validate_regex_rules_bounds,
+};
 use crate::semi_structured::{
     SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,
     validate_lower_env_semi_structured_rule, validate_semi_structured_path_entry,
@@ -657,6 +662,13 @@ fn map_semi_structured_error(
                 ),
             }
         }
+        SemiStructuredValidationError::NestedRegexMaskForbidden { index, .. } => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!("nested `regex_mask` is forbidden at path_rules[{index}]"),
+            }
+        }
         SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, .. }
         | SemiStructuredValidationError::LowerEnvSubRuleForbidden { label, .. } => {
             PolicyError::LowerEnvKeepForbidden {
@@ -665,6 +677,36 @@ fn map_semi_structured_error(
                 label,
             }
         }
+    }
+}
+
+fn is_lower_env_regex_mask_forbidden(
+    label: ClassificationLabel,
+    regex_rules: &[RegexMaskRule],
+    on_no_match: NoMatchFallback,
+) -> bool {
+    validate_lower_env_regex_mask_rule(label, regex_rules, on_no_match).is_err()
+}
+
+fn map_regex_mask_error(
+    table_name: &str,
+    col_name: &str,
+    err: RegexMaskValidationError,
+) -> PolicyError {
+    match err {
+        RegexMaskValidationError::LowerEnvNoMatchFallbackForbidden { label, .. }
+        | RegexMaskValidationError::LowerEnvSubRuleForbidden { label, .. } => {
+            PolicyError::LowerEnvKeepForbidden {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                label,
+            }
+        }
+        other => PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: other.to_string(),
+        },
     }
 }
 
@@ -690,6 +732,11 @@ fn enforce_lower_env_rule(
                 path_rules,
                 on_parse_error,
             } => is_lower_env_semi_structured_forbidden(label, path_rules, *on_parse_error),
+            ColumnRule::RegexMask {
+                regex_rules,
+                on_no_match,
+                ..
+            } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
             _ => false,
         },
         ClassificationLabel::Secret => match rule {
@@ -705,6 +752,11 @@ fn enforce_lower_env_rule(
                 path_rules,
                 on_parse_error,
             } => is_lower_env_semi_structured_forbidden(label, path_rules, *on_parse_error),
+            ColumnRule::RegexMask {
+                regex_rules,
+                on_no_match,
+                ..
+            } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
             _ => false,
         },
         ClassificationLabel::PhiQuasi
@@ -922,6 +974,45 @@ fn validate_column_rule(
             }
             Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
         }
+        ColumnRule::CharacterScramble {
+            consistent,
+            key_ref,
+            ..
+        } => {
+            require_utf8(table_name, col_meta, "character_scramble")?;
+            if *consistent {
+                let kr = key_ref.as_deref().unwrap_or("");
+                require_key_ref(
+                    table_name,
+                    &col_meta.name,
+                    "character_scramble",
+                    kr,
+                    required_key_refs,
+                )?;
+                let effective_entity = entity_override
+                    .cloned()
+                    .or(default_entity)
+                    .unwrap_or(EntityType::Patient);
+                Ok((
+                    col_meta.logical_type.clone(),
+                    col_meta.nullable,
+                    Some(effective_entity),
+                    None,
+                    None,
+                ))
+            } else {
+                if let Some(kr) = key_ref.as_deref()
+                    && !kr.trim().is_empty()
+                {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason: "`character_scramble` cannot specify `key_ref` when `consistent` is false".to_owned(),
+                    });
+                }
+                Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
+            }
+        }
         ColumnRule::Tokenize {
             key_ref,
             format_preserving,
@@ -1017,6 +1108,20 @@ fn validate_column_rule(
             entity_keys,
             required_key_refs,
         ),
+        ColumnRule::RegexMask {
+            regex_rules,
+            on_no_match,
+            ..
+        } => validate_regex_mask(
+            table_name,
+            col_meta,
+            regex_rules,
+            *on_no_match,
+            entity_override,
+            default_entity.as_ref(),
+            entity_keys,
+            required_key_refs,
+        ),
     }
 }
 
@@ -1094,9 +1199,11 @@ fn validate_semi_structured_mask(
         .map_err(|err| map_semi_structured_error(table_name, &col_meta.name, err))?;
 
         match path_rule.rule.as_ref() {
-            ColumnRule::JsonMask { .. } | ColumnRule::XmlMask { .. } => {
+            ColumnRule::JsonMask { .. }
+            | ColumnRule::XmlMask { .. }
+            | ColumnRule::RegexMask { .. } => {
                 unreachable!(
-                    "nested semi-structured masks are rejected by validate_semi_structured_path_entry"
+                    "nested composite masks are rejected by validate_semi_structured_path_entry"
                 )
             }
             ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null => {}
@@ -1107,6 +1214,40 @@ fn validate_semi_structured_mask(
                         column: col_meta.name.clone(),
                         reason: format!(
                             "`redact` keep_last at path_rules[{idx}] must be <= {MAX_REDACT_KEEP_LAST} (got {keep_last})"
+                        ),
+                    });
+                }
+            }
+            ColumnRule::CharacterScramble {
+                consistent,
+                key_ref,
+                ..
+            } => {
+                if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    require_key_ref(
+                        table_name,
+                        &col_meta.name,
+                        "character_scramble",
+                        kr,
+                        required_key_refs,
+                    )?;
+                    if resolved_entity.is_none() {
+                        resolved_entity = Some(
+                            entity_override
+                                .cloned()
+                                .or_else(|| default_entity.cloned())
+                                .unwrap_or(EntityType::Patient),
+                        );
+                    }
+                } else if let Some(kr) = key_ref.as_deref()
+                    && !kr.trim().is_empty()
+                {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason: format!(
+                            "`character_scramble` at path_rules[{idx}] cannot specify `key_ref` when `consistent` is false"
                         ),
                     });
                 }
@@ -1197,6 +1338,202 @@ fn validate_semi_structured_mask(
     }
 
     let nullable = col_meta.nullable || matches!(on_parse_error, ParseErrorFallback::Null);
+    Ok((
+        col_meta.logical_type.clone(),
+        nullable,
+        resolved_entity,
+        resolved_key_col,
+        None,
+    ))
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn validate_regex_mask(
+    table_name: &str,
+    col_meta: &ColumnMeta,
+    regex_rules: &[RegexMaskRule],
+    on_no_match: NoMatchFallback,
+    entity_override: Option<&EntityType>,
+    default_entity: Option<&EntityType>,
+    entity_keys: &BTreeMap<EntityType, String>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<ValidatedColumnRule> {
+    require_utf8(table_name, col_meta, "regex_mask")?;
+
+    validate_regex_rules_bounds(regex_rules.len())
+        .map_err(|err| map_regex_mask_error(table_name, &col_meta.name, err))?;
+
+    let mut resolved_entity: Option<EntityType> = None;
+    let mut resolved_key_col: Option<String> = None;
+
+    for (rule_idx, regex_rule) in regex_rules.iter().enumerate() {
+        let (_compiled, top_level_groups) =
+            compile_and_inspect_regex_pattern(rule_idx, &regex_rule.pattern)
+                .map_err(|err| map_regex_mask_error(table_name, &col_meta.name, err))?;
+
+        if regex_rule.group_rules.len() != top_level_groups.len() {
+            return Err(map_regex_mask_error(
+                table_name,
+                &col_meta.name,
+                RegexMaskValidationError::CaptureGroupCountMismatch {
+                    index: rule_idx,
+                    expected: top_level_groups.len(),
+                    actual: regex_rule.group_rules.len(),
+                },
+            ));
+        }
+
+        for (group_idx, sub_rule) in regex_rule.group_rules.iter().enumerate() {
+            validate_regex_group_leaf_action(
+                rule_idx,
+                group_idx,
+                SemiStructuredLeafAction::from(sub_rule),
+            )
+            .map_err(|err| map_regex_mask_error(table_name, &col_meta.name, err))?;
+
+            match sub_rule {
+                ColumnRule::JsonMask { .. }
+                | ColumnRule::XmlMask { .. }
+                | ColumnRule::RegexMask { .. } => {
+                    unreachable!(
+                        "nested composite masks are rejected by validate_regex_group_leaf_action"
+                    )
+                }
+                ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null => {}
+                ColumnRule::Redact { keep_last, .. } => {
+                    if *keep_last > MAX_REDACT_KEEP_LAST {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name.to_owned(),
+                            column: col_meta.name.clone(),
+                            reason: format!(
+                                "`redact` keep_last at regex_rules[{rule_idx}].group_rules[{group_idx}] must be <= {MAX_REDACT_KEEP_LAST} (got {keep_last})"
+                            ),
+                        });
+                    }
+                }
+                ColumnRule::CharacterScramble {
+                    consistent,
+                    key_ref,
+                    ..
+                } => {
+                    if *consistent {
+                        let kr = key_ref.as_deref().unwrap_or("");
+                        require_key_ref(
+                            table_name,
+                            &col_meta.name,
+                            "character_scramble",
+                            kr,
+                            required_key_refs,
+                        )?;
+                        if resolved_entity.is_none() {
+                            resolved_entity = Some(
+                                entity_override
+                                    .cloned()
+                                    .or_else(|| default_entity.cloned())
+                                    .unwrap_or(EntityType::Patient),
+                            );
+                        }
+                    } else if let Some(kr) = key_ref.as_deref()
+                        && !kr.trim().is_empty()
+                    {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name.to_owned(),
+                            column: col_meta.name.clone(),
+                            reason: format!(
+                                "`character_scramble` at regex_rules[{rule_idx}].group_rules[{group_idx}] cannot specify `key_ref` when `consistent` is false"
+                            ),
+                        });
+                    }
+                }
+                ColumnRule::Tokenize { key_ref, .. } => {
+                    require_key_ref(
+                        table_name,
+                        &col_meta.name,
+                        "tokenize",
+                        key_ref,
+                        required_key_refs,
+                    )?;
+                    if resolved_entity.is_none() {
+                        resolved_entity = Some(
+                            entity_override
+                                .cloned()
+                                .or_else(|| default_entity.cloned())
+                                .unwrap_or(EntityType::Patient),
+                        );
+                    }
+                }
+                ColumnRule::Fake { key_ref, .. } => {
+                    require_key_ref(
+                        table_name,
+                        &col_meta.name,
+                        "fake",
+                        key_ref,
+                        required_key_refs,
+                    )?;
+                    let (effective, key_col) = resolve_entity_key(
+                        table_name,
+                        &col_meta.name,
+                        entity_override.cloned().or_else(|| default_entity.cloned()),
+                        entity_keys,
+                    )?;
+                    resolved_entity = Some(effective);
+                    resolved_key_col = Some(key_col);
+                }
+                ColumnRule::DateShift {
+                    key_ref,
+                    max_days,
+                    entity_type,
+                    ..
+                } => {
+                    require_key_ref(
+                        table_name,
+                        &col_meta.name,
+                        "date_shift",
+                        key_ref,
+                        required_key_refs,
+                    )?;
+                    if *max_days == 0 {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name.to_owned(),
+                            column: col_meta.name.clone(),
+                            reason: format!(
+                                "`date_shift` at regex_rules[{rule_idx}].group_rules[{group_idx}] requires max_days >= 1"
+                            ),
+                        });
+                    }
+                    if let Some(ent) = entity_type {
+                        ent.validate()?;
+                    }
+                    let preferred = entity_type
+                        .clone()
+                        .or_else(|| entity_override.cloned())
+                        .or_else(|| default_entity.cloned());
+                    let (effective, key_col) =
+                        resolve_entity_key(table_name, &col_meta.name, preferred, entity_keys)?;
+                    resolved_entity = Some(effective);
+                    resolved_key_col = Some(key_col);
+                }
+                ColumnRule::Generalize { mode } => {
+                    if let GeneralizeMode::Bucket(width) = mode
+                        && *width < 2
+                    {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name.to_owned(),
+                            column: col_meta.name.clone(),
+                            reason: format!(
+                                "`generalize(bucket)` width at regex_rules[{rule_idx}].group_rules[{group_idx}] must be at least 2"
+                            ),
+                        });
+                    }
+                }
+                ColumnRule::Cast(target) => {
+                    target.validate()?;
+                }
+            }
+        }
+    }
+
+    let nullable = col_meta.nullable || matches!(on_no_match, NoMatchFallback::Null);
     Ok((
         col_meta.logical_type.clone(),
         nullable,
