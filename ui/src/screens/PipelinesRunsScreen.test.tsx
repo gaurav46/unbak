@@ -7787,4 +7787,249 @@ describe('PipelinesRunsScreen', () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it('supports searchable table filtering, Select all/Clear, zero-table validation, and selective Run with Options submission', async () => {
+    const startRequests: Array<{ pipelineId: string; body: Record<string, unknown> }> = [];
+    server.use(
+      http.post(`${API_BASE}/pipelines/:id/runs`, async ({ request, params }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        startRequests.push({ pipelineId: String(params.id), body });
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8000-000000009001',
+            pipeline_id: String(params.id),
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8000-000000000021',
+            snapshot_id: null,
+            status: 'planned',
+            read_mode: 'selective',
+            stage_id: 'stage-9001',
+            commit_id: null,
+            key_versions: {},
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: '00000000-0000-4000-8000-000000000002',
+            started_at: '2026-04-01T00:00:00Z',
+            finished_at: null,
+            partitions_total: 4,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: [],
+            destination_targets: [],
+            selected_tables: Array.isArray(body.selected_tables) ? body.selected_tables : undefined,
+            policy_tables_total: 2,
+            partitions: [],
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const optionsBtn = await screen.findByRole('button', {
+      name: /run with options clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(optionsBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const checklist = await within(dialog).findByRole('group', {
+      name: /policy tables checklist/i,
+    });
+    const initialCheckboxes = within(checklist).getAllByRole('checkbox');
+    expect(initialCheckboxes.length).toBeGreaterThanOrEqual(2);
+    for (const cb of initialCheckboxes) {
+      expect(cb).toBeChecked();
+    }
+
+    // Clear disables submit and shows inline validation message.
+    await user.click(within(dialog).getByRole('button', { name: /^clear$/i }));
+    expect(
+      within(dialog).getByText(/select at least one table to start a run/i),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /start run/i })).toBeDisabled();
+
+    // Filter by table name and Select all matching rows.
+    const filterInput = within(dialog).getByRole('textbox', {
+      name: /filter tables by schema or name/i,
+    });
+    await user.click(filterInput);
+    await user.paste('Patients');
+
+    const filteredCheckboxes = within(checklist).getAllByRole('checkbox');
+    expect(filteredCheckboxes).toHaveLength(1);
+    await user.click(within(dialog).getByRole('button', { name: /^select all$/i }));
+    expect(filteredCheckboxes[0]).toBeChecked();
+
+    // Clear filter and verify strict subset button label + payload.
+    await user.clear(filterInput);
+    const submitSelectiveBtn = within(dialog).getByRole('button', {
+      name: /start selective run/i,
+    });
+    expect(submitSelectiveBtn).toBeEnabled();
+    await user.click(submitSelectiveBtn);
+
+    await waitFor(() => {
+      expect(startRequests).toHaveLength(1);
+    });
+    expect(startRequests[0]?.body.selected_tables).toEqual(['dbo.Patients']);
+  });
+
+  it('opens Run with Options pre-scoped from Refresh table on a committed run and shows selective scope badges', async () => {
+    const committedRunId = '00000000-0000-4000-800c-000000009100';
+    const selectiveRunId = '00000000-0000-4000-800c-000000009101';
+    const pipelineId = PIPELINE_CLINICAL;
+    const committedRun = {
+      id: committedRunId,
+      pipeline_id: pipelineId,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8003-000000000002',
+      snapshot_id: null,
+      status: 'committed',
+      read_mode: 'selective',
+      stage_id: 'stage-9100',
+      commit_id: 'commit-9100',
+      key_versions: {},
+      rows_in: 2000,
+      rows_out: 2000,
+      bytes_written: 120000,
+      triggered_by: '00000000-0000-4000-8000-000000000002',
+      started_at: '2026-04-01T00:00:00Z',
+      finished_at: '2026-04-01T00:02:00Z',
+      partitions_total: 2,
+      partitions_completed: 2,
+      data_committed: true,
+      post_job_results: [],
+      destination_targets: [],
+      policy_tables_total: 2,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000009101',
+          run_id: committedRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-1',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#0',
+            rows_in: 1000,
+            rows_out: 1000,
+            bytes_written: 60000,
+            artifact_ids: ['a1'],
+          },
+          started_at: '2026-04-01T00:00:05Z',
+          finished_at: '2026-04-01T00:01:00Z',
+        },
+        {
+          id: '00000000-0000-4000-800d-000000009102',
+          run_id: committedRunId,
+          partition_id: 'dbo.Encounters#0',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-1',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Encounters#0',
+            rows_in: 1000,
+            rows_out: 1000,
+            bytes_written: 60000,
+            artifact_ids: ['a2'],
+          },
+          started_at: '2026-04-01T00:00:05Z',
+          finished_at: '2026-04-01T00:01:30Z',
+        },
+      ],
+    };
+
+    const runsStore: Array<
+      Omit<typeof committedRun, 'commit_id' | 'finished_at'> & {
+        commit_id: string | null;
+        finished_at: string | null;
+        selected_tables?: string[];
+      }
+    > = [committedRun];
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage(runsStore))),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const match = runsStore.find((r) => r.id === String(params.id));
+        return match
+          ? HttpResponse.json(match)
+          : HttpResponse.json(
+              { error: { code: 'not_found', message: 'not found' } },
+              { status: 404 },
+            );
+      }),
+      http.post(`${API_BASE}/pipelines/:id/runs`, async ({ request, params }) => {
+        const body = (await request.json()) as { selected_tables?: string[] };
+        const created = {
+          ...committedRun,
+          id: selectiveRunId,
+          pipeline_id: String(params.id),
+          status: 'planned',
+          data_committed: false,
+          finished_at: null,
+          commit_id: null,
+          selected_tables: body.selected_tables,
+          policy_tables_total: 2,
+          partitions_total: 4,
+          partitions_completed: 0,
+          partitions: committedRun.partitions.slice(0, 1),
+        };
+        runsStore.unshift(created);
+        return HttpResponse.json(created, { status: 201 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Open the committed run from Run History.
+    const runsTable = await screen.findByRole('table', { name: /run history/i });
+    const committedRow = within(runsTable)
+      .getAllByRole('row')
+      .find((row) => /committed/i.test(row.textContent ?? ''));
+    expect(committedRow).toBeDefined();
+    await user.click(within(committedRow!).getAllByRole('button')[0]!);
+
+    // Click Refresh table on dbo.Patients in By table rollup.
+    const refreshBtn = await screen.findByRole('button', {
+      name: /^refresh table dbo\.Patients$/i,
+    });
+    await user.click(refreshBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const countLabel = await within(dialog).findByTestId('run-options-table-count');
+    expect(countLabel.textContent).toMatch(/^1 of \d+ tables selected$/);
+
+    const checklist = within(dialog).getByRole('group', { name: /policy tables checklist/i });
+    const patientsCheckbox = within(checklist).getByRole('checkbox', { name: /dbo\.Patients/i });
+    expect(patientsCheckbox).toBeChecked();
+
+    await user.click(within(dialog).getByRole('button', { name: /start selective run/i }));
+
+    // The newly started selective run should show a compact scope badge in Run Details and Run History.
+    const detailBadge = await screen.findByTestId('run-detail-scope-badge');
+    expect(detailBadge.textContent).toBe('1 of 2 tables');
+    const historyBadge = await screen.findByTestId(`run-scope-badge-${selectiveRunId}`);
+    expect(historyBadge.textContent).toBe('1 of 2 tables');
+  });
 });

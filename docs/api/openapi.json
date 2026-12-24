@@ -5995,6 +5995,13 @@
               "null"
             ]
           },
+          "policy_tables_total": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "policy_version_id": {
             "format": "uuid",
             "type": "string"
@@ -6015,6 +6022,15 @@
           "rows_out": {
             "minimum": 0,
             "type": "integer"
+          },
+          "selected_tables": {
+            "items": {
+              "type": "string"
+            },
+            "type": [
+              "array",
+              "null"
+            ]
           },
           "snapshot_id": {
             "format": "uuid",
@@ -6798,6 +6814,16 @@
             "minimum": 1,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "selected_tables": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": [
+              "array",
               "null"
             ]
           },

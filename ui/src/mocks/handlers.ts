@@ -2195,18 +2195,32 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
   return 'committed';
 }
 
-function partitionsFor(pipelineId: string, partitionCount: number) {
+function qualifiedTableName(schemaName: string, tableName: string): string {
+  return schemaName ? `${schemaName}.${tableName}` : tableName;
+}
+
+function partitionsFor(
+  pipelineId: string,
+  partitionCount: number,
+  selectedTables?: readonly string[] | null,
+) {
   const pipeline = state.pipelines.find((p) => p.id === pipelineId);
   if (!pipeline) throw notFound('pipeline', pipelineId);
   const pv = findVersion(pipeline.policy_id, pipeline.policy_version);
-  const perTable = Math.max(
-    1,
-    Math.floor(partitionCount / Math.max(1, pv.definition.tables.length)),
-  );
+  const selectedSet = selectedTables ? new Set(selectedTables) : null;
+  const activeTables = selectedSet
+    ? pv.definition.tables.filter((t) =>
+        selectedSet.has(qualifiedTableName(t.schema_name, t.table_name)),
+      )
+    : pv.definition.tables;
+  const perTable = selectedSet
+    ? Math.max(1, partitionCount)
+    : Math.max(1, Math.floor(partitionCount / Math.max(1, activeTables.length)));
   return {
     pipeline,
     pv,
-    specs: pv.definition.tables.flatMap((t) =>
+    activeTables,
+    specs: activeTables.flatMap((t) =>
       Array.from({ length: perTable }, (_, i) => ({
         schema: t.schema_name,
         table: t.table_name,
@@ -7634,10 +7648,38 @@ export const handlers: HttpHandler[] = [
     async ({ request, params, caller }) => {
       requirePermission(caller, 'runs:execute');
       const body = await jsonBody<StartRunRequest>(request);
-      const { pipeline, pv, specs } = partitionsFor(params.id ?? '', body.partition_count ?? 4);
-      if (pv.state !== 'approved') {
-        throw validation(`run requires an approved policy version (v${pv.version} is ${pv.state})`);
+      const rawSelected = body.selected_tables ?? null;
+      const basePipeline = state.pipelines.find((p) => p.id === (params.id ?? ''));
+      if (!basePipeline) throw notFound('pipeline', params.id ?? '');
+      const basePv = findVersion(basePipeline.policy_id, basePipeline.policy_version);
+      if (basePv.state !== 'approved') {
+        throw validation(
+          `run requires an approved policy version (v${basePv.version} is ${basePv.state})`,
+        );
       }
+      if (rawSelected !== null) {
+        if (rawSelected.length === 0) {
+          throw badRequest('selected_tables must contain at least one table');
+        }
+        const allowed = new Set(
+          basePv.definition.tables.map((t) => qualifiedTableName(t.schema_name, t.table_name)),
+        );
+        const seen = new Set<string>();
+        for (const tableId of rawSelected) {
+          if (seen.has(tableId)) {
+            throw badRequest(`duplicate table in selected_tables: \`${tableId}\``);
+          }
+          if (!allowed.has(tableId)) {
+            throw badRequest(`unknown table in selected_tables: \`${tableId}\``);
+          }
+          seen.add(tableId);
+        }
+      }
+      const { pipeline, pv, activeTables, specs } = partitionsFor(
+        params.id ?? '',
+        body.partition_count ?? 4,
+        rawSelected,
+      );
       if (pipeline.drift_policy !== 'warn') {
         const blocking = state.schemaChanges.filter((c) => {
           if (c.connection_id !== pipeline.connection_id || c.status !== 'unresolved') return false;
@@ -7672,10 +7714,10 @@ export const handlers: HttpHandler[] = [
         finished_at: null,
       }));
       const keyNames = new Set(
-        pv.definition.tables.flatMap((t) => t.columns.map((c) => c.key_name).filter(Boolean)),
+        activeTables.flatMap((t) => t.columns.map((c) => c.key_name).filter(Boolean)),
       );
       const sink = state.sinks.find((s) => s.id === pipeline.sink_id);
-      const destinationTargets = pv.definition.tables.map((t) => {
+      const destinationTargets = activeTables.map((t) => {
         const resolved = resolveDestinationTarget(
           { schema_name: t.schema_name, table_name: t.table_name },
           {
@@ -7693,6 +7735,7 @@ export const handlers: HttpHandler[] = [
           destination_table: resolved.destinationTable,
         };
       });
+      const policyTablesTotal = pv.definition.tables.length;
       const run: Run = {
         id: runId,
         pipeline_id: pipeline.id,
@@ -7700,7 +7743,7 @@ export const handlers: HttpHandler[] = [
         policy_version_id: pv.id,
         snapshot_id: body.snapshot_id ?? null,
         status: 'planned',
-        read_mode: 'selective',
+        read_mode: activeTables.length <= 3 ? 'selective' : 'streaming',
         partitions_total: partitions.length,
         partitions_completed: 0,
         data_committed: false,
@@ -7709,6 +7752,8 @@ export const handlers: HttpHandler[] = [
         destination_namespace_format: pipeline.destination_namespace_format ?? null,
         destination_table_prefix: pipeline.destination_table_prefix ?? null,
         destination_targets: destinationTargets,
+        ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
+        policy_tables_total: policyTablesTotal,
         partitions,
         rows_in: 0,
         rows_out: 0,
@@ -7731,6 +7776,8 @@ export const handlers: HttpHandler[] = [
           pipeline_id: pipeline.id,
           policy_version_id: pv.id,
           partition_count: run.partitions.length,
+          selected_tables: rawSelected,
+          policy_tables_total: policyTablesTotal,
         },
       });
       emitMockEvent(caller, {

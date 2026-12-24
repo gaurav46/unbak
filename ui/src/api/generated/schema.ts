@@ -3380,12 +3380,14 @@ export interface components {
             /** Format: uuid */
             pipeline_id?: string | null;
             pipeline_name?: string | null;
+            policy_tables_total?: number | null;
             /** Format: uuid */
             policy_version_id: string;
             post_job_results: components["schemas"]["PostJobScriptExecution"][];
             read_mode: components["schemas"]["PlannedReadMode"];
             rows_in: number;
             rows_out: number;
+            selected_tables?: string[] | null;
             /** Format: uuid */
             snapshot_id?: string | null;
             stage_id?: string | null;
@@ -3583,6 +3585,7 @@ export interface components {
         };
         StartRunRequest: {
             partition_count?: number | null;
+            selected_tables?: string[] | null;
             /** Format: uuid */
             snapshot_id?: string | null;
         };

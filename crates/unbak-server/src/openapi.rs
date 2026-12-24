@@ -4548,6 +4548,8 @@ fn build_schemas() -> Value {
                 "destination_namespace_format": { "type": ["string", "null"] },
                 "destination_table_prefix": { "type": ["string", "null"] },
                 "destination_targets": { "type": "array", "items": ref_schema("RunDestinationTarget") },
+                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" } },
+                "policy_tables_total": { "type": ["integer", "null"], "minimum": 0 },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),
@@ -4558,7 +4560,8 @@ fn build_schemas() -> Value {
             "type": "object",
             "properties": {
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
-                "partition_count": { "type": ["integer", "null"], "minimum": 1, "maximum": 1024 }
+                "partition_count": { "type": ["integer", "null"], "minimum": 1, "maximum": 1024 },
+                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" }, "minItems": 1 }
             }
         }),
     );

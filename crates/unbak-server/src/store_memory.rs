@@ -1063,10 +1063,69 @@ fn validate_and_normalize_pipeline_naming(
     Ok(naming)
 }
 
+fn qualified_table_name(schema_name: &str, table_name: &str) -> String {
+    if schema_name.is_empty() {
+        table_name.to_owned()
+    } else {
+        format!("{schema_name}.{table_name}")
+    }
+}
+
+fn table_matches_selection(
+    schema_name: &str,
+    table_name: &str,
+    selected_tables: Option<&HashSet<String>>,
+) -> bool {
+    match selected_tables {
+        None => true,
+        Some(selected) => selected.contains(&qualified_table_name(schema_name, table_name)),
+    }
+}
+
+fn validate_selected_tables(
+    selected_tables: Option<Vec<String>>,
+    pv: &PolicyVersion,
+) -> Result<Option<(Vec<String>, HashSet<String>)>> {
+    let Some(requested) = selected_tables else {
+        return Ok(None);
+    };
+    if requested.is_empty() {
+        return Err(ServerError::BadRequest(
+            "selected_tables must contain at least one table".to_owned(),
+        ));
+    }
+
+    let allowed: HashSet<String> = pv
+        .definition
+        .tables
+        .iter()
+        .map(|t| qualified_table_name(&t.schema_name, &t.table_name))
+        .collect();
+
+    let mut seen = HashSet::with_capacity(requested.len());
+    let mut validated = Vec::with_capacity(requested.len());
+    for table_id in requested {
+        if !seen.insert(table_id.clone()) {
+            return Err(ServerError::BadRequest(format!(
+                "duplicate table in selected_tables: `{table_id}`"
+            )));
+        }
+        if !allowed.contains(&table_id) {
+            return Err(ServerError::BadRequest(format!(
+                "unknown table in selected_tables: `{table_id}`"
+            )));
+        }
+        validated.push(table_id);
+    }
+
+    Ok(Some((validated, seen)))
+}
+
 fn resolve_run_destination_targets(
     sink: Option<&SinkRecord>,
     pipeline: &Pipeline,
     pv: &PolicyVersion,
+    selected_tables: Option<&HashSet<String>>,
 ) -> Result<Vec<RunDestinationTarget>> {
     let Some(sink) = sink else {
         return Ok(Vec::new());
@@ -1078,8 +1137,15 @@ fn resolve_run_destination_targets(
         namespace_format: pipeline.destination_namespace_format.clone(),
         table_prefix: pipeline.destination_table_prefix.clone(),
     };
-    let mut targets = Vec::with_capacity(pv.definition.tables.len());
+    let mut targets = Vec::with_capacity(
+        selected_tables
+            .map(HashSet::len)
+            .unwrap_or(pv.definition.tables.len()),
+    );
     for table in &pv.definition.tables {
+        if !table_matches_selection(&table.schema_name, &table.table_name, selected_tables) {
+            continue;
+        }
         let source = TableId::new(table.schema_name.clone(), table.table_name.clone());
         let resolved = resolve_destination_target(&source, Some(&naming), default_ns, sink_kind)
             .map_err(|err| ServerError::BadRequest(err.to_string()))?;
@@ -3914,12 +3980,17 @@ impl StoreInner {
         pv: &PolicyVersion,
         partition_count: u32,
         max_attempts: u32,
+        selected_tables: Option<&HashSet<String>>,
     ) -> Result<PlannedRunPartitions> {
-        let (read_mode, planned) = plan_deterministic_partitions(source_kind, pv, partition_count)?;
+        let (read_mode, planned) =
+            plan_deterministic_partitions(source_kind, pv, partition_count, selected_tables)?;
 
         // Collect referenced key versions (IDs/versions only, never key material).
         let mut key_versions = BTreeMap::new();
         for table in &pv.definition.tables {
+            if !table_matches_selection(&table.schema_name, &table.table_name, selected_tables) {
+                continue;
+            }
             for col in &table.columns {
                 if let Some(key_name) = &col.key_name {
                     let version = self
@@ -4117,11 +4188,14 @@ impl StoreInner {
             pv,
             4,
             pipeline_snapshot.retry_max_attempts,
+            None,
         )?;
 
         let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+        let policy_tables_total = u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
         let sink = self.sinks.get(&pipeline_snapshot.sink_id);
-        let destination_targets = resolve_run_destination_targets(sink, pipeline_snapshot, pv)?;
+        let destination_targets =
+            resolve_run_destination_targets(sink, pipeline_snapshot, pv, None)?;
         let run = Run {
             id: run_id,
             pipeline_id: Some(pipeline_id),
@@ -4147,6 +4221,8 @@ impl StoreInner {
             destination_namespace_format: pipeline_snapshot.destination_namespace_format.clone(),
             destination_table_prefix: pipeline_snapshot.destination_table_prefix.clone(),
             destination_targets,
+            selected_tables: None,
+            policy_tables_total: Some(policy_tables_total),
             partitions: planned.partitions,
         };
         self.insert_run(run.clone());
@@ -6391,6 +6467,7 @@ impl InMemoryStore {
                 &pv,
                 run_partitions,
                 DEFAULT_RETRY_MAX_ATTEMPTS,
+                None,
             )
             .expect("plan partitions");
         let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
@@ -6419,6 +6496,8 @@ impl InMemoryStore {
             destination_namespace_format: None,
             destination_table_prefix: None,
             destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
             partitions: Vec::new(),
         });
 
@@ -6736,9 +6815,18 @@ fn plan_deterministic_partitions(
     source_kind: &str,
     policy_version: &PolicyVersion,
     partition_count: u32,
+    selected_tables: Option<&HashSet<String>>,
 ) -> Result<(PlannedReadMode, Vec<PlannedPartition>)> {
     let count = partition_count.clamp(1, 1024);
-    let mode = if policy_version.definition.tables.len() <= 3 {
+    let planned_table_count = policy_version
+        .definition
+        .tables
+        .iter()
+        .filter(|table| {
+            table_matches_selection(&table.schema_name, &table.table_name, selected_tables)
+        })
+        .count();
+    let mode = if planned_table_count <= 3 {
         PlannedReadMode::Selective
     } else {
         PlannedReadMode::Streaming
@@ -6746,6 +6834,9 @@ fn plan_deterministic_partitions(
 
     let mut out = Vec::new();
     for table in &policy_version.definition.tables {
+        if !table_matches_selection(&table.schema_name, &table.table_name, selected_tables) {
+            continue;
+        }
         let col_names: Vec<String> = table
             .columns
             .iter()
@@ -13009,7 +13100,7 @@ impl MetadataStore for InMemoryStore {
                     resource: "policy",
                     id: pipeline.policy_id.to_string(),
                 })?;
-            let (mode, planned) = plan_deterministic_partitions(&conn.kind, pv, 4)?;
+            let (mode, planned) = plan_deterministic_partitions(&conn.kind, pv, 4, None)?;
             let partition_ids: Vec<String> = planned.into_iter().map(|p| p.partition_id).collect();
             let partition_count = partition_ids.len();
 
@@ -13123,6 +13214,12 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
 
+                let validated_selection = validate_selected_tables(req.selected_tables, &pv)?;
+                let (selected_tables, selected_table_set) = match validated_selection {
+                    Some((list, set)) => (Some(list), Some(set)),
+                    None => (None, None),
+                };
+
                 let run_id = Uuid::new_v4();
                 let stage_id = format!("stage_{}", run_id.simple());
                 let planned = guard.plan_and_index_run_partitions(
@@ -13131,11 +13228,19 @@ impl MetadataStore for InMemoryStore {
                     &pv,
                     req.partition_count.unwrap_or(4),
                     pipeline.retry_max_attempts,
+                    selected_table_set.as_ref(),
                 )?;
 
                 let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+                let policy_tables_total =
+                    u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
                 let sink = guard.sinks.get(&pipeline.sink_id);
-                let destination_targets = resolve_run_destination_targets(sink, &pipeline, &pv)?;
+                let destination_targets = resolve_run_destination_targets(
+                    sink,
+                    &pipeline,
+                    &pv,
+                    selected_table_set.as_ref(),
+                )?;
                 let mut run = Run {
                     id: run_id,
                     pipeline_id: Some(pipeline_id),
@@ -13161,6 +13266,8 @@ impl MetadataStore for InMemoryStore {
                     destination_namespace_format: pipeline.destination_namespace_format.clone(),
                     destination_table_prefix: pipeline.destination_table_prefix.clone(),
                     destination_targets: destination_targets.clone(),
+                    selected_tables: selected_tables.clone(),
+                    policy_tables_total: Some(policy_tables_total),
                     partitions: Vec::new(),
                 };
                 guard.insert_run(run.clone());
@@ -13179,6 +13286,8 @@ impl MetadataStore for InMemoryStore {
                         "destination_namespace_format": pipeline.destination_namespace_format,
                         "destination_table_prefix": pipeline.destination_table_prefix,
                         "destination_targets": destination_targets,
+                        "selected_tables": selected_tables,
+                        "policy_tables_total": policy_tables_total,
                     }),
                 };
                 Ok((run, audit_event))
@@ -17742,6 +17851,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -19539,6 +19649,7 @@ mod tests {
                     StartRunRequest {
                         snapshot_id: None,
                         partition_count: Some(1),
+                        selected_tables: None,
                     },
                 )
                 .await
@@ -19613,6 +19724,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -20786,6 +20898,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -20835,6 +20948,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1024),
+                    selected_tables: None,
                 },
             )
             .await
@@ -20989,6 +21103,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -21175,6 +21290,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -21186,6 +21302,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -21306,6 +21423,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(3),
+                    selected_tables: None,
                 },
             )
             .await
@@ -21507,6 +21625,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(3),
+                    selected_tables: None,
                 },
             )
             .await
@@ -21665,6 +21784,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(3),
+                    selected_tables: None,
                 },
             )
             .await
@@ -21773,6 +21893,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(4),
+                    selected_tables: None,
                 },
             )
             .await
@@ -21887,6 +22008,8 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
                 });
             }
             assert!(guard.partitions.len() >= 10_244);
@@ -22733,6 +22856,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(3),
+                    selected_tables: None,
                 },
             )
             .await
@@ -22855,6 +22979,8 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
         };
 
         store
@@ -23011,6 +23137,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(3),
+                    selected_tables: None,
                 },
             )
             .await
@@ -23107,6 +23234,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -23223,6 +23351,8 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
                 });
             }
             assert!(
@@ -23342,6 +23472,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1_024),
+                    selected_tables: None,
                 },
             )
             .await
@@ -23415,6 +23546,8 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
                 });
                 expected_newest_first.push(hist_run_id);
             }
@@ -23505,6 +23638,8 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
                 });
                 expected_all_newest_first.push(run_id);
                 if pipe_id == pipeline.id {
@@ -23647,6 +23782,8 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
                 });
             }
         }
@@ -24763,6 +24900,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -24793,6 +24931,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -25734,6 +25873,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(3),
+                    selected_tables: None,
                 },
             )
             .await
@@ -25964,6 +26104,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -26181,6 +26322,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -26408,6 +26550,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(4),
+                    selected_tables: None,
                 },
             )
             .await
@@ -26669,6 +26812,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -26853,6 +26997,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(3),
+                    selected_tables: None,
                 },
             )
             .await
@@ -26864,6 +27009,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -28978,6 +29124,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: Some(valid_snapshot.id),
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -28994,6 +29141,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: Some(unknown_id),
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -29011,6 +29159,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: Some(other_snapshot.id),
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -30291,6 +30440,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -30466,6 +30616,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(partition_count),
+                    selected_tables: None,
                 },
             )
             .await
@@ -32311,6 +32462,8 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
         };
 
         // Insert active Planned run on (pipe_a, pv_a, t1).
@@ -32381,6 +32534,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -32476,6 +32630,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -32505,6 +32660,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -32567,6 +32723,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -32797,6 +32954,8 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
         };
 
         // Seed terminal runs with even smaller UUIDs to confirm they are ignored.
@@ -33016,6 +33175,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(2),
+                    selected_tables: None,
                 },
             )
             .await
@@ -33400,6 +33560,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -33861,6 +34022,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -34031,6 +34193,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: None,
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -35548,6 +35711,8 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
                 })
@@ -35619,6 +35784,8 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
                 })
@@ -36267,6 +36434,8 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
             key_versions: BTreeMap::new(),
             read_mode: PlannedReadMode::Streaming,
         };
@@ -36518,6 +36687,8 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
             partitions: Vec::new(),
         };
 
@@ -36799,6 +36970,8 @@ mod tests {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 destination_targets: Vec::new(),
+                selected_tables: None,
+                policy_tables_total: None,
                 partitions: Vec::new(),
             });
             guard.partitions.insert(
@@ -36948,6 +37121,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: Some(snap_a.id),
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -37051,6 +37225,7 @@ mod tests {
                 StartRunRequest {
                     snapshot_id: Some(snap_a.id),
                     partition_count: Some(1),
+                    selected_tables: None,
                 },
             )
             .await
@@ -37462,6 +37637,8 @@ mod tests {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 destination_targets: Vec::new(),
+                selected_tables: None,
+                policy_tables_total: None,
                 partitions: Vec::new(),
             });
             guard.partitions.insert(
@@ -37527,6 +37704,8 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
                     partitions: Vec::new(),
                 });
             }
