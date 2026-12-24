@@ -99,6 +99,7 @@ import { buildDefaultScreenAction } from '../lib/screenAccess';
 
 interface ConnectionsSnapshotsScreenProps {
   selectedConnectionId?: string | null;
+  selectedSinkId?: string | null;
   onInspectSnapshot: (selection: SnapshotSelection) => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
@@ -108,6 +109,7 @@ interface ConnectionsSnapshotsScreenProps {
 
 export function ConnectionsSnapshotsScreen({
   selectedConnectionId = null,
+  selectedSinkId = null,
   onInspectSnapshot,
   onSelectScreen,
   onNavigate,
@@ -1140,6 +1142,7 @@ export function ConnectionsSnapshotsScreen({
           canRegister={canRegister}
           keysById={keysById}
           crud={sinkCrud}
+          selectedItemId={selectedSinkId}
           renderFields={({
             idPrefix,
             value,

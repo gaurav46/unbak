@@ -246,7 +246,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'key_updated':
     case 'key_deleted':
     case 'key_rotated':
-      return [opTarget(['keys']), auditTarget()];
+      return [opTarget(['keys']), opTarget(['connections', 'credential-keys']), auditTarget()];
     case 'pqc_keys_rotated':
       return [opTarget(['crypto', 'pqc-keys']), auditTarget()];
     case 'notification_channel_created':

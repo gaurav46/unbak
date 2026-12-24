@@ -1618,14 +1618,18 @@ export function useKeyMetadata(enabled = true) {
   });
 }
 
+function invalidateKeyQueries(queryClient: QueryClient) {
+  void queryClient.invalidateQueries({ queryKey: ['keys'] });
+  void queryClient.invalidateQueries({ queryKey: ['connections', 'credential-keys'] });
+  void queryClient.invalidateQueries({ queryKey: ['audit'] });
+}
+
 export function useCreateKey() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateSecretRequest) => apiCall('post', '/keys', { body }),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['keys'] });
-      void queryClient.invalidateQueries({ queryKey: ['connections', 'credential-keys'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      invalidateKeyQueries(queryClient);
     },
   });
 }
@@ -1636,8 +1640,7 @@ export function useUpdateKey() {
     mutationFn: ({ secretId, body }: { secretId: string; body: UpdateSecretRequest }) =>
       apiCall('patch', '/keys/{id}', { path: { id: secretId }, body }),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['keys'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      invalidateKeyQueries(queryClient);
     },
   });
 }
@@ -1647,8 +1650,7 @@ export function useDeleteKey() {
   return useMutation({
     mutationFn: (secretId: string) => apiCall('delete', '/keys/{id}', { path: { id: secretId } }),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['keys'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      invalidateKeyQueries(queryClient);
     },
   });
 }
@@ -1659,9 +1661,7 @@ export function useRotateKey() {
     mutationFn: ({ secretId, body }: { secretId: string; body: RotateSecretRequest }) =>
       apiCall('post', '/keys/{id}/rotate', { path: { id: secretId }, body }),
     onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['keys'] });
-      void queryClient.invalidateQueries({ queryKey: ['connections', 'credential-keys'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      invalidateKeyQueries(queryClient);
     },
   });
 }

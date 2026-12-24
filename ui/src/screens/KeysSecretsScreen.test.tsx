@@ -843,7 +843,10 @@ describe('KeysSecretsScreen', () => {
       '/connections?connectionId=00000000-0000-4000-8002-000000000001',
     );
     const sinkLink = screen.getByRole('link', { name: /sink: analytics-clickhouse/i });
-    expect(sinkLink).toHaveAttribute('href', '/connections');
+    expect(sinkLink).toHaveAttribute(
+      'href',
+      '/connections?sinkId=00000000-0000-4000-8015-000000000001',
+    );
     const policyLink = screen.getByRole('link', { name: /policy: lower-env clinical de-id/i });
     expect(policyLink).toHaveAttribute(
       'href',

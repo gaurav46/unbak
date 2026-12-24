@@ -627,6 +627,7 @@ function AuthenticatedWorkspaceContent({
           {activeScreen === 'connections' && (
             <ConnectionsSnapshotsScreen
               selectedConnectionId={route.params.connectionId ?? null}
+              selectedSinkId={route.params.sinkId ?? null}
               onInspectSnapshot={handleInspectSnapshot}
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}

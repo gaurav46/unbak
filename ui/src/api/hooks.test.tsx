@@ -27,9 +27,11 @@ import {
   useBulkResolveSchemaChanges,
   useCatalog,
   useCreateConnection,
+  useCreateKey,
   useCreatePolicy,
   useCreatePolicyVersion,
   useDeleteConnection,
+  useDeleteKey,
   useDeletePipeline,
   useDeleteSampleDataset,
   useDiscoveryJobs,
@@ -41,12 +43,14 @@ import {
   useProbeJob,
   useRetryFailedPartitions,
   useReviewClassifications,
+  useRotateKey,
   useRun,
   useRunLogs,
   useSeedSampleDataset,
   useStartRun,
   useSubmitPolicyVersion,
   useUpdateConnection,
+  useUpdateKey,
   useUpdatePipeline,
 } from './hooks';
 import * as privacySummaryLib from '../lib/privacySummary';
@@ -2324,5 +2328,77 @@ describe('Sample dataset mutation cache synchronization', () => {
     expect(
       queryClient.getQueryData(['snapshots', sampleSnapshotId, 'classifications']),
     ).toBeUndefined();
+  });
+});
+
+describe('key mutation cache invalidation', () => {
+  it('invalidates keys, connections credential-keys, and audit on create, update, delete, and rotate', async () => {
+    const secretId = '00000000-0000-4000-8014-000000000901';
+    const secretResponse = {
+      id: secretId,
+      name: 'connector-cred',
+      purpose: 'connection_credential',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-23T00:00:00Z',
+      rotated_at: null,
+      used_by: [],
+    };
+
+    server.use(
+      http.post(`${API_BASE}/keys`, () => HttpResponse.json(secretResponse, { status: 201 })),
+      http.patch(`${API_BASE}/keys/${secretId}`, () =>
+        HttpResponse.json({ ...secretResponse, name: 'connector-cred-renamed' }),
+      ),
+      http.post(`${API_BASE}/keys/${secretId}/rotate`, () =>
+        HttpResponse.json({ ...secretResponse, version: 2 }),
+      ),
+      http.delete(`${API_BASE}/keys/${secretId}`, () => HttpResponse.json({ deleted: true })),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const expectKeyInvalidations = () => {
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['keys'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections', 'credential-keys'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+    };
+
+    const createHook = renderHook(() => useCreateKey(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'connector-cred',
+      purpose: 'connection_credential',
+      kek_id: 'kek-primary-2026',
+    });
+    expectKeyInvalidations();
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdateKey(), { wrapper });
+    await updateHook.result.current.mutateAsync({
+      secretId,
+      body: { name: 'connector-cred-renamed', reason: 'Rename connector credential' },
+    });
+    expectKeyInvalidations();
+
+    invalidateSpy.mockClear();
+    const rotateHook = renderHook(() => useRotateKey(), { wrapper });
+    await rotateHook.result.current.mutateAsync({
+      secretId,
+      body: { kek_id: 'kek-primary-2026', reason: 'Scheduled rotation' },
+    });
+    expectKeyInvalidations();
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeleteKey(), { wrapper });
+    await deleteHook.result.current.mutateAsync(secretId);
+    expectKeyInvalidations();
   });
 });
