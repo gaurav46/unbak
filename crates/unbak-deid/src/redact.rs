@@ -148,7 +148,7 @@ fn redact_utf8_array<O: OffsetSizeTrait>(
 
 /// Extract up to 3 ASCII digits into a stack buffer and apply HIPAA Safe Harbor low-population
 /// ZIP3 generalization without heap allocation.
-fn generalize_zip3_bytes(value: &str) -> [u8; 3] {
+pub(crate) fn generalize_zip3_bytes(value: &str) -> [u8; 3] {
     let mut digits = [0_u8; 3];
     let mut count = 0_usize;
     for b in value.bytes() {

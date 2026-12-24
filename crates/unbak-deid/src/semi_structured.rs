@@ -45,7 +45,7 @@ use crate::error::{DeidError, Result};
 #[cfg(test)]
 use crate::fake::FakeSeedLookupStats;
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, format_fake_into};
-use crate::redact::{generalize_zip3_safe_harbor, redact_str};
+use crate::redact::{generalize_zip3_bytes, redact_str, redact_str_into};
 use crate::tokenize::{FpeScratch, fpe_tokenize_str_into, tokenize_str_into};
 
 /// Maximum XML element nesting depth permitted by the clean-room DOM parser.
@@ -644,8 +644,8 @@ pub(crate) enum LeafActionResult<'a> {
     Null,
     ReplaceOutBuf,
     ReplaceFpeBuf,
+    ReplaceScrambleBuf,
     ReplaceStr(&'a str),
-    ReplaceOwned(String),
 }
 
 pub(crate) fn apply_leaf_rule<'a>(
@@ -660,9 +660,10 @@ pub(crate) fn apply_leaf_rule<'a>(
         CompiledLeafRule::Redact {
             mask_char,
             keep_last,
-        } => Ok(LeafActionResult::ReplaceOwned(redact_str(
-            raw_value, *mask_char, *keep_last,
-        ))),
+        } => {
+            redact_str_into(raw_value, *mask_char, *keep_last, &mut ctx.scratch.out_buf);
+            Ok(LeafActionResult::ReplaceOutBuf)
+        }
         CompiledLeafRule::CharacterScramble {
             preserve_case,
             consistent_prefix,
@@ -674,10 +675,7 @@ pub(crate) fn apply_leaf_rule<'a>(
                 consistent_prefix.as_ref(),
                 &mut ctx.scratch.scramble,
             )?;
-            ctx.scratch.out_buf.clear();
-            ctx.scratch.out_buf.push_str(ctx.scratch.scramble.as_str());
-            ctx.scratch.scramble.clear_output_and_zeroize();
-            Ok(LeafActionResult::ReplaceOutBuf)
+            Ok(LeafActionResult::ReplaceScrambleBuf)
         }
         CompiledLeafRule::Tokenize {
             tok_prefix,
@@ -740,12 +738,13 @@ pub(crate) fn apply_leaf_rule<'a>(
             *generalize_over_89,
             ctx,
         ),
-        CompiledLeafRule::Generalize { mode } => Ok(LeafActionResult::ReplaceOwned(
-            generalize_leaf_str(raw_value, *mode),
-        )),
-        CompiledLeafRule::Cast(target) => Ok(LeafActionResult::ReplaceOwned(cast_leaf_str(
-            raw_value, target,
-        ))),
+        CompiledLeafRule::Generalize { mode } => {
+            generalize_leaf_into(raw_value, *mode, &mut ctx.scratch.out_buf);
+            Ok(LeafActionResult::ReplaceOutBuf)
+        }
+        CompiledLeafRule::Cast(target) => {
+            Ok(cast_leaf_into(raw_value, target, &mut ctx.scratch.out_buf))
+        }
     }
 }
 
@@ -769,10 +768,12 @@ fn shift_iso_date_into<'a>(
 ) -> Result<LeafActionResult<'a>> {
     let trimmed = raw.trim();
     let Some((date_part, suffix)) = split_iso_date_prefix(trimmed) else {
-        return Ok(LeafActionResult::ReplaceOwned(redact_str(raw, '*', 0)));
+        redact_str_into(raw, '*', 0, &mut ctx.scratch.out_buf);
+        return Ok(LeafActionResult::ReplaceOutBuf);
     };
     let Some((year, month, day)) = parse_yyyy_mm_dd(date_part) else {
-        return Ok(LeafActionResult::ReplaceOwned(redact_str(raw, '*', 0)));
+        redact_str_into(raw, '*', 0, &mut ctx.scratch.out_buf);
+        return Ok(LeafActionResult::ReplaceOutBuf);
     };
     let days = days_from_civil(year, month, day);
     let shifted_days =
@@ -907,55 +908,91 @@ fn parse_yyyy_mm_dd(s: &str) -> Option<(i32, u32, u32)> {
     Some((y, m, d))
 }
 
-fn generalize_leaf_str(raw: &str, mode: GeneralizeMode) -> String {
+fn generalize_leaf_into(raw: &str, mode: GeneralizeMode, out: &mut String) {
     match mode {
-        GeneralizeMode::Zip3SafeHarbor => generalize_zip3_safe_harbor(raw),
+        GeneralizeMode::Zip3SafeHarbor => {
+            let zip3 = generalize_zip3_bytes(raw);
+            out.clear();
+            out.push_str(std::str::from_utf8(&zip3).unwrap_or("000"));
+        }
         GeneralizeMode::YearOnly => {
             if let Some((date_part, _)) = split_iso_date_prefix(raw.trim())
                 && let Some((year, _, _)) = parse_yyyy_mm_dd(date_part)
             {
-                return format!("{year:04}-01-01");
+                out.clear();
+                let _ = write!(out, "{year:04}-01-01");
+            } else {
+                redact_str_into(raw, '*', 0, out);
             }
-            redact_str(raw, '*', 0)
         }
         GeneralizeMode::Bucket(width) => {
             let trimmed = raw.trim();
             if let Ok(v) = trimmed.parse::<i64>() {
-                v.div_euclid(width).saturating_mul(width).to_string()
+                out.clear();
+                let _ = write!(out, "{}", v.div_euclid(width).saturating_mul(width));
             } else if let Ok(f) = trimmed.parse::<f64>() {
                 if f.is_finite() {
                     #[allow(clippy::cast_precision_loss)]
                     let w = width as f64;
-                    ((f / w).floor() * w).to_string()
+                    out.clear();
+                    let _ = write!(out, "{}", (f / w).floor() * w);
                 } else {
-                    redact_str(raw, '*', 0)
+                    redact_str_into(raw, '*', 0, out);
                 }
             } else {
-                redact_str(raw, '*', 0)
+                redact_str_into(raw, '*', 0, out);
             }
         }
     }
 }
 
-fn cast_leaf_str(raw: &str, target: &LogicalType) -> String {
+fn cast_leaf_into<'a>(raw: &str, target: &LogicalType, out: &mut String) -> LeafActionResult<'a> {
     let trimmed = raw.trim();
     match target {
-        LogicalType::Boolean => match trimmed.to_ascii_lowercase().as_str() {
-            "true" | "1" | "yes" => "true".to_owned(),
-            "false" | "0" | "no" => "false".to_owned(),
-            _ => raw.to_owned(),
-        },
+        LogicalType::Boolean => {
+            if trimmed.eq_ignore_ascii_case("true")
+                || trimmed == "1"
+                || trimmed.eq_ignore_ascii_case("yes")
+            {
+                LeafActionResult::ReplaceStr("true")
+            } else if trimmed.eq_ignore_ascii_case("false")
+                || trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("no")
+            {
+                LeafActionResult::ReplaceStr("false")
+            } else {
+                out.clear();
+                out.push_str(raw);
+                LeafActionResult::ReplaceOutBuf
+            }
+        }
         LogicalType::Int8
         | LogicalType::Int16
         | LogicalType::Int32
         | LogicalType::Int64
-        | LogicalType::UInt8 => trimmed
-            .parse::<i64>()
-            .map_or_else(|_| raw.to_owned(), |v| v.to_string()),
-        LogicalType::Float32 | LogicalType::Float64 => trimmed
-            .parse::<f64>()
-            .map_or_else(|_| raw.to_owned(), |v| v.to_string()),
-        _ => raw.to_owned(),
+        | LogicalType::UInt8 => {
+            out.clear();
+            if let Ok(v) = trimmed.parse::<i64>() {
+                let _ = write!(out, "{v}");
+            } else {
+                out.push_str(raw);
+            }
+            LeafActionResult::ReplaceOutBuf
+        }
+        LogicalType::Float32 | LogicalType::Float64 => {
+            out.clear();
+            if let Ok(v) = trimmed.parse::<f64>() {
+                let _ = write!(out, "{v}");
+            } else {
+                out.push_str(raw);
+            }
+            LeafActionResult::ReplaceOutBuf
+        }
+        _ => {
+            out.clear();
+            out.push_str(raw);
+            LeafActionResult::ReplaceOutBuf
+        }
     }
 }
 
@@ -1254,8 +1291,8 @@ fn mutate_json_leaf<'a>(
         }
         LeafActionResult::ReplaceOutBuf => ctx.scratch.out_buf.as_str(),
         LeafActionResult::ReplaceFpeBuf => ctx.scratch.fpe.out.as_str(),
+        LeafActionResult::ReplaceScrambleBuf => ctx.scratch.scramble.as_str(),
         LeafActionResult::ReplaceStr(s) => *s,
-        LeafActionResult::ReplaceOwned(s) => s.as_str(),
     };
 
     if let CompiledLeafRule::Generalize {
@@ -1271,10 +1308,11 @@ fn mutate_json_leaf<'a>(
     if let Value::String(existing) = val {
         existing.clear();
         existing.push_str(replacement);
-    } else if let LeafActionResult::ReplaceOwned(owned) = action {
-        *val = Value::String(owned);
     } else {
         *val = Value::String(replacement.to_owned());
+    }
+    if matches!(action, LeafActionResult::ReplaceScrambleBuf) {
+        ctx.scratch.scramble.clear_output_and_zeroize();
     }
     Ok(false)
 }
@@ -1878,10 +1916,11 @@ fn mutate_xml_attributes<'a>(
                 LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {}
                 LeafActionResult::ReplaceOutBuf => replace_cow_str(v, &ctx.scratch.out_buf),
                 LeafActionResult::ReplaceFpeBuf => replace_cow_str(v, &ctx.scratch.fpe.out),
-                LeafActionResult::ReplaceStr(s) => replace_cow_str(v, s),
-                LeafActionResult::ReplaceOwned(replaced) => {
-                    *v = Cow::Owned(replaced);
+                LeafActionResult::ReplaceScrambleBuf => {
+                    replace_cow_str(v, ctx.scratch.scramble.as_str());
+                    ctx.scratch.scramble.clear_output_and_zeroize();
                 }
+                LeafActionResult::ReplaceStr(s) => replace_cow_str(v, s),
             }
         }
     }
@@ -1950,8 +1989,8 @@ fn mutate_xml_element_leaf<'a>(
         }
         LeafActionResult::ReplaceOutBuf
         | LeafActionResult::ReplaceFpeBuf
-        | LeafActionResult::ReplaceStr(_)
-        | LeafActionResult::ReplaceOwned(_) => {}
+        | LeafActionResult::ReplaceScrambleBuf
+        | LeafActionResult::ReplaceStr(_) => {}
     }
 
     if text_count == 1
@@ -1961,8 +2000,11 @@ fn mutate_xml_element_leaf<'a>(
         match action {
             LeafActionResult::ReplaceOutBuf => replace_cow_str(existing, &ctx.scratch.out_buf),
             LeafActionResult::ReplaceFpeBuf => replace_cow_str(existing, &ctx.scratch.fpe.out),
+            LeafActionResult::ReplaceScrambleBuf => {
+                replace_cow_str(existing, ctx.scratch.scramble.as_str());
+                ctx.scratch.scramble.clear_output_and_zeroize();
+            }
             LeafActionResult::ReplaceStr(s) => replace_cow_str(existing, s),
-            LeafActionResult::ReplaceOwned(s) => *existing = Cow::Owned(s),
             LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {}
         }
         elem.self_closing = false;
@@ -1972,8 +2014,12 @@ fn mutate_xml_element_leaf<'a>(
     let owned = match action {
         LeafActionResult::ReplaceOutBuf => ctx.scratch.out_buf.clone(),
         LeafActionResult::ReplaceFpeBuf => ctx.scratch.fpe.out.clone(),
+        LeafActionResult::ReplaceScrambleBuf => {
+            let owned = ctx.scratch.scramble.as_str().to_owned();
+            ctx.scratch.scramble.clear_output_and_zeroize();
+            owned
+        }
         LeafActionResult::ReplaceStr(s) => s.to_owned(),
-        LeafActionResult::ReplaceOwned(s) => s,
         LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {
             return Ok(false);
         }
@@ -3630,5 +3676,197 @@ mod tests {
             assert_eq!(budget.remaining, 0);
             assert_eq!(val[2], serde_json::json!(["untouched"]));
         }
+    }
+
+    #[test]
+    fn leaf_rules_reuse_scratch_out_buf_without_reallocation() {
+        let keys = test_keys();
+        let mut scratch = SemiStructuredScratch::default();
+        scratch.out_buf.reserve(64);
+        let initial_cap = scratch.out_buf.capacity();
+        let initial_ptr = scratch.out_buf.as_ptr();
+
+        let redact = CompiledLeafRule::Redact {
+            mask_char: '*',
+            keep_last: 4,
+        };
+        let zip_gen = CompiledLeafRule::Generalize {
+            mode: GeneralizeMode::Zip3SafeHarbor,
+        };
+        let year_gen = CompiledLeafRule::Generalize {
+            mode: GeneralizeMode::YearOnly,
+        };
+        let bucket_gen = CompiledLeafRule::Generalize {
+            mode: GeneralizeMode::Bucket(10),
+        };
+        let cast_bool = CompiledLeafRule::Cast(LogicalType::Boolean);
+        let cast_int = CompiledLeafRule::Cast(LogicalType::Int64);
+        let cast_float = CompiledLeafRule::Cast(LogicalType::Float64);
+        let cast_utf8 = CompiledLeafRule::Cast(LogicalType::Utf8);
+        let date_shift = CompiledLeafRule::compile(
+            "payload",
+            &ColumnRule::DateShift {
+                key_ref: "k-shift".to_owned(),
+                max_days: 30,
+                entity_type: None,
+                generalize_over_89: false,
+            },
+            &EntityType::Patient,
+            &keys,
+        )
+        .expect("compile date_shift");
+
+        let mut ctx = RowTransformCtx {
+            column: "payload",
+            entity_key_column: None,
+            key_row: 0,
+            batch_rows: 1,
+            entity_key: Some("PAT-1"),
+            date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            entity_links: None,
+            date_offsets: None,
+            linked_fake_seeds: None,
+            scratch: &mut scratch,
+            date_shift_stats: None,
+            fake_seed_stats: None,
+        };
+
+        let out_buf_cases: [(&str, &CompiledLeafRule, &str); 14] = [
+            ("900-00-1234", &redact, "***-**-1234"),
+            ("12345-6789", &zip_gen, "123"),
+            ("03601", &zip_gen, "000"),
+            ("1984-07-19T10:00:00Z", &year_gen, "1984-01-01"),
+            ("not-a-date", &year_gen, "***-*-****"),
+            (" 47 ", &bucket_gen, "40"),
+            ("47.8", &bucket_gen, "40"),
+            ("NaN", &bucket_gen, "***"),
+            ("abc", &bucket_gen, "***"),
+            ("maybe", &cast_bool, "maybe"),
+            (" 42 ", &cast_int, "42"),
+            ("3.5", &cast_float, "3.5"),
+            ("keep-raw", &cast_utf8, "keep-raw"),
+            ("2024-99-99", &date_shift, "****-**-**"),
+        ];
+        for (input, rule, expected) in out_buf_cases {
+            assert!(matches!(
+                apply_leaf_rule(input, rule, &mut ctx).expect("apply leaf rule"),
+                LeafActionResult::ReplaceOutBuf
+            ));
+            assert_eq!(ctx.scratch.out_buf, expected);
+        }
+        assert!(matches!(
+            apply_leaf_rule("short", &date_shift, &mut ctx).expect("date fallback short"),
+            LeafActionResult::ReplaceOutBuf
+        ));
+        assert_eq!(ctx.scratch.out_buf, "*****");
+
+        assert!(matches!(
+            apply_leaf_rule("  YeS ", &cast_bool, &mut ctx).expect("cast bool yes"),
+            LeafActionResult::ReplaceStr("true")
+        ));
+        assert!(matches!(
+            apply_leaf_rule("FALSE", &cast_bool, &mut ctx).expect("cast bool false"),
+            LeafActionResult::ReplaceStr("false")
+        ));
+
+        // Verify out_buf was reused in place without reallocation across all calls.
+        assert_eq!(ctx.scratch.out_buf.capacity(), initial_cap);
+        assert_eq!(ctx.scratch.out_buf.as_ptr(), initial_ptr);
+    }
+
+    #[test]
+    fn leaf_rule_callers_zeroize_scramble_and_preserve_json_cast_fallbacks() {
+        let keys = test_keys();
+        let mut scratch = SemiStructuredScratch::default();
+        let scramble = CompiledLeafRule::compile(
+            "payload",
+            &ColumnRule::CharacterScramble {
+                preserve_case: true,
+                consistent: true,
+                key_ref: Some("k-tok".to_owned()),
+            },
+            &EntityType::Patient,
+            &keys,
+        )
+        .expect("compile scramble");
+        let cast_bool = CompiledLeafRule::Cast(LogicalType::Boolean);
+        let cast_int = CompiledLeafRule::Cast(LogicalType::Int64);
+
+        let mut ctx = RowTransformCtx {
+            column: "payload",
+            entity_key_column: None,
+            key_row: 0,
+            batch_rows: 1,
+            entity_key: Some("PAT-1"),
+            date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            entity_links: None,
+            date_offsets: None,
+            linked_fake_seeds: None,
+            scratch: &mut scratch,
+            date_shift_stats: None,
+            fake_seed_stats: None,
+        };
+
+        // CharacterScramble returns ReplaceScrambleBuf without overwriting out_buf.
+        ctx.scratch.out_buf.push_str("sentinel");
+        assert!(matches!(
+            apply_leaf_rule("REF-1234", &scramble, &mut ctx).expect("scramble"),
+            LeafActionResult::ReplaceScrambleBuf
+        ));
+        assert_eq!(ctx.scratch.out_buf, "sentinel");
+        let expected_scrambled = ctx.scratch.scramble.as_str().to_owned();
+        assert_eq!(expected_scrambled.len(), "REF-1234".len());
+        assert_eq!(expected_scrambled.get(3..4), Some("-"));
+        ctx.scratch.scramble.clear_output_and_zeroize();
+
+        // JSON caller: CharacterScramble copies and zeroizes scramble buffer.
+        let mut json_val = serde_json::json!("REF-1234");
+        assert!(!mutate_json_leaf(&mut json_val, &scramble, &mut ctx).expect("json scramble"));
+        assert_eq!(json_val, serde_json::json!(expected_scrambled));
+        assert_eq!(ctx.scratch.scramble.as_str(), "");
+
+        // JSON caller edge case: non-string leaf hitting Cast fallback converts to Value::String(raw).
+        let mut num_val = serde_json::json!(42);
+        assert!(!mutate_json_leaf(&mut num_val, &cast_bool, &mut ctx).expect("json num cast"));
+        assert_eq!(num_val, serde_json::json!("42"));
+
+        let mut bool_val = serde_json::json!(true);
+        assert!(!mutate_json_leaf(&mut bool_val, &cast_int, &mut ctx).expect("json bool cast"));
+        assert_eq!(bool_val, serde_json::json!("true"));
+
+        // XML attribute and element callers: CharacterScramble copies and zeroizes scramble buffer.
+        let mut xml_elem = XmlElement {
+            name: "item",
+            attrs: vec![("code", Cow::Borrowed("REF-1234"))],
+            children: vec![XmlNode::Text(Cow::Borrowed("REF-1234"))],
+            self_closing: false,
+        };
+        mutate_xml_attributes(&mut xml_elem, Some("code"), &scramble, &mut ctx)
+            .expect("xml attr scramble");
+        assert_eq!(xml_elem.attrs[0].1.as_ref(), expected_scrambled);
+        assert_eq!(ctx.scratch.scramble.as_str(), "");
+
+        assert!(!mutate_xml_element_leaf(&mut xml_elem, &scramble, &mut ctx).expect("xml elem"));
+        match &xml_elem.children[0] {
+            XmlNode::Text(t) => assert_eq!(t.as_ref(), expected_scrambled),
+            other => panic!("expected XmlNode::Text, got {other:?}"),
+        }
+        assert_eq!(ctx.scratch.scramble.as_str(), "");
+
+        // XML multi-text fallback path also zeroizes scramble buffer.
+        let mut multi_elem = XmlElement {
+            name: "item",
+            attrs: vec![],
+            children: vec![XmlNode::Text(Cow::Borrowed("REF-")), XmlNode::CData("1234")],
+            self_closing: false,
+        };
+        assert!(
+            !mutate_xml_element_leaf(&mut multi_elem, &scramble, &mut ctx).expect("xml multi elem")
+        );
+        match &multi_elem.children[0] {
+            XmlNode::Text(t) => assert_eq!(t.as_ref(), expected_scrambled),
+            other => panic!("expected XmlNode::Text, got {other:?}"),
+        }
+        assert_eq!(ctx.scratch.scramble.as_str(), "");
     }
 }
