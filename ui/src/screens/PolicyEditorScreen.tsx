@@ -168,6 +168,7 @@ import {
   applyRuleActionChange,
   compactRowOverride,
   defaultPathRulesForAction,
+  defaultRegexRules,
   normalizeRowOverride,
   summarizeColumnParams,
 } from '../lib/transformParams';
@@ -3996,7 +3997,16 @@ function TableRuleEditor({
               on_parse_error: 'null',
             },
           }
-        : ruleAction;
+        : ruleAction === 'regex_mask'
+          ? {
+              action: ruleAction,
+              transform_params: {
+                regex_rules: defaultRegexRules(),
+                replace_all: true,
+                on_no_match: 'null',
+              },
+            }
+          : ruleAction;
     const next: PolicyRowRule =
       ruleKind === 'exclude_when'
         ? { exclude_when: expr, column_overrides: {} }

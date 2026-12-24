@@ -15,6 +15,7 @@ use unbak_policy::{ColumnRule, CompiledColumnPlan, CompiledTablePlan, EntityType
 use unbak_types::LogicalType;
 use zeroize::Zeroizing;
 
+use crate::character_scramble::character_scramble_array;
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
 use crate::date_shift::{
@@ -26,6 +27,7 @@ use crate::error::{DeidError, Result};
 use crate::fake::FakeSeedLookupStats;
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, fake_array_with_cache};
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
+use crate::regex_mask::{CompiledRegexMaskPlan, regex_mask_array_compiled};
 use crate::semi_structured::{
     CompiledSemiStructuredPlan, SemiStructuredFormat, mask_semi_structured_array_compiled,
 };
@@ -87,6 +89,8 @@ pub struct DeidTransform {
     keys: BTreeMap<String, SecretBytes>,
     base_semi_structured: Vec<Option<CompiledSemiStructuredPlan>>,
     conditional_semi_structured: Vec<Option<CompiledSemiStructuredPlan>>,
+    base_regex_mask: Vec<Option<CompiledRegexMaskPlan>>,
+    conditional_regex_mask: Vec<Option<CompiledRegexMaskPlan>>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
@@ -124,6 +128,7 @@ impl DeidTransform {
         let mut output_col_indices: HashMap<&str, usize> =
             HashMap::with_capacity(plan.output_columns.len());
         let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
+        let mut base_regex_mask = Vec::with_capacity(plan.output_columns.len());
         for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
             output_col_indices
                 .entry(col_plan.name.as_str())
@@ -135,11 +140,15 @@ impl DeidTransform {
             let compiled =
                 compile_semi_structured_for_rule(&col_plan.name, &col_plan.rule, ent, &keys)?;
             base_semi_structured.push(compiled);
+            let compiled_regex =
+                compile_regex_mask_for_rule(&col_plan.name, &col_plan.rule, ent, &keys)?;
+            base_regex_mask.push(compiled_regex);
         }
 
         let mut conditional_rules_by_column: Vec<Vec<usize>> =
             vec![Vec::new(); plan.output_columns.len()];
         let mut conditional_semi_structured = Vec::with_capacity(plan.conditional_rules.len());
+        let mut conditional_regex_mask = Vec::with_capacity(plan.conditional_rules.len());
         for (cond_idx, cond) in plan.conditional_rules.iter().enumerate() {
             let base_ent = output_col_indices
                 .get(cond.column.as_str())
@@ -159,6 +168,8 @@ impl DeidTransform {
                 .unwrap_or(&EntityType::Patient);
             let compiled = compile_semi_structured_for_rule(&cond.column, &cond.rule, ent, &keys)?;
             conditional_semi_structured.push(compiled);
+            let compiled_regex = compile_regex_mask_for_rule(&cond.column, &cond.rule, ent, &keys)?;
+            conditional_regex_mask.push(compiled_regex);
         }
 
         Ok(Self {
@@ -167,6 +178,8 @@ impl DeidTransform {
             keys,
             base_semi_structured,
             conditional_semi_structured,
+            base_regex_mask,
+            conditional_regex_mask,
             conditional_rules_by_column,
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
@@ -309,6 +322,9 @@ impl DeidTransform {
                     self.conditional_semi_structured
                         .get(cond_idx)
                         .and_then(Option::as_ref),
+                    self.conditional_regex_mask
+                        .get(cond_idx)
+                        .and_then(Option::as_ref),
                     cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
                     cond.entity_key_column
                         .as_deref()
@@ -325,6 +341,7 @@ impl DeidTransform {
                     self.base_semi_structured
                         .get(col_idx)
                         .and_then(Option::as_ref),
+                    self.base_regex_mask.get(col_idx).and_then(Option::as_ref),
                     col_plan.entity_type.as_ref(),
                     col_plan.entity_key_column.as_deref(),
                     None,
@@ -346,6 +363,10 @@ impl DeidTransform {
                         .conditional_semi_structured
                         .get(cond_idx)
                         .and_then(Option::as_ref);
+                    let compiled_regex = self
+                        .conditional_regex_mask
+                        .get(cond_idx)
+                        .and_then(Option::as_ref);
 
                     if true_count.saturating_mul(2) <= n {
                         let sparse_src = filter(src_arr.as_ref(), mask)
@@ -361,6 +382,7 @@ impl DeidTransform {
                             &sparse_src,
                             &cond.rule,
                             compiled_semi,
+                            compiled_regex,
                             ent,
                             key_col,
                             Some(matching_rows.as_slice()),
@@ -391,6 +413,7 @@ impl DeidTransform {
                             src_arr,
                             &cond.rule,
                             compiled_semi,
+                            compiled_regex,
                             ent,
                             key_col,
                             None,
@@ -510,6 +533,7 @@ impl DeidTransform {
         src_arr: &ArrayRef,
         rule: &'a ColumnRule,
         compiled_semi: Option<&'a CompiledSemiStructuredPlan>,
+        compiled_regex: Option<&'a CompiledRegexMaskPlan>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         row_indices: Option<&[usize]>,
@@ -522,6 +546,20 @@ impl DeidTransform {
                 mask_char,
                 keep_last,
             } => redact_array(&col_plan.name, src_arr.as_ref(), *mask_char, *keep_last),
+            ColumnRule::CharacterScramble {
+                preserve_case,
+                consistent,
+                key_ref,
+            } => {
+                let key = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    Some(self.lookup_key(kr)?)
+                } else {
+                    None
+                };
+                let ent = entity_type.unwrap_or(&EntityType::Patient);
+                character_scramble_array(&col_plan.name, src_arr.as_ref(), *preserve_case, ent, key)
+            }
             ColumnRule::Tokenize {
                 key_ref,
                 format_preserving,
@@ -652,7 +690,95 @@ impl DeidTransform {
                 row_indices,
                 ctx,
             ),
+            ColumnRule::RegexMask {
+                regex_rules,
+                replace_all,
+                on_no_match,
+            } => self.apply_regex_mask(
+                col_plan,
+                src_arr,
+                regex_rules,
+                compiled_regex,
+                *replace_all,
+                *on_no_match,
+                entity_type,
+                entity_key_column,
+                row_indices,
+                ctx,
+            ),
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_regex_mask<'a>(
+        &'a self,
+        col_plan: &CompiledColumnPlan,
+        src_arr: &ArrayRef,
+        regex_rules: &[unbak_policy::RegexMaskRule],
+        compiled_regex: Option<&'a CompiledRegexMaskPlan>,
+        replace_all: bool,
+        on_no_match: unbak_policy::NoMatchFallback,
+        entity_type: Option<&'a EntityType>,
+        entity_key_column: Option<&'a str>,
+        row_indices: Option<&[usize]>,
+        ctx: &mut BatchDeidContext<'a>,
+    ) -> Result<ArrayRef> {
+        let entity_keys = if let Some(key_col) = entity_key_column {
+            let ek = match ctx.entity_keys.entry(key_col) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?),
+            };
+            Some(&*ek)
+        } else {
+            None
+        };
+        let batch_rows = ctx.batch.num_rows();
+        if let Some(compiled) = compiled_regex {
+            return regex_mask_array_compiled(
+                &col_plan.name,
+                src_arr.as_ref(),
+                compiled,
+                replace_all,
+                on_no_match,
+                entity_key_column,
+                entity_keys,
+                row_indices,
+                batch_rows,
+                self.date_ref,
+                self.entity_links.as_ref(),
+                Some(&mut ctx.date_offsets),
+                Some(&mut ctx.linked_fake_seeds),
+                #[cfg(test)]
+                Some(&mut ctx.stats.date_shift),
+                #[cfg(test)]
+                Some(&mut ctx.stats.fake_seeds),
+            );
+        }
+
+        let ent = entity_type.unwrap_or(&EntityType::Patient);
+        let compiled =
+            CompiledRegexMaskPlan::compile(&col_plan.name, regex_rules, ent, &self.keys)?;
+        let mut local_date_offsets = BTreeMap::new();
+        let mut local_linked_fake_seeds = BTreeMap::new();
+        regex_mask_array_compiled(
+            &col_plan.name,
+            src_arr.as_ref(),
+            &compiled,
+            replace_all,
+            on_no_match,
+            entity_key_column.map(|_| ""),
+            entity_keys,
+            row_indices,
+            batch_rows,
+            self.date_ref,
+            self.entity_links.as_ref(),
+            Some(&mut local_date_offsets),
+            Some(&mut local_linked_fake_seeds),
+            #[cfg(test)]
+            Some(&mut ctx.stats.date_shift),
+            #[cfg(test)]
+            Some(&mut ctx.stats.fake_seeds),
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -795,6 +921,20 @@ fn compile_semi_structured_for_rule(
             keys,
         )
         .map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn compile_regex_mask_for_rule(
+    column: &str,
+    rule: &ColumnRule,
+    entity_type: &EntityType,
+    keys: &BTreeMap<String, SecretBytes>,
+) -> Result<Option<CompiledRegexMaskPlan>> {
+    match rule {
+        ColumnRule::RegexMask { regex_rules, .. } => {
+            CompiledRegexMaskPlan::compile(column, regex_rules, entity_type, keys).map(Some)
+        }
         _ => Ok(None),
     }
 }

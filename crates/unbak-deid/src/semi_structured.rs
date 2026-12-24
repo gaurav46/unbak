@@ -28,6 +28,7 @@ use unbak_policy::{
 use unbak_types::LogicalType;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::character_scramble::{ScrambleScratch, character_scramble_str_into};
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
 use crate::date_shift::{
@@ -36,8 +37,9 @@ use crate::date_shift::{
 };
 use crate::downcast;
 use crate::entity::{
-    DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG,
-    ENTITY_KEY_PRESENT_TAG, EntityKeyColumn, EntityLinkMap, FramedHmacPrefix,
+    DOMAIN_CHAR_SCRAMBLE, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_TOKENIZE,
+    ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn, EntityLinkMap,
+    FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
 #[cfg(test)]
@@ -143,13 +145,17 @@ impl fmt::Debug for CompiledSemiStructuredPlan {
     }
 }
 
-enum CompiledLeafRule {
+pub(crate) enum CompiledLeafRule {
     Keep,
     Drop,
     Null,
     Redact {
         mask_char: char,
         keep_last: usize,
+    },
+    CharacterScramble {
+        preserve_case: bool,
+        consistent_prefix: Option<FramedHmacPrefix>,
     },
     Tokenize {
         tok_prefix: FramedHmacPrefix,
@@ -178,7 +184,7 @@ enum CompiledLeafRule {
 }
 
 impl CompiledLeafRule {
-    fn compile(
+    pub(crate) fn compile(
         column: &str,
         rule: &ColumnRule,
         column_entity_type: &EntityType,
@@ -195,6 +201,24 @@ impl CompiledLeafRule {
                 mask_char: *mask_char,
                 keep_last: *keep_last,
             }),
+            ColumnRule::CharacterScramble {
+                preserve_case,
+                consistent,
+                key_ref,
+            } => {
+                let consistent_prefix = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    let key = lookup_key(keys, kr)?;
+                    let entity_tag = column_entity_type.domain_tag().as_bytes();
+                    Some(FramedHmacPrefix::new(key, DOMAIN_CHAR_SCRAMBLE).with_part(entity_tag))
+                } else {
+                    None
+                };
+                Ok(Self::CharacterScramble {
+                    preserve_case: *preserve_case,
+                    consistent_prefix,
+                })
+            }
             ColumnRule::Tokenize {
                 key_ref,
                 format_preserving,
@@ -213,30 +237,14 @@ impl CompiledLeafRule {
                 key_ref,
                 kind,
                 link_group,
-            } => {
-                let key = lookup_key(keys, key_ref)?;
-                let entity_tag = column_entity_type.domain_tag().as_bytes();
-                let trimmed_group = link_group.as_deref().map(|g| g.trim().to_owned());
-                let (domain, scope_bytes, linked) = match trimmed_group.as_deref() {
-                    Some(group) => (DOMAIN_FAKE_LINKED, group.as_bytes().to_vec(), true),
-                    None => (DOMAIN_FAKE, column.as_bytes().to_vec(), false),
-                };
-                let fake_prefix = FramedHmacPrefix::new(key, domain).with_part(entity_tag);
-                let present_prefix = fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG);
-                let absent_seed = fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, &scope_bytes]);
-                let mut absent_buf = String::new();
-                let absent_val = format_fake_into(*kind, &absent_seed, linked, &mut absent_buf)
-                    .map_or(absent_buf, str::to_owned);
-                Ok(Self::Fake {
-                    kind: *kind,
-                    present_prefix,
-                    absent_val,
-                    scope_bytes,
-                    entity_type: column_entity_type.clone(),
-                    key_ref: key_ref.clone(),
-                    link_group: trimmed_group,
-                })
-            }
+            } => Self::compile_fake(
+                column,
+                key_ref,
+                *kind,
+                link_group.as_deref(),
+                column_entity_type,
+                keys,
+            ),
             ColumnRule::DateShift {
                 key_ref,
                 max_days,
@@ -256,14 +264,50 @@ impl CompiledLeafRule {
             }
             ColumnRule::Generalize { mode } => Ok(Self::Generalize { mode: *mode }),
             ColumnRule::Cast(target) => Ok(Self::Cast(target.clone())),
-            ColumnRule::JsonMask { .. } | ColumnRule::XmlMask { .. } => {
+            ColumnRule::JsonMask { .. }
+            | ColumnRule::XmlMask { .. }
+            | ColumnRule::RegexMask { .. } => {
                 Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
                     table: "<runtime>".to_owned(),
                     column: column.to_owned(),
-                    reason: "nested json_mask/xml_mask is forbidden".to_owned(),
+                    reason:
+                        "nested composite masks (`json_mask`/`xml_mask`/`regex_mask`) are forbidden"
+                            .to_owned(),
                 }))
             }
         }
+    }
+
+    fn compile_fake(
+        column: &str,
+        key_ref: &str,
+        kind: FakeKind,
+        link_group: Option<&str>,
+        column_entity_type: &EntityType,
+        keys: &BTreeMap<String, SecretBytes>,
+    ) -> Result<Self> {
+        let key = lookup_key(keys, key_ref)?;
+        let entity_tag = column_entity_type.domain_tag().as_bytes();
+        let trimmed_group = link_group.map(|g| g.trim().to_owned());
+        let (domain, scope_bytes, linked) = match trimmed_group.as_deref() {
+            Some(group) => (DOMAIN_FAKE_LINKED, group.as_bytes().to_vec(), true),
+            None => (DOMAIN_FAKE, column.as_bytes().to_vec(), false),
+        };
+        let fake_prefix = FramedHmacPrefix::new(key, domain).with_part(entity_tag);
+        let present_prefix = fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG);
+        let absent_seed = fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, &scope_bytes]);
+        let mut absent_buf = String::new();
+        let absent_val = format_fake_into(kind, &absent_seed, linked, &mut absent_buf)
+            .map_or(absent_buf, str::to_owned);
+        Ok(Self::Fake {
+            kind,
+            present_prefix,
+            absent_val,
+            scope_bytes,
+            entity_type: column_entity_type.clone(),
+            key_ref: key_ref.to_owned(),
+            link_group: trimmed_group,
+        })
     }
 }
 
@@ -331,9 +375,10 @@ impl CompiledSemiStructuredPlan {
 /// column transformation. Automatically zeroized on drop.
 #[derive(Default, Zeroize, ZeroizeOnDrop)]
 pub(crate) struct SemiStructuredScratch {
-    fpe: FpeScratch,
-    out_buf: String,
-    serialize_buf: String,
+    pub(crate) fpe: FpeScratch,
+    pub(crate) scramble: ScrambleScratch,
+    pub(crate) out_buf: String,
+    pub(crate) serialize_buf: String,
 }
 
 /// Apply path-targeted JSON or XML masking to an Arrow `Utf8` or `LargeUtf8` array.
@@ -479,21 +524,22 @@ pub(crate) fn mask_semi_structured_array_compiled<'a>(
     }
 }
 
-struct RowTransformCtx<'a, 'b> {
-    column: &'b str,
-    entity_key_column: Option<&'a str>,
-    key_row: usize,
-    batch_rows: usize,
-    entity_key: Option<&'b str>,
-    date_ref: DateShiftRef,
-    entity_links: Option<&'b EntityLinkMap>,
-    date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
-    linked_fake_seeds: Option<&'b mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
-    scratch: &'b mut SemiStructuredScratch,
+pub(crate) struct RowTransformCtx<'a, 'b> {
+    pub(crate) column: &'b str,
+    pub(crate) entity_key_column: Option<&'a str>,
+    pub(crate) key_row: usize,
+    pub(crate) batch_rows: usize,
+    pub(crate) entity_key: Option<&'b str>,
+    pub(crate) date_ref: DateShiftRef,
+    pub(crate) entity_links: Option<&'b EntityLinkMap>,
+    pub(crate) date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
+    pub(crate) linked_fake_seeds:
+        Option<&'b mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
+    pub(crate) scratch: &'b mut SemiStructuredScratch,
     #[cfg(test)]
-    date_shift_stats: Option<&'b mut DateShiftLookupStats>,
+    pub(crate) date_shift_stats: Option<&'b mut DateShiftLookupStats>,
     #[cfg(test)]
-    fake_seed_stats: Option<&'b mut FakeSeedLookupStats>,
+    pub(crate) fake_seed_stats: Option<&'b mut FakeSeedLookupStats>,
 }
 
 enum DocumentMaskOutcome {
@@ -592,7 +638,7 @@ fn mask_string_array<'a, O: OffsetSizeTrait>(
 // Leaf scalar delegation
 // ---------------------------------------------------------------------------
 
-enum LeafActionResult<'a> {
+pub(crate) enum LeafActionResult<'a> {
     Keep,
     Remove,
     Null,
@@ -602,7 +648,7 @@ enum LeafActionResult<'a> {
     ReplaceOwned(String),
 }
 
-fn apply_leaf_rule<'a>(
+pub(crate) fn apply_leaf_rule<'a>(
     raw_value: &str,
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
@@ -617,6 +663,22 @@ fn apply_leaf_rule<'a>(
         } => Ok(LeafActionResult::ReplaceOwned(redact_str(
             raw_value, *mask_char, *keep_last,
         ))),
+        CompiledLeafRule::CharacterScramble {
+            preserve_case,
+            consistent_prefix,
+        } => {
+            character_scramble_str_into(
+                ctx.column,
+                raw_value,
+                *preserve_case,
+                consistent_prefix.as_ref(),
+                &mut ctx.scratch.scramble,
+            )?;
+            ctx.scratch.out_buf.clear();
+            ctx.scratch.out_buf.push_str(ctx.scratch.scramble.as_str());
+            ctx.scratch.scramble.clear_output_and_zeroize();
+            Ok(LeafActionResult::ReplaceOutBuf)
+        }
         CompiledLeafRule::Tokenize {
             tok_prefix,
             fpe_prefix,

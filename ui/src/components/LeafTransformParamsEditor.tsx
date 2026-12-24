@@ -856,5 +856,56 @@ export function LeafTransformParamsEditor({
     );
   }
 
+  if (action === 'character_scramble') {
+    const preserveCase = params?.preserve_case !== false;
+    const consistent = Boolean(params?.consistent);
+    return (
+      <div className={compact ? 'flex flex-wrap items-center gap-x-4 gap-y-1.5' : 'space-y-2.5'}>
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={preserveCase}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                preserve_case: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">Preserve case</span>
+        </label>
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={consistent}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                consistent: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">
+            {compact ? 'Consistent' : 'Consistent (deterministic keyed scramble)'}
+          </span>
+        </label>
+      </div>
+    );
+  }
+
   return null;
 }

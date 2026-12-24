@@ -3210,10 +3210,14 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask"] }),
     );
     add(
         "ParseErrorFallback",
+        json!({ "type": "string", "enum": ["null", "redact", "fail_run", "keep"] }),
+    );
+    add(
+        "NoMatchFallback",
         json!({ "type": "string", "enum": ["null", "redact", "fail_run", "keep"] }),
     );
     add(
@@ -3227,6 +3231,35 @@ fn build_schemas() -> Value {
                 "action": ref_schema("ColumnAction"),
                 "key_name": { "type": ["string", "null"] },
                 "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "RegexCaptureGroupParam",
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": false,
+            "properties": {
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "RegexRuleParam",
+        json!({
+            "type": "object",
+            "required": ["pattern", "groups"],
+            "additionalProperties": false,
+            "properties": {
+                "pattern": { "type": "string", "minLength": 1, "maxLength": 1024 },
+                "groups": {
+                    "type": "array",
+                    "maxItems": 32,
+                    "items": ref_schema("RegexCaptureGroupParam")
+                }
             }
         }),
     );
@@ -3342,7 +3375,22 @@ fn build_schemas() -> Value {
                         { "type": "null" }
                     ]
                 },
-                "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] }
+                "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] },
+                "preserve_case": { "type": ["boolean", "null"] },
+                "consistent": { "type": ["boolean", "null"] },
+                "regex_rules": {
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 32,
+                            "items": ref_schema("RegexRuleParam")
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "replace_all": { "type": ["boolean", "null"] },
+                "on_no_match": { "oneOf": [ref_schema("NoMatchFallback"), { "type": "null" }] }
             }
         }),
     );

@@ -1053,7 +1053,9 @@
           "generalize",
           "cast",
           "json_mask",
-          "xml_mask"
+          "xml_mask",
+          "character_scramble",
+          "regex_mask"
         ],
         "type": "string"
       },
@@ -3155,6 +3157,15 @@
         "enum": [
           "full",
           "referenced_only"
+        ],
+        "type": "string"
+      },
+      "NoMatchFallback": {
+        "enum": [
+          "null",
+          "redact",
+          "fail_run",
+          "keep"
         ],
         "type": "string"
       },
@@ -5503,6 +5514,56 @@
         ],
         "type": "object"
       },
+      "RegexCaptureGroupParam": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "RegexRuleParam": {
+        "additionalProperties": false,
+        "properties": {
+          "groups": {
+            "items": {
+              "$ref": "#/components/schemas/RegexCaptureGroupParam"
+            },
+            "maxItems": 32,
+            "type": "array"
+          },
+          "pattern": {
+            "maxLength": 1024,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "pattern",
+          "groups"
+        ],
+        "type": "object"
+      },
       "ReportProbeProgressRequest": {
         "properties": {
           "steps": {
@@ -7090,6 +7151,12 @@
       "TransformParams": {
         "additionalProperties": false,
         "properties": {
+          "consistent": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "format_preserving": {
             "type": [
               "boolean",
@@ -7152,6 +7219,16 @@
               }
             ]
           },
+          "on_no_match": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NoMatchFallback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "on_parse_error": {
             "oneOf": [
               {
@@ -7175,6 +7252,33 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "preserve_case": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "regex_rules": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/RegexRuleParam"
+                },
+                "maxItems": 32,
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replace_all": {
+            "type": [
+              "boolean",
+              "null"
             ]
           },
           "target_type": {

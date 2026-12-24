@@ -46,7 +46,7 @@ import {
   generateMlKem768Keypair,
   signAuditEntryHash,
 } from '../lib/pqcMock';
-import { normalizeRowOverride } from '../lib/transformParams';
+import { inspectRegexPattern, normalizeRowOverride } from '../lib/transformParams';
 
 /** Deterministic UUID-shaped ids so tests and screenshots are stable. */
 function mockId(kind: number, n: number): string {
@@ -1394,6 +1394,11 @@ export function validateTransformParams(
   const hasGeneralize = params.mode !== undefined;
   const hasCast = params.target_type !== undefined;
   const hasSemiStructured = params.path_rules !== undefined || params.on_parse_error !== undefined;
+  const hasCharScramble = params.preserve_case !== undefined || params.consistent !== undefined;
+  const hasRegexMask =
+    params.regex_rules !== undefined ||
+    params.replace_all !== undefined ||
+    params.on_no_match !== undefined;
   const isSemiStructured = action === 'json_mask' || action === 'xml_mask';
 
   if (hasRedact && action !== 'redact') {
@@ -1416,6 +1421,12 @@ export function validateTransformParams(
   }
   if (hasSemiStructured && !isSemiStructured) {
     return `${context}: semi-structured parameters (\`path_rules\`, \`on_parse_error\`) are only valid for \`json_mask\` or \`xml_mask\`, not \`${action}\``;
+  }
+  if (hasCharScramble && action !== 'character_scramble') {
+    return `${context}: character_scramble parameters (\`preserve_case\`, \`consistent\`) are only valid for action \`character_scramble\`, not \`${action}\``;
+  }
+  if (hasRegexMask && action !== 'regex_mask') {
+    return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
   }
   if (isSemiStructured) {
     if (!params.path_rules || params.path_rules.length === 0) {
@@ -1442,7 +1453,7 @@ export function validateTransformParams(
       if (action === 'xml_mask' && !sub.path.trim().startsWith('/')) {
         return `${context}: path_rules[${i}] XPath must start with \`/\``;
       }
-      if (sub.action === 'json_mask' || sub.action === 'xml_mask') {
+      if (sub.action === 'json_mask' || sub.action === 'xml_mask' || sub.action === 'regex_mask') {
         return `${context}: path_rules[${i}] cannot nest \`${sub.action}\` inside \`${action}\``;
       }
       const subErr = validateTransformParams(
@@ -1453,6 +1464,55 @@ export function validateTransformParams(
         `${context}.path_rules[${i}]`,
       );
       if (subErr) return subErr;
+    }
+  }
+  if (action === 'regex_mask') {
+    if (!params.regex_rules || params.regex_rules.length === 0) {
+      return `${context}: \`regex_mask\` requires at least one regex rule`;
+    }
+    if (params.regex_rules.length > 32) {
+      return `${context}: \`regex_mask\` allows at most 32 regex rules`;
+    }
+    const fallback = params.on_no_match ?? 'null';
+    if (
+      environment === 'lower-env' &&
+      (classification === 'phi.direct' ||
+        classification === 'free_text_possible_phi' ||
+        classification === 'secret') &&
+      fallback === 'keep'
+    ) {
+      return `${context}: lower-env policy forbids \`on_no_match: keep\` on ${classification} columns`;
+    }
+    if (environment === 'lower-env' && classification === 'secret' && fallback === 'redact') {
+      return `${context}: lower-env policy forbids \`on_no_match: redact\` on secret columns`;
+    }
+    for (let i = 0; i < params.regex_rules.length; i += 1) {
+      const rule = params.regex_rules[i]!;
+      const inspection = inspectRegexPattern(rule.pattern);
+      if (!inspection.valid) {
+        return `${context}: regex_rules[${i}] ${inspection.error}`;
+      }
+      if (rule.groups.length !== inspection.captureGroupCount) {
+        return `${context}: regex_rules[${i}] has ${rule.groups.length} group rule(s) but pattern has ${inspection.captureGroupCount} capture group(s)`;
+      }
+      for (let g = 0; g < rule.groups.length; g += 1) {
+        const grp = rule.groups[g]!;
+        if (
+          grp.action === 'regex_mask' ||
+          grp.action === 'json_mask' ||
+          grp.action === 'xml_mask'
+        ) {
+          return `${context}: regex_rules[${i}].groups[${g}] cannot nest \`${grp.action}\` inside \`regex_mask\``;
+        }
+        const grpErr = validateTransformParams(
+          grp.action,
+          environment,
+          classification,
+          grp.transform_params ?? null,
+          `${context}.regex_rules[${i}].groups[${g}]`,
+        );
+        if (grpErr) return grpErr;
+      }
     }
   }
 

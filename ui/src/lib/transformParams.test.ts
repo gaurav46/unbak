@@ -8,8 +8,11 @@ import type {
 import { diffPolicyDefinitions } from './policyDiff';
 import { formatPolicyExportJson, parsePolicyImportJson } from './policyJson';
 import {
+  actionSupportsKeyName,
   applyRuleActionChange,
+  defaultRegexRules,
   formatTransformParamsForDiff,
+  inspectRegexPattern,
   sanitizeTransformParamsForAction,
   summarizeColumnParams,
   validateLinkGroupName,
@@ -443,5 +446,125 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(entries[0]?.changeType).toBe('changed');
     expect(entries[0]?.before).toContain('max_days=90');
     expect(entries[0]?.after).toContain('max_days=30');
+  });
+
+  it('supports character_scramble key visibility, sanitization, summarization, and diffs', () => {
+    expect(actionSupportsKeyName('character_scramble')).toBe(false);
+    expect(actionSupportsKeyName('character_scramble', { consistent: false })).toBe(false);
+    expect(actionSupportsKeyName('character_scramble', { consistent: true })).toBe(true);
+
+    expect(
+      sanitizeTransformParamsForAction('character_scramble', {
+        preserve_case: false,
+        consistent: true,
+        max_days: 90,
+      }),
+    ).toEqual({ preserve_case: false, consistent: true });
+
+    expect(
+      summarizeColumnParams({
+        column: 'order_ref',
+        action: 'character_scramble',
+        key_name: 'patient-token-key',
+        transform_params: { preserve_case: true, consistent: true },
+      }),
+    ).toBe('patient-token-key · Consistent · Preserve case');
+
+    expect(
+      summarizeColumnParams({
+        column: 'order_ref',
+        action: 'character_scramble',
+        transform_params: { preserve_case: false, consistent: false },
+      }),
+    ).toBe('Random · Ignore case');
+
+    expect(formatTransformParamsForDiff({ preserve_case: false, consistent: true })).toEqual([
+      'preserve_case=false',
+      'consistent=true',
+    ]);
+  });
+
+  it('inspects linear-time regex patterns and sanitizes/summarizes regex_mask rules', () => {
+    expect(inspectRegexPattern('^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$')).toEqual({
+      valid: true,
+      captureGroupCount: 2,
+    });
+    expect(inspectRegexPattern('(?:prefix)-([A-Z]{2})')).toEqual({
+      valid: true,
+      captureGroupCount: 1,
+    });
+    expect(inspectRegexPattern('(?=abc)([0-9]+)')).toMatchObject({ valid: false });
+    expect(inspectRegexPattern('([0-9]+)-\\1')).toMatchObject({ valid: false });
+    expect(inspectRegexPattern('(?<id>[0-9]+)')).toMatchObject({ valid: false });
+    expect(inspectRegexPattern('no-capture-groups')).toMatchObject({ valid: false });
+
+    const sanitized = sanitizeTransformParamsForAction('regex_mask', {
+      mask_char: '*',
+      regex_rules: [
+        {
+          pattern: '^ID-([0-9]{4})$',
+          groups: [
+            {
+              action: 'character_scramble',
+              key_name: 'ignored-because-random',
+              transform_params: { preserve_case: true, consistent: false, max_days: 30 },
+            },
+          ],
+        },
+      ],
+      replace_all: false,
+      on_no_match: 'redact',
+    });
+    expect(sanitized).toEqual({
+      regex_rules: [
+        {
+          pattern: '^ID-([0-9]{4})$',
+          groups: [
+            {
+              action: 'character_scramble',
+              transform_params: { preserve_case: true, consistent: false },
+            },
+          ],
+        },
+      ],
+      replace_all: false,
+      on_no_match: 'redact',
+    });
+
+    const summary = summarizeColumnParams({
+      column: 'order_reference',
+      action: 'regex_mask',
+      transform_params: {
+        regex_rules: defaultRegexRules(),
+        replace_all: true,
+        on_no_match: 'null',
+      },
+    });
+    expect(summary).toContain('1 rule');
+    expect(summary).toContain('fallback: null');
+
+    const json = JSON.stringify({
+      tables: [
+        {
+          schema_name: 'sales',
+          table_name: 'orders',
+          columns: [
+            {
+              column: 'order_reference',
+              action: 'regex_mask',
+              classification: 'phi.direct',
+              transform_params: {
+                regex_rules: defaultRegexRules(),
+                replace_all: true,
+                on_no_match: 'null',
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    });
+    const parsed = parsePolicyImportJson(json);
+    expect(parsed.ok).toBe(true);
   });
 });

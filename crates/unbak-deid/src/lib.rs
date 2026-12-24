@@ -13,24 +13,27 @@
 
 use arrow_array::Array;
 
+pub mod character_scramble;
 pub mod date_shift;
 pub mod entity;
 pub mod error;
 pub mod fake;
 pub mod redact;
+pub mod regex_mask;
 pub mod semi_structured;
 pub mod tokenize;
 pub mod transform;
 
+pub use character_scramble::{character_scramble_array, character_scramble_str};
 pub use date_shift::{
     DEFAULT_REFERENCE_DATE_DAYS, MICROS_PER_DAY, NANOS_PER_DAY, civil_from_days,
     compute_entity_day_offset, compute_entity_day_offset_opt, date_shift_array, days_from_civil,
     is_age_over_89, safe_harbor_over_89_bucket_day,
 };
 pub use entity::{
-    DOMAIN_DATE_SHIFT, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_TOKENIZE,
-    ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap, extract_entity_keys,
-    hmac_sha256_delimited, hmac_sha256_framed,
+    DOMAIN_CHAR_SCRAMBLE, DOMAIN_DATE_SHIFT, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE,
+    DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap,
+    extract_entity_keys, hmac_sha256_delimited, hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
 pub use fake::fake_array_with_link_group;
@@ -40,6 +43,7 @@ pub use redact::{
     HIPAA_LOW_POP_ZIP3, cast_array, generalize_array, generalize_zip3_safe_harbor, null_array,
     redact_array, redact_str,
 };
+pub use regex_mask::regex_mask_array;
 pub use semi_structured::{
     MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat, mask_semi_structured_array,
 };

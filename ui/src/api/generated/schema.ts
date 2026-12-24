@@ -2201,7 +2201,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask";
         ColumnPreviewResult: {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
@@ -2717,6 +2717,8 @@ export interface components {
         };
         /** @enum {string} */
         LookupTableMode: "full" | "referenced_only";
+        /** @enum {string} */
+        NoMatchFallback: "null" | "redact" | "fail_run" | "keep";
         NotificationChannel: {
             /** Format: date-time */
             created_at: string;
@@ -3262,6 +3264,15 @@ export interface components {
             script_name: string;
             status: components["schemas"]["PostJobScriptStatus"];
         };
+        RegexCaptureGroupParam: {
+            action: components["schemas"]["ColumnAction"];
+            key_name?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
+        RegexRuleParam: {
+            groups: components["schemas"]["RegexCaptureGroupParam"][];
+            pattern: string;
+        };
         ReportProbeProgressRequest: {
             steps: components["schemas"]["ProbeStepResult"][];
             worker_id: string;
@@ -3651,6 +3662,7 @@ export interface components {
             ssh_tunnel_secret_id?: string | null;
         };
         TransformParams: {
+            consistent?: boolean | null;
             format_preserving?: boolean | null;
             generalize_over_89?: boolean | null;
             keep_last?: number | null;
@@ -3659,8 +3671,12 @@ export interface components {
             mask_char?: string | null;
             max_days?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
+            on_no_match?: components["schemas"]["NoMatchFallback"] | null;
             on_parse_error?: components["schemas"]["ParseErrorFallback"] | null;
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
+            preserve_case?: boolean | null;
+            regex_rules?: components["schemas"]["RegexRuleParam"][] | null;
+            replace_all?: boolean | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;
         };
         TransformPresetRecord: {
