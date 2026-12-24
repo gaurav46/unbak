@@ -2510,4 +2510,124 @@ describe('SubsettingPanel', () => {
     expect(within(preview).queryByRole('alert')).not.toBeInTheDocument();
     expect(within(preview).getByText('2 execution waves')).toBeInTheDocument();
   });
+
+  it('renders Clear table search with >= 24px target classes and restores focus on pointer and keyboard activation', async () => {
+    const user = userEvent.setup();
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'seed-search-clear',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+    expect(
+      within(preview).queryByRole('button', { name: 'Clear table search' }),
+    ).not.toBeInTheDocument();
+
+    // Pointer activation
+    await user.type(searchInput, 'Patients');
+    const clearButtonPointer = within(preview).getByRole('button', { name: 'Clear table search' });
+    expect(clearButtonPointer).toHaveClass('min-h-8', 'min-w-8');
+    await user.click(clearButtonPointer);
+    expect(searchInput).toHaveValue('');
+    expect(searchInput).toHaveFocus();
+
+    // Keyboard Enter activation
+    await user.type(searchInput, 'Encounters');
+    const clearButtonEnter = within(preview).getByRole('button', { name: 'Clear table search' });
+    clearButtonEnter.focus();
+    expect(clearButtonEnter).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(searchInput).toHaveValue('');
+    expect(searchInput).toHaveFocus();
+
+    // Keyboard Space activation
+    await user.type(searchInput, 'AuditLogs');
+    const clearButtonSpace = within(preview).getByRole('button', { name: 'Clear table search' });
+    clearButtonSpace.focus();
+    expect(clearButtonSpace).toHaveFocus();
+    await user.keyboard(' ');
+    expect(searchInput).toHaveValue('');
+    expect(searchInput).toHaveFocus();
+  });
+
+  it('restores focus to Find table when Waves empty-state Clear filters is activated via pointer or keyboard', async () => {
+    const user = userEvent.setup();
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'seed-waves-clear',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    const filterGroup = within(preview).getByRole('group', { name: 'Filter tables by role' });
+    const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+
+    // Pointer activation from non-matching role + search filter
+    await user.click(within(filterGroup).getByRole('button', { name: 'Truncate (1)' }));
+    await user.type(searchInput, 'no-such-table');
+    const clearFiltersPointer = within(preview).getByRole('button', { name: 'Clear filters' });
+    expect(clearFiltersPointer).toHaveClass('min-h-6');
+    await user.click(clearFiltersPointer);
+    expect(searchInput).toHaveValue('');
+    expect(within(filterGroup).getByRole('button', { name: 'All (3)' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(searchInput).toHaveFocus();
+
+    // Keyboard Enter activation
+    await user.type(searchInput, 'missing-enter');
+    const clearFiltersEnter = within(preview).getByRole('button', { name: 'Clear filters' });
+    clearFiltersEnter.focus();
+    expect(clearFiltersEnter).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(searchInput).toHaveValue('');
+    expect(searchInput).toHaveFocus();
+
+    // Keyboard Space activation
+    await user.click(within(filterGroup).getByRole('button', { name: 'Lookup (0)' }));
+    const clearFiltersSpace = within(preview).getByRole('button', { name: 'Clear filters' });
+    clearFiltersSpace.focus();
+    expect(clearFiltersSpace).toHaveFocus();
+    await user.keyboard(' ');
+    expect(within(filterGroup).getByRole('button', { name: 'All (3)' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(searchInput).toHaveFocus();
+  });
 });
