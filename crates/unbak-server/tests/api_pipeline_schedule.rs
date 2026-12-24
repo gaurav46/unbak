@@ -402,6 +402,7 @@ async fn scheduler_starts_due_runs_skips_overlaps_writes_signed_audit_and_emits_
             "policy_id": fx.policy_id,
             "policy_version": 1,
             "target_mode": "lake",
+            "pre_run_freshness_check_enabled": false,
             "schedule_cron": "*/15 * * * *"
         })),
     )

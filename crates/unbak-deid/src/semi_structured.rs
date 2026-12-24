@@ -918,12 +918,31 @@ fn mask_json_document<'a>(
         apply_json_segments(&mut doc, path.segments(), rule, ctx, budget)?;
     }
 
-    match serde_json::to_string(&doc) {
+    let mut bytes = std::mem::take(&mut ctx.scratch.serialize_buf).into_bytes();
+    bytes.clear();
+    bytes.reserve(raw.len());
+    if serde_json::to_writer(&mut bytes, &doc).is_err() {
+        bytes.zeroize();
+        bytes.clear();
+        if let Ok(empty) = String::from_utf8(bytes) {
+            ctx.scratch.serialize_buf = empty;
+        }
+        return Ok(DocumentMaskOutcome::ParseError);
+    }
+    match String::from_utf8(bytes) {
         Ok(serialized) => {
             ctx.scratch.serialize_buf = serialized;
             Ok(DocumentMaskOutcome::Masked)
         }
-        Err(_) => Ok(DocumentMaskOutcome::ParseError),
+        Err(err) => {
+            let mut bytes = err.into_bytes();
+            bytes.zeroize();
+            bytes.clear();
+            if let Ok(empty) = String::from_utf8(bytes) {
+                ctx.scratch.serialize_buf = empty;
+            }
+            Ok(DocumentMaskOutcome::ParseError)
+        }
     }
 }
 
@@ -3043,5 +3062,205 @@ mod tests {
         };
         replace_cow_str(&mut owned_slot, "reused");
         assert!(matches!(owned_slot, Cow::Owned(ref s) if s == "reused" && s.as_ptr() == orig_ptr));
+    }
+
+    fn test_mask_json_row(
+        raw: &str,
+        idx: usize,
+        batch_rows: usize,
+        compiled_rules: &[(JsonPath, CompiledLeafRule)],
+        scratch: &mut SemiStructuredScratch,
+    ) -> DocumentMaskOutcome {
+        let mut ctx = RowTransformCtx {
+            column: "payload_json",
+            entity_key_column: None,
+            key_row: idx,
+            batch_rows,
+            entity_key: None,
+            date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            entity_links: None,
+            date_offsets: None,
+            linked_fake_seeds: None,
+            scratch,
+            date_shift_stats: None,
+            fake_seed_stats: None,
+        };
+        let mut budget =
+            TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Json, idx);
+        mask_json_document(raw, compiled_rules, &mut ctx, &mut budget).expect("mask row")
+    }
+
+    #[test]
+    fn mask_json_document_reuses_serialize_buf_across_rows() {
+        let keys = test_keys();
+        let rules = vec![
+            PathMaskRule {
+                path: "$.patient.name".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 2,
+                }),
+            },
+            PathMaskRule {
+                path: "$.secret".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+            PathMaskRule {
+                path: "$.metrics.age".to_owned(),
+                rule: Box::new(ColumnRule::Generalize {
+                    mode: GeneralizeMode::Bucket(10),
+                }),
+            },
+        ];
+        let plan = CompiledSemiStructuredPlan::compile(
+            "payload_json",
+            SemiStructuredFormat::Json,
+            &rules,
+            &EntityType::Patient,
+            &keys,
+        )
+        .expect("compile plan");
+        let CompiledPathRules::Json(compiled_rules) = &plan.rules else {
+            panic!("expected compiled JSON rules");
+        };
+
+        let mut scratch = SemiStructuredScratch::default();
+        let rows = [
+            // Row 0 establishes initial buffer capacity; covers nested objects, Unicode, escapes, numbers, dropped key.
+            (
+                r#"{"patient":{"name":"José \"El\" Niño","note":"line1\nline2\\path\t🚀"},"metrics":{"age":47,"score":98.5,"active":true},"secret":"drop-me","extra":null,"pad":"0123456789abcdef0123456789abcdef"}"#,
+                r#"{"extra":null,"metrics":{"active":true,"age":40,"score":98.5},"pad":"0123456789abcdef0123456789abcdef","patient":{"name":"**** \"**\" **ño","note":"line1\nline2\\path\t🚀"}}"#,
+            ),
+            (
+                r#"{"patient":{"name":"Elena","note":"café & \"quotes\""},"metrics":{"age":33,"score":-1.25,"active":false},"secret":"gone"}"#,
+                r#"{"metrics":{"active":false,"age":30,"score":-1.25},"patient":{"name":"***na","note":"café & \"quotes\""}}"#,
+            ),
+            (
+                r#"{"patient":{"name":"東京太郎","note":"\\u0008\b\f\r"},"metrics":{"age":82},"secret":12345}"#,
+                r#"{"metrics":{"age":80},"patient":{"name":"**太郎","note":"\\u0008\b\f\r"}}"#,
+            ),
+            (
+                r#"{"patient":{"name":"Al"},"metrics":{"age":5}}"#,
+                r#"{"metrics":{"age":0},"patient":{"name":"**"}}"#,
+            ),
+        ];
+
+        let buf_state =
+            |s: &SemiStructuredScratch| (s.serialize_buf.as_ptr(), s.serialize_buf.capacity());
+
+        let mut stable = None;
+        for (idx, (raw, expected_json)) in rows.iter().enumerate() {
+            let expected_val: Value = serde_json::from_str(expected_json).expect("expected json");
+            let expected_bytes = serde_json::to_string(&expected_val).expect("canonical json");
+            let outcome = test_mask_json_row(raw, idx, rows.len(), compiled_rules, &mut scratch);
+            assert!(matches!(outcome, DocumentMaskOutcome::Masked));
+            assert_eq!(scratch.serialize_buf.as_bytes(), expected_bytes.as_bytes());
+
+            let cur = buf_state(&scratch);
+            assert_eq!(cur, *stable.get_or_insert(cur), "reallocated on row {idx}");
+        }
+
+        // Malformed row returns ParseError without touching serialize_buf allocation.
+        let before_err = buf_state(&scratch);
+        let err_outcome = test_mask_json_row(
+            "{not valid json",
+            rows.len(),
+            rows.len() + 1,
+            compiled_rules,
+            &mut scratch,
+        );
+        assert!(matches!(err_outcome, DocumentMaskOutcome::ParseError));
+        assert_eq!(buf_state(&scratch), before_err);
+
+        // Larger row grows capacity once and retains it for later rows.
+        let large_pad = "x".repeat(1024);
+        let large_raw = format!(
+            r#"{{"patient":{{"name":"Alice"}},"metrics":{{"age":25}},"pad":"{large_pad}"}}"#
+        );
+        assert!(matches!(
+            test_mask_json_row(&large_raw, 0, 2, compiled_rules, &mut scratch),
+            DocumentMaskOutcome::Masked
+        ));
+        assert!(scratch.serialize_buf.capacity() >= large_raw.len());
+        let after_grow = buf_state(&scratch);
+        assert!(matches!(
+            test_mask_json_row(rows[1].0, 1, 2, compiled_rules, &mut scratch),
+            DocumentMaskOutcome::Masked
+        ));
+        assert_eq!(buf_state(&scratch), after_grow);
+    }
+
+    #[test]
+    fn json_parse_error_fallbacks_preserve_equivalence_with_reused_buffer() {
+        let keys = test_keys();
+        let rules = vec![
+            PathMaskRule {
+                path: "$.user.name".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 2,
+                }),
+            },
+            PathMaskRule {
+                path: "$.drop_me".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+        ];
+        let input = StringArray::from(vec![
+            Some(r#"{"user":{"name":"Aña"},"drop_me":"x","n":42}"#),
+            Some("{broken"),
+            None,
+            Some(r#"{"user":{"name":"Bob \"B\""},"n":7}"#),
+        ]);
+
+        let expected_row0 =
+            serde_json::to_string(&serde_json::json!({"n": 42, "user": {"name": "*ña"}}))
+                .expect("row0");
+        let expected_row3 =
+            serde_json::to_string(&serde_json::json!({"n": 7, "user": {"name": "*** \"B\""}}))
+                .expect("row3");
+
+        for fallback in [
+            ParseErrorFallback::Null,
+            ParseErrorFallback::Redact,
+            ParseErrorFallback::Keep,
+            ParseErrorFallback::FailRun,
+        ] {
+            let res = mask_semi_structured_array(
+                "payload_json",
+                &input,
+                SemiStructuredFormat::Json,
+                &rules,
+                fallback,
+                &EntityType::Patient,
+                None,
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            );
+            if fallback == ParseErrorFallback::FailRun {
+                assert!(matches!(
+                    res,
+                    Err(DeidError::ParseError { row_index: 1, .. })
+                ));
+            } else {
+                let out = res.expect("mask array");
+                let arr = out
+                    .as_any()
+                    .downcast_ref::<StringArray>()
+                    .expect("utf8 output");
+                assert_eq!(arr.value(0), expected_row0);
+                assert!(arr.is_null(2));
+                assert_eq!(arr.value(3), expected_row3);
+                match fallback {
+                    ParseErrorFallback::Null => assert!(arr.is_null(1)),
+                    ParseErrorFallback::Redact => {
+                        assert_eq!(arr.value(1), redact_str("{broken", '*', 0));
+                    }
+                    ParseErrorFallback::Keep => assert_eq!(arr.value(1), "{broken"),
+                    ParseErrorFallback::FailRun => unreachable!(),
+                }
+            }
+        }
     }
 }

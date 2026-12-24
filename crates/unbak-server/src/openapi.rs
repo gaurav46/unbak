@@ -403,6 +403,18 @@ fn build_paths() -> Value {
         json!({ "post": op("logout", "auth", "Revoke the caller's current bearer token hash and record an auth.logout audit event", true, json!([]), None, "200", ref_schema("LogoutResponse")) }),
     );
     add(
+        "/api/auth/logout-all",
+        json!({ "post": op("logoutOtherSessions", "auth", "Revoke all active interactive sessions owned by the caller except the current bearer token while preserving personal API tokens, and record an auth.sessions_revoked_other audit event", true, json!([]), None, "200", ref_schema("LogoutOtherSessionsResponse")) }),
+    );
+    add(
+        "/api/auth/sessions",
+        json!({ "get": op("listSessions", "auth", "List active interactive sessions owned by the authenticated user (excluding personal API tokens; raw tokens and hashes are never returned)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("ActiveSessionSummary") })) }),
+    );
+    add(
+        "/api/auth/sessions/{id}",
+        json!({ "delete": op("revokeSession", "auth", "Revoke a single active interactive session owned by the authenticated user without affecting other sessions or personal API tokens, and record an auth.session_revoked audit event", true, json!([id_param.clone()]), None, "200", ref_schema("RevokeSessionResponse")) }),
+    );
+    add(
         "/api/auth/tokens",
         json!({
             "get": op("listApiTokens", "auth", "List the authenticated user's personal API token metadata ordered newest first (secrets and hashes are never returned)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("ApiTokenSummary") })),
@@ -1819,6 +1831,26 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
             ("policy_version", json!({ "type": "integer", "minimum": 1 })),
             ("target_mode", ref_schema("TargetMode")),
             ("drift_policy", ref_schema("DriftPolicy")),
+            (
+                "pre_run_freshness_check_enabled",
+                json!({ "type": "boolean" }),
+            ),
+            (
+                "pre_run_freshness_limit_secs",
+                json!({ "type": "integer", "minimum": 60, "maximum": 86400 }),
+            ),
+            (
+                "destination_namespace_mode",
+                ref_schema("DestinationNamespaceMode"),
+            ),
+            (
+                "destination_namespace_format",
+                json!({ "type": ["string", "null"] }),
+            ),
+            (
+                "destination_table_prefix",
+                json!({ "type": ["string", "null"] }),
+            ),
         ],
     );
     insert_pipeline_schedule_properties(props);
@@ -2377,6 +2409,43 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "ActiveSessionSummary",
+        json!({
+            "type": "object",
+            "required": ["id", "device", "client_ip", "created_at", "last_seen_at", "expires_at", "is_current"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "device": { "type": "string", "description": "Sanitized browser/device summary derived from the User-Agent header" },
+                "client_ip": { "type": ["string", "null"], "description": "Sanitized client IP address recorded at sign-in, if available" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "last_seen_at": { "type": "string", "format": "date-time" },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "is_current": { "type": "boolean", "description": "True when this session corresponds to the caller's current bearer token" }
+            }
+        }),
+    );
+    add(
+        "RevokeSessionResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "revoked"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "revoked": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "LogoutOtherSessionsResponse",
+        json!({
+            "type": "object",
+            "required": ["revoked_count"],
+            "properties": {
+                "revoked_count": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
         "SecretUsageRef",
         json!({
             "type": "object",
@@ -2773,7 +2842,8 @@ fn build_schemas() -> Value {
                 "job": ref_schema("ProbeJob"),
                 "target": ref_schema("ProbeJobTargetSpec"),
                 "wrapped_secret": { "type": ["object", "null"], "additionalProperties": true },
-                "wrapped_ssh_tunnel_secret": { "type": ["object", "null"], "additionalProperties": true }
+                "wrapped_ssh_tunnel_secret": { "type": ["object", "null"], "additionalProperties": true },
+                "wrapped_tls_secret": { "type": ["object", "null"], "additionalProperties": true }
             }
         }),
     );
@@ -3397,7 +3467,7 @@ fn build_schemas() -> Value {
     );
     add(
         "TableMode",
-        json!({ "type": "string", "enum": ["de_identify", "truncate"] }),
+        json!({ "type": "string", "enum": ["de_identify", "truncate", "preserve_destination"] }),
     );
     add(
         "LookupTableMode",
@@ -3440,15 +3510,29 @@ fn build_schemas() -> Value {
         }),
     );
     add(
-        "PolicySubsettingConfig",
+        "PolicySubsetTarget",
         json!({
             "type": "object",
-            "required": ["target_schema", "target_table", "sample_percent", "seed_ref"],
+            "required": ["target_schema", "target_table", "sample_percent"],
             "properties": {
                 "target_schema": { "type": "string" },
                 "target_table": { "type": "string" },
                 "sample_percent": { "type": "integer", "minimum": 1, "maximum": 100 },
-                "root_predicate": { "type": ["string", "null"] },
+                "root_predicate": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PolicySubsettingConfig",
+        json!({
+            "type": "object",
+            "required": ["targets", "seed_ref"],
+            "properties": {
+                "targets": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": ref_schema("PolicySubsetTarget")
+                },
                 "seed_ref": { "type": "string" },
                 "lookup_mode": ref_schema("LookupTableMode"),
                 "cycle_break_edges": { "type": "array", "items": ref_schema("PolicyCycleBreakEdge") },
@@ -3766,7 +3850,7 @@ fn build_schemas() -> Value {
     );
     add(
         "SubsetEstimateRole",
-        json!({ "type": "string", "enum": ["root", "downstream", "upstream_lookup", "full", "truncate"] }),
+        json!({ "type": "string", "enum": ["root", "downstream", "upstream_lookup", "full", "truncate", "preserve_destination"] }),
     );
     add(
         "PolicySubsetEstimateRequest",
@@ -4138,6 +4222,23 @@ fn build_schemas() -> Value {
     insert_properties(
         &mut pipeline_props,
         [
+            (
+                "pending_freshness_discovery_job_id",
+                json!({ "type": ["string", "null"], "format": "uuid" }),
+            ),
+            (
+                "pending_freshness_scheduled_for",
+                json!({ "type": ["string", "null"], "format": "date-time" }),
+            ),
+            (
+                "pending_freshness_snapshot_at",
+                json!({ "type": ["string", "null"], "format": "date-time" }),
+            ),
+        ],
+    );
+    insert_properties(
+        &mut pipeline_props,
+        [
             ("id", json!({ "type": "string", "format": "uuid" })),
             ("schedule_enabled", json!({ "type": "boolean" })),
             (
@@ -4177,6 +4278,31 @@ fn build_schemas() -> Value {
         ],
     );
     add(
+        "DestinationNamespaceMode",
+        json!({
+            "type": "string",
+            "enum": ["destination_defined", "source_defined", "custom"]
+        }),
+    );
+    add(
+        "RunDestinationTarget",
+        json!({
+            "type": "object",
+            "required": [
+                "source_schema",
+                "source_table",
+                "destination_namespace",
+                "destination_table"
+            ],
+            "properties": {
+                "source_schema": { "type": "string" },
+                "source_table": { "type": "string" },
+                "destination_namespace": { "type": "string" },
+                "destination_table": { "type": "string" }
+            }
+        }),
+    );
+    add(
         "Pipeline",
         json!({
             "type": "object",
@@ -4189,6 +4315,8 @@ fn build_schemas() -> Value {
                 "policy_version",
                 "target_mode",
                 "drift_policy",
+                "pre_run_freshness_check_enabled",
+                "pre_run_freshness_limit_secs",
                 "schedule_enabled",
                 "consecutive_failures",
                 "failure_warning_window_hours",
@@ -4198,6 +4326,7 @@ fn build_schemas() -> Value {
                 "retry_initial_delay_secs",
                 "retry_max_delay_secs",
                 "retry_backoff_multiplier",
+                "destination_namespace_mode",
                 "created_by",
                 "created_at"
             ],
@@ -4393,7 +4522,7 @@ fn build_schemas() -> Value {
         "Run",
         json!({
             "type": "object",
-            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "data_committed", "post_job_results", "partitions"],
+            "required": ["id", "policy_version_id", "status", "read_mode", "key_versions", "rows_in", "rows_out", "bytes_written", "triggered_by", "started_at", "partitions_total", "partitions_completed", "data_committed", "post_job_results", "destination_targets", "partitions"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
@@ -4415,6 +4544,10 @@ fn build_schemas() -> Value {
                 "partitions_completed": { "type": "integer", "minimum": 0 },
                 "data_committed": { "type": "boolean" },
                 "post_job_results": { "type": "array", "items": ref_schema("PostJobScriptExecution") },
+                "destination_namespace_mode": { "anyOf": [ref_schema("DestinationNamespaceMode"), { "type": "null" }] },
+                "destination_namespace_format": { "type": ["string", "null"] },
+                "destination_table_prefix": { "type": ["string", "null"] },
+                "destination_targets": { "type": "array", "items": ref_schema("RunDestinationTarget") },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),
@@ -5093,6 +5226,13 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "DiscoveryJobTrigger",
+        json!({
+            "type": "string",
+            "enum": ["manual", "scheduler"]
+        }),
+    );
+    add(
         "DiscoveryJob",
         json!({
             "type": "object",
@@ -5100,6 +5240,7 @@ fn build_schemas() -> Value {
                 "id",
                 "connection_id",
                 "status",
+                "trigger_source",
                 "tables_discovered",
                 "suggestions_registered",
                 "created_at"
@@ -5108,6 +5249,7 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "connection_id": { "type": "string", "format": "uuid" },
                 "status": ref_schema("DiscoveryJobStatus"),
+                "trigger_source": ref_schema("DiscoveryJobTrigger"),
                 "requested_by": { "type": ["string", "null"], "format": "uuid" },
                 "lease_owner": { "type": ["string", "null"] },
                 "lease_expires_at": { "type": ["string", "null"], "format": "date-time" },
