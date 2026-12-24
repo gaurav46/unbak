@@ -703,4 +703,292 @@ describe('Schema drift ledger UI', () => {
     expect(peakConcurrent).toBeGreaterThan(1);
     expect(peakConcurrent).toBeLessThanOrEqual(SCHEMA_CHANGE_RESOLVE_CONCURRENCY_LIMIT);
   });
+
+  it('omits the green No unresolved drift badge when no snapshot is selected', async () => {
+    server.use(http.get(`${API_BASE}/connections`, () => HttpResponse.json([])));
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText(/no snapshot selected/i)).toBeInTheDocument();
+    expect(screen.queryByText(/no unresolved drift/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId('no-unresolved-drift-pill')).not.toBeInTheDocument();
+  });
+
+  it('renders a neutral loading pill instead of No unresolved drift while connections or schema changes load', async () => {
+    let releaseConnections!: () => void;
+    const connectionsDeferred = new Promise<void>((resolve) => {
+      releaseConnections = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections`, async () => {
+        await connectionsDeferred;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByTestId('drift-status-loading-pill')).toHaveTextContent(
+      /checking drift…/i,
+    );
+    expect(screen.queryByText(/no unresolved drift/i)).not.toBeInTheDocument();
+
+    releaseConnections();
+    await waitFor(() => {
+      expect(screen.queryByTestId('drift-status-loading-pill')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByText(/no unresolved drift/i)).not.toBeInTheDocument();
+  });
+
+  it('renders a neutral loading pill while changesQuery is loading and an unavailable badge when changesQuery or parent context fails', async () => {
+    let releaseChanges!: () => void;
+    const changesDeferred = new Promise<void>((resolve) => {
+      releaseChanges = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/schema-changes`, async () => {
+        await changesDeferred;
+        return HttpResponse.json(
+          { error: { code: 'internal_error', message: 'Catalog database unavailable' } },
+          { status: 500 },
+        );
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByTestId('drift-status-loading-pill')).toHaveTextContent(
+      /checking drift…/i,
+    );
+    expect(screen.queryByText(/no unresolved drift/i)).not.toBeInTheDocument();
+
+    releaseChanges();
+    expect(await screen.findByTestId('drift-status-error-pill')).toHaveTextContent(
+      /drift status unavailable/i,
+    );
+    expect(screen.queryByText(/no unresolved drift/i)).not.toBeInTheDocument();
+  });
+
+  it('renders an unavailable badge when parent connections query fails (emptyContext.kind === error)', async () => {
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal_error', message: 'Connections unavailable' } },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByTestId('drift-status-error-pill')).toHaveTextContent(
+      /drift status unavailable/i,
+    );
+    expect(screen.queryByText(/no unresolved drift/i)).not.toBeInTheDocument();
+  });
+
+  it('disables bulk submission for selected breaking changes while pipelinesQuery is loading and suppresses No unresolved drift until pipelines succeed', async () => {
+    let releasePipelines!: () => void;
+    const pipelinesDeferred = new Promise<void>((resolve) => {
+      releasePipelines = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, async () => {
+        await pipelinesDeferred;
+        return HttpResponse.json([]);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+
+    expect(screen.getByTestId('pipeline-gates-loading-pill')).toHaveTextContent(
+      /checking pipeline gates…/i,
+    );
+    expect(screen.getByTestId('unresolved-breaking-pill')).toBeInTheDocument();
+
+    // Select an unresolved breaking change while pipelines are still loading.
+    await user.click(screen.getByLabelText(/select dbo\.patients legacy_mrn/i));
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    const ackBtn = within(bulkBar).getByRole('button', { name: /^acknowledge \(1\)$/i });
+    const resolveBtn = within(bulkBar).getByRole('button', { name: /^mark resolved \(1\)$/i });
+
+    expect(ackBtn).toBeDisabled();
+    expect(resolveBtn).toBeDisabled();
+    expect(ackBtn).toHaveAttribute('title', expect.stringMatching(/pipeline drift gates to load/i));
+    expect(resolveBtn).toHaveAttribute(
+      'title',
+      expect.stringMatching(/pipeline drift gates to load/i),
+    );
+    expect(screen.getByTestId('bulk-breaking-gate-loading')).toHaveTextContent(
+      /checking pipeline drift gates for 1 selected breaking change/i,
+    );
+
+    // Once pipelines resolve with zero blocking pipelines, bulk buttons become enabled.
+    releasePipelines();
+    await waitFor(() => {
+      expect(screen.queryByTestId('pipeline-gates-loading-pill')).not.toBeInTheDocument();
+    });
+    expect(ackBtn).toBeEnabled();
+    expect(resolveBtn).toBeEnabled();
+  });
+
+  it('suppresses No unresolved drift on pipeline error with zero changes and recovers via inline Retry', async () => {
+    let pipelinesRequestCount = 0;
+    let shouldFail = true;
+
+    server.use(
+      http.get(`${API_BASE}/schema-changes`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => {
+        pipelinesRequestCount += 1;
+        if (shouldFail) {
+          return HttpResponse.json(
+            { error: { code: 'internal_error', message: 'Pipeline service unavailable' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([]);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByTestId('pipeline-gates-error-pill')).toHaveTextContent(
+      /pipeline gates unavailable/i,
+    );
+    expect(screen.queryByText(/no unresolved drift/i)).not.toBeInTheDocument();
+
+    const banner = screen.getByTestId('pipeline-gates-error-banner');
+    expect(banner).toHaveAttribute('role', 'alert');
+    expect(banner).toHaveTextContent(/could not verify pipeline drift gates/i);
+    expect(banner).toHaveTextContent(/pipeline service unavailable/i);
+
+    const requestsBeforeRetry = pipelinesRequestCount;
+    shouldFail = false;
+    await user.click(within(banner).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(pipelinesRequestCount).toBeGreaterThan(requestsBeforeRetry);
+    });
+    expect(await screen.findByTestId('no-unresolved-drift-pill')).toHaveTextContent(
+      /no unresolved drift/i,
+    );
+    expect(screen.queryByTestId('pipeline-gates-error-banner')).not.toBeInTheDocument();
+  });
+
+  it('fails closed on bulk breaking triage when pipelinesQuery fails, allows inline retry, and permits submission after explicit confirmation', async () => {
+    const submittedIds: string[] = [];
+    let pipelinesRequestCount = 0;
+    let failPipelines = true;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => {
+        pipelinesRequestCount += 1;
+        if (failPipelines) {
+          return HttpResponse.json(
+            { error: { code: 'service_unavailable', message: 'Pipelines API down' } },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json([]);
+      }),
+      http.post(`${API_BASE}/schema-changes/:id/resolve`, ({ params }) => {
+        submittedIds.push(String(params.id));
+        return undefined;
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+
+    // Header shows both breaking count and amber Pipeline gates unavailable pill, plus inline retry banner.
+    expect(screen.getByTestId('unresolved-breaking-pill')).toBeInTheDocument();
+    expect(screen.getByTestId('pipeline-gates-error-pill')).toHaveTextContent(
+      /pipeline gates unavailable/i,
+    );
+    expect(screen.getByTestId('pipeline-gates-error-banner')).toBeInTheDocument();
+
+    // Select an unresolved breaking change: fail-closed guard strip requires confirmation.
+    await user.click(screen.getByLabelText(/select dbo\.patients legacy_mrn/i));
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    const guard = screen.getByTestId('bulk-breaking-gate-guard');
+    expect(guard).toHaveTextContent(
+      /pipeline drift gates could not be verified for 1 selected breaking change/i,
+    );
+
+    const ackBtn = within(bulkBar).getByRole('button', { name: /^acknowledge \(1\)$/i });
+    const resolveBtn = within(bulkBar).getByRole('button', { name: /^mark resolved \(1\)$/i });
+    expect(ackBtn).toBeDisabled();
+    expect(resolveBtn).toBeDisabled();
+
+    // Clicking "Retry pipeline check" in the guard strip calls pipelinesQuery.refetch().
+    const requestsBeforeRetry = pipelinesRequestCount;
+    await user.click(within(guard).getByRole('button', { name: /retry pipeline check/i }));
+    await waitFor(() => {
+      expect(pipelinesRequestCount).toBeGreaterThan(requestsBeforeRetry);
+      expect(
+        within(screen.getByTestId('bulk-breaking-gate-guard')).getByRole('button', {
+          name: /retry pipeline check/i,
+        }),
+      ).toBeEnabled();
+    });
+
+    // Still failing -> still disabled until operator checks Confirm breaking triage.
+    expect(ackBtn).toBeDisabled();
+    expect(resolveBtn).toBeDisabled();
+
+    await user.click(
+      within(screen.getByTestId('bulk-breaking-gate-guard')).getByLabelText(
+        /confirm breaking triage/i,
+      ),
+    );
+    expect(ackBtn).toBeEnabled();
+    expect(resolveBtn).toBeEnabled();
+
+    await user.click(resolveBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId('bulk-triage-bar')).not.toBeInTheDocument();
+    });
+    expect(submittedIds).toHaveLength(1);
+
+    // Selecting the other breaking change and retrying after pipeline API recovers clears the guard.
+    await user.click(screen.getByLabelText(/select dbo\.patients zip_code/i));
+    expect(screen.getByTestId('bulk-breaking-gate-guard')).toBeInTheDocument();
+
+    failPipelines = false;
+    await user.click(
+      within(screen.getByTestId('bulk-breaking-gate-guard')).getByRole('button', {
+        name: /retry pipeline check/i,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('bulk-breaking-gate-guard')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('pipeline-gates-error-pill')).not.toBeInTheDocument();
+    expect(
+      within(screen.getByTestId('bulk-triage-bar')).getByRole('button', {
+        name: /^mark resolved \(1\)$/i,
+      }),
+    ).toBeEnabled();
+  });
 });

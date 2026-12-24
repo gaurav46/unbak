@@ -39,4 +39,29 @@ describe('QueryErrorBanner', () => {
     const button = screen.getByRole('button', { name: 'Retrying…' });
     expect(button).toBeDisabled();
   });
+
+  it('supports compact warning tone with amber styling and working Retry button', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+
+    render(
+      <QueryErrorBanner
+        tone="warning"
+        compact
+        testId="warning-banner"
+        error={new Error('Pipeline API timed out')}
+        title="Could not verify pipeline drift gates."
+        onRetry={onRetry}
+      />,
+    );
+
+    const alert = screen.getByTestId('warning-banner');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert.className).toContain('bg-amber-50');
+    expect(alert).toHaveTextContent('Could not verify pipeline drift gates.');
+    expect(alert).toHaveTextContent('Pipeline API timed out');
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
 });

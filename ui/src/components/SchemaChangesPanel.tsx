@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowRight,
   Check,
@@ -8,6 +9,8 @@ import {
   ChevronUp,
   ExternalLink,
   GitCompareArrows,
+  Loader2,
+  RefreshCw,
   Search,
   ShieldAlert,
   X,
@@ -36,6 +39,7 @@ import { EmptyState } from './EmptyState';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
+import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 
 const MAX_NOTE_BYTES = 1024;
@@ -153,6 +157,63 @@ export type CatalogEmptyContext =
   | { kind: 'no-snapshots' }
   | { kind: 'select-snapshot' };
 
+type HeaderDriftBadgeState =
+  | { kind: 'hidden' }
+  | { kind: 'loading' }
+  | { kind: 'unavailable' }
+  | { kind: 'pipelines-loading'; unresolvedBreakingCount: number }
+  | { kind: 'pipelines-error'; unresolvedBreakingCount: number }
+  | { kind: 'ready-blocking'; blockingCount: number }
+  | { kind: 'ready-breaking'; unresolvedBreakingCount: number }
+  | { kind: 'ready-non-breaking'; unresolvedCount: number }
+  | { kind: 'ready-clean' };
+
+function deriveHeaderDriftBadgeState(input: {
+  snapshotId: string | null;
+  emptyContext?: CatalogEmptyContext;
+  changesLoading: boolean;
+  changesError: boolean;
+  changesSuccess: boolean;
+  pipelinesLoading: boolean;
+  pipelinesError: boolean;
+  pipelinesSuccess: boolean;
+  blockingCount: number;
+  unresolvedBreakingCount: number;
+  unresolvedCount: number;
+}): HeaderDriftBadgeState {
+  if (!input.snapshotId) {
+    if (input.emptyContext?.kind === 'loading') return { kind: 'loading' };
+    if (input.emptyContext?.kind === 'error') return { kind: 'unavailable' };
+    return { kind: 'hidden' };
+  }
+  if (input.changesLoading) return { kind: 'loading' };
+  if (input.changesError) return { kind: 'unavailable' };
+  if (!input.changesSuccess) return { kind: 'hidden' };
+  if (input.pipelinesLoading) {
+    return {
+      kind: 'pipelines-loading',
+      unresolvedBreakingCount: input.unresolvedBreakingCount,
+    };
+  }
+  if (input.pipelinesError) {
+    return {
+      kind: 'pipelines-error',
+      unresolvedBreakingCount: input.unresolvedBreakingCount,
+    };
+  }
+  if (!input.pipelinesSuccess) return { kind: 'hidden' };
+  if (input.blockingCount > 0) {
+    return { kind: 'ready-blocking', blockingCount: input.blockingCount };
+  }
+  if (input.unresolvedBreakingCount > 0) {
+    return { kind: 'ready-breaking', unresolvedBreakingCount: input.unresolvedBreakingCount };
+  }
+  if (input.unresolvedCount > 0) {
+    return { kind: 'ready-non-breaking', unresolvedCount: input.unresolvedCount };
+  }
+  return { kind: 'ready-clean' };
+}
+
 interface SchemaChangesPanelProps {
   connectionId: string | null;
   snapshotId: string | null;
@@ -226,15 +287,39 @@ export function SchemaChangesPanel({
     [allChanges],
   );
 
+  const hasChangesError = Boolean(changesQuery.isError || changesQuery.error);
+  const hasPipelinesError = Boolean(pipelinesQuery.isError || pipelinesQuery.error);
+  const isPipelinesInitialLoading = pipelinesQuery.isLoading && !hasPipelinesError;
+
   const blockingPipelines = useMemo(() => {
-    if (!connectionId || !pipelinesQuery.data) return [];
+    if (!connectionId || !pipelinesQuery.data || hasPipelinesError) return [];
     return pipelinesQuery.data.filter((pipe) => {
       if (pipe.connection_id !== connectionId) return false;
       if (pipe.drift_policy === 'block_all') return unresolvedCount > 0;
       if (pipe.drift_policy === 'block_breaking') return unresolvedBreakingCount > 0;
       return false;
     });
-  }, [connectionId, pipelinesQuery.data, unresolvedCount, unresolvedBreakingCount]);
+  }, [
+    connectionId,
+    pipelinesQuery.data,
+    hasPipelinesError,
+    unresolvedCount,
+    unresolvedBreakingCount,
+  ]);
+
+  const headerBadgeState = deriveHeaderDriftBadgeState({
+    snapshotId,
+    emptyContext,
+    changesLoading: changesQuery.isLoading && !hasChangesError,
+    changesError: hasChangesError,
+    changesSuccess: changesQuery.isSuccess,
+    pipelinesLoading: isPipelinesInitialLoading,
+    pipelinesError: hasPipelinesError,
+    pipelinesSuccess: pipelinesQuery.isSuccess,
+    blockingCount: blockingPipelines.length,
+    unresolvedBreakingCount,
+    unresolvedCount,
+  });
 
   const blockingSummaryText = useMemo(() => {
     const hasBlockAll = blockingPipelines.some((pipe) => pipe.drift_policy === 'block_all');
@@ -301,8 +386,11 @@ export function SchemaChangesPanel({
     [activeSelectedChanges],
   );
 
+  const isPipelineGateUnknown = Boolean(connectionId) && hasPipelinesError;
+  const isPipelineGateLoading = Boolean(connectionId) && isPipelinesInitialLoading;
+  const isBulkBlockedByPipelineLoading = selectedBlockingBreakingCount > 0 && isPipelineGateLoading;
   const requiresBreakingConfirmation =
-    blockingPipelines.length > 0 && selectedBlockingBreakingCount > 0;
+    selectedBlockingBreakingCount > 0 && (blockingPipelines.length > 0 || isPipelineGateUnknown);
 
   const selectionBreakdownParts = useMemo(() => {
     const parts: string[] = [];
@@ -518,6 +606,7 @@ export function SchemaChangesPanel({
     const ids =
       targetStatus === 'acknowledged' ? [...eligibleAcknowledgeIds] : [...activeSelectedIds];
     if (ids.length === 0 || isBulkPending) return;
+    if (isBulkBlockedByPipelineLoading) return;
     if (requiresBreakingConfirmation && !confirmBreakingBulk) return;
     setActionError(null);
     setPrunedSelectionNotice(null);
@@ -600,41 +689,141 @@ export function SchemaChangesPanel({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
-                  {blockingPipelines.length > 0 ? (
-                    <button
-                      {...disclosure.triggerProps}
-                      type="button"
-                      data-testid="blocking-pipelines-pill"
-                      onClick={disclosure.toggle}
-                      className="inline-flex items-center gap-1.5 rounded-full border border-rose-600 bg-rose-50 hover:bg-rose-100 px-3 py-1 text-xs font-semibold text-rose-800 transition-colors cursor-pointer"
-                    >
-                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      <span>
-                        Blocking {blockingPipelines.length} pipeline{' '}
-                        {blockingPipelines.length === 1 ? 'run' : 'runs'}
-                      </span>
-                      {disclosure.open ? (
-                        <ChevronUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      ) : (
-                        <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      )}
-                    </button>
-                  ) : unresolvedBreakingCount > 0 ? (
-                    <span
-                      data-testid="unresolved-breaking-pill"
-                      className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
-                    >
-                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      {unresolvedBreakingCount} unresolved breaking change(s)
-                    </span>
-                  ) : (
-                    <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800">
-                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                      {unresolvedCount === 0
-                        ? 'No unresolved drift'
-                        : `${unresolvedCount} non-breaking change(s)`}
-                    </span>
-                  )}
+                  {(() => {
+                    switch (headerBadgeState.kind) {
+                      case 'hidden':
+                        return null;
+                      case 'loading':
+                        return (
+                          <LoadingStatus className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-700">
+                            <span
+                              data-testid="drift-status-loading-pill"
+                              className="inline-flex items-center gap-1.5"
+                            >
+                              <Loader2
+                                className="h-3.5 w-3.5 animate-spin shrink-0"
+                                aria-hidden="true"
+                              />
+                              Checking drift…
+                            </span>
+                          </LoadingStatus>
+                        );
+                      case 'unavailable':
+                        return (
+                          <span
+                            data-testid="drift-status-error-pill"
+                            className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
+                          >
+                            <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            Drift status unavailable
+                          </span>
+                        );
+                      case 'pipelines-loading':
+                        return (
+                          <>
+                            {headerBadgeState.unresolvedBreakingCount > 0 && (
+                              <span
+                                data-testid="unresolved-breaking-pill"
+                                className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
+                              >
+                                <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                {headerBadgeState.unresolvedBreakingCount} unresolved breaking
+                                change(s)
+                              </span>
+                            )}
+                            <LoadingStatus className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-50 px-3 py-1 text-xs font-semibold text-slate-700">
+                              <span
+                                data-testid="pipeline-gates-loading-pill"
+                                className="inline-flex items-center gap-1.5"
+                              >
+                                <Loader2
+                                  className="h-3.5 w-3.5 animate-spin shrink-0"
+                                  aria-hidden="true"
+                                />
+                                Checking pipeline gates…
+                              </span>
+                            </LoadingStatus>
+                          </>
+                        );
+                      case 'pipelines-error':
+                        return (
+                          <>
+                            {headerBadgeState.unresolvedBreakingCount > 0 && (
+                              <span
+                                data-testid="unresolved-breaking-pill"
+                                className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
+                              >
+                                <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                {headerBadgeState.unresolvedBreakingCount} unresolved breaking
+                                change(s)
+                              </span>
+                            )}
+                            <span
+                              data-testid="pipeline-gates-error-pill"
+                              className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-900"
+                            >
+                              <ShieldAlert
+                                className="h-3.5 w-3.5 text-amber-700 shrink-0"
+                                aria-hidden="true"
+                              />
+                              Pipeline gates unavailable
+                            </span>
+                          </>
+                        );
+                      case 'ready-blocking':
+                        return (
+                          <button
+                            {...disclosure.triggerProps}
+                            type="button"
+                            data-testid="blocking-pipelines-pill"
+                            onClick={disclosure.toggle}
+                            className="inline-flex items-center gap-1.5 rounded-full border border-rose-600 bg-rose-50 hover:bg-rose-100 px-3 py-1 text-xs font-semibold text-rose-800 transition-colors cursor-pointer"
+                          >
+                            <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>
+                              Blocking {headerBadgeState.blockingCount} pipeline{' '}
+                              {headerBadgeState.blockingCount === 1 ? 'run' : 'runs'}
+                            </span>
+                            {disclosure.open ? (
+                              <ChevronUp className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            ) : (
+                              <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            )}
+                          </button>
+                        );
+                      case 'ready-breaking':
+                        return (
+                          <span
+                            data-testid="unresolved-breaking-pill"
+                            className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
+                          >
+                            <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            {headerBadgeState.unresolvedBreakingCount} unresolved breaking change(s)
+                          </span>
+                        );
+                      case 'ready-non-breaking':
+                        return (
+                          <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800">
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            {headerBadgeState.unresolvedCount} non-breaking change(s)
+                          </span>
+                        );
+                      case 'ready-clean':
+                        return (
+                          <span
+                            data-testid="no-unresolved-drift-pill"
+                            className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            No unresolved drift
+                          </span>
+                        );
+                      default: {
+                        const _exhaustive: never = headerBadgeState;
+                        return _exhaustive;
+                      }
+                    }
+                  })()}
                 </div>
               </div>
 
@@ -656,6 +845,17 @@ export function SchemaChangesPanel({
                   </ul>
                   <span className="font-medium text-rose-800">{blockingSummaryText}</span>
                 </div>
+              )}
+              {headerBadgeState.kind === 'pipelines-error' && (
+                <QueryErrorBanner
+                  tone="warning"
+                  compact
+                  testId="pipeline-gates-error-banner"
+                  error={pipelinesQuery.error}
+                  title="Could not verify pipeline drift gates. Breaking changes require explicit confirmation until verified."
+                  onRetry={() => void pipelinesQuery.refetch()}
+                  isRetrying={pipelinesQuery.isFetching}
+                />
               )}
             </>
           )}
@@ -784,14 +984,19 @@ export function SchemaChangesPanel({
                 disabled={
                   isBulkPending ||
                   eligibleAcknowledgeIds.length === 0 ||
+                  isBulkBlockedByPipelineLoading ||
                   (requiresBreakingConfirmation && !confirmBreakingBulk)
                 }
                 disabledReason={
                   eligibleAcknowledgeIds.length === 0
                     ? 'All selected changes are already acknowledged.'
-                    : requiresBreakingConfirmation && !confirmBreakingBulk
-                      ? 'Confirm breaking triage before submitting updates that affect blocked pipeline drift gates.'
-                      : undefined
+                    : isBulkBlockedByPipelineLoading
+                      ? 'Waiting for pipeline drift gates to load before submitting selected breaking changes.'
+                      : requiresBreakingConfirmation && !confirmBreakingBulk
+                        ? isPipelineGateUnknown
+                          ? 'Pipeline drift gates could not be verified. Confirm breaking triage before submitting updates.'
+                          : 'Confirm breaking triage before submitting updates that affect blocked pipeline drift gates.'
+                        : undefined
                 }
                 onClick={() => void handleBulkTriage('acknowledged')}
                 className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
@@ -802,11 +1007,19 @@ export function SchemaChangesPanel({
                 tone="primary"
                 pending={bulkPendingStatus === 'resolved'}
                 pendingLabel="Resolving…"
-                disabled={isBulkPending || (requiresBreakingConfirmation && !confirmBreakingBulk)}
+                disabled={
+                  isBulkPending ||
+                  isBulkBlockedByPipelineLoading ||
+                  (requiresBreakingConfirmation && !confirmBreakingBulk)
+                }
                 disabledReason={
-                  requiresBreakingConfirmation && !confirmBreakingBulk
-                    ? 'Confirm breaking triage before submitting updates that affect blocked pipeline drift gates.'
-                    : undefined
+                  isBulkBlockedByPipelineLoading
+                    ? 'Waiting for pipeline drift gates to load before submitting selected breaking changes.'
+                    : requiresBreakingConfirmation && !confirmBreakingBulk
+                      ? isPipelineGateUnknown
+                        ? 'Pipeline drift gates could not be verified. Confirm breaking triage before submitting updates.'
+                        : 'Confirm breaking triage before submitting updates that affect blocked pipeline drift gates.'
+                      : undefined
                 }
                 onClick={() => void handleBulkTriage('resolved')}
                 className="rounded-md px-3 py-1.5 text-xs font-semibold whitespace-nowrap"
@@ -824,28 +1037,86 @@ export function SchemaChangesPanel({
             </div>
           </div>
 
-          {/* Bottom Band: Integrated Rose-Tinted Drift-Gate Guard Strip */}
+          {/* Bottom Band: Pipeline Loading or Drift-Gate Guard Strip */}
+          {isBulkBlockedByPipelineLoading && (
+            <LoadingStatus className="border-t border-slate-200 bg-slate-50 px-5 py-2 text-xs text-slate-700">
+              <span
+                data-testid="bulk-breaking-gate-loading"
+                className="inline-flex items-center gap-2 font-medium"
+              >
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+                Checking pipeline drift gates for {selectedBlockingBreakingCount} selected breaking{' '}
+                {selectedBlockingBreakingCount === 1 ? 'change' : 'changes'}…
+              </span>
+            </LoadingStatus>
+          )}
+
           {requiresBreakingConfirmation && (
             <div
               data-testid="bulk-breaking-gate-guard"
-              className="border-t border-rose-200 bg-rose-50 px-5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs"
+              className={`border-t px-5 py-2 flex flex-wrap items-center justify-between gap-3 text-xs ${
+                isPipelineGateUnknown
+                  ? 'border-amber-300 bg-amber-50'
+                  : 'border-rose-200 bg-rose-50'
+              }`}
             >
-              <div className="flex items-center gap-2 font-medium text-rose-900">
-                <ShieldAlert className="h-3.5 w-3.5 text-rose-700 shrink-0" aria-hidden="true" />
-                <span>
-                  {selectedBlockingBreakingCount} selected breaking{' '}
-                  {selectedBlockingBreakingCount === 1 ? 'change affects' : 'changes affect'}{' '}
-                  blocked pipeline drift gates
-                </span>
+              <div
+                className={`flex items-center gap-2 font-medium ${
+                  isPipelineGateUnknown ? 'text-amber-900' : 'text-rose-900'
+                }`}
+              >
+                {isPipelineGateUnknown ? (
+                  <>
+                    <AlertTriangle
+                      className="h-3.5 w-3.5 text-amber-700 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      Pipeline drift gates could not be verified for {selectedBlockingBreakingCount}{' '}
+                      selected breaking {selectedBlockingBreakingCount === 1 ? 'change' : 'changes'}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <ShieldAlert
+                      className="h-3.5 w-3.5 text-rose-700 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {selectedBlockingBreakingCount} selected breaking{' '}
+                      {selectedBlockingBreakingCount === 1 ? 'change affects' : 'changes affect'}{' '}
+                      blocked pipeline drift gates
+                    </span>
+                  </>
+                )}
               </div>
-              <label className="inline-flex items-center gap-2 font-semibold text-rose-900 cursor-pointer select-none">
-                <Checkbox
-                  checked={confirmBreakingBulk}
-                  disabled={isBulkPending}
-                  onChange={(e) => setConfirmBreakingBulk(e.target.checked)}
-                />
-                <span>Confirm breaking triage</span>
-              </label>
+              <div className="flex flex-wrap items-center gap-3">
+                {isPipelineGateUnknown && (
+                  <OutlinedButton
+                    tone="warning"
+                    disabled={pipelinesQuery.isFetching || isBulkPending}
+                    onClick={() => {
+                      setConfirmBreakingBulk(false);
+                      void pipelinesQuery.refetch();
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${pipelinesQuery.isFetching ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                    <span>{pipelinesQuery.isFetching ? 'Retrying…' : 'Retry pipeline check'}</span>
+                  </OutlinedButton>
+                )}
+                <label className="inline-flex items-center gap-2 font-semibold text-rose-900 cursor-pointer select-none">
+                  <Checkbox
+                    checked={confirmBreakingBulk}
+                    disabled={isBulkPending}
+                    onChange={(e) => setConfirmBreakingBulk(e.target.checked)}
+                  />
+                  <span>Confirm breaking triage</span>
+                </label>
+              </div>
             </div>
           )}
         </div>
