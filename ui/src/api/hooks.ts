@@ -277,12 +277,19 @@ export function useSeedSampleDataset() {
 export function useDeleteSampleDataset() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: () => apiCall('delete', '/onboarding/sample-dataset'),
+    mutationFn: (options?: { cascade?: boolean }) =>
+      apiCall(
+        'delete',
+        '/onboarding/sample-dataset',
+        options?.cascade ? { query: { cascade: true } } : undefined,
+      ),
     onSuccess: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['connections'] }),
         queryClient.invalidateQueries({ queryKey: ['sinks'] }),
         queryClient.invalidateQueries({ queryKey: ['snapshots'] }),
+        invalidatePolicyListsAndQueue(queryClient),
+        queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
         invalidateGovernanceReadiness(queryClient),
         queryClient.invalidateQueries({ queryKey: ['audit'] }),
       ]);

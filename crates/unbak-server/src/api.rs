@@ -2153,12 +2153,27 @@ async fn seed_sample_dataset(
     Ok(Json(seeded))
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeleteSampleDatasetQuery {
+    #[serde(default)]
+    cascade: bool,
+}
+
 async fn delete_sample_dataset(
     user: AuthUser,
     State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<DeleteSampleDatasetQuery>,
 ) -> Result<Json<DeleteSampleDatasetResponse>> {
     user.require_permission(Permission::ConnectionsManage)?;
-    let deleted = state.store.delete_sample_dataset(&user).await?;
+    if query.cascade {
+        user.require_permission(Permission::PoliciesAuthor)?;
+        user.require_permission(Permission::PipelinesManage)?;
+    }
+    let deleted = state
+        .store
+        .delete_sample_dataset(&user, query.cascade)
+        .await?;
     if deleted.deleted {
         if deleted.connections_deleted > 0 {
             emit_event(
