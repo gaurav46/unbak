@@ -112,6 +112,8 @@ function describeColumnWithoutPathRules(c: PolicyColumnRule): string {
   if (c.entity_type) parts.push(`entity=${c.entity_type}`);
   if (c.key_name) parts.push(`key=${c.key_name}`);
   parts.push(...formatTransformParamsForDiff(stripPathRules(c.transform_params)));
+  const comment = c.comment?.trim();
+  if (comment) parts.push(`comment=${JSON.stringify(comment)}`);
   return parts.join(' · ');
 }
 
@@ -148,6 +150,8 @@ function describeColumn(c: PolicyColumnRule): string {
   if (c.entity_type) parts.push(`entity=${c.entity_type}`);
   if (c.key_name) parts.push(`key=${c.key_name}`);
   parts.push(...formatTransformParamsForDiff(c.transform_params));
+  const comment = c.comment?.trim();
+  if (comment) parts.push(`comment=${JSON.stringify(comment)}`);
   return parts.join(' · ');
 }
 

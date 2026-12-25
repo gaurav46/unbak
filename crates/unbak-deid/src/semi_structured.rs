@@ -19,12 +19,13 @@ use arrow_array::{Array, ArrayRef};
 use serde_json::Value;
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{
-    ColumnRule, EntityType, FakeKind, GeneralizeMode, JsonPath, JsonPathSegment,
+    ColumnRule, EntityType, FakeKind, GeneralizeMode, JsonPath, JsonPathSegment, NoiseMode,
     ParseErrorFallback, PathMaskRule, XPath, XPathAxis, XPathNodeTest, XPathPredicate, XPathStep,
 };
 use unbak_types::LogicalType;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::categorical::{WeightedCategoryTable, sample_custom_categorical_leaf};
 use crate::character_scramble::character_scramble_str_into;
 #[cfg(test)]
 use crate::composite_string::SemiStructuredScratch;
@@ -39,11 +40,13 @@ use crate::date_shift::{
     is_age_over_89_with_ref,
 };
 use crate::entity::{
-    DOMAIN_CHAR_SCRAMBLE, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_TOKENIZE,
-    ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap, FramedHmacPrefix,
+    DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE,
+    DOMAIN_NOISE, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap,
+    FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, format_fake_into};
+use crate::noise::noise_scalar_f64;
 use crate::redact::{generalize_zip3_bytes, redact_str, redact_str_into};
 use crate::tokenize::{fpe_tokenize_str_into, tokenize_str_into};
 
@@ -180,9 +183,27 @@ pub(crate) enum CompiledLeafRule {
         mode: GeneralizeMode,
     },
     Cast(LogicalType),
+    Noise {
+        mode: NoiseMode,
+        scale: f64,
+        min: Option<f64>,
+        max: Option<f64>,
+        consistent_prefix: Option<FramedHmacPrefix>,
+        preserve_nulls: bool,
+    },
+    Constant {
+        value: String,
+        preserve_nulls: bool,
+    },
+    CustomCategorical {
+        table: WeightedCategoryTable,
+        consistent_prefix: Option<FramedHmacPrefix>,
+        scope_bytes: Vec<u8>,
+    },
 }
 
 impl CompiledLeafRule {
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn compile(
         column: &str,
         rule: &ColumnRule,
@@ -263,16 +284,72 @@ impl CompiledLeafRule {
             }
             ColumnRule::Generalize { mode } => Ok(Self::Generalize { mode: *mode }),
             ColumnRule::Cast(target) => Ok(Self::Cast(target.clone())),
+            ColumnRule::Noise {
+                mode,
+                scale,
+                min,
+                max,
+                consistent,
+                key_ref,
+                preserve_nulls,
+            } => {
+                let consistent_prefix = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    let key = lookup_key(keys, kr)?;
+                    let entity_tag = column_entity_type.domain_tag().as_bytes();
+                    Some(FramedHmacPrefix::new(key, DOMAIN_NOISE).with_part(entity_tag))
+                } else {
+                    None
+                };
+                Ok(Self::Noise {
+                    mode: *mode,
+                    scale: scale.get(),
+                    min: min.map(unbak_policy::FiniteF64::get),
+                    max: max.map(unbak_policy::FiniteF64::get),
+                    consistent_prefix,
+                    preserve_nulls: *preserve_nulls,
+                })
+            }
+            ColumnRule::Constant {
+                value,
+                preserve_nulls,
+            } => Ok(Self::Constant {
+                value: value.clone(),
+                preserve_nulls: *preserve_nulls,
+            }),
             ColumnRule::JsonMask { .. }
             | ColumnRule::XmlMask { .. }
-            | ColumnRule::RegexMask { .. } => {
+            | ColumnRule::RegexMask { .. }
+            | ColumnRule::Categorical { .. } => {
                 Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
                     table: "<runtime>".to_owned(),
                     column: column.to_owned(),
                     reason:
-                        "nested composite masks (`json_mask`/`xml_mask`/`regex_mask`) are forbidden"
+                        "nested composite/categorical masks (`json_mask`/`xml_mask`/`regex_mask`/`categorical`) are forbidden"
                             .to_owned(),
                 }))
+            }
+            ColumnRule::CustomCategorical {
+                values,
+                consistent,
+                key_ref,
+            } => {
+                let table = WeightedCategoryTable::from_entries("<runtime>", column, values)?;
+                let consistent_prefix = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    let key = lookup_key(keys, kr)?;
+                    let entity_tag = column_entity_type.domain_tag().as_bytes();
+                    Some(
+                        FramedHmacPrefix::new(key, DOMAIN_CUSTOM_CATEGORICAL).with_part(entity_tag),
+                    )
+                } else {
+                    None
+                };
+                Ok(Self::CustomCategorical {
+                    table,
+                    consistent_prefix,
+                    scope_bytes: column.as_bytes().to_vec(),
+                })
             }
         }
     }
@@ -476,6 +553,7 @@ pub(crate) enum LeafActionResult<'a> {
     ReplaceStr(&'a str),
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn apply_leaf_rule<'a>(
     raw_value: &str,
     rule: &'a CompiledLeafRule,
@@ -572,6 +650,66 @@ pub(crate) fn apply_leaf_rule<'a>(
         }
         CompiledLeafRule::Cast(target) => {
             Ok(cast_leaf_into(raw_value, target, &mut ctx.scratch.out_buf))
+        }
+        CompiledLeafRule::Noise {
+            mode,
+            scale,
+            min,
+            max,
+            consistent_prefix,
+            ..
+        } => {
+            let trimmed = raw_value.trim();
+            if let Ok(parsed) = trimmed.parse::<f64>() {
+                let perturbed = noise_scalar_f64(
+                    ctx.column,
+                    parsed,
+                    *mode,
+                    *scale,
+                    *min,
+                    *max,
+                    consistent_prefix.as_ref(),
+                )?;
+                ctx.scratch.out_buf.clear();
+                if !trimmed.contains('.')
+                    && !trimmed.contains('e')
+                    && !trimmed.contains('E')
+                    && trimmed.parse::<i64>().is_ok()
+                {
+                    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                    let rounded = if perturbed >= (i64::MAX as f64) {
+                        i64::MAX
+                    } else if perturbed <= (i64::MIN as f64) {
+                        i64::MIN
+                    } else {
+                        perturbed.round() as i64
+                    };
+                    let _ = write!(&mut ctx.scratch.out_buf, "{rounded}");
+                } else {
+                    let _ = write!(&mut ctx.scratch.out_buf, "{perturbed}");
+                }
+                Ok(LeafActionResult::ReplaceOutBuf)
+            } else {
+                Ok(LeafActionResult::Keep)
+            }
+        }
+        CompiledLeafRule::Constant { value, .. } => {
+            Ok(LeafActionResult::ReplaceStr(value.as_str()))
+        }
+        CompiledLeafRule::CustomCategorical {
+            table,
+            consistent_prefix,
+            scope_bytes,
+        } => {
+            let picked = sample_custom_categorical_leaf(
+                ctx.column,
+                raw_value,
+                table,
+                consistent_prefix.as_ref(),
+                ctx.entity_key,
+                scope_bytes,
+            )?;
+            Ok(LeafActionResult::ReplaceStr(picked))
         }
     }
 }
@@ -1084,6 +1222,7 @@ fn apply_json_recursive_wildcard_array<'a>(
 }
 
 /// Mutate a JSON leaf value in place. Returns `true` if the entry should be removed (`Drop`).
+#[allow(clippy::too_many_lines)]
 fn mutate_json_leaf<'a>(
     val: &mut Value,
     rule: &'a CompiledLeafRule,
@@ -1094,6 +1233,71 @@ fn mutate_json_leaf<'a>(
     }
     if matches!(rule, CompiledLeafRule::Null) {
         *val = Value::Null;
+        return Ok(false);
+    }
+
+    if let CompiledLeafRule::Constant {
+        value,
+        preserve_nulls,
+    } = rule
+    {
+        if matches!(val, Value::Null) && *preserve_nulls {
+            return Ok(false);
+        }
+        if matches!(val, Value::Array(_) | Value::Object(_)) {
+            return Ok(false);
+        }
+        *val = match val {
+            Value::Number(_) => {
+                if let Ok(i) = value.trim().parse::<i64>() {
+                    Value::Number(i.into())
+                } else if let Ok(f) = value.trim().parse::<f64>()
+                    && let Some(num) = serde_json::Number::from_f64(f)
+                {
+                    Value::Number(num)
+                } else {
+                    Value::String(value.clone())
+                }
+            }
+            Value::Bool(_) => {
+                if value.trim().eq_ignore_ascii_case("true") {
+                    Value::Bool(true)
+                } else if value.trim().eq_ignore_ascii_case("false") {
+                    Value::Bool(false)
+                } else {
+                    Value::String(value.clone())
+                }
+            }
+            _ => Value::String(value.clone()),
+        };
+        return Ok(false);
+    }
+
+    if let CompiledLeafRule::Noise {
+        mode,
+        scale,
+        min,
+        max,
+        consistent_prefix,
+        preserve_nulls,
+    } = rule
+        && matches!(val, Value::Null)
+    {
+        if *preserve_nulls {
+            return Ok(false);
+        }
+        let perturbed = noise_scalar_f64(
+            ctx.column,
+            0.0,
+            *mode,
+            *scale,
+            *min,
+            *max,
+            consistent_prefix.as_ref(),
+        )?;
+        if let Some(num) = serde_json::Number::from_f64(perturbed) {
+            *val = Value::Number(num);
+        }
         return Ok(false);
     }
 
@@ -1122,6 +1326,21 @@ fn mutate_json_leaf<'a>(
         LeafActionResult::ReplaceScrambleBuf => ctx.scratch.scramble.as_str(),
         LeafActionResult::ReplaceStr(s) => *s,
     };
+
+    if let CompiledLeafRule::Noise { .. } = rule
+        && matches!(val, Value::Number(_))
+    {
+        if let Ok(n) = replacement.parse::<i64>() {
+            *val = Value::Number(n.into());
+            return Ok(false);
+        }
+        if let Ok(f) = replacement.parse::<f64>()
+            && let Some(num) = serde_json::Number::from_f64(f)
+        {
+            *val = Value::Number(num);
+            return Ok(false);
+        }
+    }
 
     if let CompiledLeafRule::Generalize {
         mode: GeneralizeMode::Bucket(_),

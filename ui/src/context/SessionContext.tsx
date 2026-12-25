@@ -62,6 +62,8 @@ interface SessionContextValue {
   /** True when the signed-in user holds at least one of `permissions`. */
   hasAnyPermission: (...permissions: Permission[]) => boolean;
   login: (username: string, password: string) => Promise<UserProfile>;
+  /** Adopt a freshly issued LoginResponse (e.g. from self-service invitation activation). */
+  activateSession: (response: LoginResponse) => UserProfile;
   /** Rotate the signed-in user's own local password using ML-KEM-768 and keep this tab signed in. */
   changePassword: (
     currentPassword: string,
@@ -145,6 +147,21 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
     return () => setUnauthorizedListener(null);
   }, [endSession]);
 
+  const activateSession = useCallback(
+    (response: LoginResponse): UserProfile => {
+      queryClient.clear();
+      clearOtherUserPolicyDrafts(response.user.id);
+      setBearerToken(response.access_token);
+      setSessionEndedReason(null);
+      setSessionEndKind(null);
+      setLastSignedInUser({ id: response.user.id, username: response.user.username });
+      setUser(response.user);
+      setTokenVersion((v) => v + 1);
+      return response.user;
+    },
+    [queryClient],
+  );
+
   const login = useCallback(
     async (username: string, password: string) => {
       const pqcEncryptedPassword = await sealChallengedPassword({
@@ -157,17 +174,9 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
           pqc_encrypted_password: pqcEncryptedPassword,
         },
       });
-      queryClient.clear();
-      clearOtherUserPolicyDrafts(response.user.id);
-      setBearerToken(response.access_token);
-      setSessionEndedReason(null);
-      setSessionEndKind(null);
-      setLastSignedInUser({ id: response.user.id, username: response.user.username });
-      setUser(response.user);
-      setTokenVersion((v) => v + 1);
-      return response.user;
+      return activateSession(response);
     },
-    [queryClient],
+    [activateSession],
   );
 
   const changePassword = useCallback(
@@ -266,6 +275,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       hasPermission,
       hasAnyPermission,
       login,
+      activateSession,
       changePassword,
       logout,
       applyLiveProfileUpdate,
@@ -282,6 +292,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       hasPermission,
       hasAnyPermission,
       login,
+      activateSession,
       changePassword,
       logout,
       applyLiveProfileUpdate,

@@ -6,7 +6,7 @@ import type { TableSubsetEstimate } from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import type { SubsetGraphPreview, SubsetPreviewRole } from '../lib/subsetGraph';
 import { layoutSubsetGraph } from '../lib/subsetGraphLayout';
-import { SubsetCascadeGraph } from './SubsetCascadeGraph';
+import { setSubsetGraphRenderObserver, SubsetCascadeGraph } from './SubsetCascadeGraph';
 
 const DAG_PREVIEW: SubsetGraphPreview = {
   valid: true,
@@ -693,5 +693,195 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
       </LiveAnnouncerProvider>,
     );
     expect(liveRegion).toHaveTextContent('Showing all 3 tables.');
+  });
+});
+
+const MULTI_BRANCH_PREVIEW: SubsetGraphPreview = {
+  valid: true,
+  error: null,
+  cycle: null,
+  cycleEdgeCandidates: [],
+  orphanedVirtualFks: [],
+  waves: [
+    {
+      index: 0,
+      steps: [
+        {
+          table: 'dbo.Patients',
+          mode: 'de_identify',
+          role: 'root',
+          waveIndex: 0,
+          samplePercent: 10,
+          incomingEdges: [],
+        },
+        {
+          table: 'dbo.Countries',
+          mode: 'de_identify',
+          role: 'upstream_lookup',
+          waveIndex: 0,
+          incomingEdges: [],
+        },
+      ],
+    },
+    {
+      index: 1,
+      steps: [
+        {
+          table: 'dbo.Encounters',
+          mode: 'de_identify',
+          role: 'downstream',
+          waveIndex: 1,
+          incomingEdges: [
+            {
+              fromTable: 'dbo.Patients',
+              toTable: 'dbo.Encounters',
+              constraintName: 'fk_encounters_patient',
+              columns: ['patient_id'],
+              referencedColumns: ['id'],
+              direction: 'parent_to_child',
+              origin: 'physical',
+            },
+          ],
+        },
+        {
+          table: 'dbo.Regions',
+          mode: 'de_identify',
+          role: 'full',
+          waveIndex: 1,
+          incomingEdges: [
+            {
+              fromTable: 'dbo.Countries',
+              toTable: 'dbo.Regions',
+              constraintName: 'fk_regions_country',
+              columns: ['country_id'],
+              referencedColumns: ['id'],
+              direction: 'parent_to_child',
+              origin: 'physical',
+            },
+          ],
+        },
+      ],
+    },
+    {
+      index: 2,
+      steps: [
+        {
+          table: 'dbo.Payments',
+          mode: 'de_identify',
+          role: 'downstream',
+          waveIndex: 2,
+          incomingEdges: [
+            {
+              fromTable: 'dbo.Encounters',
+              toTable: 'dbo.Payments',
+              constraintName: 'vfk_payments_encounter',
+              columns: ['encounter_id'],
+              referencedColumns: ['id'],
+              direction: 'parent_to_child',
+              origin: 'virtual',
+            },
+          ],
+        },
+      ],
+    },
+  ],
+};
+
+describe('SubsetCascadeGraph hover render isolation', () => {
+  it('does not re-render unaffected node cards or edges when hovering edges or moving focus across nodes', async () => {
+    const user = userEvent.setup();
+    const renderedNodes: string[] = [];
+    const renderedEdges: string[] = [];
+    const stableNoop = vi.fn();
+
+    setSubsetGraphRenderObserver((kind, id) => {
+      if (kind === 'node') {
+        renderedNodes.push(id);
+      } else {
+        renderedEdges.push(id);
+      }
+    });
+
+    try {
+      function IsolatedHarness() {
+        const [selectedTable, setSelectedTable] = useState<string | null>('dbo.Patients');
+        const viewportRef = useRef<HTMLDivElement | null>(null);
+        return (
+          <SubsetCascadeGraph
+            preview={MULTI_BRANCH_PREVIEW}
+            estimateByTable={ESTIMATES}
+            activeRoleFilter={null}
+            searchQuery=""
+            selectedTable={selectedTable}
+            onSelectTable={setSelectedTable}
+            zoom={1}
+            viewportRef={viewportRef}
+            editable={true}
+            onAddCycleBreak={stableNoop}
+            onRemoveVirtualFkByName={stableNoop}
+            roleBadgeClass={roleBadgeClass}
+            roleLabel={roleLabel}
+            formatTableRowFlow={formatFlow}
+            formatTableByteFlow={formatFlow}
+          />
+        );
+      }
+
+      render(<IsolatedHarness />);
+      expect(renderedNodes).toHaveLength(5);
+      expect(renderedEdges).toHaveLength(3);
+
+      const edges = screen.getAllByTestId('subset-dag-edge');
+      expect(edges).toHaveLength(3);
+
+      // Hovering an edge re-renders only that edge and zero node cards.
+      renderedNodes.length = 0;
+      renderedEdges.length = 0;
+      await user.hover(edges[0]!);
+      expect(renderedNodes).toEqual([]);
+      expect(renderedEdges).toHaveLength(1);
+      expect(renderedEdges[0]).toContain('fk_regions_country');
+
+      // Leaving the edge re-renders only that edge and zero node cards.
+      renderedNodes.length = 0;
+      renderedEdges.length = 0;
+      await user.unhover(edges[0]!);
+      expect(renderedNodes).toEqual([]);
+      expect(renderedEdges).toHaveLength(1);
+      expect(renderedEdges[0]).toContain('fk_regions_country');
+
+      // Hovering dbo.Encounters while dbo.Patients is selected:
+      // only dbo.Payments (dimmed -> active) and vfk_payments_encounter (unconnected -> connected)
+      // change props; unrelated dbo.Countries, dbo.Regions, and fk_regions_country do not re-render.
+      const encountersNode = screen.getByTestId('subset-graph-node-dbo.Encounters');
+      const paymentsNode = screen.getByTestId('subset-graph-node-dbo.Payments');
+      const countriesNode = screen.getByTestId('subset-graph-node-dbo.Countries');
+      const regionsNode = screen.getByTestId('subset-graph-node-dbo.Regions');
+
+      expect(paymentsNode).toHaveAttribute('data-dimmed', 'true');
+      expect(countriesNode).toHaveAttribute('data-dimmed', 'true');
+      expect(regionsNode).toHaveAttribute('data-dimmed', 'true');
+
+      renderedNodes.length = 0;
+      renderedEdges.length = 0;
+      await user.hover(encountersNode);
+      expect(paymentsNode).not.toHaveAttribute('data-dimmed');
+      expect(countriesNode).toHaveAttribute('data-dimmed', 'true');
+      expect(regionsNode).toHaveAttribute('data-dimmed', 'true');
+      expect(renderedNodes).toEqual(['dbo.Payments']);
+      expect(renderedEdges).toHaveLength(1);
+      expect(renderedEdges[0]).toContain('vfk_payments_encounter');
+
+      // Leaving hover restores dimmed state on dbo.Payments without touching unrelated nodes or edges.
+      renderedNodes.length = 0;
+      renderedEdges.length = 0;
+      await user.unhover(encountersNode);
+      expect(paymentsNode).toHaveAttribute('data-dimmed', 'true');
+      expect(renderedNodes).toEqual(['dbo.Payments']);
+      expect(renderedEdges).toHaveLength(1);
+      expect(renderedEdges[0]).toContain('vfk_payments_encounter');
+    } finally {
+      setSubsetGraphRenderObserver(null);
+    }
   });
 });
