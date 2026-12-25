@@ -28,6 +28,7 @@ import type {
   SchemaChange,
 } from '../api/types';
 import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { ActionButton, OutlinedButton, Select } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
@@ -366,7 +367,14 @@ function ApplyDriftToDraftDrawerContent({
     (isBaseVersionError && baseVersionQuery.isFetching);
   const arePrerequisitesReady = !hasPrerequisiteError && !isAnyPrerequisiteLoading;
 
+  const armRetryFocusRestore = useDismissFocusRestore({
+    isVisible: hasPrerequisiteError,
+    returnFocusRef: closeBtnRef,
+  });
+
   const handleRetryFailedPrerequisites = () => {
+    if (isRetryingPrerequisites) return;
+    armRetryFocusRestore();
     void Promise.all(failedPrerequisites.map((item) => item.refetch()));
   };
 
@@ -697,7 +705,8 @@ function ApplyDriftToDraftDrawerContent({
           <div className="pl-6">
             <OutlinedButton
               tone="danger"
-              disabled={isRetryingPrerequisites}
+              aria-disabled={isRetryingPrerequisites}
+              aria-busy={isRetryingPrerequisites}
               onClick={handleRetryFailedPrerequisites}
               className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold"
             >

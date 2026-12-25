@@ -31,8 +31,22 @@ const BASE_SNAPSHOT: SourceSnapshot = {
 
 const EMPTY_CLASSIFICATIONS: readonly ClassificationSuggestion[] = [];
 
+interface MockQueryState<T> {
+  data: T;
+  isLoading: boolean;
+  isError: boolean;
+  error: unknown;
+  isFetching: boolean;
+  refetch: ReturnType<typeof vi.fn>;
+}
+
 let currentCatalog: CatalogResponse = { snapshot: BASE_SNAPSHOT, tables: [] };
 let currentPolicyVersion: PolicyExport | undefined;
+let catalogQueryOverrides: Partial<MockQueryState<CatalogResponse | undefined>> = {};
+let classificationsQueryOverrides: Partial<
+  MockQueryState<readonly ClassificationSuggestion[] | undefined>
+> = {};
+let policyVersionQueryOverrides: Partial<MockQueryState<PolicyExport | undefined>> = {};
 
 vi.mock('../api/hooks', () => ({
   useCatalog: () => ({
@@ -42,6 +56,7 @@ vi.mock('../api/hooks', () => ({
     error: null,
     isFetching: false,
     refetch: vi.fn(),
+    ...catalogQueryOverrides,
   }),
   useClassifications: () => ({
     data: EMPTY_CLASSIFICATIONS,
@@ -50,6 +65,7 @@ vi.mock('../api/hooks', () => ({
     error: null,
     isFetching: false,
     refetch: vi.fn(),
+    ...classificationsQueryOverrides,
   }),
   usePolicyVersion: () => ({
     data: currentPolicyVersion,
@@ -58,6 +74,7 @@ vi.mock('../api/hooks', () => ({
     error: null,
     isFetching: false,
     refetch: vi.fn(),
+    ...policyVersionQueryOverrides,
   }),
   useApplySchemaChangesToDraft: () => ({ isPending: false, mutate: mockMutate }),
 }));
@@ -151,6 +168,10 @@ function renderDrawer(changes: readonly SchemaChange[], policy: Policy = BASE_PO
 describe('ApplyDriftToDraftDrawer', () => {
   beforeEach(() => {
     mockMutate.mockReset();
+    catalogQueryOverrides = {};
+    classificationsQueryOverrides = {};
+    policyVersionQueryOverrides = {};
+    currentCatalog = { snapshot: BASE_SNAPSHOT, tables: [] };
     currentPolicyVersion = {
       export_version: '1',
       policy: BASE_POLICY,
@@ -343,5 +364,181 @@ describe('ApplyDriftToDraftDrawer', () => {
     } finally {
       labelSpy.mockRestore();
     }
+  });
+
+  it('keeps focus on the retry button with aria-disabled/aria-busy and ignores duplicate clicks while retrying', () => {
+    const refetchCatalog = vi.fn().mockResolvedValue(undefined);
+    catalogQueryOverrides = {
+      data: undefined,
+      isError: true,
+      error: new Error('Catalog timeout'),
+      isFetching: false,
+      refetch: refetchCatalog,
+    };
+
+    const changes = [makeTableAddedChange(0)];
+    const queryClient = new QueryClient();
+    const buildUi = () => (
+      <QueryClientProvider client={queryClient}>
+        <ApplyDriftToDraftDrawer
+          open
+          openKey={1}
+          changes={changes}
+          candidatePolicies={[BASE_POLICY]}
+          defaultPolicyId={BASE_POLICY.id}
+          snapshotId="snap-1"
+          onClose={() => {}}
+          onStaged={() => {}}
+        />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(buildUi());
+
+    const retryButton = screen.getByRole('button', { name: /retry failed checks/i });
+    retryButton.focus();
+    expect(retryButton).toHaveFocus();
+    expect(retryButton).not.toBeDisabled();
+    expect(retryButton).toHaveAttribute('aria-disabled', 'false');
+    expect(retryButton).toHaveAttribute('aria-busy', 'false');
+
+    fireEvent.click(retryButton);
+    expect(refetchCatalog).toHaveBeenCalledTimes(1);
+
+    // Transition into active refetch state: button stays focusable and retains focus.
+    catalogQueryOverrides = {
+      ...catalogQueryOverrides,
+      isFetching: true,
+    };
+    rerender(buildUi());
+
+    const retryingButton = screen.getByRole('button', { name: /retrying…/i });
+    expect(retryingButton).toBe(retryButton);
+    expect(retryingButton).toHaveFocus();
+    expect(retryingButton).not.toBeDisabled();
+    expect(retryingButton).toHaveAttribute('aria-disabled', 'true');
+    expect(retryingButton).toHaveAttribute('aria-busy', 'true');
+
+    // Duplicate clicks while retrying are ignored.
+    fireEvent.click(retryingButton);
+    expect(refetchCatalog).toHaveBeenCalledTimes(1);
+
+    // If retry fails again, the button remains focused and becomes actionable again.
+    catalogQueryOverrides = {
+      ...catalogQueryOverrides,
+      isFetching: false,
+    };
+    rerender(buildUi());
+
+    const retryAgainButton = screen.getByRole('button', { name: /retry failed checks/i });
+    expect(retryAgainButton).toBe(retryButton);
+    expect(retryAgainButton).toHaveFocus();
+    expect(retryAgainButton).toHaveAttribute('aria-disabled', 'false');
+    expect(retryAgainButton).toHaveAttribute('aria-busy', 'false');
+
+    fireEvent.click(retryAgainButton);
+    expect(refetchCatalog).toHaveBeenCalledTimes(2);
+  });
+
+  it('restores focus to the drawer close button when prerequisite recovery unmounts the retry alert', () => {
+    const refetchCatalog = vi.fn().mockResolvedValue(undefined);
+    catalogQueryOverrides = {
+      data: undefined,
+      isError: true,
+      error: new Error('Catalog timeout'),
+      isFetching: false,
+      refetch: refetchCatalog,
+    };
+
+    const changes = [makeTableAddedChange(0)];
+    const queryClient = new QueryClient();
+    const buildUi = () => (
+      <QueryClientProvider client={queryClient}>
+        <ApplyDriftToDraftDrawer
+          open
+          openKey={1}
+          changes={changes}
+          candidatePolicies={[BASE_POLICY]}
+          defaultPolicyId={BASE_POLICY.id}
+          snapshotId="snap-1"
+          onClose={() => {}}
+          onStaged={() => {}}
+        />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(buildUi());
+
+    const retryButton = screen.getByRole('button', { name: /retry failed checks/i });
+    retryButton.focus();
+    expect(retryButton).toHaveFocus();
+
+    fireEvent.click(retryButton);
+
+    // Query starts refetching, keeping focus on the retry button.
+    catalogQueryOverrides = {
+      ...catalogQueryOverrides,
+      isFetching: true,
+    };
+    rerender(buildUi());
+    expect(retryButton).toHaveFocus();
+
+    // Query recovers and unmounts the prerequisite error alert.
+    currentCatalog = { snapshot: BASE_SNAPSHOT, tables: [makeTable(0, 2)] };
+    catalogQueryOverrides = {};
+    rerender(buildUi());
+
+    expect(screen.queryByTestId('apply-drift-prerequisites-error')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Close drawer' })).toHaveFocus();
+  });
+
+  it('does not steal focus on prerequisite recovery if the user moved focus elsewhere', () => {
+    const refetchCatalog = vi.fn().mockResolvedValue(undefined);
+    catalogQueryOverrides = {
+      data: undefined,
+      isError: true,
+      error: new Error('Catalog timeout'),
+      isFetching: false,
+      refetch: refetchCatalog,
+    };
+
+    const changes = [makeTableAddedChange(0)];
+    const queryClient = new QueryClient();
+    const buildUi = () => (
+      <QueryClientProvider client={queryClient}>
+        <ApplyDriftToDraftDrawer
+          open
+          openKey={1}
+          changes={changes}
+          candidatePolicies={[BASE_POLICY]}
+          defaultPolicyId={BASE_POLICY.id}
+          snapshotId="snap-1"
+          onClose={() => {}}
+          onStaged={() => {}}
+        />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(buildUi());
+
+    const retryButton = screen.getByRole('button', { name: /retry failed checks/i });
+    retryButton.focus();
+    fireEvent.click(retryButton);
+
+    catalogQueryOverrides = {
+      ...catalogQueryOverrides,
+      isFetching: true,
+    };
+    rerender(buildUi());
+
+    // User moves focus to the Cancel button before recovery completes.
+    const cancelButton = screen.getByRole('button', { name: 'Cancel' });
+    cancelButton.focus();
+    expect(cancelButton).toHaveFocus();
+
+    // Query recovers and unmounts the alert; focus stays on Cancel.
+    currentCatalog = { snapshot: BASE_SNAPSHOT, tables: [makeTable(0, 2)] };
+    catalogQueryOverrides = {};
+    rerender(buildUi());
+
+    expect(screen.queryByTestId('apply-drift-prerequisites-error')).not.toBeInTheDocument();
+    expect(cancelButton).toHaveFocus();
   });
 });
