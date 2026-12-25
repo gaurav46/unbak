@@ -266,7 +266,7 @@ export function PipelineSyncStatusPanel({
     );
   }
 
-  if (summaryQuery.isError) {
+  if (summaryQuery.isError && !summaryQuery.data) {
     return (
       <div className="border-t border-slate-200 pt-4">
         <QueryErrorBanner
@@ -338,6 +338,19 @@ export function PipelineSyncStatusPanel({
     </div>
   );
 
+  const refreshErrorBanner =
+    summaryQuery.isError && summary ? (
+      <QueryErrorBanner
+        tone="warning"
+        compact
+        title="Unable to refresh sync summary. Showing last known data."
+        error={summaryQuery.error}
+        onRetry={handleManualRefresh}
+        isRetrying={summaryQuery.isFetching}
+        testId={`pipeline-sync-summary-refresh-error-${pipelineId}`}
+      />
+    ) : null;
+
   if (!summary || summary.runs.length === 0) {
     return (
       <div
@@ -345,6 +358,7 @@ export function PipelineSyncStatusPanel({
         className="border-t border-slate-200 pt-4 space-y-4"
       >
         {statusStrip}
+        {refreshErrorBanner}
         <div className="rounded-lg border border-dashed border-outline bg-slate-50/60 px-4 py-6 text-center space-y-1.5">
           <div className="mx-auto flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-slate-500">
             <Activity className="h-4 w-4" aria-hidden="true" />
@@ -389,6 +403,7 @@ export function PipelineSyncStatusPanel({
       className="border-t border-slate-200 pt-4 space-y-5"
     >
       {statusStrip}
+      {refreshErrorBanner}
 
       {/* Side-by-side inline SVG bar charts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
