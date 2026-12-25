@@ -637,9 +637,9 @@ describe('PipelineSyncStatusPanel', () => {
       within(warningBanner).getByText('Server temporarily unavailable (503).'),
     ).toBeInTheDocument();
 
-    // Verify warning banner is rendered directly after statusStrip inside the panel.
+    // Verify warning banner is rendered directly after panelHeader (statusStrip) inside the panel.
     const statusStrip = screen.getByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
-    expect(statusStrip.nextElementSibling).toBe(warningBanner);
+    expect(statusStrip.parentElement?.nextElementSibling?.firstElementChild).toBe(warningBanner);
     expect(panel).toContainElement(statusStrip);
     expect(panel).toContainElement(warningBanner);
 
@@ -751,7 +751,7 @@ describe('PipelineSyncStatusPanel', () => {
       `pipeline-sync-summary-refresh-error-${PIPELINE_ID}`,
     );
     const statusStrip = screen.getByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
-    expect(statusStrip.nextElementSibling).toBe(warningBanner);
+    expect(statusStrip.parentElement?.nextElementSibling).toBe(warningBanner);
     expect(emptyPanel).toContainElement(warningBanner);
     expect(screen.getByText('No sync history yet')).toBeInTheDocument();
     expect(
