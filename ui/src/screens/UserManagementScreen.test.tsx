@@ -1793,6 +1793,163 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(morganUser.username).toBe('morgan.approver');
   });
 
+  it.each([
+    {
+      path: 'Return to users',
+      dismiss: async (
+        user: ReturnType<typeof userEvent.setup>,
+        card: HTMLElement,
+        banner: HTMLElement,
+      ) => {
+        const returnBtn = within(banner).getByRole('button', { name: /return to users/i });
+        returnBtn.focus();
+        await user.keyboard('{Enter}');
+        expect(card).not.toBeInTheDocument();
+      },
+    },
+    {
+      path: 'Close editor',
+      dismiss: async (user: ReturnType<typeof userEvent.setup>, card: HTMLElement) => {
+        const closeBtn = within(card).getByRole('button', { name: /close editor/i });
+        closeBtn.focus();
+        await user.keyboard('{Enter}');
+      },
+    },
+    {
+      path: 'Escape',
+      dismiss: async (user: ReturnType<typeof userEvent.setup>, card: HTMLElement) => {
+        const displayNameInput = within(card).getByLabelText(/display name/i);
+        displayNameInput.focus();
+        await user.keyboard('{Escape}');
+      },
+    },
+    {
+      path: 'Cancel',
+      dismiss: async (user: ReturnType<typeof userEvent.setup>, card: HTMLElement) => {
+        const cancelBtn = within(card).getByRole('button', { name: /^cancel$/i });
+        cancelBtn.focus();
+        await user.keyboard('{Enter}');
+      },
+    },
+  ])(
+    'restores focus to Search users when dismissing a deleted user card via $path',
+    async ({ dismiss }) => {
+      const user = userEvent.setup();
+      const initialState = createInitialMockState();
+      let currentUsers: UserProfile[] = initialState.users.map((u) => toProfile(u, initialState));
+      const alexUser = currentUsers.find((u) => u.username === 'alex.steward')!;
+      const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+
+      server.use(
+        http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+        http.get(`${API_BASE}/roles`, () => HttpResponse.json(initialState.roles)),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <LiveAnnouncerProvider>
+          <QueryClientProvider client={queryClient}>
+            <main id="main-content" tabIndex={-1}>
+              <UsersTab
+                currentUserId={adminUser.id}
+                callerPermissions={adminUser.permissions}
+                permissions={PERMISSION_CATALOG}
+              />
+            </main>
+          </QueryClientProvider>
+        </LiveAnnouncerProvider>,
+      );
+
+      const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+      await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+      const displayNameInput = within(alexCard).getByLabelText(/display name/i);
+      await user.clear(displayNameInput);
+      await user.type(displayNameInput, 'Alex Local Draft');
+
+      currentUsers = currentUsers.filter((u) => u.id !== alexUser.id);
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['users'] });
+      });
+
+      const deletedBanner = await screen.findByTestId('user-deleted-banner');
+      await dismiss(user, alexCard, deletedBanner);
+
+      expect(screen.queryByTestId('user-deleted-banner')).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('article', { name: /user alex\.steward/i }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole('searchbox', { name: /search users/i })).toHaveFocus();
+    },
+  );
+
+  it('does not falsely arm deleted user focus restore when navigation guard cancels dismissal', async () => {
+    const user = userEvent.setup();
+    const initialState = createInitialMockState();
+    let currentUsers: UserProfile[] = initialState.users.map((u) => toProfile(u, initialState));
+    const alexUser = currentUsers.find((u) => u.username === 'alex.steward')!;
+    const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+
+    server.use(
+      http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+      http.get(`${API_BASE}/roles`, () => HttpResponse.json(initialState.roles)),
+    );
+
+    let allowNavigation = true;
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <UsersTab
+              currentUserId={adminUser.id}
+              callerPermissions={adminUser.permissions}
+              permissions={PERMISSION_CATALOG}
+              onRequestNavigation={(action) => {
+                if (allowNavigation) {
+                  action();
+                  return true;
+                }
+                return false;
+              }}
+            />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const displayNameInput = within(alexCard).getByLabelText(/display name/i);
+    await user.clear(displayNameInput);
+    await user.type(displayNameInput, 'Alex Local Draft');
+
+    currentUsers = currentUsers.filter((u) => u.id !== alexUser.id);
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['users'] });
+    });
+    await screen.findByTestId('user-deleted-banner');
+
+    // Guard blocks Cancel -> card stays open and focus remains on Cancel.
+    allowNavigation = false;
+    const cancelBtn = within(alexCard).getByRole('button', { name: /^cancel$/i });
+    cancelBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByTestId('user-deleted-banner')).toBeInTheDocument();
+    expect(cancelBtn).toHaveFocus();
+
+    // Guard allows Cancel -> card unmounts and focus restores to Search users.
+    allowNavigation = true;
+    await user.keyboard('{Enter}');
+    expect(screen.queryByTestId('user-deleted-banner')).not.toBeInTheDocument();
+    expect(screen.getByRole('searchbox', { name: /search users/i })).toHaveFocus();
+  });
+
   it('disables role filter, guards CreateUserForm and EditUserAccessPanel previews on rolesQuery failure, and recovers on retry', async () => {
     const user = userEvent.setup();
     const initialState = createInitialMockState();
