@@ -1,5 +1,6 @@
-import { useId, type RefObject } from 'react';
+import { useId, useRef, type RefObject } from 'react';
 import { AlertTriangle, Loader2, Trash2 } from 'lucide-react';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { ActionButton, OutlinedButton } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
@@ -76,11 +77,30 @@ export function RemoveSampleDatasetDialog({
 }: RemoveSampleDatasetDialogProps) {
   const titleId = useId();
   const descriptionId = useId();
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const policyCount = dependentPolicies.length;
   const pipelineCount = dependentPipelineNames.length;
   const hasDependents = !loadingDependents && (policyCount > 0 || pipelineCount > 0);
   const showCascadeTitle = hasDependents || conflictRequiresCascade;
+  const showDependentsError = Boolean(
+    !loadingDependents && dependentsError && !conflictRequiresCascade,
+  );
+
+  const armDependentsErrorFocusRestore = useDismissFocusRestore({
+    isVisible: showDependentsError,
+    returnFocusRef: cancelButtonRef,
+    fallbackRef: headingRef,
+    fallbackToMainContent: false,
+  });
+
+  const armConflictFocusRestore = useDismissFocusRestore({
+    isVisible: conflictRequiresCascade,
+    returnFocusRef: cancelButtonRef,
+    fallbackRef: headingRef,
+    fallbackToMainContent: false,
+  });
 
   const sampleResourceItems: string[] = [...sampleConnectionNames, ...sampleSinkNames];
   if (sampleSnapshotCount > 0) {
@@ -102,6 +122,14 @@ export function RemoveSampleDatasetDialog({
 
   const cascadeBlockedByPermissions =
     !loadingDependents && !canCascadeDelete && (hasDependents || conflictRequiresCascade);
+  const cascadePermissionMessage =
+    missingCascadePermissionsLabel ??
+    'Removing dependent policies and pipelines requires policies:author and pipelines:manage permissions.';
+  const confirmDisabledReason = loadingDependents
+    ? 'Checking dependent policies and pipelines'
+    : cascadeBlockedByPermissions
+      ? cascadePermissionMessage
+      : undefined;
 
   return (
     <ModalDialog
@@ -122,7 +150,12 @@ export function RemoveSampleDatasetDialog({
           <Trash2 className="h-5 w-5" aria-hidden="true" />
         </span>
         <div className="min-w-0">
-          <h2 id={titleId} className="text-base font-semibold text-slate-900">
+          <h2
+            ref={headingRef}
+            id={titleId}
+            tabIndex={-1}
+            className="text-base font-semibold text-slate-900"
+          >
             {showCascadeTitle ? 'Remove sample dataset and dependents' : 'Remove sample dataset'}
           </h2>
           <p id={descriptionId} className="mt-1 text-sm leading-relaxed text-slate-600">
@@ -190,9 +223,9 @@ export function RemoveSampleDatasetDialog({
         User-owned connections, sinks, policies, and pipelines will not be affected.
       </p>
 
-      {!loadingDependents && dependentsError && !conflictRequiresCascade && (
+      {showDependentsError && (
         <div
-          role="note"
+          role="alert"
           data-testid="remove-sample-dependents-error"
           className="mt-3 flex items-start justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
         >
@@ -203,7 +236,10 @@ export function RemoveSampleDatasetDialog({
           {onRetryDependents && (
             <OutlinedButton
               disabled={deleting}
-              onClick={onRetryDependents}
+              onClick={() => {
+                armDependentsErrorFocusRestore();
+                onRetryDependents();
+              }}
               className="shrink-0 rounded-full px-3 py-1 text-xs font-medium"
             >
               Retry
@@ -235,7 +271,10 @@ export function RemoveSampleDatasetDialog({
                 tone="outlined-danger"
                 pending={deleting}
                 pendingLabel="Removing…"
-                onClick={onRetryWithCascade}
+                onClick={() => {
+                  armConflictFocusRestore();
+                  onRetryWithCascade();
+                }}
                 className="rounded-full bg-white px-3.5 py-1.5 text-xs font-semibold"
               >
                 Retry with Cascade Removal
@@ -245,15 +284,19 @@ export function RemoveSampleDatasetDialog({
         </div>
       )}
 
-      {cascadeBlockedByPermissions && (
-        <div
-          role="note"
-          className="mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
-        >
-          {missingCascadePermissionsLabel ??
-            'Removing dependent policies and pipelines requires policies:author and pipelines:manage permissions.'}
-        </div>
-      )}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        data-testid="remove-sample-permission-status"
+        className={
+          cascadeBlockedByPermissions
+            ? 'mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900'
+            : undefined
+        }
+      >
+        {cascadeBlockedByPermissions ? cascadePermissionMessage : null}
+      </div>
 
       {!conflictRequiresCascade && error && (
         <div
@@ -266,6 +309,7 @@ export function RemoveSampleDatasetDialog({
 
       <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
         <OutlinedButton
+          ref={cancelButtonRef}
           disabled={deleting}
           onClick={onCancel}
           className="rounded-full px-4 py-2 text-sm font-medium"
@@ -277,9 +321,7 @@ export function RemoveSampleDatasetDialog({
           pending={deleting}
           pendingLabel="Removing…"
           disabled={loadingDependents || cascadeBlockedByPermissions}
-          disabledReason={
-            loadingDependents ? 'Checking dependent policies and pipelines' : undefined
-          }
+          disabledReason={confirmDisabledReason}
           icon={<Trash2 className="h-4 w-4" aria-hidden="true" />}
           onClick={onConfirm}
           className="rounded-full px-4 py-2 text-sm font-medium"

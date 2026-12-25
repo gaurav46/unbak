@@ -8,15 +8,18 @@ import { API_BASE } from '../api/client';
 import * as secretEnvelope from '../lib/secretEnvelope';
 import { server } from '../mocks/server';
 import { CreateSecretDialog, type SecretPurposeValue } from './CreateSecretDialog';
+import type { ConnectionCredentialFormat } from './ConnectionCredentialFields';
 import type { SshCredentialMode } from './SshCredentialFields';
 
 function CreateSecretHarness({
   defaultPurpose = 'tokenization',
   defaultSshCredentialMode,
+  defaultConnectionCredentialFormat,
   allowedPurposes,
 }: {
   defaultPurpose?: SecretPurposeValue;
   defaultSshCredentialMode?: SshCredentialMode;
+  defaultConnectionCredentialFormat?: ConnectionCredentialFormat;
   allowedPurposes?: readonly SecretPurposeValue[];
 }) {
   const [open, setOpen] = useState(false);
@@ -37,6 +40,7 @@ function CreateSecretHarness({
         open={open}
         defaultPurpose={defaultPurpose}
         defaultSshCredentialMode={defaultSshCredentialMode}
+        defaultConnectionCredentialFormat={defaultConnectionCredentialFormat}
         allowedPurposes={allowedPurposes}
         title="Create Envelope-Encrypted Key or Secret"
         onClose={() => setOpen(false)}
@@ -826,6 +830,202 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
       expect(JSON.parse(sealSpy.mock.calls[0]![4])).toEqual({
         client_certificate: validCert,
         client_key: validKey,
+      });
+    });
+  });
+
+  describe('structured connection_credential subforms', () => {
+    it('pre-selects AWS / S3 Access Keys, focuses missing Secret Access Key on validation error, and seals structured JSON', async () => {
+      const user = userEvent.setup();
+      const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpload');
+
+      server.use(
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            {
+              id: 'sec-aws-1',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: 'kek-primary-2026',
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(
+        <CreateSecretHarness
+          defaultPurpose="connection_credential"
+          defaultConnectionCredentialFormat="aws_s3"
+        />,
+      );
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      expect(
+        within(dialog).getByRole('button', { name: /aws \/ s3 access keys/i }),
+      ).toHaveAttribute('aria-pressed', 'true');
+
+      await user.click(within(dialog).getByLabelText(/secret name/i));
+      await user.paste('s3-clinical-backups-cred');
+
+      const accessKeyInput = within(dialog).getByLabelText(/access key id/i);
+      const secretKeyInput = within(dialog).getByLabelText(/secret access key \(write-only\)/i);
+      expect(secretKeyInput).toHaveAttribute('type', 'password');
+
+      await user.click(accessKeyInput);
+      await user.paste('AKIAIOSFODNN7EXAMPLE');
+
+      // Submitting without Secret Access Key blocks sealing and focuses Secret Access Key.
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(
+        /enter an aws secret access key/i,
+      );
+      expect(secretKeyInput).toHaveAttribute('aria-invalid', 'true');
+      expect(secretKeyInput).toHaveFocus();
+      expect(sealSpy).not.toHaveBeenCalled();
+
+      await user.paste('wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY');
+      await user.click(within(dialog).getByLabelText(/session token \(optional\)/i));
+      await user.paste('sts-synthetic-token');
+      await user.click(within(dialog).getByLabelText(/region \(optional\)/i));
+      await user.paste('us-west-2');
+
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      expect(sealSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(sealSpy.mock.calls[0]![4])).toEqual({
+        access_key_id: 'AKIAIOSFODNN7EXAMPLE',
+        secret_access_key: 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY',
+        session_token: 'sts-synthetic-token',
+        region: 'us-west-2',
+      });
+    });
+
+    it('pre-selects Azure Blob SAS / Token and trims leading ? before sealing', async () => {
+      const user = userEvent.setup();
+      const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpload');
+
+      server.use(
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            {
+              id: 'sec-az-1',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: 'kek-primary-2026',
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(
+        <CreateSecretHarness
+          defaultPurpose="connection_credential"
+          defaultConnectionCredentialFormat="azure_blob"
+        />,
+      );
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      expect(
+        within(dialog).getByRole('button', { name: /azure blob sas \/ token/i }),
+      ).toHaveAttribute('aria-pressed', 'true');
+      expect(within(dialog).getByRole('button', { name: /^sas token$/i })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+
+      await user.click(within(dialog).getByLabelText(/secret name/i));
+      await user.paste('az-clinical-sas-cred');
+      const sasInput = within(dialog).getByLabelText(/sas token \(write-only\)/i);
+      expect(sasInput).toHaveAttribute('type', 'password');
+      await user.click(sasInput);
+      await user.paste('?sv=2022-11-02&ss=b&srt=co&sp=rl&sig=synthetic');
+
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      expect(sealSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(sealSpy.mock.calls[0]![4])).toEqual({
+        sas_token: 'sv=2022-11-02&ss=b&srt=co&sp=rl&sig=synthetic',
+      });
+    });
+
+    it('pre-selects Database Credentials and seals username and password JSON', async () => {
+      const user = userEvent.setup();
+      const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpload');
+
+      server.use(
+        http.post(`${API_BASE}/keys`, async ({ request }) => {
+          const body = (await request.json()) as Record<string, unknown>;
+          return HttpResponse.json(
+            {
+              id: 'sec-db-1',
+              name: String(body.name),
+              purpose: String(body.purpose),
+              kek_id: 'kek-primary-2026',
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: 'u-admin',
+              created_at: new Date().toISOString(),
+              rotated_at: null,
+            },
+            { status: 201 },
+          );
+        }),
+      );
+
+      render(
+        <CreateSecretHarness
+          defaultPurpose="connection_credential"
+          defaultConnectionCredentialFormat="database"
+        />,
+      );
+      await user.click(screen.getByRole('button', { name: /launch secret modal/i }));
+      const dialog = screen.getByRole('dialog');
+
+      expect(within(dialog).getByRole('button', { name: /database credentials/i })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+
+      await user.click(within(dialog).getByLabelText(/secret name/i));
+      await user.paste('pg-claims-reader-cred');
+      await user.click(within(dialog).getByLabelText(/username \(optional\)/i));
+      await user.paste('claims_reader');
+      const passInput = within(dialog).getByLabelText(/password \(write-only\)/i);
+      expect(passInput).toHaveAttribute('type', 'password');
+      await user.click(passInput);
+      await user.paste('synthetic-pg-password');
+
+      await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      expect(sealSpy).toHaveBeenCalledTimes(1);
+      expect(JSON.parse(sealSpy.mock.calls[0]![4])).toEqual({
+        username: 'claims_reader',
+        password: 'synthetic-pg-password',
       });
     });
   });

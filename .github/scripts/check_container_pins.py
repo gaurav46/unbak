@@ -17,6 +17,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_TARGETS = [
     REPO_ROOT / "Dockerfile",
+    REPO_ROOT / "Dockerfile.release",
     REPO_ROOT / "deploy" / "docker-compose.yml",
 ]
 DEFAULT_TOOLCHAIN_FILE = REPO_ROOT / "rust-toolchain.toml"
@@ -291,11 +292,13 @@ def check_dockerfile(
             stages.add(stage_alias.lower())
 
     if expected_rust_channel is not None:
+        require_rust_image = path.name == "Dockerfile"
         if "RUST_IMAGE" not in global_args:
-            errors.append(
-                f"{path}: missing global ARG RUST_IMAGE "
-                f"(required to verify parity with rust-toolchain.toml channel '{expected_rust_channel}')"
-            )
+            if require_rust_image:
+                errors.append(
+                    f"{path}: missing global ARG RUST_IMAGE "
+                    f"(required to verify parity with rust-toolchain.toml channel '{expected_rust_channel}')"
+                )
         else:
             rust_image = global_args["RUST_IMAGE"]
             if rust_image is None:

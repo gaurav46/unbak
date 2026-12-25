@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
@@ -104,7 +104,9 @@ const SAMPLE_SUMMARY: PolicyPrivacySummaryResponse = {
 };
 
 function renderDrawer(options?: {
+  policy?: Policy;
   canPreview?: boolean;
+  isSyncing?: boolean;
   onApplyRules?: (rules: readonly AppliedRecommendedRule[]) => void;
   summary?: PolicyPrivacySummaryResponse;
   definition?: PolicyDefinition;
@@ -120,26 +122,43 @@ function renderDrawer(options?: {
     queryClient.setQueryData(['keys'], options.initialKeys);
   }
   const session = issueMockSession('casey.admin');
+  const onClose = vi.fn();
+  const onApplyRules = options?.onApplyRules ?? vi.fn();
 
-  return render(
+  const buildTree = (overrides?: {
+    policy?: Policy;
+    summary?: PolicyPrivacySummaryResponse;
+    isSyncing?: boolean;
+  }) => (
     <QueryClientProvider client={queryClient}>
       <SessionProvider initialSession={session}>
         <RecommendedRulesDrawer
           open={true}
           openKey={1}
-          policy={SAMPLE_POLICY}
+          policy={overrides?.policy ?? options?.policy ?? SAMPLE_POLICY}
           snapshotId="snap-1"
           definition={options?.definition ?? SAMPLE_DEFINITION}
-          summary={options?.summary ?? SAMPLE_SUMMARY}
+          summary={overrides?.summary ?? options?.summary ?? SAMPLE_SUMMARY}
           canAuthor={true}
           editable={true}
           canPreview={options?.canPreview ?? false}
-          onClose={vi.fn()}
-          onApplyRules={options?.onApplyRules ?? vi.fn()}
+          isSyncing={overrides?.isSyncing ?? options?.isSyncing ?? false}
+          onClose={onClose}
+          onApplyRules={onApplyRules}
         />
       </SessionProvider>
-    </QueryClientProvider>,
+    </QueryClientProvider>
   );
+
+  const result = render(buildTree());
+  return {
+    ...result,
+    rerenderDrawer: (overrides: {
+      policy?: Policy;
+      summary?: PolicyPrivacySummaryResponse;
+      isSyncing?: boolean;
+    }) => result.rerender(buildTree(overrides)),
+  };
 }
 
 const BENCHMARK_LABELS: readonly ClassificationLabel[] = [
@@ -250,8 +269,8 @@ describe('RecommendedRulesDrawer', () => {
     // Icon-only toggle button must not contain visible recommended_action text (WCAG 2.2 SC 2.5.3).
     expect(expandButton).toHaveTextContent('');
 
-    // The recommended_action status pill renders visibly as a sibling outside the button.
-    const actionBadge = within(group).getByText('tokenize');
+    // The recommended_action status pill renders visibly as a sibling outside the button using plain-language labels.
+    const actionBadge = within(group).getByText('Tokenize');
     expect(actionBadge).toBeVisible();
     expect(expandButton).not.toContainElement(actionBadge);
     expect(actionBadge.parentElement).toContainElement(expandButton);
@@ -455,6 +474,436 @@ describe('RecommendedRulesDrawer', () => {
       screen.getByText('No unprotected sensitive columns require recommendations.'),
     ).toBeInTheDocument();
     expect(screen.queryByTestId('recommended-rules-list')).not.toBeInTheDocument();
+    expect(screen.getByTestId('recommended-rules-apply-btn')).toBeDisabled();
+  });
+
+  it('enforces lower-env action rules with plain-language labels and keeps all actions enabled in prod-analytics', async () => {
+    const user = userEvent.setup();
+    const multiLabelSummary: PolicyPrivacySummaryResponse = {
+      ...SAMPLE_SUMMARY,
+      total_columns: 4,
+      at_risk_columns: 4,
+      total_recommendations: 4,
+      recommendation_groups: [
+        {
+          label: 'phi.direct',
+          column_count: 1,
+          recommended_action: 'tokenize',
+          v1_action: 'tokenize',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'mrn',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'tokenize',
+              v1_action: 'tokenize',
+              rationale: 'Direct PHI',
+              confidence_score: 0.99,
+              detector: 'mrn_pattern',
+            },
+          ],
+        },
+        {
+          label: 'free_text_possible_phi',
+          column_count: 1,
+          recommended_action: 'redact',
+          v1_action: 'redact',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Notes',
+              table_ref: 'dbo.Notes',
+              column_name: 'clinical_note',
+              logical_type: 'utf8',
+              label: 'free_text_possible_phi',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'redact',
+              v1_action: 'redact',
+              rationale: 'Free-text PHI',
+              confidence_score: 0.92,
+              detector: 'free_text',
+            },
+          ],
+        },
+        {
+          label: 'secret',
+          column_count: 1,
+          recommended_action: 'null',
+          v1_action: 'null',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'ApiCredentials',
+              table_ref: 'dbo.ApiCredentials',
+              column_name: 'api_token',
+              logical_type: 'utf8',
+              label: 'secret',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'null',
+              v1_action: 'null',
+              rationale: 'Secret credential',
+              confidence_score: 0.98,
+              detector: 'secret_token',
+            },
+          ],
+        },
+        {
+          label: 'phi.quasi',
+          column_count: 1,
+          recommended_action: 'date_shift',
+          v1_action: 'date_shift',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'birth_date',
+              logical_type: 'date32',
+              label: 'phi.quasi',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'date_shift',
+              v1_action: 'date_shift',
+              rationale: 'Quasi-identifier date',
+              confidence_score: 0.95,
+              detector: 'dob_pattern',
+            },
+          ],
+        },
+      ],
+    };
+
+    const { unmount } = renderDrawer({ summary: multiLabelSummary });
+
+    // phi.direct: generalize blocked, redact enabled, plain-language labels used.
+    const mrnSelect = screen.getByLabelText('Recommended action for dbo.Patients.mrn');
+    expect(
+      within(mrnSelect).getByRole('option', { name: 'Generalize (blocked in lower-env)' }),
+    ).toBeDisabled();
+    expect(within(mrnSelect).getByRole('option', { name: 'Redact' })).toBeEnabled();
+    expect(within(mrnSelect).getByRole('option', { name: 'Date Shift' })).toBeEnabled();
+
+    // free_text_possible_phi: generalize blocked, redact enabled.
+    const noteSelect = screen.getByLabelText('Recommended action for dbo.Notes.clinical_note');
+    expect(
+      within(noteSelect).getByRole('option', { name: 'Generalize (blocked in lower-env)' }),
+    ).toBeDisabled();
+    expect(within(noteSelect).getByRole('option', { name: 'Redact' })).toBeEnabled();
+
+    // secret: both generalize and redact blocked.
+    const secretSelect = screen.getByLabelText(
+      'Recommended action for dbo.ApiCredentials.api_token',
+    );
+    expect(
+      within(secretSelect).getByRole('option', { name: 'Generalize (blocked in lower-env)' }),
+    ).toBeDisabled();
+    expect(
+      within(secretSelect).getByRole('option', { name: 'Redact (blocked in lower-env)' }),
+    ).toBeDisabled();
+    expect(within(secretSelect).getByRole('option', { name: 'Null' })).toBeEnabled();
+    expect(within(secretSelect).getByRole('option', { name: 'Drop' })).toBeEnabled();
+
+    // phi.quasi: all protective actions enabled and collapsed badge renders formatted label ("Date Shift").
+    const dobSelect = screen.getByLabelText('Recommended action for dbo.Patients.birth_date');
+    expect(within(dobSelect).getByRole('option', { name: 'Generalize' })).toBeEnabled();
+    expect(within(dobSelect).getByRole('option', { name: 'Redact' })).toBeEnabled();
+
+    const quasiGroup = screen.getByTestId('recommendation-group-phi.quasi');
+    await user.click(within(quasiGroup).getByRole('button', { name: 'Collapse phi.quasi group' }));
+    expect(within(quasiGroup).getByText('Date Shift')).toBeVisible();
+
+    unmount();
+
+    // prod-analytics keeps all protective actions enabled without lower-env blocking.
+    renderDrawer({
+      policy: { ...SAMPLE_POLICY, environment: 'prod-analytics' },
+      summary: { ...multiLabelSummary, environment: 'prod-analytics' },
+    });
+    const prodSecretSelect = screen.getByLabelText(
+      'Recommended action for dbo.ApiCredentials.api_token',
+    );
+    expect(within(prodSecretSelect).getByRole('option', { name: 'Generalize' })).toBeEnabled();
+    expect(within(prodSecretSelect).getByRole('option', { name: 'Redact' })).toBeEnabled();
+  });
+
+  it('falls back from forbidden lower-env backend recommendations and ignores forbidden overrides', async () => {
+    const user = userEvent.setup();
+    const onApplyRules = vi.fn();
+    const unsafeSummary: PolicyPrivacySummaryResponse = {
+      ...SAMPLE_SUMMARY,
+      total_columns: 2,
+      at_risk_columns: 2,
+      total_recommendations: 2,
+      recommendation_groups: [
+        {
+          label: 'phi.direct',
+          column_count: 1,
+          recommended_action: 'generalize',
+          v1_action: 'generalize',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'mrn',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'generalize',
+              v1_action: 'generalize',
+              rationale: 'Unexpected generalize',
+              confidence_score: 0.99,
+              detector: 'mrn_pattern',
+            },
+          ],
+        },
+        {
+          label: 'secret',
+          column_count: 1,
+          recommended_action: 'redact',
+          v1_action: 'redact',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'ApiCredentials',
+              table_ref: 'dbo.ApiCredentials',
+              column_name: 'api_token',
+              logical_type: 'utf8',
+              label: 'secret',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'redact',
+              v1_action: 'redact',
+              rationale: 'Unexpected redact',
+              confidence_score: 0.98,
+              detector: 'secret_token',
+            },
+          ],
+        },
+      ],
+    };
+
+    renderDrawer({ summary: unsafeSummary, onApplyRules });
+
+    const mrnSelect = screen.getByLabelText('Recommended action for dbo.Patients.mrn');
+    const secretSelect = screen.getByLabelText(
+      'Recommended action for dbo.ApiCredentials.api_token',
+    );
+    expect(mrnSelect).toHaveValue('tokenize');
+    expect(secretSelect).toHaveValue('drop');
+
+    // Programmatically attempting to select forbidden lower-env actions must be ignored.
+    fireEvent.change(mrnSelect, { target: { value: 'generalize' } });
+    fireEvent.change(secretSelect, { target: { value: 'redact' } });
+    expect(mrnSelect).toHaveValue('tokenize');
+    expect(secretSelect).toHaveValue('drop');
+
+    await user.click(screen.getByTestId('recommended-rules-apply-btn'));
+    expect(onApplyRules).toHaveBeenCalledWith([
+      expect.objectContaining({ column_name: 'mrn', action: 'tokenize' }),
+      expect.objectContaining({ column_name: 'api_token', action: 'drop' }),
+    ]);
+  });
+
+  it('disables Apply and shows syncing notice while coverage is updating', () => {
+    const onApplyRules = vi.fn();
+    const { rerenderDrawer } = renderDrawer({ isSyncing: true, onApplyRules });
+
+    expect(screen.getByTestId('recommended-rules-syncing-notice')).toHaveTextContent(
+      /updating coverage/i,
+    );
+    const applyBtn = screen.getByTestId('recommended-rules-apply-btn');
+    expect(applyBtn).toBeDisabled();
+    expect(applyBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
+
+    rerenderDrawer({ isSyncing: false });
+    expect(screen.queryByTestId('recommended-rules-syncing-notice')).not.toBeInTheDocument();
+    expect(applyBtn).toBeEnabled();
+  });
+
+  it('reconciles checked items and expanded groups on live summary updates while preserving user toggles', async () => {
+    const user = userEvent.setup();
+    const initialSummary: PolicyPrivacySummaryResponse = {
+      ...SAMPLE_SUMMARY,
+      total_columns: 3,
+      at_risk_columns: 3,
+      total_recommendations: 3,
+      recommendation_groups: [
+        {
+          label: 'phi.direct',
+          column_count: 2,
+          recommended_action: 'tokenize',
+          v1_action: 'tokenize',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'mrn',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'tokenize',
+              v1_action: 'tokenize',
+              rationale: 'Direct PHI',
+              confidence_score: 0.99,
+              detector: 'mrn_pattern',
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'full_name',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'fake',
+              v1_action: 'fake',
+              rationale: 'Direct PHI',
+              confidence_score: 0.97,
+              detector: 'name_pattern',
+            },
+          ],
+        },
+        {
+          label: 'phi.quasi',
+          column_count: 1,
+          recommended_action: 'generalize',
+          v1_action: 'generalize',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'zip_code',
+              logical_type: 'utf8',
+              label: 'phi.quasi',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'generalize',
+              v1_action: 'generalize',
+              rationale: 'Quasi-identifier',
+              confidence_score: 0.95,
+              detector: 'zip_pattern',
+            },
+          ],
+        },
+      ],
+    };
+
+    const { rerenderDrawer } = renderDrawer({ summary: initialSummary });
+
+    // User unchecks mrn and collapses phi.quasi.
+    await user.click(screen.getByRole('checkbox', { name: 'Select dbo.Patients.mrn' }));
+    await user.click(screen.getByRole('button', { name: 'Collapse phi.quasi group' }));
+    expect(screen.getByTestId('recommended-rules-selection-count')).toHaveTextContent(
+      '2 of 3 rules selected',
+    );
+
+    // Live update: full_name resolved, ssn newly discovered in phi.direct, secret group newly discovered.
+    const updatedSummary: PolicyPrivacySummaryResponse = {
+      ...SAMPLE_SUMMARY,
+      total_columns: 4,
+      at_risk_columns: 4,
+      total_recommendations: 4,
+      recommendation_groups: [
+        {
+          label: 'phi.direct',
+          column_count: 2,
+          recommended_action: 'tokenize',
+          v1_action: 'tokenize',
+          items: [
+            initialSummary.recommendation_groups[0]!.items[0]!,
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'ssn',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'tokenize',
+              v1_action: 'tokenize',
+              rationale: 'Direct PHI',
+              confidence_score: 0.99,
+              detector: 'ssn_pattern',
+            },
+          ],
+        },
+        initialSummary.recommendation_groups[1]!,
+        {
+          label: 'secret',
+          column_count: 1,
+          recommended_action: 'drop',
+          v1_action: 'drop',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'ApiCredentials',
+              table_ref: 'dbo.ApiCredentials',
+              column_name: 'api_token',
+              logical_type: 'utf8',
+              label: 'secret',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'drop',
+              v1_action: 'drop',
+              rationale: 'Secret',
+              confidence_score: 0.98,
+              detector: 'secret_token',
+            },
+          ],
+        },
+      ],
+    };
+
+    rerenderDrawer({ summary: updatedSummary });
+
+    // User's explicit uncheck on mrn and collapse on phi.quasi are preserved.
+    expect(screen.getByRole('checkbox', { name: 'Select dbo.Patients.mrn' })).not.toBeChecked();
+    expect(screen.getByRole('button', { name: 'Expand phi.quasi group' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    // Newly discovered ssn and secret group are auto-selected and auto-expanded.
+    expect(screen.getByRole('checkbox', { name: 'Select dbo.Patients.ssn' })).toBeChecked();
+    expect(
+      screen.getByRole('checkbox', { name: 'Select dbo.ApiCredentials.api_token' }),
+    ).toBeChecked();
+    expect(screen.getByRole('button', { name: 'Collapse secret group' })).toHaveAttribute(
+      'aria-expanded',
+      'true',
+    );
+    // Resolved full_name is pruned from selection count: ssn + zip_code + api_token = 3 of 4.
+    expect(screen.getByTestId('recommended-rules-selection-count')).toHaveTextContent(
+      '3 of 4 rules selected',
+    );
+
+    // Live update resolving every column clears checkedKeys and disables Apply cleanly.
+    rerenderDrawer({
+      summary: {
+        ...SAMPLE_SUMMARY,
+        total_recommendations: 0,
+        recommendation_groups: [],
+      },
+    });
+    expect(
+      screen.getByText('No unprotected sensitive columns require recommendations.'),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('recommended-rules-selection-count')).toHaveTextContent(
+      '0 of 0 rules selected',
+    );
     expect(screen.getByTestId('recommended-rules-apply-btn')).toBeDisabled();
   });
 });

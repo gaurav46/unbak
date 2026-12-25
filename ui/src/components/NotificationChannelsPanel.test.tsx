@@ -1355,4 +1355,64 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     });
     expect(draftTestBodies[2]?.channel_id).toBeTruthy();
   });
+
+  it('shows inline loading, error with Retry, and never false empty state when pipelinesQuery loads or fails', async () => {
+    const user = userEvent.setup();
+    let resolveLoading!: () => void;
+    const loadingGate = new Promise<void>((resolve) => {
+      resolveLoading = resolve;
+    });
+    let mode: 'fail' | 'empty' = 'fail';
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, async () => {
+        if (mode === 'fail') {
+          await loadingGate;
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'Pipeline catalog offline' } },
+            { status: 400 },
+          );
+        }
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    const pipelinesFieldset = within(formRegion)
+      .getByText(/^pipelines \(optional\)$/i)
+      .closest('fieldset')!;
+
+    // Loading state shows role="status" and never the false empty message.
+    expect(await within(pipelinesFieldset).findByRole('status')).toHaveTextContent(
+      /loading pipelines/i,
+    );
+    expect(
+      within(pipelinesFieldset).queryByText(
+        /no pipelines configured yet\. leave empty to match all pipelines\./i,
+      ),
+    ).not.toBeInTheDocument();
+
+    // Error state shows compact alert with Retry and never the false empty message.
+    resolveLoading();
+    const alert = await within(pipelinesFieldset).findByRole('alert');
+    expect(alert).toHaveTextContent(/could not load pipelines/i);
+    expect(alert).toHaveTextContent(/pipeline catalog offline/i);
+    expect(
+      within(pipelinesFieldset).queryByText(
+        /no pipelines configured yet\. leave empty to match all pipelines\./i,
+      ),
+    ).not.toBeInTheDocument();
+
+    // Retry recovers into the true empty state when the API returns [].
+    mode = 'empty';
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+    expect(
+      await within(pipelinesFieldset).findByText(
+        /no pipelines configured yet\. leave empty to match all pipelines\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(within(pipelinesFieldset).queryByRole('alert')).not.toBeInTheDocument();
+  });
 });

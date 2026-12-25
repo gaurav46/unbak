@@ -14,7 +14,7 @@ export interface SourceTableRef {
 }
 
 export interface DestinationNamingDraft {
-  mode: DestinationNamespaceMode;
+  mode: DestinationNamespaceMode | null;
   format: string;
   tablePrefix: string;
 }
@@ -55,8 +55,11 @@ export interface DestinationNamingValidation {
   isValid: boolean;
 }
 
-export function sinkKindFromRecord(sink: SinkRecord | null | undefined): DestinationSinkKind {
-  return sink?.kind.toLowerCase() === 'iceberg' ? 'iceberg' : 'clickhouse';
+export function sinkKindFromRecord(
+  sink: SinkRecord | null | undefined,
+): DestinationSinkKind | null {
+  if (!sink) return null;
+  return sink.kind.toLowerCase() === 'iceberg' ? 'iceberg' : 'clickhouse';
 }
 
 function defaultNamespaceModeForSinkKind(sinkKind: DestinationSinkKind): DestinationNamespaceMode {
@@ -65,8 +68,9 @@ function defaultNamespaceModeForSinkKind(sinkKind: DestinationSinkKind): Destina
 
 export function defaultNamespaceModeForSink(
   sink: SinkRecord | null | undefined,
-): DestinationNamespaceMode {
-  return defaultNamespaceModeForSinkKind(sinkKindFromRecord(sink));
+): DestinationNamespaceMode | null {
+  const kind = sinkKindFromRecord(sink);
+  return kind ? defaultNamespaceModeForSinkKind(kind) : null;
 }
 
 export function sinkDefaultNamespace(sink: SinkRecord | null | undefined): string {
@@ -113,7 +117,7 @@ export function validateIdentifier(value: string, label: string): string | null 
 }
 
 export function validateNamespaceFormat(
-  mode: DestinationNamespaceMode,
+  mode: DestinationNamespaceMode | null,
   rawFormat: string,
 ): string | null {
   if (mode !== 'custom') return null;
@@ -150,7 +154,7 @@ export function resolveDestinationTarget(
   source: SourceTableRef,
   draft: DestinationNamingDraft,
   sinkDefaultNs: string,
-  sinkKind: DestinationSinkKind,
+  sinkKind: DestinationSinkKind | null,
 ): ResolvedDestinationRow {
   const sourceSchema = source.schema_name.trim();
   const sourceTable = source.table_name.trim();
@@ -159,7 +163,9 @@ export function resolveDestinationTarget(
   const prefix = draft.tablePrefix.trim();
 
   let namespace: string;
-  if (draft.mode === 'destination_defined') {
+  if (draft.mode === null) {
+    namespace = '';
+  } else if (draft.mode === 'destination_defined') {
     namespace = fallbackNs;
   } else if (draft.mode === 'source_defined') {
     namespace = effectiveSourceNs;
@@ -179,7 +185,7 @@ export function resolveDestinationTarget(
   }
   const table = prefix ? `${prefix}${baseTable}` : baseTable;
 
-  const nsErr = validateIdentifier(namespace, 'Resolved namespace');
+  const nsErr = draft.mode === null ? null : validateIdentifier(namespace, 'Resolved namespace');
   const tblErr = validateIdentifier(table, 'Resolved table name');
   const error = nsErr ?? tblErr;
 
@@ -196,7 +202,7 @@ export function validateDestinationNamingDraft(
   draft: DestinationNamingDraft,
   tables: readonly SourceTableRef[],
   sinkDefaultNs: string,
-  sinkKind: DestinationSinkKind,
+  sinkKind: DestinationSinkKind | null,
 ): DestinationNamingValidation {
   const formatError = validateNamespaceFormat(draft.mode, draft.format);
   const prefixError = validateTablePrefix(draft.tablePrefix);
@@ -223,14 +229,14 @@ export function detectDestinationCollisions(
   resolvedRows: readonly ResolvedDestinationRow[],
   sinkId: string | null | undefined,
   sinkDefaultNs: string,
-  sinkKind: DestinationSinkKind,
+  sinkKind: DestinationSinkKind | null,
   otherPipelines: readonly Pipeline[],
   policyTablesByKey: ReadonlyMap<string, readonly SourceTableRef[]>,
   currentPipelineId?: string,
 ): DestinationCollisionReport {
   const sourcesByTarget = new Map<string, string[]>();
   for (const row of resolvedRows) {
-    if (row.error) continue;
+    if (row.error || !row.destinationNamespace) continue;
     const fq = `${row.destinationNamespace}.${row.destinationTable}`;
     const sourceLabel = row.sourceSchema
       ? `${row.sourceSchema}.${row.sourceTable}`
@@ -280,7 +286,9 @@ export function detectDestinationCollisions(
     if (sourcesByTarget.size === 0) continue;
 
     const otherDraft: DestinationNamingDraft = {
-      mode: pipe.destination_namespace_mode ?? defaultNamespaceModeForSinkKind(sinkKind),
+      mode:
+        pipe.destination_namespace_mode ??
+        (sinkKind ? defaultNamespaceModeForSinkKind(sinkKind) : null),
       format: pipe.destination_namespace_format ?? '',
       tablePrefix: pipe.destination_table_prefix ?? '',
     };
