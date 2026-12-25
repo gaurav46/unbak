@@ -32002,6 +32002,7 @@ mod tests {
                                 key_name: None,
                                 transform_params: None,
                                 preset_id: None,
+                                comment: None,
                             }],
                             rows: vec![],
                         }],
@@ -32049,6 +32050,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -45414,6 +45416,7 @@ mod tests {
                                 key_name: Some("key-v1".to_owned()),
                                 transform_params: None,
                                 preset_id: None,
+                                comment: None,
                             },
                             PolicyColumnRule {
                                 column: "ssn".to_owned(),
@@ -45423,6 +45426,7 @@ mod tests {
                                 key_name: Some("key-rotated".to_owned()),
                                 transform_params: None,
                                 preset_id: None,
+                                comment: None,
                             },
                             PolicyColumnRule {
                                 column: "ssn_alt".to_owned(),
@@ -45432,6 +45436,7 @@ mod tests {
                                 key_name: Some("key-rotated".to_owned()),
                                 transform_params: None,
                                 preset_id: None,
+                                comment: None,
                             },
                             PolicyColumnRule {
                                 column: "ext_id".to_owned(),
@@ -45441,6 +45446,7 @@ mod tests {
                                 key_name: Some("key-missing".to_owned()),
                                 transform_params: None,
                                 preset_id: None,
+                                comment: None,
                             },
                         ],
                         rows: vec![],
@@ -45459,6 +45465,7 @@ mod tests {
                             key_name: Some("key-only-unselected".to_owned()),
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         }],
                         rows: vec![],
                     },
@@ -45568,6 +45575,7 @@ mod tests {
                 key_name: None,
                 transform_params: None,
                 preset_id: None,
+                comment: None,
             });
             for c in 0..COLS_PER_TABLE {
                 let key_name = if t == 0 && c == 0 {
@@ -45583,6 +45591,7 @@ mod tests {
                     key_name: Some(key_name),
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 });
             }
             tables.push(PolicyTableRule {
@@ -45647,6 +45656,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
