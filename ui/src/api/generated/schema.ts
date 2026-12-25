@@ -157,6 +157,74 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/auth/password-reset/request": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Request a 1-hour self-service password reset email via workspace SMTP */
+        post: operations["requestPasswordReset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/password-reset/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Check whether workspace SMTP relay is active for self-service password recovery */
+        get: operations["getPasswordResetStatus"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/password-reset/{token}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Validate a public self-service password reset token */
+        get: operations["validatePasswordReset"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/auth/password-reset/{token}/confirm": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Redeem a single-use password reset token with a new password (ML-KEM-768 or TLS) and revoke active sessions */
+        post: operations["confirmPasswordReset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/auth/sessions": {
         parameters: {
             query?: never;
@@ -553,6 +621,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/invitations/{token}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Validate a public invitation token before self-service account activation */
+        get: operations["validateUserInvitation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/invitations/{token}/accept": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Redeem a single-use invitation token with a user-chosen password (ML-KEM-768 or TLS) and sign in */
+        post: operations["acceptUserInvitation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/keys": {
         parameters: {
             query?: never;
@@ -658,6 +760,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/notifications/channels/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send a synchronous SSRF-checked test alert to a draft Slack, generic HTTPS, or email channel without persisting the channel or writing to notification_deliveries (notifications:manage; keys:manage to bind or redirect a webhook_signing secret) */
+        post: operations["testNotificationChannelDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/notifications/channels/{id}": {
         parameters: {
             query?: never;
@@ -746,6 +865,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/notifications/smtp/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Test a draft or saved workspace SMTP relay configuration via STARTTLS/TLS handshake and optional test email without persisting settings (notifications:manage; keys:manage to attach/change or redirect a bound smtp_credential secret) */
+        post: operations["testWorkspaceSmtpSettings"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/onboarding/sample-dataset": {
         parameters: {
             query?: never;
@@ -798,6 +934,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pipeline-tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List workspace-managed pipeline tags sorted by name (catalog:read) */
+        get: operations["listPipelineTags"];
+        put?: never;
+        /** Create a workspace-managed color-coded pipeline tag (pipelines:manage) */
+        post: operations["createPipelineTag"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pipeline-tags/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete a workspace-managed pipeline tag and remove it from all pipelines (pipelines:manage) */
+        delete: operations["deletePipelineTag"];
+        options?: never;
+        head?: never;
+        /** Rename or recolor a workspace-managed pipeline tag (pipelines:manage) */
+        patch: operations["updatePipelineTag"];
+        trace?: never;
+    };
     "/api/pipelines": {
         parameters: {
             query?: never;
@@ -805,7 +977,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List configured pipelines with optional name substring and schedule status filters */
+        /** List configured pipelines with optional name substring, schedule status, and tag filters */
         get: operations["listPipelines"];
         put?: never;
         /** Create a pipeline referencing an approved policy version (pipelines:manage) */
@@ -849,6 +1021,23 @@ export interface paths {
         head?: never;
         /** Update an idle pipeline (pipelines:manage; 409 Conflict if an active run exists) */
         patch: operations["updatePipeline"];
+        trace?: never;
+    };
+    "/api/pipelines/{id}/clear": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Queue a clear-only run that truncates destination tables for a pipeline or selected tables without reading source data (runs:execute) */
+        post: operations["clearPipeline"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/pipelines/{id}/clone": {
@@ -1450,6 +1639,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/schema-changes/preview-draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compute authoritative read-only drift preview rows (resolved classification, recommended default action, lower-env forbidden actions, and existing base policy rule) for a target policy without mutating state (policies:author) */
+        post: operations["previewSchemaChangesForDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/schema-changes/{id}/resolve": {
         parameters: {
             query?: never;
@@ -1653,6 +1859,58 @@ export interface paths {
         put?: never;
         /** Create a new local user with ML-KEM-768 protected password (users:manage) */
         post: operations["createUser"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/users/invitations": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List workspace user invitations with delivery status and expiry (never returns raw tokens; users:manage) */
+        get: operations["listUserInvitations"];
+        put?: never;
+        /** Create a time-limited email invitation, send via workspace SMTP when configured, and return a one-time activation link (users:manage) */
+        post: operations["createUserInvitation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/users/invitations/{id}/resend": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Rotate a pending or expired invitation token, re-attempt SMTP delivery, and return a one-time activation link (users:manage) */
+        post: operations["resendUserInvitation"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/users/invitations/{id}/revoke": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Revoke an open user invitation so it can no longer be redeemed (users:manage) */
+        post: operations["revokeUserInvitation"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1973,6 +2231,11 @@ export interface components {
         AbortRunRequest: {
             reason: string;
         };
+        AcceptInvitationRequest: {
+            /** Format: password */
+            password?: string | null;
+            pqc_encrypted_password?: components["schemas"]["PqcEncryptedEnvelope"] | null;
+        };
         ActiveSessionSummary: {
             /** @description Sanitized client IP address recorded at sign-in, if available */
             client_ip: string | null;
@@ -2227,6 +2490,9 @@ export interface components {
             suggested_label: components["schemas"]["ClassificationLabel"];
             table_ref: string;
         };
+        ClearPipelineRequest: {
+            selected_tables?: string[] | null;
+        };
         ClonePipelineRequest: {
             /** Format: uuid */
             connection_id?: string;
@@ -2245,6 +2511,7 @@ export interface components {
             schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id?: string;
+            tag_ids?: string[];
             target_mode?: components["schemas"]["TargetMode"];
         };
         ClonePolicyRequest: {
@@ -2258,7 +2525,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "noise" | "constant" | "categorical" | "custom_categorical";
         ColumnPreviewResult: {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
@@ -2279,6 +2546,7 @@ export interface components {
             /** @enum {string} */
             label_source: "approved" | "suggested" | "policy" | "none";
             logical_type: string;
+            policy_comment?: string | null;
             recommended_action: components["schemas"]["ColumnAction"] | null;
             schema_name: string;
             status: components["schemas"]["PrivacyStatus"];
@@ -2359,6 +2627,16 @@ export interface components {
             /** Format: uuid */
             run_id: string;
             snapshot_hash: string;
+        };
+        ConfirmPasswordResetRequest: {
+            /** Format: password */
+            password?: string | null;
+            pqc_encrypted_password?: components["schemas"]["PqcEncryptedEnvelope"] | null;
+        };
+        ConfirmPasswordResetResponse: {
+            reset: boolean;
+            revoked_sessions: number;
+            username: string;
         };
         Connection: {
             config: unknown;
@@ -2462,7 +2740,12 @@ export interface components {
             schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id: string;
+            tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
+        };
+        CreatePipelineTagRequest: {
+            color: components["schemas"]["PipelineTagColor"];
+            name: string;
         };
         CreatePolicyRequest: {
             /** Format: uuid */
@@ -2508,14 +2791,35 @@ export interface components {
             name: string;
             transform_params?: components["schemas"]["TransformParams"] | null;
         };
+        CreateUserInvitationRequest: {
+            display_name: string;
+            /** Format: email */
+            email: string;
+            expires_in_hours?: number | null;
+            permission_overrides?: components["schemas"]["PermissionOverride"][];
+            roles: string[];
+            username: string;
+        };
+        CreateUserInvitationResponse: {
+            invitation: components["schemas"]["UserInvitation"];
+            invite_path: string;
+            invite_url?: string | null;
+            smtp_configured: boolean;
+        };
         CreateUserRequest: {
             display_name: string;
+            /** Format: email */
+            email?: string | null;
             /** Format: password */
             password?: string | null;
             permission_overrides?: components["schemas"]["PermissionOverride"][];
             pqc_encrypted_password?: components["schemas"]["PqcEncryptedEnvelope"] | null;
             roles: string[];
             username: string;
+        };
+        CustomCategoryValue: {
+            value: string;
+            weight?: number | null;
         };
         DeleteClassificationRulePackResponse: {
             deleted: boolean;
@@ -2536,6 +2840,11 @@ export interface components {
             deleted: boolean;
             /** Format: uuid */
             pipeline_id: string;
+        };
+        DeletePipelineTagResponse: {
+            deleted: boolean;
+            /** Format: uuid */
+            tag_id: string;
         };
         DeleteRoleResponse: {
             deleted: boolean;
@@ -2618,6 +2927,20 @@ export interface components {
         DocObjectKind: "table" | "column" | "glossary";
         /** @enum {string} */
         DriftPolicy: "warn" | "block_breaking" | "block_all";
+        DriftPreviewRow: {
+            change_kind: components["schemas"]["SchemaChangeKind"];
+            classification: components["schemas"]["ClassificationLabel"] | null;
+            column_name: string | null;
+            default_action: components["schemas"]["ColumnAction"] | null;
+            editable: boolean;
+            existing_rule: components["schemas"]["PolicyColumnRule"] | null;
+            forbidden_actions: components["schemas"]["ColumnAction"][];
+            /** Format: uuid */
+            schema_change_id: string;
+            schema_name: string;
+            table_name: string;
+            type_hint: string | null;
+        };
         DryRunResponse: {
             caveats: string[];
             estimated_bytes: number;
@@ -2657,7 +2980,7 @@ export interface components {
             worker_id: string;
         };
         /** @enum {string} */
-        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company";
+        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "uuid" | "state" | "zip" | "country";
         GeneralizeMode: ("zip3_safe_harbor" | "year_only") | {
             /** Format: int64 */
             bucket: number;
@@ -2681,6 +3004,10 @@ export interface components {
             lease_ttl_secs?: number | null;
             worker_id: string;
         };
+        /** @enum {string} */
+        InvitationDeliveryStatus: "email_sent" | "manual_link" | "email_failed";
+        /** @enum {string} */
+        InvitationStatus: "pending" | "redeemed" | "revoked" | "expired";
         KeyMetadataResponse: {
             active_kek_id: string;
         };
@@ -2762,6 +3089,11 @@ export interface components {
             source_column: string;
             source_table: string;
         };
+        ListUserInvitationsResponse: {
+            default_expiry_hours: number;
+            invitations: components["schemas"]["UserInvitation"][];
+            smtp_configured: boolean;
+        };
         LogicalTypeParam: ("boolean" | "int8" | "int16" | "int32" | "int64" | "u_int8" | "float32" | "float64" | "utf8" | "large_utf8" | "binary" | "large_binary" | "date32" | "time64_nanosecond" | "timestamp_microsecond" | "timestamp_nanosecond" | "uuid") | {
             decimal: {
                 precision: number;
@@ -2796,6 +3128,8 @@ export interface components {
         LookupTableMode: "full" | "referenced_only";
         /** @enum {string} */
         NoMatchFallback: "null" | "redact" | "fail_run" | "keep";
+        /** @enum {string} */
+        NoiseMode: "additive" | "multiplicative";
         NotificationChannel: {
             /** Format: date-time */
             created_at: string;
@@ -2851,6 +3185,9 @@ export interface components {
             partition_id: string;
             rows_in: number;
             rows_out: number;
+        };
+        PasswordResetStatusResponse: {
+            smtp_configured: boolean;
         };
         PathRuleParam: {
             action: components["schemas"]["ColumnAction"];
@@ -2925,6 +3262,7 @@ export interface components {
             schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id: string;
+            tags: components["schemas"]["PipelineTag"][];
             target_mode: components["schemas"]["TargetMode"];
         };
         /** @enum {string} */
@@ -2964,6 +3302,18 @@ export interface components {
             table_name: string;
             table_schema: string;
         };
+        PipelineTag: {
+            color: components["schemas"]["PipelineTagColor"];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            created_by: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        /** @enum {string} */
+        PipelineTagColor: "blue" | "purple" | "emerald" | "amber" | "rose" | "slate";
         /** @enum {string} */
         PlannedReadMode: "streaming" | "selective" | "columnstore";
         Policy: {
@@ -2993,6 +3343,7 @@ export interface components {
             action: components["schemas"]["ColumnAction"];
             classification?: components["schemas"]["ClassificationLabel"] | null;
             column: string;
+            comment?: string | null;
             entity_type?: string | null;
             key_name?: string | null;
             /** Format: uuid */
@@ -3267,6 +3618,19 @@ export interface components {
         };
         /** @enum {string} */
         PreviewSampleSource: "catalog_masked" | "catalog_unmasked" | "synthetic";
+        PreviewSchemaChangesForDraftRequest: {
+            /** Format: uuid */
+            policy_id: string;
+            schema_change_ids: string[];
+        };
+        PreviewSchemaChangesForDraftResponse: {
+            base_version: number | null;
+            environment: components["schemas"]["PolicyEnvironment"];
+            /** Format: uuid */
+            policy_id: string;
+            policy_name: string;
+            rows: components["schemas"]["DriftPreviewRow"][];
+        };
         /** @enum {string} */
         PrivacyStatus: "at_risk" | "protected" | "not_sensitive";
         ProbeJob: {
@@ -3431,6 +3795,14 @@ export interface components {
             masked_rows?: (string | null)[][];
             table_ref: string;
         };
+        RequestPasswordResetRequest: {
+            identifier: string;
+        };
+        RequestPasswordResetResponse: {
+            accepted: boolean;
+            message: string;
+            smtp_configured: boolean;
+        };
         ResetPasswordRequest: {
             /** Format: password */
             password?: string | null;
@@ -3468,6 +3840,9 @@ export interface components {
             revoked_count: number;
             /** Format: uuid */
             user_id: string;
+        };
+        RevokeUserInvitationResponse: {
+            invitation: components["schemas"]["UserInvitation"];
         };
         /** @enum {string} */
         Role: "viewer" | "data_steward" | "approver" | "operator" | "admin";
@@ -3510,6 +3885,7 @@ export interface components {
         };
         Run: {
             bytes_written: number;
+            clear_only?: boolean;
             commit_id?: string | null;
             data_committed: boolean;
             destination_namespace_format?: string | null;
@@ -3715,6 +4091,8 @@ export interface components {
             ssh_tunnel_secret_id?: string | null;
         };
         /** @enum {string} */
+        SmtpTestMode: "connection_check" | "test_email";
+        /** @enum {string} */
         SmtpTlsMode: "starttls" | "tls";
         SourceSnapshot: {
             backup_lsn?: string | null;
@@ -3794,6 +4172,36 @@ export interface components {
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
         };
+        TestNotificationChannelDraftRequest: {
+            /** Format: uuid */
+            channel_id?: string | null;
+            /** @default [] */
+            events: components["schemas"]["RealtimeEventKind"][];
+            kind: components["schemas"]["NotificationChannelKind"];
+            /** @default  */
+            name: string;
+            /** @default [] */
+            recipients: string[];
+            /** Format: uuid */
+            secret_id?: string | null;
+            /**
+             * Format: uri
+             * @default
+             */
+            url: string;
+        };
+        TestNotificationChannelDraftResponse: {
+            channel_kind: components["schemas"]["NotificationChannelKind"];
+            error_detail?: string | null;
+            event_kind: components["schemas"]["RealtimeEventKind"];
+            http_status?: number | null;
+            latency_ms: number;
+            request_payload_preview?: string | null;
+            response_body_snippet?: string | null;
+            status: components["schemas"]["NotificationDeliveryStatus"];
+            /** Format: date-time */
+            tested_at: string;
+        };
         TestSinkRequest: {
             config?: unknown;
             kind: string;
@@ -3804,6 +4212,30 @@ export interface components {
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
         };
+        TestWorkspaceSmtpSettingsRequest: {
+            /** Format: email */
+            from_address: string;
+            host: string;
+            port: number;
+            /** Format: uuid */
+            secret_id?: string | null;
+            /** Format: email */
+            test_recipient?: string | null;
+            tls_mode: components["schemas"]["SmtpTlsMode"];
+            username?: string | null;
+        };
+        TestWorkspaceSmtpSettingsResponse: {
+            authenticated: boolean;
+            detail: string;
+            latency_ms: number;
+            mode: components["schemas"]["SmtpTestMode"];
+            response_snippet?: string | null;
+            smtp_status?: number | null;
+            status: components["schemas"]["NotificationDeliveryStatus"];
+            /** Format: date-time */
+            tested_at: string;
+            tls_mode: components["schemas"]["SmtpTlsMode"];
+        };
         TransformParams: {
             consistent?: boolean | null;
             format_preserving?: boolean | null;
@@ -3812,15 +4244,23 @@ export interface components {
             kind?: components["schemas"]["FakeKind"] | null;
             link_group?: string | null;
             mask_char?: string | null;
+            max?: number | null;
+            max_categories?: number | null;
             max_days?: number | null;
+            min?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
+            noise_mode?: components["schemas"]["NoiseMode"] | null;
             on_no_match?: components["schemas"]["NoMatchFallback"] | null;
             on_parse_error?: components["schemas"]["ParseErrorFallback"] | null;
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             preserve_case?: boolean | null;
+            preserve_nulls?: boolean | null;
             regex_rules?: components["schemas"]["RegexRuleParam"][] | null;
             replace_all?: boolean | null;
+            scale?: number | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;
+            value?: string | null;
+            values?: components["schemas"]["CustomCategoryValue"][] | null;
         };
         TransformPresetRecord: {
             action: components["schemas"]["ColumnAction"];
@@ -3903,6 +4343,7 @@ export interface components {
             schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id?: string;
+            tag_ids?: string[];
             target_mode?: components["schemas"]["TargetMode"];
         };
         UpdatePipelineScheduleRequest: {
@@ -3917,6 +4358,10 @@ export interface components {
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
+        };
+        UpdatePipelineTagRequest: {
+            color?: components["schemas"]["PipelineTagColor"];
+            name?: string;
         };
         UpdatePolicyRequest: {
             /** Format: uuid */
@@ -3959,6 +4404,7 @@ export interface components {
         UpdateUserRequest: {
             active?: boolean | null;
             display_name?: string | null;
+            email?: string | null;
             permission_overrides?: components["schemas"]["PermissionOverride"][] | null;
             roles?: string[] | null;
         };
@@ -3979,18 +4425,68 @@ export interface components {
             owner?: string | null;
             tags?: string[];
         };
+        UserInvitation: {
+            /** Format: date-time */
+            created_at: string;
+            delivery_error?: string | null;
+            delivery_status: components["schemas"]["InvitationDeliveryStatus"];
+            display_name: string;
+            /** Format: email */
+            email: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            invited_by_user_id: string;
+            invited_by_username: string;
+            /** Format: date-time */
+            last_sent_at?: string | null;
+            permission_overrides: components["schemas"]["PermissionOverride"][];
+            /** Format: date-time */
+            redeemed_at?: string | null;
+            /** Format: date-time */
+            revoked_at?: string | null;
+            roles: string[];
+            status: components["schemas"]["InvitationStatus"];
+            username: string;
+        };
         UserProfile: {
             active: boolean;
             active_sessions: number;
             /** Format: date-time */
             created_at: string;
             display_name: string;
+            /** Format: email */
+            email?: string | null;
             /** Format: uuid */
             id: string;
             permission_overrides: components["schemas"]["PermissionOverride"][];
             permissions: components["schemas"]["Permission"][];
             roles: string[];
             username: string;
+        };
+        ValidateInvitationResponse: {
+            display_name: string;
+            /** Format: email */
+            email: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            invitation_id: string;
+            invited_by_username: string;
+            roles: string[];
+            username: string;
+            valid: boolean;
+        };
+        ValidatePasswordResetResponse: {
+            display_name: string;
+            /** Format: date-time */
+            expires_at: string;
+            /** Format: uuid */
+            reset_id: string;
+            username: string;
+            valid: boolean;
         };
         /** @enum {string} */
         WorkerActivityKind: "idle" | "probe" | "discovery" | "partition";
@@ -4737,6 +5233,306 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    requestPasswordReset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["RequestPasswordResetRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RequestPasswordResetResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getPasswordResetStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PasswordResetStatusResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    validatePasswordReset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidatePasswordResetResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    confirmPasswordReset: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfirmPasswordResetRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfirmPasswordResetResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -6921,6 +7717,158 @@ export interface operations {
             };
         };
     };
+    validateUserInvitation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ValidateInvitationResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    acceptUserInvitation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                token: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AcceptInvitationRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LoginResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     listKeys: {
         parameters: {
             query?: never;
@@ -7570,6 +8518,91 @@ export interface operations {
             };
         };
     };
+    testNotificationChannelDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestNotificationChannelDraftRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestNotificationChannelDraftResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many concurrent outbound test requests in flight; retry shortly */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     deleteNotificationChannel: {
         parameters: {
             query?: never;
@@ -8183,6 +9216,91 @@ export interface operations {
             };
         };
     };
+    testWorkspaceSmtpSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestWorkspaceSmtpSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestWorkspaceSmtpSettingsResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many concurrent outbound test requests in flight; retry shortly */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     seedSampleDataset: {
         parameters: {
             query?: never;
@@ -8474,6 +9592,308 @@ export interface operations {
             };
         };
     };
+    listPipelineTags: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PipelineTag"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    createPipelineTag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreatePipelineTagRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PipelineTag"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    deletePipelineTag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletePipelineTagResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updatePipelineTag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatePipelineTagRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PipelineTag"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     listPipelines: {
         parameters: {
             query?: {
@@ -8481,6 +9901,8 @@ export interface operations {
                 q?: string;
                 /** @description Optional schedule status filter (active, paused, or manual) */
                 schedule_status?: components["schemas"]["PipelineScheduleStatus"];
+                /** @description Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags) */
+                tag_ids?: string;
             };
             header?: never;
             path?: never;
@@ -8810,6 +10232,85 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Pipeline"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    clearPipeline: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": components["schemas"]["ClearPipelineRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Run"];
                 };
             };
             /** @description Unauthorized */
@@ -11989,6 +13490,91 @@ export interface operations {
             };
         };
     };
+    previewSchemaChangesForDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreviewSchemaChangesForDraftRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreviewSchemaChangesForDraftResponse"];
+                };
+            };
+            /** @description Empty schema_change_ids, resolved schema change, or mixed source connections */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     resolveSchemaChange: {
         parameters: {
             query?: never;
@@ -13227,6 +14813,304 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UserProfile"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listUserInvitations: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ListUserInvitationsResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    createUserInvitation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateUserInvitationRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateUserInvitationResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    resendUserInvitation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CreateUserInvitationResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    revokeUserInvitation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RevokeUserInvitationResponse"];
                 };
             };
             /** @description Unauthorized */

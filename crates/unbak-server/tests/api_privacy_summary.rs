@@ -480,6 +480,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         key_name: None,
         transform_params: None,
         preset_id: None,
+        comment: None,
     });
     tbl.columns.push(unbak_server::models::PolicyColumnRule {
         column: "zip_code".to_owned(),
@@ -489,6 +490,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         key_name: None,
         transform_params: None,
         preset_id: None,
+        comment: None,
     });
     tbl.columns.push(unbak_server::models::PolicyColumnRule {
         column: "api_secret".to_owned(),
@@ -498,6 +500,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         key_name: None,
         transform_params: None,
         preset_id: None,
+        comment: None,
     });
 
     let (status, after_body) = send_json(
@@ -856,6 +859,7 @@ async fn wide_catalog_privacy_summary_offloads_compute_and_supports_concurrent_w
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     });
                 }
             }

@@ -85,6 +85,7 @@ fn make_run(
         destination_targets: Vec::new(),
         selected_tables: None,
         policy_tables_total: None,
+        clear_only: false,
         partitions: Vec::new(),
     }
 }
@@ -140,6 +141,7 @@ async fn run_benchmark() {
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                tag_ids: Vec::new(),
             },
         )
         .await
@@ -180,6 +182,7 @@ async fn run_benchmark() {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         }],
                         rows: vec![],
                     }],
@@ -326,6 +329,7 @@ async fn run_benchmark() {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        tag_ids: None,
                     },
                 )
                 .await
