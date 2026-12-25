@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with five de-identification techniques:
+Arrow `RecordBatch`es with seven de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): `HMAC-SHA256(key, entity_type | "|" | value)`
    encoded to the column's Arrow type, plus a bijective Feistel-based format-preserving mode
@@ -31,6 +31,18 @@ Arrow `RecordBatch`es with five de-identification techniques:
    `DeidError::TraversalBudgetExceeded` when exceeded, and XML `ColumnRule::Drop` semantics where
    dropping the root element emits Arrow `NULL` (`DocumentMaskOutcome::Dropped`) and `text()` drops
    remove `Text` and `CData` children.
+6. **Character-Class Scrambling** (`character_scramble.rs`): `character_scramble_array` and
+   `character_scramble_str` replace ASCII and Unicode letters with letters and digits with digits
+   while preserving punctuation, whitespace, and symbols (with optional case preservation via
+   `preserve_case`). When `consistent == false` (default), uses an unkeyed CSPRNG
+   (`getrandom::fill`) buffered in zeroized scratch memory with no key required; when
+   `consistent == true`, derives deterministic pseudorandom bytes via domain-separated HMAC-SHA256
+   (`DOMAIN_CHAR_SCRAMBLE`) over `(entity_type, value, block_counter)`.
+7. **Capture-Group Regex Masking** (`regex_mask.rs`): `regex_mask_array` evaluates ordered
+   linear-time `regex` patterns, applies the first matching pattern (all non-overlapping matches
+   when `replace_all == true` or the first match when `replace_all == false`), masks each
+   participating top-level unnamed capture group with its assigned leaf rule, and applies
+   `NoMatchFallback` when no pattern matches.
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, and automatic dropping of hidden helper columns (`CompiledTablePlan::hidden_columns`).

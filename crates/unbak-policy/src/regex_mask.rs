@@ -8,10 +8,10 @@
 use std::fmt;
 
 use regex::{Regex, RegexBuilder};
+use regex_syntax::hir::{Hir, HirKind};
 
-use crate::compiler::MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST;
 use crate::model::{ClassificationLabel, NoMatchFallback, RegexMaskRule};
-use crate::semi_structured::SemiStructuredLeafAction;
+use crate::semi_structured::{SemiStructuredLeafAction, is_lower_env_leaf_action_forbidden};
 
 /// Maximum number of ordered regex rules permitted in a single `regex_mask` column rule.
 pub const MAX_REGEX_RULES: usize = 32;
@@ -257,7 +257,27 @@ pub fn compile_and_inspect_regex_pattern(
         });
     }
 
-    let top_level = find_top_level_capture_group_indices(pattern);
+    let hir = regex_syntax::Parser::new().parse(pattern).map_err(|err| {
+        RegexMaskValidationError::InvalidRegexSyntax {
+            index,
+            reason: err.to_string(),
+        }
+    })?;
+
+    let top_level = collect_top_level_capture_group_indices(&hir);
+    let compiled_captures = compiled.captures_len();
+    let expected_captures = hir.properties().explicit_captures_len().checked_add(1);
+    let max_idx_valid = top_level
+        .iter()
+        .all(|&group_idx| group_idx > 0 && group_idx < compiled_captures);
+    let count_valid = top_level.len() <= compiled_captures.saturating_sub(1);
+    if expected_captures != Some(compiled_captures) || !max_idx_valid || !count_valid {
+        return Err(RegexMaskValidationError::InvalidRegexSyntax {
+            index,
+            reason: "capture group metadata inconsistent with compiled regex".to_owned(),
+        });
+    }
+
     if top_level.is_empty() {
         return Err(RegexMaskValidationError::NoCaptureGroups { index });
     }
@@ -272,93 +292,46 @@ pub fn compile_and_inspect_regex_pattern(
     Ok((compiled, top_level))
 }
 
-/// Linear-time scanner over an already-validated Rust `regex` pattern that returns the 1-based
-/// capture-group indices of all top-level capturing groups (`(...)` not nested inside another
-/// capturing group).
-///
-/// Properly handles backslash escapes (`\(`), character classes (`[...]`, including nested POSIX
-/// classes and `]` as the first char), non-capturing groups (`(?:...)`), flag groups (`(?i:...)`),
-/// and inline flags (`(?i)`).
-#[must_use]
-pub fn find_top_level_capture_group_indices(pattern: &str) -> Vec<usize> {
-    let bytes = pattern.as_bytes();
-    let mut i = 0_usize;
-    let mut in_char_class = false;
-    let mut char_class_depth = 0_usize;
-    let mut char_class_start = false;
-    // Stack tracking whether each open `(` is a capturing group (`true`) or non-capturing (`false`).
-    let mut group_stack: Vec<bool> = Vec::new();
-    let mut active_capture_depth = 0_usize;
-    let mut next_capture_index = 1_usize;
+/// Iteratively walk a parsed `regex-syntax` [`Hir`] tree and return the 1-based capture-group
+/// indices of all top-level capturing groups (`HirKind::Capture` nodes not nested inside another
+/// `HirKind::Capture`).
+fn collect_top_level_capture_group_indices(hir: &Hir) -> Vec<usize> {
     let mut top_level = Vec::new();
+    let mut stack = vec![hir];
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' {
-            // Skip escaped byte (if any).
-            i = i.saturating_add(2);
-            char_class_start = false;
-            continue;
-        }
-
-        if in_char_class {
-            if b == b']' && !char_class_start {
-                if char_class_depth > 0 {
-                    char_class_depth -= 1;
-                } else {
-                    in_char_class = false;
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            HirKind::Empty | HirKind::Literal(_) | HirKind::Class(_) | HirKind::Look(_) => {}
+            HirKind::Capture(capture) => {
+                if let Ok(group_idx) = usize::try_from(capture.index) {
+                    top_level.push(group_idx);
                 }
-            } else if b == b'[' {
-                // Nested character class (Rust regex supports set intersection/union like `[a-z&&[^c]]`).
-                char_class_depth += 1;
-                char_class_start = true;
-                i += 1;
-                continue;
-            } else if b == b'^' && char_class_start {
-                // Negation `[^]` still allows `]` as the first literal character.
-                i += 1;
-                continue;
             }
-            char_class_start = false;
-            i += 1;
-            continue;
-        }
-
-        match b {
-            b'[' => {
-                in_char_class = true;
-                char_class_depth = 0;
-                char_class_start = true;
-                i += 1;
+            HirKind::Repetition(rep) => {
+                stack.push(&rep.sub);
             }
-            b'(' => {
-                let is_capturing = bytes.get(i + 1) != Some(&b'?');
-                group_stack.push(is_capturing);
-                if is_capturing {
-                    let group_idx = next_capture_index;
-                    next_capture_index += 1;
-                    if active_capture_depth == 0 {
-                        top_level.push(group_idx);
-                    }
-                    active_capture_depth += 1;
-                }
-                i += 1;
-            }
-            b')' => {
-                if let Some(was_capturing) = group_stack.pop()
-                    && was_capturing
-                {
-                    active_capture_depth = active_capture_depth.saturating_sub(1);
-                }
-                i += 1;
-            }
-            _ => {
-                i += 1;
+            HirKind::Concat(subs) | HirKind::Alternation(subs) => {
+                stack.extend(subs.iter().rev());
             }
         }
     }
 
     top_level
+}
+
+/// Parses a Rust `regex` pattern via `regex-syntax` HIR and returns the 1-based capture-group
+/// indices of all top-level capturing groups (`(...)` not nested inside another capturing group).
+///
+/// Because this uses the same parser as the `regex` crate, it accurately handles backslash escapes
+/// (`\(`), character classes (`[...]`, including nested classes and `#` inside `(?x)` mode),
+/// non-capturing groups (`(?:...)`), flag groups (`(?i:...)`, `(?x:...)`, `(?-x:...)`), inline
+/// flags (`(?x)` / `(?-x)`), and extended-mode `#` comments.
+#[must_use]
+pub fn find_top_level_capture_group_indices(pattern: &str) -> Vec<usize> {
+    let Ok(hir) = regex_syntax::Parser::new().parse(pattern) else {
+        return Vec::new();
+    };
+    collect_top_level_capture_group_indices(&hir)
 }
 
 /// Validate that a capture-group leaf action is not a nested composite mask (`regex_mask`,
@@ -450,30 +423,7 @@ pub const fn validate_lower_env_regex_sub_rule(
     group_index: usize,
     action: SemiStructuredLeafAction,
 ) -> std::result::Result<(), RegexMaskValidationError> {
-    let forbidden = match label {
-        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => match action {
-            SemiStructuredLeafAction::Keep
-            | SemiStructuredLeafAction::Cast
-            | SemiStructuredLeafAction::Generalize => true,
-            SemiStructuredLeafAction::Redact { keep_last } => {
-                keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
-            }
-            _ => false,
-        },
-        ClassificationLabel::Secret => matches!(
-            action,
-            SemiStructuredLeafAction::Keep
-                | SemiStructuredLeafAction::Cast
-                | SemiStructuredLeafAction::Redact { .. }
-                | SemiStructuredLeafAction::Generalize
-        ),
-        ClassificationLabel::PhiQuasi
-        | ClassificationLabel::Pii
-        | ClassificationLabel::Confidential
-        | ClassificationLabel::Public => false,
-    };
-
-    if forbidden {
+    if is_lower_env_leaf_action_forbidden(label, action) {
         return Err(RegexMaskValidationError::LowerEnvSubRuleForbidden {
             label,
             rule_index,
@@ -599,6 +549,80 @@ mod tests {
         assert_eq!(
             find_top_level_capture_group_indices(r"^[a-z]+$"),
             Vec::<usize>::new()
+        );
+    }
+
+    #[test]
+    fn top_level_capture_group_hir_handles_extended_mode_comments_flags_and_classes() {
+        // Brackets and parentheses inside `(?x)` comments must not desync capture detection.
+        assert_eq!(
+            find_top_level_capture_group_indices("(?x)\n(\\d)\n# [\n(\\d{3}$)"),
+            vec![1, 2]
+        );
+        assert_eq!(
+            find_top_level_capture_group_indices("(?x)\n# ( [ ] )\n([a-z]+)\n# (((\n([0-9]+)"),
+            vec![1, 2]
+        );
+        // Scoped `(?x:...)` and `(?-x)` flag toggles.
+        assert_eq!(
+            find_top_level_capture_group_indices("(?x:\n# [\n(\\d+)\n)#not-comment-([a-z]+)"),
+            vec![1, 2]
+        );
+        assert_eq!(
+            find_top_level_capture_group_indices("(?x)(\\d+)\n# [\n(?-x)#([a-z]+)"),
+            vec![1, 2]
+        );
+        // In Rust regex `(?x)` mode, `#` starts a comment even inside `[...]`; literal `#` must
+        // be escaped as `[\#]`, while an unescaped `#` comments until newline inside the class.
+        assert_eq!(
+            find_top_level_capture_group_indices("(?x)[\\#](\\d+) # [comment]\n([a-z]+)"),
+            vec![1, 2]
+        );
+        assert_eq!(
+            find_top_level_capture_group_indices("(?x)[a # ([\n](\\d+)([a-z]+)"),
+            vec![1, 2]
+        );
+        assert!(
+            compile_and_inspect_regex_pattern(0, "(?x)[#](\\d+)").is_err(),
+            "unescaped `#` inside `[...]` in `(?x)` mode comments out `]` and is invalid"
+        );
+        // Nested capture groups inside alternations and repetitions.
+        assert_eq!(
+            find_top_level_capture_group_indices(r"(?:(([a-z]+)|([0-9]+))|([A-Z]+))+"),
+            vec![1, 4]
+        );
+    }
+
+    #[test]
+    fn regex_mask_rejects_extended_mode_comment_bracket_group_count_mismatch() {
+        let pattern = "(?x)\n(\\d)\n# [\n(\\d{3}$)";
+        let (_compiled, top_level) =
+            compile_and_inspect_regex_pattern(0, pattern).expect("extended pattern compiles");
+        assert_eq!(top_level, vec![1, 2]);
+
+        let mismatch = compile_single(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "order_reference",
+            ColumnRule::RegexMask {
+                regex_rules: vec![RegexMaskRule {
+                    pattern: pattern.to_owned(),
+                    group_rules: vec![ColumnRule::Redact {
+                        mask_char: 'X',
+                        keep_last: 0,
+                    }],
+                }],
+                replace_all: true,
+                on_no_match: NoMatchFallback::Null,
+            },
+        );
+        assert!(
+            matches!(
+                mismatch,
+                Err(PolicyError::InvalidRule { ref reason, .. })
+                    if reason.contains("has 2 top-level capture groups, but 1 group_rules were provided")
+            ),
+            "expected CaptureGroupCountMismatch (expected 2, actual 1), got {mismatch:?}"
         );
     }
 

@@ -46,7 +46,11 @@ import {
   generateMlKem768Keypair,
   signAuditEntryHash,
 } from '../lib/pqcMock';
-import { inspectRegexPattern, normalizeRowOverride } from '../lib/transformParams';
+import {
+  inspectRegexPattern,
+  isRegexGroupActionBlockedInLowerEnv,
+  normalizeRowOverride,
+} from '../lib/transformParams';
 
 /** Deterministic UUID-shaped ids so tests and screenshots are stable. */
 function mockId(kind: number, n: number): string {
@@ -1385,7 +1389,15 @@ export function validateTransformParams(
   params: TransformParams | null | undefined,
   context: string,
 ): string | null {
-  if (!params) return null;
+  if (!params) {
+    if (action === 'json_mask' || action === 'xml_mask') {
+      return `${context}: \`${action}\` requires at least one path rule`;
+    }
+    if (action === 'regex_mask') {
+      return `${context}: \`regex_mask\` requires at least one regex rule`;
+    }
+    return null;
+  }
 
   const hasRedact = params.mask_char !== undefined || params.keep_last !== undefined;
   const hasTokenize = params.format_preserving !== undefined;
@@ -1519,6 +1531,9 @@ export function validateTransformParams(
           grp.action === 'xml_mask'
         ) {
           return `${context}: regex_rules[${i}].groups[${g}] cannot nest \`${grp.action}\` inside \`regex_mask\``;
+        }
+        if (isRegexGroupActionBlockedInLowerEnv(grp.action, { environment, classification })) {
+          return `${context}: lower-env policy forbids regex group action \`${grp.action}\` on ${classification} columns`;
         }
         const grpErr = validateTransformParams(
           grp.action,

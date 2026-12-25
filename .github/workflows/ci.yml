@@ -419,29 +419,32 @@ jobs:
         run: python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 
   containers:
-    name: Containers · build (${{ matrix.target }})
+    name: Containers · build
     needs: detect
     if: needs.detect.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        target:
-          - unbak-server
-          - unbak-worker
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      - name: Build unbak-server container
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
-          target: ${{ matrix.target }}
+          target: unbak-server
           push: false
-          cache-from: type=gha,scope=ci-containers
-          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=ci-containers' || '' }}
+          cache-from: type=gha,scope=ci-unbak-server
+          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=ci-unbak-server' || '' }}
+      - name: Build unbak-worker container
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: unbak-worker
+          push: false
+          cache-from: type=gha,scope=ci-unbak-worker
+          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=ci-unbak-worker' || '' }}
 
   dco:
     name: DCO sign-off

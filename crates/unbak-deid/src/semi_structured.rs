@@ -14,11 +14,8 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
-use std::sync::Arc;
 
-use arrow_array::builder::GenericStringBuilder;
-use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
-use arrow_schema::DataType;
+use arrow_array::{Array, ArrayRef};
 use serde_json::Value;
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{
@@ -26,28 +23,31 @@ use unbak_policy::{
     ParseErrorFallback, PathMaskRule, XPath, XPathAxis, XPathNodeTest, XPathPredicate, XPathStep,
 };
 use unbak_types::LogicalType;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::categorical::{WeightedCategoryTable, sample_custom_categorical_leaf};
-use crate::character_scramble::{ScrambleScratch, character_scramble_str_into};
+use crate::character_scramble::character_scramble_str_into;
 #[cfg(test)]
-use crate::date_shift::DateShiftLookupStats;
+use crate::composite_string::SemiStructuredScratch;
+use crate::composite_string::{
+    CompositeStringExecCtx, RowTransformCtx, run_composite_string_array,
+    run_standalone_composite_string,
+};
+#[cfg(test)]
+use crate::date_shift::DateShiftRef;
 use crate::date_shift::{
-    DateOffsetCacheKey, DateShiftPrefixes, DateShiftRef, civil_from_days, days_from_civil,
+    DateOffsetCacheKey, DateShiftPrefixes, civil_from_days, days_from_civil,
     is_age_over_89_with_ref,
 };
-use crate::downcast;
 use crate::entity::{
     DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE,
-    DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn, EntityLinkMap,
+    DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap,
     FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
-#[cfg(test)]
-use crate::fake::FakeSeedLookupStats;
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, format_fake_into};
 use crate::redact::{generalize_zip3_bytes, redact_str, redact_str_into};
-use crate::tokenize::{FpeScratch, fpe_tokenize_str_into, tokenize_str_into};
+use crate::tokenize::{fpe_tokenize_str_into, tokenize_str_into};
 
 /// Maximum XML element nesting depth permitted by the clean-room DOM parser.
 const MAX_XML_NESTING_DEPTH: usize = 128;
@@ -401,16 +401,6 @@ impl CompiledSemiStructuredPlan {
     }
 }
 
-/// Ephemeral per-batch scratch buffers reused across all rows and leaves of a semi-structured
-/// column transformation. Automatically zeroized on drop.
-#[derive(Default, Zeroize, ZeroizeOnDrop)]
-pub(crate) struct SemiStructuredScratch {
-    pub(crate) fpe: FpeScratch,
-    pub(crate) scramble: ScrambleScratch,
-    pub(crate) out_buf: String,
-    pub(crate) serialize_buf: String,
-}
-
 /// Apply path-targeted JSON or XML masking to an Arrow `Utf8` or `LargeUtf8` array.
 ///
 /// # Errors
@@ -430,146 +420,17 @@ pub fn mask_semi_structured_array(
     date_ref: i32,
     entity_links: Option<&EntityLinkMap>,
 ) -> Result<ArrayRef> {
-    let n = array.len();
-    let key_col = entity_keys.map(EntityKeyColumn::from_slice);
-    if let Some(ref ek) = key_col
-        && ek.len() != n
-    {
-        return Err(DeidError::LengthMismatch {
-            column: column.to_owned(),
-            expected: n,
-            actual: ek.len(),
-        });
-    }
-
-    let compiled =
-        CompiledSemiStructuredPlan::compile(column, format, path_rules, entity_type, keys)?;
-    let date_shift_ref = DateShiftRef::from_reference_date_days(date_ref);
-    let mut local_date_offsets = BTreeMap::new();
-    let mut local_linked_fake_seeds = BTreeMap::new();
-    let (ek_col_name, date_offsets_opt, linked_fake_seeds_opt) = if key_col.is_some() {
-        (
-            Some(""),
-            Some(&mut local_date_offsets),
-            Some(&mut local_linked_fake_seeds),
-        )
-    } else {
-        (None, None, None)
-    };
-    mask_semi_structured_array_compiled(
+    run_standalone_composite_string(
         column,
         array,
-        &compiled,
-        on_parse_error,
-        ek_col_name,
-        key_col.as_ref(),
-        None,
-        n,
-        date_shift_ref,
+        entity_keys,
+        date_ref,
         entity_links,
-        date_offsets_opt,
-        linked_fake_seeds_opt,
-        #[cfg(test)]
-        None,
-        #[cfg(test)]
-        None,
+        || CompiledSemiStructuredPlan::compile(column, format, path_rules, entity_type, keys),
+        |compiled, exec_ctx| {
+            mask_semi_structured_array_compiled(column, array, compiled, on_parse_error, exec_ctx)
+        },
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn mask_semi_structured_array_compiled<'a>(
-    column: &str,
-    array: &dyn Array,
-    compiled: &'a CompiledSemiStructuredPlan,
-    on_parse_error: ParseErrorFallback,
-    entity_key_column: Option<&'a str>,
-    entity_keys: Option<&EntityKeyColumn<'_>>,
-    row_indices: Option<&[usize]>,
-    batch_rows: usize,
-    date_ref: DateShiftRef,
-    entity_links: Option<&EntityLinkMap>,
-    date_offsets: Option<&mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
-    linked_fake_seeds: Option<&mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
-    #[cfg(test)] date_shift_stats: Option<&mut DateShiftLookupStats>,
-    #[cfg(test)] fake_seed_stats: Option<&mut FakeSeedLookupStats>,
-) -> Result<ArrayRef> {
-    let n = array.len();
-    if let Some(ek) = entity_keys {
-        let actual = row_indices.map_or_else(|| ek.len(), <[usize]>::len);
-        if actual != n {
-            return Err(DeidError::LengthMismatch {
-                column: column.to_owned(),
-                expected: n,
-                actual,
-            });
-        }
-    }
-
-    let format = compiled.format();
-    match array.data_type() {
-        DataType::Utf8 => mask_string_array::<i32>(
-            column,
-            array,
-            compiled,
-            on_parse_error,
-            entity_key_column,
-            entity_keys,
-            row_indices,
-            batch_rows,
-            date_ref,
-            entity_links,
-            date_offsets,
-            linked_fake_seeds,
-            #[cfg(test)]
-            date_shift_stats,
-            #[cfg(test)]
-            fake_seed_stats,
-        ),
-        DataType::LargeUtf8 => mask_string_array::<i64>(
-            column,
-            array,
-            compiled,
-            on_parse_error,
-            entity_key_column,
-            entity_keys,
-            row_indices,
-            batch_rows,
-            date_ref,
-            entity_links,
-            date_offsets,
-            linked_fake_seeds,
-            #[cfg(test)]
-            date_shift_stats,
-            #[cfg(test)]
-            fake_seed_stats,
-        ),
-        other => Err(DeidError::UnsupportedType {
-            column: column.to_owned(),
-            operation: match format {
-                SemiStructuredFormat::Json => "json_mask",
-                SemiStructuredFormat::Xml => "xml_mask",
-            },
-            data_type: format!("{other:?}"),
-        }),
-    }
-}
-
-pub(crate) struct RowTransformCtx<'a, 'b> {
-    pub(crate) column: &'b str,
-    pub(crate) entity_key_column: Option<&'a str>,
-    pub(crate) key_row: usize,
-    pub(crate) batch_rows: usize,
-    pub(crate) entity_key: Option<&'b str>,
-    pub(crate) date_ref: DateShiftRef,
-    pub(crate) entity_links: Option<&'b EntityLinkMap>,
-    pub(crate) date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
-    pub(crate) linked_fake_seeds:
-        Option<&'b mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
-    pub(crate) scratch: &'b mut SemiStructuredScratch,
-    #[cfg(test)]
-    pub(crate) date_shift_stats: Option<&'b mut DateShiftLookupStats>,
-    #[cfg(test)]
-    pub(crate) fake_seed_stats: Option<&'b mut FakeSeedLookupStats>,
 }
 
 enum DocumentMaskOutcome {
@@ -578,90 +439,58 @@ enum DocumentMaskOutcome {
     ParseError,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mask_string_array<'a, O: OffsetSizeTrait>(
+pub(crate) fn mask_semi_structured_array_compiled<'a>(
     column: &str,
     array: &dyn Array,
     compiled: &'a CompiledSemiStructuredPlan,
     on_parse_error: ParseErrorFallback,
-    entity_key_column: Option<&'a str>,
-    entity_keys: Option<&EntityKeyColumn<'_>>,
-    row_indices: Option<&[usize]>,
-    batch_rows: usize,
-    date_ref: DateShiftRef,
-    entity_links: Option<&EntityLinkMap>,
-    mut date_offsets: Option<&mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
-    mut linked_fake_seeds: Option<&mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
-    #[cfg(test)] mut date_shift_stats: Option<&mut DateShiftLookupStats>,
-    #[cfg(test)] mut fake_seed_stats: Option<&mut FakeSeedLookupStats>,
+    exec_ctx: CompositeStringExecCtx<'a, '_>,
 ) -> Result<ArrayRef> {
     let format = compiled.format();
     let op = match format {
         SemiStructuredFormat::Json => "json_mask",
         SemiStructuredFormat::Xml => "xml_mask",
     };
-    let typed = downcast::<GenericStringArray<O>>(array, column, op)?;
-    let n = typed.len();
-    let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(64));
-    let mut scratch = SemiStructuredScratch::default();
 
-    for i in 0..n {
-        if typed.is_null(i) {
-            builder.append_null();
-            continue;
-        }
-        let raw = typed.value(i);
-        let key_row = row_indices
-            .and_then(|rows| rows.get(i).copied())
-            .unwrap_or(i);
-        let entity_key = entity_keys.and_then(|ek| ek.get(key_row));
-        let mut row_ctx = RowTransformCtx {
-            column,
-            entity_key_column,
-            key_row,
-            batch_rows,
-            entity_key,
-            date_ref,
-            entity_links,
-            date_offsets: date_offsets.as_deref_mut(),
-            linked_fake_seeds: linked_fake_seeds.as_deref_mut(),
-            scratch: &mut scratch,
-            #[cfg(test)]
-            date_shift_stats: date_shift_stats.as_deref_mut(),
-            #[cfg(test)]
-            fake_seed_stats: fake_seed_stats.as_deref_mut(),
-        };
-
-        let mut budget = TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, format, i);
-        let masked = match &compiled.rules {
-            CompiledPathRules::Json(rules) => {
-                mask_json_document(raw, rules, &mut row_ctx, &mut budget)
-            }
-            CompiledPathRules::Xml(rules) => {
-                mask_xml_document(raw, rules, &mut row_ctx, &mut budget)
-            }
-        };
-
-        match masked {
-            Ok(DocumentMaskOutcome::Masked) => builder.append_value(&scratch.serialize_buf),
-            Ok(DocumentMaskOutcome::Dropped) => builder.append_null(),
-            Ok(DocumentMaskOutcome::ParseError) => match on_parse_error {
-                ParseErrorFallback::Null => builder.append_null(),
-                ParseErrorFallback::Redact => builder.append_value(redact_str(raw, '*', 0)),
-                ParseErrorFallback::FailRun => {
-                    return Err(DeidError::ParseError {
-                        column: column.to_owned(),
-                        format: format.as_str(),
-                        row_index: i,
-                    });
+    run_composite_string_array(
+        column,
+        array,
+        op,
+        64,
+        exec_ctx,
+        |row_idx, raw, row_ctx, sink| {
+            let mut budget = TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, format, row_idx);
+            let masked = match &compiled.rules {
+                CompiledPathRules::Json(rules) => {
+                    mask_json_document(raw, rules, row_ctx, &mut budget)
                 }
-                ParseErrorFallback::Keep => builder.append_value(raw),
-            },
-            Err(deid_err) => return Err(deid_err),
-        }
-    }
+                CompiledPathRules::Xml(rules) => {
+                    mask_xml_document(raw, rules, row_ctx, &mut budget)
+                }
+            };
 
-    Ok(Arc::new(builder.finish()))
+            match masked {
+                Ok(DocumentMaskOutcome::Masked) => {
+                    sink.append_value(&row_ctx.scratch.serialize_buf);
+                }
+                Ok(DocumentMaskOutcome::Dropped) => sink.append_null(),
+                Ok(DocumentMaskOutcome::ParseError) => match on_parse_error {
+                    ParseErrorFallback::Null => sink.append_null(),
+                    ParseErrorFallback::Redact => sink.append_value(&redact_str(raw, '*', 0)),
+                    ParseErrorFallback::FailRun => {
+                        return Err(DeidError::ParseError {
+                            column: column.to_owned(),
+                            format: format.as_str(),
+                            row_index: row_idx,
+                        });
+                    }
+                    ParseErrorFallback::Keep => sink.append_value(raw),
+                },
+                Err(deid_err) => return Err(deid_err),
+            }
+            Ok(())
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------

@@ -14,7 +14,12 @@ use arrow_array::builder::{
     Time64NanosecondBuilder, TimestampMicrosecondBuilder, TimestampNanosecondBuilder, UInt8Builder,
 };
 use arrow_schema::SchemaRef;
-use unbak_core::{ByteBudget, Error as CoreError};
+#[cfg(test)]
+use unbak_core::INITIAL_VARLEN_BYTES_PER_ROW;
+use unbak_core::{
+    ByteBudget, Error as CoreError, compute_initial_capacities, fixed_row_bytes, is_varlen_logical,
+    scale_bytes,
+};
 use unbak_types::LogicalType;
 
 use crate::catalog::PhysicalColumn;
@@ -109,8 +114,6 @@ const PAGE_CD_ERRORS: CdErrorDetails = CdErrorDetails {
     missing_lob_store: "complex PAGE CD row-overflow/LOB column encountered without LobPageStore",
 };
 
-const INITIAL_VARLEN_BYTES_PER_ROW: usize = 64;
-
 struct ProjectedColumnSlot {
     meta: PhysicalColumn,
     encoding: ColumnEncoding,
@@ -153,8 +156,11 @@ impl ProjectedBatchBuilder {
         target_batch_bytes: usize,
         max_rows: Option<usize>,
     ) -> BakResult<Self> {
-        let (row_capacity, data_capacity) =
-            compute_initial_capacities(projected_columns, target_batch_bytes, max_rows);
+        let (row_capacity, data_capacity) = compute_initial_capacities(
+            projected_columns.iter().map(|col| &col.logical_type),
+            target_batch_bytes,
+            max_rows,
+        );
         Self::with_capacities(schema, projected_columns, row_capacity, data_capacity)
     }
 
@@ -652,90 +658,6 @@ fn resolve_encoding(col: &PhysicalColumn) -> BakResult<ColumnEncoding> {
             detail: "SQL Server column type is not supported",
         }),
     }
-}
-
-const fn is_varlen_logical(logical: &LogicalType) -> bool {
-    matches!(
-        logical,
-        LogicalType::Utf8 | LogicalType::LargeUtf8 | LogicalType::Binary | LogicalType::LargeBinary
-    )
-}
-
-fn fixed_row_bytes(logical: &LogicalType) -> usize {
-    match *logical {
-        LogicalType::Boolean | LogicalType::Int8 | LogicalType::UInt8 => 1,
-        LogicalType::Int16 => 2,
-        LogicalType::Int32
-        | LogicalType::Float32
-        | LogicalType::Date32
-        | LogicalType::Utf8
-        | LogicalType::Binary => 4,
-        LogicalType::Int64
-        | LogicalType::Float64
-        | LogicalType::Time64Nanosecond
-        | LogicalType::TimestampMicrosecond
-        | LogicalType::TimestampNanosecond
-        | LogicalType::LargeUtf8
-        | LogicalType::LargeBinary => 8,
-        LogicalType::Decimal { .. } | LogicalType::Uuid => 16,
-        LogicalType::FixedSizeBinary(len) => usize::try_from(len).unwrap_or(0),
-    }
-}
-
-fn scale_bytes(bytes: usize, num: usize, den: usize) -> usize {
-    if den == 0 || bytes == 0 || num == 0 {
-        return 0;
-    }
-    u128::try_from(bytes)
-        .ok()
-        .and_then(|b| u128::try_from(num).ok().and_then(|n| b.checked_mul(n)))
-        .and_then(|prod| u128::try_from(den).ok().map(|d| prod / d))
-        .and_then(|q| usize::try_from(q).ok())
-        .unwrap_or(bytes)
-}
-
-fn compute_initial_capacities(
-    projected_columns: &[PhysicalColumn],
-    target_batch_bytes: usize,
-    max_rows: Option<usize>,
-) -> (usize, usize) {
-    if projected_columns.is_empty() || target_batch_bytes == 0 || max_rows == Some(0) {
-        return (0, 0);
-    }
-
-    let mut total_fixed_bytes = 0usize;
-    let mut est_row_bytes = 0usize;
-    let mut varlen_cols = 0usize;
-    for col in projected_columns {
-        let fixed = fixed_row_bytes(&col.logical_type);
-        total_fixed_bytes = total_fixed_bytes.saturating_add(fixed);
-        if is_varlen_logical(&col.logical_type) {
-            varlen_cols = varlen_cols.saturating_add(1);
-            est_row_bytes =
-                est_row_bytes.saturating_add(fixed.saturating_add(INITIAL_VARLEN_BYTES_PER_ROW));
-        } else {
-            est_row_bytes = est_row_bytes.saturating_add(fixed.max(8));
-        }
-    }
-
-    let est_row_bytes = est_row_bytes.max(1);
-    let mut row_capacity = target_batch_bytes / est_row_bytes;
-    if let Some(limit) = max_rows {
-        row_capacity = row_capacity.min(limit);
-    }
-    if row_capacity == 0 {
-        return (0, 0);
-    }
-
-    let fixed_total = row_capacity.saturating_mul(total_fixed_bytes);
-    let remaining_bytes = target_batch_bytes.saturating_sub(fixed_total);
-    let varlen_data_capacity = remaining_bytes
-        .checked_div(varlen_cols)
-        .map_or(0, |per_col| {
-            per_col.min(row_capacity.saturating_mul(INITIAL_VARLEN_BYTES_PER_ROW))
-        });
-
-    (row_capacity, varlen_data_capacity)
 }
 
 fn make_builder(
@@ -3828,7 +3750,7 @@ mod tests {
             4,
             1,
         );
-        let (rows, data) = compute_initial_capacities(&[wide_col], usize::MAX, None);
+        let (rows, data) = compute_initial_capacities([&wide_col.logical_type], usize::MAX, None);
         assert!(rows > 0);
         assert_eq!(data, 0);
         assert_eq!(scale_bytes(usize::MAX, 1, 2), usize::MAX / 2);

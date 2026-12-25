@@ -15,6 +15,7 @@ use arrow_array::Array;
 
 pub mod categorical;
 pub mod character_scramble;
+mod composite_string;
 pub mod date_shift;
 pub mod entity;
 pub mod error;
