@@ -2454,20 +2454,6 @@ impl CatalogHydrationSnapshot {
     }
 }
 
-struct StoredTableSampleRows {
-    columns: Vec<String>,
-    rows: Sensitive<Zeroizing<Vec<Vec<Option<String>>>>>,
-}
-
-impl std::fmt::Debug for StoredTableSampleRows {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoredTableSampleRows")
-            .field("columns", &self.columns)
-            .field("row_count", &self.rows.expose_secret().len())
-            .finish()
-    }
-}
-
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -2506,8 +2492,8 @@ struct StoreInner {
     suggestions_by_snapshot: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>>,
     classification_sample_secret_ids: BTreeMap<Uuid, Uuid>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
-    table_masked_samples: BTreeMap<(Uuid, String), StoredTableSampleRows>,
-    table_unmasked_samples: BTreeMap<(Uuid, String), StoredTableSampleRows>,
+    table_masked_samples: BTreeMap<(Uuid, String), Arc<crate::preview::StoredTableSampleRows>>,
+    table_unmasked_samples: BTreeMap<(Uuid, String), Arc<crate::preview::StoredTableSampleRows>>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
     custom_transform_presets: BTreeMap<Uuid, TransformPresetRecord>,
@@ -6529,10 +6515,10 @@ impl InMemoryStore {
         if !capped_masked.is_empty() {
             guard.table_masked_samples.insert(
                 (snapshot_id, table_ref.clone()),
-                StoredTableSampleRows {
+                Arc::new(crate::preview::StoredTableSampleRows {
                     columns: columns.clone(),
                     rows: Sensitive::new(Zeroizing::new(capped_masked)),
-                },
+                }),
             );
         }
         if let Some(unmasked) = unmasked_rows {
@@ -6545,10 +6531,10 @@ impl InMemoryStore {
             if !capped_unmasked.is_empty() {
                 guard.table_unmasked_samples.insert(
                     (snapshot_id, table_ref),
-                    StoredTableSampleRows {
+                    Arc::new(crate::preview::StoredTableSampleRows {
                         columns,
                         rows: Sensitive::new(Zeroizing::new(capped_unmasked)),
-                    },
+                    }),
                 );
             }
         }
@@ -7479,21 +7465,29 @@ impl InMemoryStore {
                 suggestions_registered = suggestions_registered.saturating_add(1);
             }
 
-            for reported_rows in req.table_samples {
-                if reported_rows.columns.is_empty() || reported_rows.masked_rows.is_empty() {
-                    continue;
-                }
-                let capped: Vec<Vec<Option<String>>> = reported_rows
-                    .masked_rows
-                    .into_iter()
-                    .take(crate::models::MAX_PREVIEW_ROWS)
-                    .collect();
+            let per_table_bounded: Vec<crate::models::ReportedTableSampleRows> = req
+                .table_samples
+                .into_iter()
+                .filter_map(|reported_rows| {
+                    crate::models::bound_reported_table_sample_rows(
+                        reported_rows,
+                        crate::models::MAX_PREVIEW_ROWS,
+                        crate::models::MAX_SAMPLE_CELL_BYTES,
+                        crate::models::MAX_TABLE_SAMPLE_BYTES,
+                    )
+                })
+                .collect();
+            let bounded_samples = crate::models::bound_discovery_table_samples(
+                per_table_bounded,
+                crate::models::MAX_DISCOVERY_TABLE_SAMPLES_BYTES,
+            );
+            for reported_rows in bounded_samples {
                 guard.table_masked_samples.insert(
                     (snapshot.id, reported_rows.table_ref),
-                    StoredTableSampleRows {
+                    Arc::new(crate::preview::StoredTableSampleRows {
                         columns: reported_rows.columns,
-                        rows: Sensitive::new(Zeroizing::new(capped)),
-                    },
+                        rows: Sensitive::new(Zeroizing::new(reported_rows.masked_rows)),
+                    }),
                 );
             }
 
@@ -8476,17 +8470,17 @@ impl MetadataStore for InMemoryStore {
                 for (table_ref, cols, masked_rows, unmasked_rows) in sample_table_rows {
                     guard.table_masked_samples.insert(
                         (snapshot.id, table_ref.clone()),
-                        StoredTableSampleRows {
+                        Arc::new(crate::preview::StoredTableSampleRows {
                             columns: cols.clone(),
                             rows: Sensitive::new(Zeroizing::new(masked_rows)),
-                        },
+                        }),
                     );
                     guard.table_unmasked_samples.insert(
                         (snapshot.id, table_ref),
-                        StoredTableSampleRows {
+                        Arc::new(crate::preview::StoredTableSampleRows {
                             columns: cols,
                             rows: unmasked_rows,
-                        },
+                        }),
                     );
                 }
                 created = true;
@@ -12414,39 +12408,27 @@ impl MetadataStore for InMemoryStore {
                     && let Some(unmasked_tbl) = guard.table_unmasked_samples.get(&table_key)
                     && !unmasked_tbl.rows.expose_secret().is_empty()
                 {
-                    let capped: Vec<Vec<Option<String>>> = unmasked_tbl
+                    let row_count = unmasked_tbl
                         .rows
                         .expose_secret()
-                        .iter()
-                        .take(MAX_PREVIEW_ROWS)
-                        .cloned()
-                        .collect();
-                    let row_count = capped.len();
+                        .len()
+                        .min(MAX_PREVIEW_ROWS);
                     for col_name in &unmasked_tbl.columns {
                         if target_col_names.contains(col_name.as_str()) {
                             unmasked_access_records.push((col_name.clone(), row_count));
                         }
                     }
-                    table_rows = Some(TableCachedRows {
-                        source: PreviewSampleSource::CatalogUnmasked,
-                        columns: unmasked_tbl.columns.clone(),
-                        rows: Sensitive::new(Zeroizing::new(capped)),
-                    });
+                    table_rows = Some(TableCachedRows::from_shared(
+                        PreviewSampleSource::CatalogUnmasked,
+                        Arc::clone(unmasked_tbl),
+                    ));
                 } else if let Some(masked_tbl) = guard.table_masked_samples.get(&table_key)
                     && !masked_tbl.rows.expose_secret().is_empty()
                 {
-                    let capped: Vec<Vec<Option<String>>> = masked_tbl
-                        .rows
-                        .expose_secret()
-                        .iter()
-                        .take(MAX_PREVIEW_ROWS)
-                        .cloned()
-                        .collect();
-                    table_rows = Some(TableCachedRows {
-                        source: PreviewSampleSource::CatalogMasked,
-                        columns: masked_tbl.columns.clone(),
-                        rows: Sensitive::new(Zeroizing::new(capped)),
-                    });
+                    table_rows = Some(TableCachedRows::from_shared(
+                        PreviewSampleSource::CatalogMasked,
+                        Arc::clone(masked_tbl),
+                    ));
                 }
             }
 
@@ -40642,5 +40624,359 @@ mod tests {
             resolve_elapsed.as_secs() < 2,
             "resolve_deferred_pipelines_for_discovery_job latency too high: {resolve_elapsed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn complete_discovery_job_bounds_oversized_cells_and_table_samples() {
+        use crate::models::{CatalogColumnDto, ReportedTableSampleRows};
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "bounds_admin", vec![Role::Admin]).await;
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "conn-bounds".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "bounds.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+
+        let job = store
+            .enqueue_discovery_job(&admin, conn.id)
+            .await
+            .expect("enqueue discovery job");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-bounds".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease discovery job")
+            .expect("leased job");
+        assert_eq!(leased.job.id, job.id);
+
+        let cols: Vec<String> = (0..32).map(|c| format!("col_{c:02}")).collect();
+        let huge_cell = format!(
+            "prefix-{}",
+            "🧪".repeat(crate::models::MAX_SAMPLE_CELL_BYTES * 2)
+        );
+        let oversized_rows: Vec<Vec<Option<String>>> = (0..(crate::models::MAX_PREVIEW_ROWS + 5))
+            .map(|_| vec![Some(huge_cell.clone()); 32])
+            .collect();
+
+        let completed = store
+            .complete_discovery_job(
+                &admin,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "worker-bounds".to_owned(),
+                    snapshot_key: "snap-bounds".to_owned(),
+                    database_name: Some("bounds_db".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![CatalogTableDto {
+                        id: Uuid::new_v4(),
+                        schema_name: "dbo".to_owned(),
+                        table_name: "WideTable".to_owned(),
+                        columns: cols
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| CatalogColumnDto {
+                                id: Uuid::new_v4(),
+                                name: name.clone(),
+                                ordinal: i as u32,
+                                logical_type: "utf8".to_owned(),
+                                nullable: true,
+                                native_type: "nvarchar(max)".to_owned(),
+                                is_primary_key: i == 0,
+                                unsupported_reason: None,
+                                classification_label: None,
+                                description: None,
+                            })
+                            .collect(),
+                        primary_key: vec!["col_00".to_owned()],
+                        foreign_keys: Vec::new(),
+                        estimated_rows: Some(30),
+                        estimated_bytes: None,
+                        description: None,
+                    }],
+                    suggestions: Vec::new(),
+                    table_samples: vec![ReportedTableSampleRows {
+                        table_ref: "dbo.WideTable".to_owned(),
+                        columns: cols.clone(),
+                        masked_rows: oversized_rows,
+                    }],
+                },
+            )
+            .await
+            .expect("complete discovery job");
+
+        let snap_id = completed.snapshot.id;
+        let stored = {
+            let guard = store.read().expect("read lock");
+            Arc::clone(
+                guard
+                    .table_masked_samples
+                    .get(&(snap_id, "dbo.WideTable".to_owned()))
+                    .expect("stored table samples"),
+            )
+        };
+        let stored_rows = stored.rows.expose_secret();
+        assert!(!stored_rows.is_empty());
+        assert!(stored_rows.len() < crate::models::MAX_PREVIEW_ROWS);
+        for row in stored_rows.iter() {
+            for cell in row.iter().flatten() {
+                assert!(cell.len() <= crate::models::MAX_SAMPLE_CELL_BYTES);
+            }
+        }
+        let serialized_len = serde_json::to_vec(&ReportedTableSampleRows {
+            table_ref: "dbo.WideTable".to_owned(),
+            columns: stored.columns.clone(),
+            masked_rows: stored_rows.to_vec(),
+        })
+        .expect("serialize stored")
+        .len();
+        assert!(serialized_len <= crate::models::MAX_TABLE_SAMPLE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn load_policy_preview_context_shares_stored_table_sample_arc_and_audits_unmask() {
+        use crate::models::{CatalogColumnDto, PolicyPreviewRequest, PreviewSampleSource};
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "arc_admin", vec![Role::Admin, Role::DataSteward]).await;
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "conn-arc-preview".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "arc.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "sink-arc-preview".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({"warehouse_root": "/tmp/warehouse"}),
+                    object_store_url: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "policy-arc-preview".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                    description: String::new(),
+                },
+            )
+            .await
+            .expect("create policy");
+
+        let cols = vec![
+            "patient_id".to_owned(),
+            "ssn".to_owned(),
+            "state".to_owned(),
+        ];
+        let snap = store
+            .register_snapshot(
+                conn.id,
+                "snap-arc".to_owned(),
+                Some("arc_db".to_owned()),
+                None,
+                vec![CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "dbo".to_owned(),
+                    table_name: "Patients".to_owned(),
+                    columns: cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| CatalogColumnDto {
+                            id: Uuid::new_v4(),
+                            name: name.clone(),
+                            ordinal: i as u32,
+                            logical_type: "utf8".to_owned(),
+                            nullable: true,
+                            native_type: "nvarchar(64)".to_owned(),
+                            is_primary_key: i == 0,
+                            unsupported_reason: None,
+                            classification_label: None,
+                            description: None,
+                        })
+                        .collect(),
+                    primary_key: vec!["patient_id".to_owned()],
+                    foreign_keys: Vec::new(),
+                    estimated_rows: Some(3),
+                    estimated_bytes: None,
+                    description: None,
+                }],
+            )
+            .await
+            .expect("register snapshot");
+
+        let masked_rows = vec![
+            vec![
+                Some("1001".to_owned()),
+                Some("***-**-1111".to_owned()),
+                Some("CA".to_owned()),
+            ],
+            vec![
+                Some("1002".to_owned()),
+                Some("***-**-2222".to_owned()),
+                Some("NY".to_owned()),
+            ],
+        ];
+        let unmasked_rows = vec![
+            vec![
+                Some("1001".to_owned()),
+                Some("900-01-1111".to_owned()),
+                Some("CA".to_owned()),
+            ],
+            vec![
+                Some("1002".to_owned()),
+                Some("900-02-2222".to_owned()),
+                Some("NY".to_owned()),
+            ],
+        ];
+        store
+            .register_table_samples(
+                snap.id,
+                "dbo.Patients".to_owned(),
+                cols.clone(),
+                masked_rows,
+                Some(Sensitive::new(Zeroizing::new(unmasked_rows))),
+            )
+            .await
+            .expect("register table samples");
+
+        let (stored_masked, stored_unmasked) = {
+            let guard = store.read().expect("read lock");
+            (
+                Arc::clone(
+                    guard
+                        .table_masked_samples
+                        .get(&(snap.id, "dbo.Patients".to_owned()))
+                        .expect("masked stored"),
+                ),
+                Arc::clone(
+                    guard
+                        .table_unmasked_samples
+                        .get(&(snap.id, "dbo.Patients".to_owned()))
+                        .expect("unmasked stored"),
+                ),
+            )
+        };
+
+        let masked_req = PolicyPreviewRequest {
+            snapshot_id: Some(snap.id),
+            table_rule: PolicyTableRule {
+                mode: TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "ssn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Redact,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: Some("state = 'CA'".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let masked_ctx = store
+            .load_policy_preview_context(&admin, policy.id, &masked_req)
+            .await
+            .expect("load masked preview context");
+        let masked_cached = masked_ctx.table_rows.as_ref().expect("masked table_rows");
+        assert_eq!(masked_cached.source, PreviewSampleSource::CatalogMasked);
+        assert!(
+            Arc::ptr_eq(&masked_cached.data, &stored_masked),
+            "load_policy_preview_context must share stored masked Arc without cloning rows"
+        );
+        assert!(masked_ctx.audit_entry_id.is_none());
+
+        let mut unmasked_req = masked_req;
+        unmasked_req.use_unmasked = true;
+        unmasked_req.reason =
+            Some("Verify redaction preview on synthetic patient fixture".to_owned());
+
+        let mut unmask_profile = admin.profile.clone();
+        unmask_profile.permissions.push(Permission::SamplesUnmask);
+        let unmask_actor = AuthUser::interactive(unmask_profile);
+
+        let unmasked_ctx = store
+            .load_policy_preview_context(&unmask_actor, policy.id, &unmasked_req)
+            .await
+            .expect("load unmasked preview context");
+        let unmasked_cached = unmasked_ctx
+            .table_rows
+            .as_ref()
+            .expect("unmasked table_rows");
+        assert_eq!(unmasked_cached.source, PreviewSampleSource::CatalogUnmasked);
+        assert!(
+            Arc::ptr_eq(&unmasked_cached.data, &stored_unmasked),
+            "load_policy_preview_context must share stored unmasked Arc without cloning rows"
+        );
+        let audit_id = unmasked_ctx
+            .audit_entry_id
+            .expect("unmasked preview must record audit entry");
+
+        let audit_page = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit");
+        let audit_entry = audit_page
+            .entries
+            .iter()
+            .find(|e| e.id == audit_id)
+            .expect("unmask audit entry present");
+        assert_eq!(audit_entry.action, "sample.preview_unmasked");
+        assert_eq!(
+            audit_entry.metadata["columns"],
+            json!(["patient_id", "ssn"])
+        );
+        assert_eq!(audit_entry.metadata["sample_count"], json!(4));
     }
 }
