@@ -5559,14 +5559,14 @@ mod tests {
         let resp = execute_policy_preview(&req, &ctx).expect("noise + constant preview succeeds");
         assert_eq!(resp.columns.len(), 2);
 
-        let billing = &resp.columns[0];
+        let amount_col = &resp.columns[0];
         assert!(
-            billing.warnings.is_empty(),
-            "billing warnings: {:?}",
-            billing.warnings
+            amount_col.warnings.is_empty(),
+            "amount_col warnings: {:?}",
+            amount_col.warnings
         );
-        assert_eq!(billing.samples.len(), 3);
-        for pair in &billing.samples {
+        assert_eq!(amount_col.samples.len(), 3);
+        for pair in &amount_col.samples {
             let input_val: f64 = pair.input.parse().expect("numeric input");
             let out_str = pair.output.as_deref().expect("non-null noise output");
             let out_val: f64 = out_str.parse().expect("numeric decimal output");
@@ -5584,14 +5584,14 @@ mod tests {
         let resp2 = execute_policy_preview(&req, &ctx).expect("second preview succeeds");
         assert_eq!(resp.columns[0].samples, resp2.columns[0].samples);
 
-        let status = &resp.columns[1];
+        let status_col = &resp.columns[1];
         assert!(
-            status.warnings.is_empty(),
-            "status warnings: {:?}",
-            status.warnings
+            status_col.warnings.is_empty(),
+            "status_col warnings: {:?}",
+            status_col.warnings
         );
-        assert_eq!(status.samples.len(), 3);
-        for pair in &status.samples {
+        assert_eq!(status_col.samples.len(), 3);
+        for pair in &status_col.samples {
             assert_eq!(pair.output.as_deref(), Some("ACTIVE"));
         }
     }
