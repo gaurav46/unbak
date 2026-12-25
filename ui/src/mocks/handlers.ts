@@ -700,6 +700,8 @@ const badRequest = (detail: string) =>
   new MockHttpError(400, 'bad_request', `bad request: ${detail}`);
 const validation = (detail: string) =>
   new MockHttpError(422, 'validation_error', `validation error: ${detail}`);
+const invalidRowFilter = (detail: string) =>
+  new MockHttpError(422, 'invalid_row_filter', `invalid row filter: ${detail}`);
 
 function validateMockRulePack(
   name: string,
@@ -6505,7 +6507,7 @@ export const handlers: HttpHandler[] = [
       throw validation('reason exceeds maximum length of 1024 bytes');
     }
     if (body.row_filter && body.row_filter.length > 1024) {
-      throw validation('row_filter exceeds maximum length of 1024 bytes');
+      throw invalidRowFilter('row_filter exceeds maximum length of 1024 bytes');
     }
     if (body.use_unmasked) {
       requirePermission(caller, 'samples:unmask');
@@ -6519,7 +6521,7 @@ export const handlers: HttpHandler[] = [
         ? compileMockRowPredicate(body.row_filter.trim())
         : null;
     if (parsedRowFilter && 'error' in parsedRowFilter) {
-      throw validation(`Invalid row_filter predicate: ${parsedRowFilter.error}`);
+      throw invalidRowFilter(`invalid row_filter predicate: ${parsedRowFilter.error}`);
     }
 
     const policy = findPolicy(params.id ?? '');

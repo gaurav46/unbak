@@ -3522,6 +3522,18 @@ pub const MAX_PREVIEW_SAMPLES: usize = 10;
 /// Maximum number of row-aligned sample tuples cached per table and returned by `POST /api/policies/{id}/preview`.
 pub const MAX_PREVIEW_ROWS: usize = 25;
 
+/// Maximum UTF-8 byte length for a single sampled text cell captured during worker discovery
+/// or accepted by `POST /api/worker/discovery/{job_id}/complete`.
+pub const MAX_SAMPLE_CELL_BYTES: usize = 256;
+
+/// Maximum estimated serialized JSON byte budget for a single table's [`ReportedTableSampleRows`].
+pub const MAX_TABLE_SAMPLE_BYTES: usize = 64 * 1024;
+
+/// Maximum total estimated serialized JSON byte budget across all `table_samples` in a
+/// [`CompleteDiscoveryJobRequest`], leaving ample headroom for catalog metadata and suggestions
+/// under the server's 2 MiB default HTTP body limit.
+pub const MAX_DISCOVERY_TABLE_SAMPLES_BYTES: usize = 1024 * 1024;
+
 /// Maximum number of columns allowed in a single `POST /api/policies/{id}/preview` request.
 pub const MAX_PREVIEW_COLUMNS: usize = 64;
 
@@ -5636,6 +5648,210 @@ impl fmt::Debug for ReportedTableSampleRows {
             .field("row_count", &self.masked_rows.len())
             .finish()
     }
+}
+
+/// Truncate `value` to at most `max_bytes` bytes strictly on a valid UTF-8 code-point boundary.
+///
+/// Never panics on multi-byte UTF-8 characters.
+#[must_use]
+pub fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let end = value.floor_char_boundary(max_bytes);
+    &value[..end]
+}
+
+/// Exact serialized JSON byte length of a UTF-8 string (including enclosing quotes and escapes).
+#[must_use]
+pub fn estimated_json_string_bytes(value: &str) -> usize {
+    let mut bytes = 2usize; // enclosing quotes
+    for b in value.bytes() {
+        let char_bytes = match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6, // \u00XX
+            _ => 1,
+        };
+        bytes = bytes.saturating_add(char_bytes);
+    }
+    bytes
+}
+
+/// Exact serialized JSON byte length of one sample row array (`[cell0,cell1,...]`).
+#[must_use]
+pub fn estimated_sample_row_json_bytes(row: &[Option<String>]) -> usize {
+    let mut bytes = 2usize; // `[]`
+    for (idx, cell) in row.iter().enumerate() {
+        if idx > 0 {
+            bytes = bytes.saturating_add(1); // `,`
+        }
+        let cell_bytes = cell.as_deref().map_or(4, estimated_json_string_bytes); // `null` is 4 bytes
+        bytes = bytes.saturating_add(cell_bytes);
+    }
+    bytes
+}
+
+/// Exact serialized JSON framing byte length of [`ReportedTableSampleRows`] excluding row entries.
+#[must_use]
+pub fn estimated_table_sample_header_json_bytes(table_ref: &str, columns: &[String]) -> usize {
+    // `{"table_ref":,"columns":[],"masked_rows":[]}` = 43 bytes
+    let mut bytes = 43usize.saturating_add(estimated_json_string_bytes(table_ref));
+    for (idx, col) in columns.iter().enumerate() {
+        if idx > 0 {
+            bytes = bytes.saturating_add(1);
+        }
+        bytes = bytes.saturating_add(estimated_json_string_bytes(col));
+    }
+    bytes
+}
+
+/// Apply per-cell UTF-8 byte truncation, row count cap, and per-table JSON byte budget to a
+/// [`ReportedTableSampleRows`] payload.
+///
+/// Returns `None` if `columns` is empty or no rows fit within `max_table_bytes`.
+#[must_use]
+pub fn bound_reported_table_sample_rows(
+    reported: ReportedTableSampleRows,
+    max_rows: usize,
+    max_cell_bytes: usize,
+    max_table_bytes: usize,
+) -> Option<ReportedTableSampleRows> {
+    if reported.columns.is_empty() || reported.masked_rows.is_empty() || max_rows == 0 {
+        return None;
+    }
+    let mut used_bytes =
+        estimated_table_sample_header_json_bytes(&reported.table_ref, &reported.columns);
+    if used_bytes > max_table_bytes {
+        return None;
+    }
+    let mut bounded_rows: Vec<Vec<Option<String>>> = Vec::new();
+    for row in reported.masked_rows.into_iter().take(max_rows) {
+        let truncated_row: Vec<Option<String>> = row
+            .into_iter()
+            .map(|cell| {
+                cell.map(|s| {
+                    if s.len() <= max_cell_bytes {
+                        s
+                    } else {
+                        truncate_utf8_bytes(&s, max_cell_bytes).to_owned()
+                    }
+                })
+            })
+            .collect();
+        let row_bytes = estimated_sample_row_json_bytes(&truncated_row)
+            .saturating_add(usize::from(!bounded_rows.is_empty()));
+        if used_bytes.saturating_add(row_bytes) > max_table_bytes {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(row_bytes);
+        bounded_rows.push(truncated_row);
+    }
+    if bounded_rows.is_empty() {
+        None
+    } else {
+        Some(ReportedTableSampleRows {
+            table_ref: reported.table_ref,
+            columns: reported.columns,
+            masked_rows: bounded_rows,
+        })
+    }
+}
+
+/// Enforce a total serialized JSON byte budget across a list of [`ReportedTableSampleRows`].
+///
+/// If the input already fits within `max_total_bytes`, it is returned unchanged. Otherwise, rows
+/// are retained in deterministic round-robin order across tables (row 0 of every table, then row 1,
+/// etc.) so every table receives bounded sample rows while total serialized bytes stay within
+/// `max_total_bytes`.
+#[must_use]
+pub fn bound_discovery_table_samples(
+    table_samples: Vec<ReportedTableSampleRows>,
+    max_total_bytes: usize,
+) -> Vec<ReportedTableSampleRows> {
+    if table_samples.is_empty() || max_total_bytes < 2 {
+        return Vec::new();
+    }
+
+    let headers: Vec<usize> = table_samples
+        .iter()
+        .map(|t| estimated_table_sample_header_json_bytes(&t.table_ref, &t.columns))
+        .collect();
+
+    let mut total_bytes = 2usize; // outer `[]`
+    for (idx, table) in table_samples.iter().enumerate() {
+        if idx > 0 {
+            total_bytes = total_bytes.saturating_add(1);
+        }
+        total_bytes = total_bytes.saturating_add(headers[idx]);
+        for (r_idx, row) in table.masked_rows.iter().enumerate() {
+            if r_idx > 0 {
+                total_bytes = total_bytes.saturating_add(1);
+            }
+            total_bytes = total_bytes.saturating_add(estimated_sample_row_json_bytes(row));
+        }
+    }
+
+    if total_bytes <= max_total_bytes {
+        return table_samples;
+    }
+
+    let n = table_samples.len();
+    let mut table_meta: Vec<(String, Vec<String>)> = Vec::with_capacity(n);
+    let mut queues: Vec<std::collections::VecDeque<Vec<Option<String>>>> = Vec::with_capacity(n);
+    for t in table_samples {
+        table_meta.push((t.table_ref, t.columns));
+        queues.push(std::collections::VecDeque::from(t.masked_rows));
+    }
+
+    let mut kept_rows: Vec<Vec<Vec<Option<String>>>> = vec![Vec::new(); n];
+    let mut used_bytes = 2usize; // outer `[]`
+    let mut included_tables = 0usize;
+
+    loop {
+        let mut added_any = false;
+        for i in 0..n {
+            let Some(next_row) = queues[i].front() else {
+                continue;
+            };
+            let row_bytes = estimated_sample_row_json_bytes(next_row);
+            let additional_bytes = if kept_rows[i].is_empty() {
+                headers[i]
+                    .saturating_add(row_bytes)
+                    .saturating_add(usize::from(included_tables > 0))
+            } else {
+                row_bytes.saturating_add(1)
+            };
+            if used_bytes.saturating_add(additional_bytes) <= max_total_bytes
+                && let Some(row) = queues[i].pop_front()
+            {
+                if kept_rows[i].is_empty() {
+                    included_tables = included_tables.saturating_add(1);
+                }
+                kept_rows[i].push(row);
+                used_bytes = used_bytes.saturating_add(additional_bytes);
+                added_any = true;
+            }
+        }
+        if !added_any {
+            break;
+        }
+    }
+
+    table_meta
+        .into_iter()
+        .zip(kept_rows)
+        .filter_map(|((table_ref, columns), masked_rows)| {
+            if masked_rows.is_empty() {
+                None
+            } else {
+                Some(ReportedTableSampleRows {
+                    table_ref,
+                    columns,
+                    masked_rows,
+                })
+            }
+        })
+        .collect()
 }
 
 /// Request body for `POST /api/worker/discovery/{job_id}/complete`.

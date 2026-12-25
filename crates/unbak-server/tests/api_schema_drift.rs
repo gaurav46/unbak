@@ -1864,3 +1864,876 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
         "removed column legacy_notes must be pruned from staged draft"
     );
 }
+
+#[tokio::test]
+async fn apply_schema_changes_preserves_order_hash_row_overrides_and_remove_readd() {
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState::new(store.clone());
+    let app = build_router(state);
+
+    let admin_pw = format!("pw-{}", Uuid::new_v4());
+    let admin_tok =
+        create_and_login(&app, &store, "admin.order", &admin_pw, vec![Role::Admin]).await;
+    let steward_pw = format!("pw-{}", Uuid::new_v4());
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "steward.order",
+        &steward_pw,
+        vec![Role::DataSteward],
+    )
+    .await;
+    let approver_pw = format!("pw-{}", Uuid::new_v4());
+    let approver_tok = create_and_login(
+        &app,
+        &store,
+        "approver.order",
+        &approver_pw,
+        vec![Role::Approver],
+    )
+    .await;
+    let operator_pw = format!("pw-{}", Uuid::new_v4());
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.order",
+        &operator_pw,
+        vec![Role::Operator],
+    )
+    .await;
+
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "order-conn",
+            "kind": "mssql_bak",
+            "config": { "path": "/backups/order.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn_val["id"].clone()).expect("conn_id");
+
+    let (status, sink_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "order-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://127.0.0.1:8123", "database": "order_deid" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink_val["id"].clone()).expect("sink_id");
+
+    let make_col = |ordinal: u32,
+                    name: &str,
+                    logical: &str,
+                    native: &str,
+                    nullable: bool,
+                    pk: bool,
+                    cls: Option<&str>|
+     -> CatalogColumnDto {
+        CatalogColumnDto {
+            id: Uuid::new_v4(),
+            ordinal,
+            name: name.to_owned(),
+            native_type: native.to_owned(),
+            logical_type: logical.to_owned(),
+            nullable,
+            is_primary_key: pk,
+            unsupported_reason: None,
+            classification_label: cls.map(str::to_owned),
+            description: None,
+        }
+    };
+
+    // Snapshot 1: Alpha (with ghost_col in catalog), Beta (1 col), Gamma (1 col).
+    let snap1_tables = vec![
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Alpha".to_owned(),
+            primary_key: vec!["alpha_id".to_owned()],
+            estimated_rows: Some(100),
+            estimated_bytes: Some(8_192),
+            description: None,
+            columns: vec![
+                make_col(
+                    1,
+                    "alpha_id",
+                    "int64",
+                    "bigint",
+                    false,
+                    true,
+                    Some("public"),
+                ),
+                make_col(
+                    2,
+                    "mid_col",
+                    "utf8",
+                    "varchar(32)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+                make_col(
+                    3,
+                    "tail_col",
+                    "utf8",
+                    "varchar(32)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+                make_col(4, "type_col", "int32", "int", false, false, Some("public")),
+                make_col(
+                    5,
+                    "null_col",
+                    "utf8",
+                    "varchar(32)",
+                    false,
+                    false,
+                    Some("public"),
+                ),
+                make_col(
+                    6,
+                    "pk_col",
+                    "utf8",
+                    "varchar(32)",
+                    false,
+                    false,
+                    Some("public"),
+                ),
+                make_col(
+                    7,
+                    "ghost_col",
+                    "utf8",
+                    "varchar(32)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+            ],
+            foreign_keys: Vec::new(),
+        },
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Beta".to_owned(),
+            primary_key: vec!["only_col".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1_024),
+            description: None,
+            columns: vec![make_col(
+                1,
+                "only_col",
+                "int64",
+                "bigint",
+                false,
+                true,
+                Some("public"),
+            )],
+            foreign_keys: Vec::new(),
+        },
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Gamma".to_owned(),
+            primary_key: vec!["gamma_id".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1_024),
+            description: None,
+            columns: vec![make_col(
+                1,
+                "gamma_id",
+                "int64",
+                "bigint",
+                false,
+                true,
+                Some("public"),
+            )],
+            foreign_keys: Vec::new(),
+        },
+    ];
+    run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn_id,
+        "worker-order-1",
+        "order-snap-1",
+        snap1_tables,
+    )
+    .await;
+
+    // Create and approve base policy v1: Alpha (without ghost_col in columns, but with ghost_col
+    // in row.column_overrides), Beta, Gamma.
+    let (status, policy_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "order-policy",
+            "description": "Ordering and hash preservation regression test",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "prod-analytics",
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let policy: Policy = serde_json::from_value(policy_val).expect("policy");
+
+    let (status, pv1_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{}/versions", policy.id),
+        Some(&steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [
+                    {
+                        "schema_name": "dbo",
+                        "table_name": "Alpha",
+                        "columns": [
+                            { "column": "alpha_id", "action": "keep", "classification": "public" },
+                            { "column": "mid_col", "action": "keep", "classification": "public" },
+                            { "column": "tail_col", "action": "keep", "classification": "public" },
+                            { "column": "type_col", "action": "keep", "classification": "public" },
+                            { "column": "null_col", "action": "keep", "classification": "public" },
+                            { "column": "pk_col", "action": "keep", "classification": "public" }
+                        ],
+                        "rows": [
+                            {
+                                "exclude_when": null,
+                                "when": "alpha_id > 0",
+                                "column_overrides": {
+                                    "mid_col": "redact",
+                                    "tail_col": "redact"
+                                }
+                            }
+                        ]
+                    },
+                    {
+                        "schema_name": "dbo",
+                        "table_name": "Beta",
+                        "columns": [
+                            { "column": "only_col", "action": "keep", "classification": "public" }
+                        ],
+                        "rows": []
+                    },
+                    {
+                        "schema_name": "dbo",
+                        "table_name": "Gamma",
+                        "columns": [
+                            { "column": "gamma_id", "action": "keep", "classification": "public" }
+                        ],
+                        "rows": []
+                    }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "pv1: {pv1_val}");
+    let pv1: PolicyVersion = serde_json::from_value(pv1_val).expect("pv1");
+
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/policies/{}/versions/{}/submit",
+            policy.id, pv1.version
+        ),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/policies/{}/versions/{}/approve",
+            policy.id, pv1.version
+        ),
+        Some(&approver_tok),
+        Some(json!({ "comment": "Approve base v1" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Snapshot 2:
+    // - Alpha: remove mid_col & ghost_col, add new_col, TypeChanged on type_col,
+    //          NullabilityChanged on null_col, PrimaryKeyChanged on pk_col.
+    // - Beta: remove only_col (keep placeholder_col in catalog so table itself isn't TableRemoved).
+    // - Gamma: removed (TableRemoved).
+    // - Delta: added (TableAdded with delta_id, delta_note).
+    let snap2_tables = vec![
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Alpha".to_owned(),
+            primary_key: vec!["alpha_id".to_owned(), "pk_col".to_owned()],
+            estimated_rows: Some(100),
+            estimated_bytes: Some(8_192),
+            description: None,
+            columns: vec![
+                make_col(
+                    1,
+                    "alpha_id",
+                    "int64",
+                    "bigint",
+                    false,
+                    true,
+                    Some("public"),
+                ),
+                make_col(
+                    2,
+                    "tail_col",
+                    "utf8",
+                    "varchar(32)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+                make_col(
+                    3,
+                    "type_col",
+                    "utf8",
+                    "varchar(64)",
+                    false,
+                    false,
+                    Some("public"),
+                ),
+                make_col(
+                    4,
+                    "null_col",
+                    "utf8",
+                    "varchar(32)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+                make_col(
+                    5,
+                    "pk_col",
+                    "utf8",
+                    "varchar(32)",
+                    false,
+                    true,
+                    Some("public"),
+                ),
+                make_col(
+                    6,
+                    "new_col",
+                    "utf8",
+                    "varchar(32)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+            ],
+            foreign_keys: Vec::new(),
+        },
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Beta".to_owned(),
+            primary_key: vec!["beta_stub".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1_024),
+            description: None,
+            columns: vec![make_col(
+                1,
+                "beta_stub",
+                "int64",
+                "bigint",
+                false,
+                true,
+                Some("public"),
+            )],
+            foreign_keys: Vec::new(),
+        },
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Delta".to_owned(),
+            primary_key: vec!["delta_id".to_owned()],
+            estimated_rows: Some(25),
+            estimated_bytes: Some(2_048),
+            description: None,
+            columns: vec![
+                make_col(
+                    1,
+                    "delta_id",
+                    "int64",
+                    "bigint",
+                    false,
+                    true,
+                    Some("public"),
+                ),
+                make_col(
+                    2,
+                    "delta_note",
+                    "utf8",
+                    "varchar(64)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+            ],
+            foreign_keys: Vec::new(),
+        },
+    ];
+    let (_, _, snap2) = run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn_id,
+        "worker-order-1",
+        "order-snap-2",
+        snap2_tables,
+    )
+    .await;
+
+    // Snapshot 3:
+    // - Alpha: re-add mid_col (ColumnAdded) -> should append at END of Alpha.columns after remove.
+    // - Beta: re-add only_col (ColumnAdded) -> Beta was tombstoned when only_col was removed, so
+    //         re-adding only_col appends Beta at END of definition.tables.
+    // - Gamma: re-add Gamma (TableAdded with gamma_id, gamma_extra) -> appends Gamma at END.
+    let snap3_tables = vec![
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Alpha".to_owned(),
+            primary_key: vec!["alpha_id".to_owned(), "pk_col".to_owned()],
+            estimated_rows: Some(100),
+            estimated_bytes: Some(8_192),
+            description: None,
+            columns: vec![
+                make_col(
+                    1,
+                    "alpha_id",
+                    "int64",
+                    "bigint",
+                    false,
+                    true,
+                    Some("public"),
+                ),
+                make_col(
+                    2,
+                    "tail_col",
+                    "utf8",
+                    "varchar(32)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+                make_col(
+                    3,
+                    "type_col",
+                    "utf8",
+                    "varchar(64)",
+                    false,
+                    false,
+                    Some("public"),
+                ),
+                make_col(
+                    4,
+                    "null_col",
+                    "utf8",
+                    "varchar(32)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+                make_col(
+                    5,
+                    "pk_col",
+                    "utf8",
+                    "varchar(32)",
+                    false,
+                    true,
+                    Some("public"),
+                ),
+                make_col(
+                    6,
+                    "new_col",
+                    "utf8",
+                    "varchar(32)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+                make_col(
+                    7,
+                    "mid_col",
+                    "utf8",
+                    "varchar(32)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+            ],
+            foreign_keys: Vec::new(),
+        },
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Beta".to_owned(),
+            primary_key: vec!["beta_stub".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1_024),
+            description: None,
+            columns: vec![
+                make_col(
+                    1,
+                    "beta_stub",
+                    "int64",
+                    "bigint",
+                    false,
+                    true,
+                    Some("public"),
+                ),
+                make_col(
+                    2,
+                    "only_col",
+                    "int64",
+                    "bigint",
+                    false,
+                    false,
+                    Some("public"),
+                ),
+            ],
+            foreign_keys: Vec::new(),
+        },
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Delta".to_owned(),
+            primary_key: vec!["delta_id".to_owned()],
+            estimated_rows: Some(25),
+            estimated_bytes: Some(2_048),
+            description: None,
+            columns: vec![
+                make_col(
+                    1,
+                    "delta_id",
+                    "int64",
+                    "bigint",
+                    false,
+                    true,
+                    Some("public"),
+                ),
+                make_col(
+                    2,
+                    "delta_note",
+                    "utf8",
+                    "varchar(64)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+            ],
+            foreign_keys: Vec::new(),
+        },
+        CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "Gamma".to_owned(),
+            primary_key: vec!["gamma_id".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1_024),
+            description: None,
+            columns: vec![
+                make_col(
+                    1,
+                    "gamma_id",
+                    "int64",
+                    "bigint",
+                    false,
+                    true,
+                    Some("public"),
+                ),
+                make_col(
+                    2,
+                    "gamma_extra",
+                    "utf8",
+                    "varchar(32)",
+                    true,
+                    false,
+                    Some("public"),
+                ),
+            ],
+            foreign_keys: Vec::new(),
+        },
+    ];
+    let (_, _, snap3) = run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn_id,
+        "worker-order-1",
+        "order-snap-3",
+        snap3_tables,
+    )
+    .await;
+
+    let (status, s2_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes?snapshot_id={}", snap2.snapshot.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let s2_changes: Vec<SchemaChange> = serde_json::from_value(s2_val).expect("s2_changes");
+
+    let (status, s3_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes?snapshot_id={}", snap3.snapshot.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let s3_changes: Vec<SchemaChange> = serde_json::from_value(s3_val).expect("s3_changes");
+
+    let find_change = |list: &[SchemaChange],
+                       table: &str,
+                       kind: SchemaChangeKind,
+                       col_name: Option<&str>|
+     -> Uuid {
+        list.iter()
+            .find(|c| {
+                c.table_name == table
+                    && c.change_kind == kind
+                    && c.column_name.as_deref() == col_name
+            })
+            .unwrap_or_else(|| panic!("missing change {table} {kind:?} {col_name:?}"))
+            .id
+    };
+
+    let remove_mid = find_change(
+        &s2_changes,
+        "Alpha",
+        SchemaChangeKind::ColumnRemoved,
+        Some("mid_col"),
+    );
+    let remove_ghost = find_change(
+        &s2_changes,
+        "Alpha",
+        SchemaChangeKind::ColumnRemoved,
+        Some("ghost_col"),
+    );
+    let add_new_col = find_change(
+        &s2_changes,
+        "Alpha",
+        SchemaChangeKind::ColumnAdded,
+        Some("new_col"),
+    );
+    let type_changed = find_change(
+        &s2_changes,
+        "Alpha",
+        SchemaChangeKind::TypeChanged,
+        Some("type_col"),
+    );
+    let null_changed = find_change(
+        &s2_changes,
+        "Alpha",
+        SchemaChangeKind::NullabilityChanged,
+        Some("null_col"),
+    );
+    let pk_changed = find_change(
+        &s2_changes,
+        "Alpha",
+        SchemaChangeKind::PrimaryKeyChanged,
+        Some("pk_col"),
+    );
+    let remove_beta_only = find_change(
+        &s2_changes,
+        "Beta",
+        SchemaChangeKind::ColumnRemoved,
+        Some("only_col"),
+    );
+    let remove_gamma = find_change(&s2_changes, "Gamma", SchemaChangeKind::TableRemoved, None);
+    let add_delta = find_change(&s2_changes, "Delta", SchemaChangeKind::TableAdded, None);
+
+    let readd_mid = find_change(
+        &s3_changes,
+        "Alpha",
+        SchemaChangeKind::ColumnAdded,
+        Some("mid_col"),
+    );
+    let readd_beta_only = find_change(
+        &s3_changes,
+        "Beta",
+        SchemaChangeKind::ColumnAdded,
+        Some("only_col"),
+    );
+    let readd_gamma = find_change(&s3_changes, "Gamma", SchemaChangeKind::TableAdded, None);
+
+    let (status, resp_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/apply-to-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": [
+                remove_mid,
+                remove_ghost,
+                add_new_col,
+                type_changed,
+                null_changed,
+                pk_changed,
+                remove_beta_only,
+                remove_gamma,
+                add_delta,
+                readd_mid,
+                readd_beta_only,
+                readd_gamma
+            ],
+            "column_overrides": [
+                {
+                    "schema_name": "dbo",
+                    "table_name": "Alpha",
+                    "column_name": "type_col",
+                    "action": "redact"
+                },
+                {
+                    "schema_name": "dbo",
+                    "table_name": "Alpha",
+                    "column_name": "null_col",
+                    "action": "null"
+                },
+                {
+                    "schema_name": "dbo",
+                    "table_name": "Alpha",
+                    "column_name": "pk_col",
+                    "action": "tokenize",
+                    "key_name": "pk-tok-key"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "apply response: {resp_val}");
+    let staged: ApplySchemaChangesToDraftResponse =
+        serde_json::from_value(resp_val).expect("staged response");
+
+    // 1. Exact table order: Alpha stayed at 0; Beta & Gamma were tombstoned; Delta, Beta, Gamma appended in order.
+    let table_names: Vec<&str> = staged
+        .draft_version
+        .definition
+        .tables
+        .iter()
+        .map(|t| t.table_name.as_str())
+        .collect();
+    assert_eq!(table_names, vec!["Alpha", "Delta", "Beta", "Gamma"]);
+
+    // 2. Exact column order on Alpha: mid_col removed from slot 1 and re-added at the end;
+    //    type_col, null_col, pk_col updated in place without shifting slots.
+    let alpha = &staged.draft_version.definition.tables[0];
+    let alpha_cols: Vec<&str> = alpha.columns.iter().map(|c| c.column.as_str()).collect();
+    assert_eq!(
+        alpha_cols,
+        vec![
+            "alpha_id", "tail_col", "type_col", "null_col", "pk_col", "new_col", "mid_col"
+        ]
+    );
+    assert_eq!(alpha.columns[2].action, ColumnAction::Redact);
+    assert_eq!(alpha.columns[3].action, ColumnAction::Null);
+    assert_eq!(alpha.columns[4].action, ColumnAction::Tokenize);
+    assert_eq!(alpha.columns[4].key_name.as_deref(), Some("pk-tok-key"));
+
+    // 3. Row column_overrides cleaned up for both mid_col (present) and ghost_col (absent from columns),
+    //    while tail_col remains intact.
+    assert_eq!(alpha.rows.len(), 1);
+    let row_overrides = &alpha.rows[0].column_overrides;
+    assert!(!row_overrides.contains_key("mid_col"));
+    assert!(!row_overrides.contains_key("ghost_col"));
+    assert!(row_overrides.contains_key("tail_col"));
+
+    // 4. Exact column orders on Delta, Beta, Gamma.
+    let delta_cols: Vec<&str> = staged.draft_version.definition.tables[1]
+        .columns
+        .iter()
+        .map(|c| c.column.as_str())
+        .collect();
+    assert_eq!(delta_cols, vec!["delta_id", "delta_note"]);
+
+    let beta_cols: Vec<&str> = staged.draft_version.definition.tables[2]
+        .columns
+        .iter()
+        .map(|c| c.column.as_str())
+        .collect();
+    assert_eq!(beta_cols, vec!["only_col"]);
+
+    let gamma_cols: Vec<&str> = staged.draft_version.definition.tables[3]
+        .columns
+        .iter()
+        .map(|c| c.column.as_str())
+        .collect();
+    assert_eq!(gamma_cols, vec!["gamma_id", "gamma_extra"]);
+
+    // 5. Verify definition_hash matches hash_policy_definition on the exact compacted definition.
+    let expected_hash =
+        unbak_server::hash_policy_definition(&staged.draft_version.definition).expect("hash");
+    assert_eq!(staged.draft_version.definition_hash, expected_hash);
+
+    // 6. Verify TableAdded merging into an ALREADY-EXISTING table (Gamma) preserves existing
+    //    non-overridden column in place, overwrites overridden column in place, and appends new columns.
+    //    Re-apply readd_gamma against v1 (where Gamma already has `gamma_id` with action `keep`),
+    //    overriding `gamma_id` -> `redact` while `gamma_extra` is appended at the end.
+    let (status, merge_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/apply-to-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": policy.id,
+            "schema_change_ids": [readd_gamma],
+            "column_overrides": [
+                {
+                    "schema_name": "dbo",
+                    "table_name": "Gamma",
+                    "column_name": "gamma_id",
+                    "action": "redact"
+                }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "merge response: {merge_val}");
+    let merged: ApplySchemaChangesToDraftResponse =
+        serde_json::from_value(merge_val).expect("merged response");
+    let merged_table_names: Vec<&str> = merged
+        .draft_version
+        .definition
+        .tables
+        .iter()
+        .map(|t| t.table_name.as_str())
+        .collect();
+    assert_eq!(merged_table_names, vec!["Alpha", "Beta", "Gamma"]);
+    let merged_gamma = &merged.draft_version.definition.tables[2];
+    let merged_gamma_cols: Vec<&str> = merged_gamma
+        .columns
+        .iter()
+        .map(|c| c.column.as_str())
+        .collect();
+    assert_eq!(merged_gamma_cols, vec!["gamma_id", "gamma_extra"]);
+    assert_eq!(merged_gamma.columns[0].action, ColumnAction::Redact);
+}

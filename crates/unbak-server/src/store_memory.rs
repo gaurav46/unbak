@@ -163,6 +163,7 @@ use crate::models::{
     PolicyDefinition,
     PolicyEnvironment,
     PolicyExport,
+    PolicyRowRule,
     PolicyTableRule,
     PolicyVersion,
     PolicyVersionState,
@@ -2703,20 +2704,6 @@ impl CatalogHydrationSnapshot {
     }
 }
 
-struct StoredTableSampleRows {
-    columns: Vec<String>,
-    rows: Sensitive<Zeroizing<Vec<Vec<Option<String>>>>>,
-}
-
-impl std::fmt::Debug for StoredTableSampleRows {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoredTableSampleRows")
-            .field("columns", &self.columns)
-            .field("row_count", &self.rows.expose_secret().len())
-            .finish()
-    }
-}
-
 fn validate_pipeline_tag_name(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -2830,8 +2817,8 @@ struct StoreInner {
     suggestions_by_snapshot: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>>,
     classification_sample_secret_ids: BTreeMap<Uuid, Uuid>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
-    table_masked_samples: BTreeMap<(Uuid, String), StoredTableSampleRows>,
-    table_unmasked_samples: BTreeMap<(Uuid, String), StoredTableSampleRows>,
+    table_masked_samples: BTreeMap<(Uuid, String), Arc<crate::preview::StoredTableSampleRows>>,
+    table_unmasked_samples: BTreeMap<(Uuid, String), Arc<crate::preview::StoredTableSampleRows>>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
     custom_transform_presets: BTreeMap<Uuid, TransformPresetRecord>,
@@ -6981,10 +6968,10 @@ impl InMemoryStore {
         if !capped_masked.is_empty() {
             guard.table_masked_samples.insert(
                 (snapshot_id, table_ref.clone()),
-                StoredTableSampleRows {
+                Arc::new(crate::preview::StoredTableSampleRows {
                     columns: columns.clone(),
                     rows: Sensitive::new(Zeroizing::new(capped_masked)),
-                },
+                }),
             );
         }
         if let Some(unmasked) = unmasked_rows {
@@ -6997,10 +6984,10 @@ impl InMemoryStore {
             if !capped_unmasked.is_empty() {
                 guard.table_unmasked_samples.insert(
                     (snapshot_id, table_ref),
-                    StoredTableSampleRows {
+                    Arc::new(crate::preview::StoredTableSampleRows {
                         columns,
                         rows: Sensitive::new(Zeroizing::new(capped_unmasked)),
-                    },
+                    }),
                 );
             }
         }
@@ -7947,15 +7934,26 @@ impl InMemoryStore {
                 suggestions_registered = suggestions_registered.saturating_add(1);
             }
 
-            for reported_rows in req.table_samples {
+            let per_table_bounded: Vec<crate::models::ReportedTableSampleRows> = req
+                .table_samples
+                .into_iter()
+                .filter_map(|reported_rows| {
+                    crate::models::bound_reported_table_sample_rows(
+                        reported_rows,
+                        crate::models::MAX_PREVIEW_ROWS,
+                        crate::models::MAX_SAMPLE_CELL_BYTES,
+                        crate::models::MAX_TABLE_SAMPLE_BYTES,
+                    )
+                })
+                .collect();
+            let bounded_samples = crate::models::bound_discovery_table_samples(
+                per_table_bounded,
+                crate::models::MAX_DISCOVERY_TABLE_SAMPLES_BYTES,
+            );
+            for mut reported_rows in bounded_samples {
                 if reported_rows.columns.is_empty() || reported_rows.masked_rows.is_empty() {
                     continue;
                 }
-                let mut capped: Vec<Vec<Option<String>>> = reported_rows
-                    .masked_rows
-                    .into_iter()
-                    .take(crate::models::MAX_PREVIEW_ROWS)
-                    .collect();
                 let mut col_classifications: BTreeMap<String, ClassificationLabel> =
                     BTreeMap::new();
                 for col_name in &reported_rows.columns {
@@ -7974,15 +7972,15 @@ impl InMemoryStore {
                 }
                 crate::preview::mask_table_rows_for_classifications(
                     &reported_rows.columns,
-                    &mut capped,
+                    &mut reported_rows.masked_rows,
                     &col_classifications,
                 );
                 guard.table_masked_samples.insert(
                     (snapshot.id, reported_rows.table_ref),
-                    StoredTableSampleRows {
+                    Arc::new(crate::preview::StoredTableSampleRows {
                         columns: reported_rows.columns,
-                        rows: Sensitive::new(Zeroizing::new(capped)),
-                    },
+                        rows: Sensitive::new(Zeroizing::new(reported_rows.masked_rows)),
+                    }),
                 );
             }
 
@@ -8969,17 +8967,17 @@ impl MetadataStore for InMemoryStore {
                 for (table_ref, cols, masked_rows, unmasked_rows) in sample_table_rows {
                     guard.table_masked_samples.insert(
                         (snapshot.id, table_ref.clone()),
-                        StoredTableSampleRows {
+                        Arc::new(crate::preview::StoredTableSampleRows {
                             columns: cols.clone(),
                             rows: Sensitive::new(Zeroizing::new(masked_rows)),
-                        },
+                        }),
                     );
                     guard.table_unmasked_samples.insert(
                         (snapshot.id, table_ref),
-                        StoredTableSampleRows {
+                        Arc::new(crate::preview::StoredTableSampleRows {
                             columns: cols,
                             rows: unmasked_rows,
-                        },
+                        }),
                     );
                 }
                 created = true;
@@ -11144,6 +11142,141 @@ impl MetadataStore for InMemoryStore {
                     }
                 };
 
+            enum DraftTableColumns {
+                Plain(Vec<PolicyColumnRule>),
+                Indexed {
+                    columns: Vec<Option<PolicyColumnRule>>,
+                    column_index: HashMap<String, usize>,
+                    live_columns: usize,
+                },
+            }
+
+            impl DraftTableColumns {
+                fn ensure_indexed(
+                    &mut self,
+                ) -> (
+                    &mut Vec<Option<PolicyColumnRule>>,
+                    &mut HashMap<String, usize>,
+                    &mut usize,
+                ) {
+                    if let Self::Plain(cols) = self {
+                        let owned = std::mem::take(cols);
+                        let mut columns = Vec::with_capacity(owned.len());
+                        let mut column_index = HashMap::with_capacity(owned.len());
+                        for col in owned {
+                            let idx = columns.len();
+                            column_index.entry(col.column.clone()).or_insert(idx);
+                            columns.push(Some(col));
+                        }
+                        let live_columns = columns.len();
+                        *self = Self::Indexed {
+                            columns,
+                            column_index,
+                            live_columns,
+                        };
+                    }
+                    match self {
+                        Self::Indexed {
+                            columns,
+                            column_index,
+                            live_columns,
+                        } => (columns, column_index, live_columns),
+                        Self::Plain(_) => unreachable!(),
+                    }
+                }
+
+                fn into_vec(self) -> Vec<PolicyColumnRule> {
+                    match self {
+                        Self::Plain(cols) => cols,
+                        Self::Indexed { columns, .. } => columns.into_iter().flatten().collect(),
+                    }
+                }
+            }
+
+            struct IndexedDraftTable {
+                schema_name: String,
+                table_name: String,
+                mode: TableMode,
+                entity_type: Option<String>,
+                entity_key_column: Option<String>,
+                columns: DraftTableColumns,
+                rows: Vec<PolicyRowRule>,
+            }
+
+            impl IndexedDraftTable {
+                fn from_table_rule(table: PolicyTableRule) -> Self {
+                    Self {
+                        schema_name: table.schema_name,
+                        table_name: table.table_name,
+                        mode: table.mode,
+                        entity_type: table.entity_type,
+                        entity_key_column: table.entity_key_column,
+                        columns: DraftTableColumns::Plain(table.columns),
+                        rows: table.rows,
+                    }
+                }
+
+                fn upsert_column(&mut self, col_rule: PolicyColumnRule) {
+                    let (columns, column_index, live_columns) = self.columns.ensure_indexed();
+                    if let Some(&col_idx) = column_index.get(&col_rule.column) {
+                        columns[col_idx] = Some(col_rule);
+                    } else {
+                        let col_idx = columns.len();
+                        column_index.insert(col_rule.column.clone(), col_idx);
+                        columns.push(Some(col_rule));
+                        *live_columns += 1;
+                    }
+                }
+
+                fn remove_column(&mut self, col_name: &str) -> usize {
+                    let (columns, column_index, live_columns) = self.columns.ensure_indexed();
+                    if let Some(col_idx) = column_index.remove(col_name)
+                        && columns[col_idx].take().is_some()
+                    {
+                        *live_columns -= 1;
+                    }
+                    for row in &mut self.rows {
+                        row.column_overrides.remove(col_name);
+                    }
+                    *live_columns
+                }
+
+                fn get_column_mut(&mut self, col_name: &str) -> Option<&mut PolicyColumnRule> {
+                    let (columns, column_index, _) = self.columns.ensure_indexed();
+                    let &col_idx = column_index.get(col_name)?;
+                    columns[col_idx].as_mut()
+                }
+
+                fn into_table_rule(self) -> PolicyTableRule {
+                    PolicyTableRule {
+                        schema_name: self.schema_name,
+                        table_name: self.table_name,
+                        mode: self.mode,
+                        entity_type: self.entity_type,
+                        entity_key_column: self.entity_key_column,
+                        columns: self.columns.into_vec(),
+                        rows: self.rows,
+                    }
+                }
+            }
+
+            let mut indexed_tables: Vec<Option<IndexedDraftTable>> =
+                Vec::with_capacity(definition.tables.len());
+            let mut table_index: HashMap<(String, String), usize> =
+                HashMap::with_capacity(definition.tables.len());
+            for table in std::mem::take(&mut definition.tables) {
+                let idx = indexed_tables.len();
+                table_index
+                    .entry((table.schema_name.clone(), table.table_name.clone()))
+                    .or_insert(idx);
+                indexed_tables.push(Some(IndexedDraftTable::from_table_rule(table)));
+            }
+
+            let mut catalog_tables_by_snapshot: HashMap<
+                Uuid,
+                HashMap<(&str, &str), &CatalogTableDto>,
+            > = HashMap::new();
+
             for change in &changes {
                 match change.change_kind {
                     SchemaChangeKind::ColumnAdded => {
@@ -11165,116 +11298,130 @@ impl MetadataStore for InMemoryStore {
                             col_name,
                             logical_type,
                         );
-                        if let Some(table_rule) = definition.tables.iter_mut().find(|t| {
-                            t.schema_name == change.schema_name && t.table_name == change.table_name
-                        }) {
-                            if let Some(existing) =
-                                table_rule.columns.iter_mut().find(|c| c.column == col_name)
-                            {
-                                *existing = new_rule;
-                            } else {
-                                table_rule.columns.push(new_rule);
-                            }
+                        let table_key = (change.schema_name.clone(), change.table_name.clone());
+                        if let Some(&table_idx) = table_index.get(&table_key)
+                            && let Some(table_rule) = indexed_tables[table_idx].as_mut()
+                        {
+                            table_rule.upsert_column(new_rule);
                         } else {
-                            definition.tables.push(PolicyTableRule {
-                                schema_name: change.schema_name.clone(),
-                                table_name: change.table_name.clone(),
-                                mode: TableMode::DeIdentify,
-                                entity_type: None,
-                                entity_key_column: None,
-                                columns: vec![new_rule],
-                                rows: Vec::new(),
-                            });
+                            let idx = indexed_tables.len();
+                            table_index.insert(table_key, idx);
+                            indexed_tables.push(Some(IndexedDraftTable::from_table_rule(
+                                PolicyTableRule {
+                                    schema_name: change.schema_name.clone(),
+                                    table_name: change.table_name.clone(),
+                                    mode: TableMode::DeIdentify,
+                                    entity_type: None,
+                                    entity_key_column: None,
+                                    columns: vec![new_rule],
+                                    rows: Vec::new(),
+                                },
+                            )));
                         }
                     }
                     SchemaChangeKind::TableAdded => {
-                        let catalog_cols: Vec<(String, String)> = guard
-                            .catalog_tables
-                            .get(&change.snapshot_id)
-                            .and_then(|tables| {
-                                tables.iter().find(|t| {
-                                    t.schema_name == change.schema_name
-                                        && t.table_name == change.table_name
-                                })
-                            })
-                            .map(|t| {
-                                t.columns
-                                    .iter()
-                                    .map(|c| (c.name.clone(), c.logical_type.clone()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if catalog_cols.is_empty() {
+                        let snapshot_tables = catalog_tables_by_snapshot
+                            .entry(change.snapshot_id)
+                            .or_insert_with(|| {
+                                guard
+                                    .catalog_tables
+                                    .get(&change.snapshot_id)
+                                    .map(|tables| {
+                                        let mut by_name = HashMap::with_capacity(tables.len());
+                                        for table in tables.iter() {
+                                            by_name
+                                                .entry((
+                                                    table.schema_name.as_str(),
+                                                    table.table_name.as_str(),
+                                                ))
+                                                .or_insert(table);
+                                        }
+                                        by_name
+                                    })
+                                    .unwrap_or_default()
+                            });
+                        let Some(catalog_table) = snapshot_tables
+                            .get(&(change.schema_name.as_str(), change.table_name.as_str()))
+                            .copied()
+                            .filter(|t| !t.columns.is_empty())
+                        else {
                             return Err(ServerError::Validation(format!(
                                 "table `{}.{}` from schema change `{}` has no catalog columns in snapshot `{}`",
                                 change.schema_name, change.table_name, change.id, change.snapshot_id
                             )));
-                        }
-                        let mut new_cols = Vec::with_capacity(catalog_cols.len());
-                        for (col_name, logical_type) in catalog_cols {
+                        };
+                        let mut new_cols = Vec::with_capacity(catalog_table.columns.len());
+                        for col in &catalog_table.columns {
                             new_cols.push(build_added_column_rule(
                                 change.snapshot_id,
                                 &change.schema_name,
                                 &change.table_name,
-                                &col_name,
-                                &logical_type,
+                                &col.name,
+                                &col.logical_type,
                             ));
                         }
-                        if let Some(table_rule) = definition.tables.iter_mut().find(|t| {
-                            t.schema_name == change.schema_name && t.table_name == change.table_name
-                        }) {
+                        let table_key = (change.schema_name.clone(), change.table_name.clone());
+                        if let Some(&table_idx) = table_index.get(&table_key)
+                            && let Some(table_rule) = indexed_tables[table_idx].as_mut()
+                        {
+                            let (columns, column_index, live_columns) =
+                                table_rule.columns.ensure_indexed();
                             for col_rule in new_cols {
-                                if let Some(existing) = table_rule
-                                    .columns
-                                    .iter_mut()
-                                    .find(|c| c.column == col_rule.column)
-                                {
+                                if let Some(&col_idx) = column_index.get(&col_rule.column) {
                                     let override_key = (
                                         change.schema_name.clone(),
                                         change.table_name.clone(),
                                         col_rule.column.clone(),
                                     );
                                     if overrides_by_col.contains_key(&override_key) {
-                                        *existing = col_rule;
+                                        columns[col_idx] = Some(col_rule);
                                     }
                                 } else {
-                                    table_rule.columns.push(col_rule);
+                                    let col_idx = columns.len();
+                                    column_index.insert(col_rule.column.clone(), col_idx);
+                                    columns.push(Some(col_rule));
+                                    *live_columns += 1;
                                 }
                             }
                         } else {
-                            definition.tables.push(PolicyTableRule {
-                                schema_name: change.schema_name.clone(),
-                                table_name: change.table_name.clone(),
-                                mode: TableMode::DeIdentify,
-                                entity_type: None,
-                                entity_key_column: None,
-                                columns: new_cols,
-                                rows: Vec::new(),
-                            });
+                            let idx = indexed_tables.len();
+                            table_index.insert(table_key, idx);
+                            indexed_tables.push(Some(IndexedDraftTable::from_table_rule(
+                                PolicyTableRule {
+                                    schema_name: change.schema_name.clone(),
+                                    table_name: change.table_name.clone(),
+                                    mode: TableMode::DeIdentify,
+                                    entity_type: None,
+                                    entity_key_column: None,
+                                    columns: new_cols,
+                                    rows: Vec::new(),
+                                },
+                            )));
                         }
                     }
                     SchemaChangeKind::ColumnRemoved => {
-                        if let Some(col_name) = change.column_name.as_deref()
-                            && let Some(table_idx) = definition.tables.iter().position(|t| {
-                                t.schema_name == change.schema_name
-                                    && t.table_name == change.table_name
-                            })
-                        {
-                            let table_rule = &mut definition.tables[table_idx];
-                            table_rule.columns.retain(|c| c.column != col_name);
-                            for row in &mut table_rule.rows {
-                                row.column_overrides.remove(col_name);
-                            }
-                            if table_rule.columns.is_empty() {
-                                definition.tables.remove(table_idx);
+                        if let Some(col_name) = change.column_name.as_deref() {
+                            let table_key = (change.schema_name.clone(), change.table_name.clone());
+                            if let Some(&table_idx) = table_index.get(&table_key) {
+                                let remove_table = if let Some(table_rule) =
+                                    indexed_tables[table_idx].as_mut()
+                                {
+                                    table_rule.remove_column(col_name) == 0
+                                } else {
+                                    false
+                                };
+                                if remove_table {
+                                    indexed_tables[table_idx] = None;
+                                    table_index.remove(&table_key);
+                                }
                             }
                         }
                     }
                     SchemaChangeKind::TableRemoved => {
-                        definition.tables.retain(|t| {
-                            !(t.schema_name == change.schema_name
-                                && t.table_name == change.table_name)
-                        });
+                        let table_key = (change.schema_name.clone(), change.table_name.clone());
+                        if let Some(table_idx) = table_index.remove(&table_key) {
+                            indexed_tables[table_idx] = None;
+                        }
                     }
                     SchemaChangeKind::TypeChanged
                     | SchemaChangeKind::NullabilityChanged
@@ -11285,30 +11432,37 @@ impl MetadataStore for InMemoryStore {
                                 change.table_name.clone(),
                                 col_name.to_owned(),
                             );
-                            if let Some(override_spec) = overrides_by_col.get(&key)
-                                && let Some(table_rule) = definition.tables.iter_mut().find(|t| {
-                                    t.schema_name == change.schema_name
-                                        && t.table_name == change.table_name
-                                })
-                                && let Some(existing) =
-                                    table_rule.columns.iter_mut().find(|c| c.column == col_name)
-                            {
-                                existing.action = override_spec.action;
-                                if let Some(cls) = override_spec.classification {
-                                    existing.classification = Some(cls);
-                                }
-                                if override_spec.key_name.is_some() {
-                                    existing.key_name = override_spec.key_name.clone();
-                                }
-                                if override_spec.transform_params.is_some() {
-                                    existing.transform_params =
-                                        override_spec.transform_params.clone();
+                            if let Some(override_spec) = overrides_by_col.get(&key) {
+                                let table_key =
+                                    (change.schema_name.clone(), change.table_name.clone());
+                                if let Some(&table_idx) = table_index.get(&table_key)
+                                    && let Some(table_rule) = indexed_tables[table_idx].as_mut()
+                                    && let Some(existing) = table_rule.get_column_mut(col_name)
+                                {
+                                    existing.action = override_spec.action;
+                                    if let Some(cls) = override_spec.classification {
+                                        existing.classification = Some(cls);
+                                    }
+                                    if override_spec.key_name.is_some() {
+                                        existing.key_name = override_spec.key_name.clone();
+                                    }
+                                    if override_spec.transform_params.is_some() {
+                                        existing.transform_params =
+                                            override_spec.transform_params.clone();
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+
+            drop(catalog_tables_by_snapshot);
+            definition.tables = indexed_tables
+                .into_iter()
+                .flatten()
+                .map(IndexedDraftTable::into_table_rule)
+                .collect();
 
             match environment {
                 PolicyEnvironment::ProdAnalytics => {
@@ -11575,17 +11729,31 @@ impl MetadataStore for InMemoryStore {
                     .filter_map(|(ci, col)| (col == &column_name).then_some(ci))
                     .collect();
                 if !target_indices.is_empty() {
-                    let rows = stored.rows.expose_secret_mut();
-                    for row in rows.iter_mut().take(crate::models::MAX_PREVIEW_ROWS) {
+                    let mut updated_rows = stored.rows.expose_secret().clone();
+                    let mut changed = false;
+                    for row in updated_rows
+                        .iter_mut()
+                        .take(crate::models::MAX_PREVIEW_ROWS)
+                    {
                         for &ci in &target_indices {
                             if let Some(Some(cell)) = row.get_mut(ci) {
-                                *cell = crate::preview::mask_cached_cell_if_needed(
+                                let masked = crate::preview::mask_cached_cell_if_needed(
                                     &masker,
                                     cell,
                                     resolved_label,
                                 );
+                                if masked != *cell {
+                                    *cell = masked;
+                                    changed = true;
+                                }
                             }
                         }
+                    }
+                    if changed {
+                        *stored = Arc::new(crate::preview::StoredTableSampleRows {
+                            columns: stored.columns.clone(),
+                            rows: Sensitive::new(updated_rows),
+                        });
                     }
                 }
             }
@@ -13325,32 +13493,21 @@ impl MetadataStore for InMemoryStore {
                         for col_name in &projected_columns {
                             unmasked_access_records.push((col_name.clone(), row_count));
                         }
-                        table_rows = Some(TableCachedRows {
-                            source: PreviewSampleSource::CatalogUnmasked,
-                            columns: projected_columns,
-                            rows: Sensitive::new(Zeroizing::new(projected_rows)),
-                        });
+                        table_rows = Some(TableCachedRows::from_shared(
+                            PreviewSampleSource::CatalogUnmasked,
+                            Arc::new(crate::preview::StoredTableSampleRows {
+                                columns: projected_columns,
+                                rows: Sensitive::new(Zeroizing::new(projected_rows)),
+                            }),
+                        ));
                     }
                 } else if let Some(masked_tbl) = guard.table_masked_samples.get(&table_key)
                     && !masked_tbl.rows.expose_secret().is_empty()
                 {
-                    let mut capped: Vec<Vec<Option<String>>> = masked_tbl
-                        .rows
-                        .expose_secret()
-                        .iter()
-                        .take(MAX_PREVIEW_ROWS)
-                        .cloned()
-                        .collect();
-                    crate::preview::mask_table_rows_for_classifications(
-                        &masked_tbl.columns,
-                        &mut capped,
-                        &catalog_classifications,
-                    );
-                    table_rows = Some(TableCachedRows {
-                        source: PreviewSampleSource::CatalogMasked,
-                        columns: masked_tbl.columns.clone(),
-                        rows: Sensitive::new(Zeroizing::new(capped)),
-                    });
+                    table_rows = Some(TableCachedRows::from_shared(
+                        PreviewSampleSource::CatalogMasked,
+                        Arc::clone(masked_tbl),
+                    ));
                 }
             }
 
@@ -43636,13 +43793,13 @@ mod tests {
             let mut guard = store.write().expect("write store");
             guard.table_masked_samples.insert(
                 (snap.id, "dbo.patients".to_owned()),
-                StoredTableSampleRows {
+                Arc::new(crate::preview::StoredTableSampleRows {
                     columns: vec!["id".to_owned(), "custom_note".to_owned()],
                     rows: Sensitive::new(Zeroizing::new(vec![vec![
                         Some("1001".to_owned()),
                         Some("SYNTH-PHI-001".to_owned()),
                     ]])),
-                },
+                }),
             );
         }
 
@@ -43667,5 +43824,365 @@ mod tests {
         let row0 = &stored.rows.expose_secret()[0];
         assert_eq!(row0[0].as_deref(), Some("1001"));
         assert_eq!(row0[1].as_deref(), Some("<redacted:13 chars>"));
+    }
+
+    #[tokio::test]
+    async fn complete_discovery_job_bounds_oversized_cells_and_table_samples() {
+        use crate::models::{CatalogColumnDto, ReportedTableSampleRows};
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "bounds_admin", vec![Role::Admin]).await;
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "conn-bounds".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "bounds.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+
+        let job = store
+            .enqueue_discovery_job(&admin, conn.id)
+            .await
+            .expect("enqueue discovery job");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-bounds".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease discovery job")
+            .expect("leased job");
+        assert_eq!(leased.job.id, job.id);
+
+        let cols: Vec<String> = (0..32).map(|c| format!("col_{c:02}")).collect();
+        let huge_cell = format!(
+            "prefix-{}",
+            "🧪".repeat(crate::models::MAX_SAMPLE_CELL_BYTES * 2)
+        );
+        let oversized_rows: Vec<Vec<Option<String>>> = (0..(crate::models::MAX_PREVIEW_ROWS + 5))
+            .map(|_| vec![Some(huge_cell.clone()); 32])
+            .collect();
+
+        let completed = store
+            .complete_discovery_job(
+                &admin,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "worker-bounds".to_owned(),
+                    snapshot_key: "snap-bounds".to_owned(),
+                    database_name: Some("bounds_db".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![CatalogTableDto {
+                        id: Uuid::new_v4(),
+                        schema_name: "dbo".to_owned(),
+                        table_name: "WideTable".to_owned(),
+                        columns: cols
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| CatalogColumnDto {
+                                id: Uuid::new_v4(),
+                                name: name.clone(),
+                                ordinal: i as u32,
+                                logical_type: "utf8".to_owned(),
+                                nullable: true,
+                                native_type: "nvarchar(max)".to_owned(),
+                                is_primary_key: i == 0,
+                                unsupported_reason: None,
+                                classification_label: None,
+                                description: None,
+                            })
+                            .collect(),
+                        primary_key: vec!["col_00".to_owned()],
+                        foreign_keys: Vec::new(),
+                        estimated_rows: Some(30),
+                        estimated_bytes: None,
+                        description: None,
+                    }],
+                    suggestions: Vec::new(),
+                    table_samples: vec![ReportedTableSampleRows {
+                        table_ref: "dbo.WideTable".to_owned(),
+                        columns: cols.clone(),
+                        masked_rows: oversized_rows,
+                    }],
+                },
+            )
+            .await
+            .expect("complete discovery job");
+
+        let snap_id = completed.snapshot.id;
+        let stored = {
+            let guard = store.read().expect("read lock");
+            Arc::clone(
+                guard
+                    .table_masked_samples
+                    .get(&(snap_id, "dbo.WideTable".to_owned()))
+                    .expect("stored table samples"),
+            )
+        };
+        let stored_rows = stored.rows.expose_secret();
+        assert!(!stored_rows.is_empty());
+        assert!(stored_rows.len() < crate::models::MAX_PREVIEW_ROWS);
+        for row in stored_rows.iter() {
+            for cell in row.iter().flatten() {
+                assert!(cell.len() <= crate::models::MAX_SAMPLE_CELL_BYTES);
+            }
+        }
+        let serialized_len = serde_json::to_vec(&ReportedTableSampleRows {
+            table_ref: "dbo.WideTable".to_owned(),
+            columns: stored.columns.clone(),
+            masked_rows: stored_rows.to_vec(),
+        })
+        .expect("serialize stored")
+        .len();
+        assert!(serialized_len <= crate::models::MAX_TABLE_SAMPLE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn load_policy_preview_context_shares_stored_table_sample_arc_and_audits_unmask() {
+        use crate::models::{CatalogColumnDto, PolicyPreviewRequest, PreviewSampleSource};
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "arc_admin", vec![Role::Admin, Role::DataSteward]).await;
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "conn-arc-preview".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "arc.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "sink-arc-preview".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({"warehouse_root": "/tmp/warehouse"}),
+                    object_store_url: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "policy-arc-preview".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                    description: String::new(),
+                },
+            )
+            .await
+            .expect("create policy");
+
+        let cols = vec![
+            "patient_id".to_owned(),
+            "ssn".to_owned(),
+            "state".to_owned(),
+        ];
+        let snap = store
+            .register_snapshot(
+                conn.id,
+                "snap-arc".to_owned(),
+                Some("arc_db".to_owned()),
+                None,
+                vec![CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "dbo".to_owned(),
+                    table_name: "Patients".to_owned(),
+                    columns: cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| CatalogColumnDto {
+                            id: Uuid::new_v4(),
+                            name: name.clone(),
+                            ordinal: i as u32,
+                            logical_type: "utf8".to_owned(),
+                            nullable: true,
+                            native_type: "nvarchar(64)".to_owned(),
+                            is_primary_key: i == 0,
+                            unsupported_reason: None,
+                            classification_label: None,
+                            description: None,
+                        })
+                        .collect(),
+                    primary_key: vec!["patient_id".to_owned()],
+                    foreign_keys: Vec::new(),
+                    estimated_rows: Some(3),
+                    estimated_bytes: None,
+                    description: None,
+                }],
+            )
+            .await
+            .expect("register snapshot");
+
+        let masked_rows = vec![
+            vec![
+                Some("1001".to_owned()),
+                Some("***-**-1111".to_owned()),
+                Some("CA".to_owned()),
+            ],
+            vec![
+                Some("1002".to_owned()),
+                Some("***-**-2222".to_owned()),
+                Some("NY".to_owned()),
+            ],
+        ];
+        let unmasked_rows = vec![
+            vec![
+                Some("1001".to_owned()),
+                Some("900-01-1111".to_owned()),
+                Some("CA".to_owned()),
+            ],
+            vec![
+                Some("1002".to_owned()),
+                Some("900-02-2222".to_owned()),
+                Some("NY".to_owned()),
+            ],
+        ];
+        store
+            .register_table_samples(
+                snap.id,
+                "dbo.Patients".to_owned(),
+                cols.clone(),
+                masked_rows,
+                Some(Sensitive::new(Zeroizing::new(unmasked_rows))),
+            )
+            .await
+            .expect("register table samples");
+
+        let (stored_masked, stored_unmasked) = {
+            let guard = store.read().expect("read lock");
+            (
+                Arc::clone(
+                    guard
+                        .table_masked_samples
+                        .get(&(snap.id, "dbo.Patients".to_owned()))
+                        .expect("masked stored"),
+                ),
+                Arc::clone(
+                    guard
+                        .table_unmasked_samples
+                        .get(&(snap.id, "dbo.Patients".to_owned()))
+                        .expect("unmasked stored"),
+                ),
+            )
+        };
+
+        let masked_req = PolicyPreviewRequest {
+            snapshot_id: Some(snap.id),
+            table_rule: PolicyTableRule {
+                mode: TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "ssn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Redact,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: Some("state = 'CA'".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let masked_ctx = store
+            .load_policy_preview_context(&admin, policy.id, &masked_req)
+            .await
+            .expect("load masked preview context");
+        let masked_cached = masked_ctx.table_rows.as_ref().expect("masked table_rows");
+        assert_eq!(masked_cached.source, PreviewSampleSource::CatalogMasked);
+        assert!(
+            Arc::ptr_eq(&masked_cached.data, &stored_masked),
+            "load_policy_preview_context must share stored masked Arc without cloning rows"
+        );
+        assert!(masked_ctx.audit_entry_id.is_none());
+
+        let mut unmasked_req = masked_req;
+        unmasked_req.use_unmasked = true;
+        unmasked_req.reason =
+            Some("Verify redaction preview on synthetic patient fixture".to_owned());
+
+        let mut unmask_profile = admin.profile.clone();
+        unmask_profile.permissions.push(Permission::SamplesUnmask);
+        let unmask_actor = AuthUser::interactive(unmask_profile);
+
+        let unmasked_ctx = store
+            .load_policy_preview_context(&unmask_actor, policy.id, &unmasked_req)
+            .await
+            .expect("load unmasked preview context");
+        let unmasked_cached = unmasked_ctx
+            .table_rows
+            .as_ref()
+            .expect("unmasked table_rows");
+        assert_eq!(unmasked_cached.source, PreviewSampleSource::CatalogUnmasked);
+        assert_eq!(
+            unmasked_cached.columns(),
+            &[
+                "patient_id".to_owned(),
+                "ssn".to_owned(),
+                "state".to_owned()
+            ],
+            "unmasked preview must project strictly to all accessed columns (including row_filter)"
+        );
+        let _ = stored_unmasked;
+        let audit_id = unmasked_ctx
+            .audit_entry_id
+            .expect("unmasked preview must record audit entry");
+
+        let audit_page = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit");
+        let audit_entry = audit_page
+            .entries
+            .iter()
+            .find(|e| e.id == audit_id)
+            .expect("unmask audit entry present");
+        assert_eq!(audit_entry.action, "sample.preview_unmasked");
+        assert_eq!(
+            audit_entry.metadata["columns"],
+            json!(["patient_id", "ssn", "state"])
+        );
+        assert_eq!(audit_entry.metadata["sample_count"], json!(6));
     }
 }
