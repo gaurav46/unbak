@@ -58,7 +58,8 @@ use crate::models::{
     PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
     PipelineSyncSummaryResponse, PipelineTag, Policy, PolicyDecisionResponse, PolicyExport,
     PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
     ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest,
     PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
     ResetPasswordRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
@@ -577,6 +578,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/snapshots/{id}/catalog", get(get_catalog))
         .route("/api/schema-changes", get(list_schema_changes))
+        .route(
+            "/api/schema-changes/preview-draft",
+            post(preview_schema_changes_for_draft),
+        )
         .route(
             "/api/schema-changes/apply-to-draft",
             post(apply_schema_changes_to_draft),
@@ -2420,6 +2425,16 @@ async fn resolve_schema_change(
         .resolve_schema_change(&user, change_id, req)
         .await?;
     Ok(Json(updated))
+}
+
+async fn preview_schema_changes_for_draft(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<PreviewSchemaChangesForDraftRequest>,
+) -> Result<Json<PreviewSchemaChangesForDraftResponse>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let preview = state.store.preview_schema_changes_for_draft(req).await?;
+    Ok(Json(preview))
 }
 
 async fn apply_schema_changes_to_draft(

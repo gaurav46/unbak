@@ -102,6 +102,8 @@ import type {
   ResetPasswordRequest,
   ApplyDriftColumnOverride,
   ApplySchemaChangesToDraftRequest,
+  DriftPreviewRow,
+  PreviewSchemaChangesForDraftRequest,
   ResolveSchemaChangeRequest,
   RetryFailedPartitionsRequest,
   ReviewClassificationRequest,
@@ -166,6 +168,7 @@ import {
   definitionHash,
   ensureMockPqc,
   GENESIS_AUDIT_HASH,
+  getLowerEnvForbiddenActions,
   hasFullAdminPermissions,
   MOCK_ID_KIND,
   nextAuditId,
@@ -2615,6 +2618,53 @@ function computeMockSubsetEstimate(
     tables,
     caveats,
   };
+}
+
+/**
+ * Mirrors `prefers_fake_in_lower_env` in `crates/unbak-server/src/privacy.rs`.
+ */
+function prefersFakeInLowerEnv(columnName: string): boolean {
+  const lower = columnName.trim().toLowerCase();
+  return (
+    lower.includes('email') ||
+    lower.includes('first_name') ||
+    lower.includes('last_name') ||
+    lower.includes('full_name') ||
+    lower === 'name' ||
+    lower.endsWith('_name') ||
+    lower.includes('address') ||
+    lower.includes('street') ||
+    lower.includes('city')
+  );
+}
+
+/**
+ * Mirrors `resolve_recommended_action` in `crates/unbak-server/src/privacy.rs` and
+ * deny-by-default unclassified handling in `crates/unbak-server/src/store_memory.rs`.
+ */
+function resolveMockDriftDefaultAction(
+  label: ClassificationLabel | null,
+  logicalType: string,
+  columnName: string,
+  environment: PolicyEnvironment,
+): ColumnAction {
+  if (!label) return 'drop';
+  if (label === 'public') return 'keep';
+  if (label === 'secret' || label === 'free_text_possible_phi') return 'drop';
+  if (label === 'phi.direct') return 'tokenize';
+  if (label === 'pii') {
+    if (environment === 'lower-env' && prefersFakeInLowerEnv(columnName)) {
+      return 'fake';
+    }
+    return 'tokenize';
+  }
+  if (label === 'phi.quasi') {
+    const lowerType = logicalType.trim().toLowerCase();
+    return lowerType.includes('date') || lowerType.includes('timestamp')
+      ? 'date_shift'
+      : 'generalize';
+  }
+  return 'redact';
 }
 
 export const handlers: HttpHandler[] = [
@@ -7102,6 +7152,235 @@ export const handlers: HttpHandler[] = [
     });
     return { ...change };
   }),
+  route('post', '/schema-changes/preview-draft', async ({ request, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const body = await jsonBody<PreviewSchemaChangesForDraftRequest>(request);
+    if (!Array.isArray(body.schema_change_ids) || body.schema_change_ids.length === 0) {
+      throw validation('schema_change_ids must contain at least one schema change ID');
+    }
+    const policy = findPolicy(body.policy_id);
+    if (policy.archived_at) {
+      throw conflict(`archived policy \`${policy.name}\` cannot be modified`);
+    }
+
+    const dedupedIds: string[] = [];
+    const seenIds = new Set<string>();
+    for (const id of body.schema_change_ids) {
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        dedupedIds.push(id);
+      }
+    }
+
+    const changes = dedupedIds.map((id) => {
+      const ch = state.schemaChanges.find((c) => c.id === id);
+      if (!ch) throw notFound('schema_change', id);
+      if (ch.status === 'resolved') {
+        throw validation(`schema change \`${id}\` is already resolved`);
+      }
+      return ch;
+    });
+
+    const firstConnId = changes[0]?.connection_id;
+    for (const ch of changes) {
+      if (ch.connection_id !== firstConnId) {
+        throw validation(
+          'schema_change_ids cannot mix schema changes from different source connections',
+        );
+      }
+      if (ch.connection_id !== policy.connection_id) {
+        throw validation(
+          `schema change \`${ch.id}\` belongs to a different source connection than target policy \`${policy.name}\``,
+        );
+      }
+    }
+
+    const baseVersion =
+      policy.latest_approved_version ?? (policy.latest_version > 0 ? policy.latest_version : null);
+    const baseDefinition =
+      baseVersion !== null ? findVersion(policy.id, baseVersion).definition : null;
+
+    const existingRuleFor = (
+      schemaName: string,
+      tableName: string,
+      colName: string,
+    ): PolicyColumnRule | null => {
+      if (!baseDefinition) return null;
+      const tbl = baseDefinition.tables.find(
+        (t) => t.schema_name === schemaName && t.table_name === tableName,
+      );
+      return tbl?.columns.find((c) => c.column === colName) ?? null;
+    };
+
+    const lookupClassification = (
+      snapshotId: string,
+      schemaName: string,
+      tableName: string,
+      colName: string,
+    ): ClassificationLabel | null => {
+      const tableRef = `${schemaName}.${tableName}`;
+      const catalogTables = state.catalogs.get(snapshotId)?.tables ?? [];
+      const tbl = catalogTables.find(
+        (t) => t.schema_name === schemaName && t.table_name === tableName,
+      );
+      const col = tbl?.columns.find((c) => c.name === colName);
+      if (col?.classification_label) {
+        return col.classification_label as ClassificationLabel;
+      }
+      const sug = state.suggestions.find(
+        (s) =>
+          s.snapshot_id === snapshotId && s.table_ref === tableRef && s.column_name === colName,
+      );
+      return sug ? sug.suggested_label : null;
+    };
+
+    const resolveDefault = (
+      label: ClassificationLabel | null,
+      logicalType: string,
+      columnName: string,
+    ): ColumnAction =>
+      resolveMockDriftDefaultAction(label, logicalType, columnName, policy.environment);
+
+    const rows: DriftPreviewRow[] = [];
+    for (const ch of changes) {
+      if (ch.change_kind === 'column_added') {
+        if (!ch.column_name) {
+          throw validation(`column_added schema change \`${ch.id}\` is missing column_name`);
+        }
+        const classification = lookupClassification(
+          ch.snapshot_id,
+          ch.schema_name,
+          ch.table_name,
+          ch.column_name,
+        );
+        rows.push({
+          schema_change_id: ch.id,
+          schema_name: ch.schema_name,
+          table_name: ch.table_name,
+          column_name: ch.column_name,
+          type_hint: ch.new_native_type ?? ch.new_logical_type ?? null,
+          change_kind: ch.change_kind,
+          classification,
+          default_action: resolveDefault(
+            classification,
+            ch.new_logical_type ?? ch.new_native_type ?? 'utf8',
+            ch.column_name,
+          ),
+          forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+          existing_rule: existingRuleFor(ch.schema_name, ch.table_name, ch.column_name),
+          editable: true,
+        });
+      } else if (ch.change_kind === 'table_added') {
+        const catTbl = (state.catalogs.get(ch.snapshot_id)?.tables ?? []).find(
+          (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+        );
+        if (catTbl && catTbl.columns.length > 0) {
+          for (const col of catTbl.columns) {
+            const existing = existingRuleFor(ch.schema_name, ch.table_name, col.name);
+            const detected = lookupClassification(
+              ch.snapshot_id,
+              ch.schema_name,
+              ch.table_name,
+              col.name,
+            );
+            const classification = existing?.classification ?? detected;
+            const defaultAction =
+              existing?.action ?? resolveDefault(detected, col.logical_type, col.name);
+            rows.push({
+              schema_change_id: ch.id,
+              schema_name: ch.schema_name,
+              table_name: ch.table_name,
+              column_name: col.name,
+              type_hint: col.native_type || col.logical_type || null,
+              change_kind: ch.change_kind,
+              classification,
+              default_action: defaultAction,
+              forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+              existing_rule: existing,
+              editable: true,
+            });
+          }
+        } else {
+          rows.push({
+            schema_change_id: ch.id,
+            schema_name: ch.schema_name,
+            table_name: ch.table_name,
+            column_name: null,
+            type_hint: null,
+            change_kind: ch.change_kind,
+            classification: null,
+            default_action: null,
+            forbidden_actions: [],
+            existing_rule: null,
+            editable: false,
+          });
+        }
+      } else if (ch.change_kind === 'column_removed' && ch.column_name) {
+        const existing = existingRuleFor(ch.schema_name, ch.table_name, ch.column_name);
+        const classification =
+          existing?.classification ??
+          lookupClassification(ch.snapshot_id, ch.schema_name, ch.table_name, ch.column_name);
+        rows.push({
+          schema_change_id: ch.id,
+          schema_name: ch.schema_name,
+          table_name: ch.table_name,
+          column_name: ch.column_name,
+          type_hint: ch.previous_native_type ?? ch.previous_logical_type ?? null,
+          change_kind: ch.change_kind,
+          classification,
+          default_action: null,
+          forbidden_actions: [],
+          existing_rule: existing,
+          editable: false,
+        });
+      } else if (ch.change_kind === 'table_removed') {
+        rows.push({
+          schema_change_id: ch.id,
+          schema_name: ch.schema_name,
+          table_name: ch.table_name,
+          column_name: null,
+          type_hint: null,
+          change_kind: ch.change_kind,
+          classification: null,
+          default_action: null,
+          forbidden_actions: [],
+          existing_rule: null,
+          editable: false,
+        });
+      } else if (ch.column_name) {
+        const existing = existingRuleFor(ch.schema_name, ch.table_name, ch.column_name);
+        const classification =
+          existing?.classification ??
+          lookupClassification(ch.snapshot_id, ch.schema_name, ch.table_name, ch.column_name);
+        rows.push({
+          schema_change_id: ch.id,
+          schema_name: ch.schema_name,
+          table_name: ch.table_name,
+          column_name: ch.column_name,
+          type_hint:
+            ch.new_native_type ??
+            ch.previous_native_type ??
+            ch.new_logical_type ??
+            ch.previous_logical_type ??
+            null,
+          change_kind: ch.change_kind,
+          classification,
+          default_action: existing?.action ?? null,
+          forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+          existing_rule: existing,
+          editable: existing !== null,
+        });
+      }
+    }
+
+    return {
+      policy_id: policy.id,
+      policy_name: policy.name,
+      environment: policy.environment,
+      base_version: baseVersion,
+      rows,
+    };
+  }),
   route(
     'post',
     '/schema-changes/apply-to-draft',
@@ -7170,33 +7449,8 @@ export const handlers: HttpHandler[] = [
         label: ClassificationLabel | null,
         logicalType: string,
         columnName: string,
-      ): ColumnAction => {
-        if (!label) return 'drop';
-        if (label === 'public') return 'keep';
-        if (label === 'secret' || label === 'free_text_possible_phi') return 'drop';
-        if (label === 'phi.direct') return 'tokenize';
-        if (label === 'pii') {
-          const lower = columnName.toLowerCase();
-          if (
-            policy.environment === 'lower-env' &&
-            (lower.includes('email') ||
-              lower.includes('name') ||
-              lower.includes('address') ||
-              lower.includes('street') ||
-              lower.includes('city'))
-          ) {
-            return 'fake';
-          }
-          return 'tokenize';
-        }
-        if (label === 'phi.quasi') {
-          const lowerType = logicalType.toLowerCase();
-          return lowerType.includes('date') || lowerType.includes('timestamp')
-            ? 'date_shift'
-            : 'generalize';
-        }
-        return 'redact';
-      };
+      ): ColumnAction =>
+        resolveMockDriftDefaultAction(label, logicalType, columnName, policy.environment);
 
       const lookupClassification = (
         snapshotId: string,

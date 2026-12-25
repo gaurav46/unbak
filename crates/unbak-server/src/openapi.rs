@@ -684,6 +684,24 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/schema-changes/preview-draft",
+        json!({
+            "post": with_400_response(
+                op(
+                    "previewSchemaChangesForDraft",
+                    "catalog",
+                    "Compute authoritative read-only drift preview rows (resolved classification, recommended default action, lower-env forbidden actions, and existing base policy rule) for a target policy without mutating state (policies:author)",
+                    true,
+                    json!([]),
+                    Some(req_body("PreviewSchemaChangesForDraftRequest")),
+                    "200",
+                    ref_schema("PreviewSchemaChangesForDraftResponse")
+                ),
+                "Empty schema_change_ids, resolved schema change, or mixed source connections"
+            )
+        }),
+    );
+    add(
         "/api/schema-changes/apply-to-draft",
         json!({
             "post": with_400_response(
@@ -4422,6 +4440,73 @@ fn build_schemas() -> Value {
                 "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
                 "key_name": { "type": ["string", "null"] },
                 "transform_params": { "anyOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "PreviewSchemaChangesForDraftRequest",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "schema_change_ids"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "schema_change_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "format": "uuid" }
+                }
+            }
+        }),
+    );
+    add(
+        "DriftPreviewRow",
+        json!({
+            "type": "object",
+            "required": [
+                "schema_change_id",
+                "schema_name",
+                "table_name",
+                "column_name",
+                "type_hint",
+                "change_kind",
+                "classification",
+                "default_action",
+                "forbidden_actions",
+                "existing_rule",
+                "editable"
+            ],
+            "properties": {
+                "schema_change_id": { "type": "string", "format": "uuid" },
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "column_name": { "type": ["string", "null"] },
+                "type_hint": { "type": ["string", "null"] },
+                "change_kind": ref_schema("SchemaChangeKind"),
+                "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "default_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "forbidden_actions": {
+                    "type": "array",
+                    "items": ref_schema("ColumnAction")
+                },
+                "existing_rule": { "anyOf": [ref_schema("PolicyColumnRule"), { "type": "null" }] },
+                "editable": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "PreviewSchemaChangesForDraftResponse",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "policy_name", "environment", "base_version", "rows"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_name": { "type": "string" },
+                "environment": ref_schema("PolicyEnvironment"),
+                "base_version": { "type": ["integer", "null"], "minimum": 1 },
+                "rows": {
+                    "type": "array",
+                    "items": ref_schema("DriftPreviewRow")
+                }
             }
         }),
     );
