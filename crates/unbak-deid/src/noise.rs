@@ -1,0 +1,541 @@
+//! Numeric noise perturbation (`noise`) for Arrow numeric arrays and scalar leaf values.
+//!
+//! Supports `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `Float32`, `Float64`, and `Decimal128`.
+//!
+//! - When `key` is `Some` (`consistent == true`), derives a deterministic uniform factor
+//!   `u ∈ [-1.0, 1.0]` via domain-separated HMAC-SHA256 (`DOMAIN_NOISE`) over
+//!   `(entity_type, column, canonical_value_bytes)`.
+//! - When `key` is `None` (`consistent == false`), samples 8 bytes from the OS CSPRNG
+//!   (`getrandom::fill`) in zeroized scratch memory.
+//! - Applies either additive (`v + u * scale`) or multiplicative (`v * (1.0 + u * scale)`)
+//!   perturbation, then clamps to optional `[min, max]` bounds and the target Arrow type limits.
+//! - Raw cell values are never embedded in error messages.
+
+use std::sync::Arc;
+
+use arrow_array::builder::{
+    Decimal128Builder, Float32Builder, Float64Builder, Int8Builder, Int16Builder, Int32Builder,
+    Int64Builder, UInt8Builder,
+};
+use arrow_array::{
+    Array, ArrayRef, Decimal128Array, Float32Array, Float64Array, Int8Array, Int16Array,
+    Int32Array, Int64Array, UInt8Array,
+};
+use arrow_schema::DataType;
+use unbak_core::SecretBytes;
+use unbak_policy::{EntityType, FiniteF64, NoiseMode};
+use zeroize::Zeroizing;
+
+use crate::downcast;
+use crate::entity::{DOMAIN_NOISE, FramedHmacPrefix};
+use crate::error::{DeidError, Result};
+
+/// Map an arbitrary `u64` uniformly onto `[-1.0, 1.0]` using the top 53 bits of IEEE 754 precision.
+#[expect(clippy::cast_precision_loss)]
+fn u64_to_unit_signed(bits: u64) -> f64 {
+    // 53-bit mantissa in [0, 2^53 - 1] mapped to [0.0, 1.0] then scaled to [-1.0, 1.0].
+    let top53 = bits >> 11;
+    let unit = (top53 as f64) / (((1_u64 << 53) - 1) as f64);
+    unit * 2.0 - 1.0
+}
+
+fn sample_unit_signed(
+    column: &str,
+    canonical_value_bytes: &[u8],
+    consistent_prefix: Option<&FramedHmacPrefix>,
+) -> Result<f64> {
+    let mut raw = Zeroizing::new([0_u8; 8]);
+    if let Some(prefix) = consistent_prefix {
+        let digest = prefix.finalize_with(&[column.as_bytes(), canonical_value_bytes]);
+        raw.copy_from_slice(&digest[..8]);
+    } else {
+        getrandom::fill(&mut *raw).map_err(|_| DeidError::RngFailed {
+            column: column.to_owned(),
+            operation: "noise",
+        })?;
+    }
+    Ok(u64_to_unit_signed(u64::from_be_bytes(*raw)))
+}
+
+fn apply_perturbation(
+    value: f64,
+    mode: NoiseMode,
+    scale: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+    u: f64,
+) -> f64 {
+    let mut perturbed = match mode {
+        NoiseMode::Additive => value + u * scale,
+        NoiseMode::Multiplicative => value * (1.0 + u * scale),
+    };
+    if !perturbed.is_finite() {
+        perturbed = value;
+    }
+    if let Some(lo) = min
+        && perturbed < lo
+    {
+        perturbed = lo;
+    }
+    if let Some(hi) = max
+        && perturbed > hi
+    {
+        perturbed = hi;
+    }
+    if perturbed == 0.0 { 0.0 } else { perturbed }
+}
+
+/// Perturb a single `f64` scalar value (used for JSON/XML/regex leaf sub-rules).
+///
+/// # Errors
+/// Returns [`DeidError::RngFailed`] if OS CSPRNG fails in unkeyed mode.
+pub(crate) fn noise_scalar_f64(
+    column: &str,
+    value: f64,
+    mode: NoiseMode,
+    scale: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+    consistent_prefix: Option<&FramedHmacPrefix>,
+) -> Result<f64> {
+    if !value.is_finite() {
+        return Ok(value);
+    }
+    let canonical = if value == 0.0 { 0.0 } else { value };
+    let u = sample_unit_signed(column, &canonical.to_be_bytes(), consistent_prefix)?;
+    Ok(apply_perturbation(canonical, mode, scale, min, max, u))
+}
+
+#[expect(clippy::cast_possible_truncation)]
+fn clamp_to_i8(v: f64) -> i8 {
+    let r = v.round();
+    if r >= f64::from(i8::MAX) {
+        i8::MAX
+    } else if r <= f64::from(i8::MIN) {
+        i8::MIN
+    } else {
+        r as i8
+    }
+}
+
+#[expect(clippy::cast_possible_truncation)]
+fn clamp_to_i16(v: f64) -> i16 {
+    let r = v.round();
+    if r >= f64::from(i16::MAX) {
+        i16::MAX
+    } else if r <= f64::from(i16::MIN) {
+        i16::MIN
+    } else {
+        r as i16
+    }
+}
+
+#[expect(clippy::cast_possible_truncation)]
+fn clamp_to_i32(v: f64) -> i32 {
+    let r = v.round();
+    if r >= f64::from(i32::MAX) {
+        i32::MAX
+    } else if r <= f64::from(i32::MIN) {
+        i32::MIN
+    } else {
+        r as i32
+    }
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn clamp_to_i64(v: f64) -> i64 {
+    let r = v.round();
+    if r >= (i64::MAX as f64) {
+        i64::MAX
+    } else if r <= (i64::MIN as f64) {
+        i64::MIN
+    } else {
+        r as i64
+    }
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn clamp_to_u8(v: f64) -> u8 {
+    let r = v.round();
+    if r >= f64::from(u8::MAX) {
+        u8::MAX
+    } else if r <= 0.0 {
+        0
+    } else {
+        r as u8
+    }
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+fn clamp_to_decimal128(v: f64, precision: u8, scale: i8) -> i128 {
+    let factor = 10_f64.powi(i32::from(scale));
+    let max_abs = 10_i128
+        .checked_pow(u32::from(precision))
+        .map_or(i128::MAX, |p| p - 1);
+    let scaled = (v * factor).round();
+    let max_f = max_abs as f64;
+    if scaled >= max_f {
+        max_abs
+    } else if scaled <= -max_f {
+        -max_abs
+    } else {
+        (scaled as i128).clamp(-max_abs, max_abs)
+    }
+}
+
+/// Apply numeric noise perturbation to an Arrow numeric array.
+///
+/// Supports `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `Float32`, `Float64`, and `Decimal128`.
+///
+/// # Errors
+/// - [`DeidError::UnsupportedType`] if `array` is not a supported numeric Arrow type.
+/// - [`DeidError::RngFailed`] if OS CSPRNG fails in unkeyed mode.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
+pub fn noise_array(
+    column: &str,
+    array: &dyn Array,
+    mode: NoiseMode,
+    scale: FiniteF64,
+    min: Option<FiniteF64>,
+    max: Option<FiniteF64>,
+    preserve_nulls: bool,
+    entity_type: &EntityType,
+    key: Option<&SecretBytes>,
+) -> Result<ArrayRef> {
+    let scale_f = scale.get();
+    let min_f = min.map(FiniteF64::get);
+    let max_f = max.map(FiniteF64::get);
+    let consistent_prefix = key.map(|k| {
+        FramedHmacPrefix::new(k, DOMAIN_NOISE).with_part(entity_type.domain_tag().as_bytes())
+    });
+    let prefix_ref = consistent_prefix.as_ref();
+    let n = array.len();
+
+    match array.data_type() {
+        DataType::Int8 => {
+            let typed = downcast::<Int8Array>(array, column, "noise")?;
+            let mut builder = Int8Builder::with_capacity(n);
+            for i in 0..n {
+                if typed.is_null(i) {
+                    if preserve_nulls {
+                        builder.append_null();
+                    } else {
+                        let u = sample_unit_signed(column, &[0_u8], prefix_ref)?;
+                        let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
+                        builder.append_value(clamp_to_i8(p));
+                    }
+                } else {
+                    let v = typed.value(i);
+                    let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                    let p = apply_perturbation(f64::from(v), mode, scale_f, min_f, max_f, u);
+                    builder.append_value(clamp_to_i8(p));
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::Int16 => {
+            let typed = downcast::<Int16Array>(array, column, "noise")?;
+            let mut builder = Int16Builder::with_capacity(n);
+            for i in 0..n {
+                if typed.is_null(i) {
+                    if preserve_nulls {
+                        builder.append_null();
+                    } else {
+                        let u = sample_unit_signed(column, &0_i16.to_be_bytes(), prefix_ref)?;
+                        let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
+                        builder.append_value(clamp_to_i16(p));
+                    }
+                } else {
+                    let v = typed.value(i);
+                    let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                    let p = apply_perturbation(f64::from(v), mode, scale_f, min_f, max_f, u);
+                    builder.append_value(clamp_to_i16(p));
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::Int32 => {
+            let typed = downcast::<Int32Array>(array, column, "noise")?;
+            let mut builder = Int32Builder::with_capacity(n);
+            for i in 0..n {
+                if typed.is_null(i) {
+                    if preserve_nulls {
+                        builder.append_null();
+                    } else {
+                        let u = sample_unit_signed(column, &0_i32.to_be_bytes(), prefix_ref)?;
+                        let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
+                        builder.append_value(clamp_to_i32(p));
+                    }
+                } else {
+                    let v = typed.value(i);
+                    let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                    let p = apply_perturbation(f64::from(v), mode, scale_f, min_f, max_f, u);
+                    builder.append_value(clamp_to_i32(p));
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::Int64 => {
+            let typed = downcast::<Int64Array>(array, column, "noise")?;
+            let mut builder = Int64Builder::with_capacity(n);
+            for i in 0..n {
+                if typed.is_null(i) {
+                    if preserve_nulls {
+                        builder.append_null();
+                    } else {
+                        let u = sample_unit_signed(column, &0_i64.to_be_bytes(), prefix_ref)?;
+                        let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
+                        builder.append_value(clamp_to_i64(p));
+                    }
+                } else {
+                    let v = typed.value(i);
+                    let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                    let p = apply_perturbation(v as f64, mode, scale_f, min_f, max_f, u);
+                    builder.append_value(clamp_to_i64(p));
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::UInt8 => {
+            let typed = downcast::<UInt8Array>(array, column, "noise")?;
+            let mut builder = UInt8Builder::with_capacity(n);
+            for i in 0..n {
+                if typed.is_null(i) {
+                    if preserve_nulls {
+                        builder.append_null();
+                    } else {
+                        let u = sample_unit_signed(column, &[0_u8], prefix_ref)?;
+                        let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
+                        builder.append_value(clamp_to_u8(p));
+                    }
+                } else {
+                    let v = typed.value(i);
+                    let u = sample_unit_signed(column, &[v], prefix_ref)?;
+                    let p = apply_perturbation(f64::from(v), mode, scale_f, min_f, max_f, u);
+                    builder.append_value(clamp_to_u8(p));
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::Float32 => {
+            let typed = downcast::<Float32Array>(array, column, "noise")?;
+            let mut builder = Float32Builder::with_capacity(n);
+            for i in 0..n {
+                if typed.is_null(i) {
+                    if preserve_nulls {
+                        builder.append_null();
+                    } else {
+                        let u = sample_unit_signed(column, &0.0_f64.to_be_bytes(), prefix_ref)?;
+                        let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
+                        builder
+                            .append_value(p.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32);
+                    }
+                } else {
+                    let raw_v = typed.value(i);
+                    if raw_v.is_finite() {
+                        let v = f64::from(if raw_v == 0.0 { 0.0 } else { raw_v });
+                        let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                        let p = apply_perturbation(v, mode, scale_f, min_f, max_f, u);
+                        builder
+                            .append_value(p.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32);
+                    } else {
+                        builder.append_value(raw_v);
+                    }
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::Float64 => {
+            let typed = downcast::<Float64Array>(array, column, "noise")?;
+            let mut builder = Float64Builder::with_capacity(n);
+            for i in 0..n {
+                if typed.is_null(i) {
+                    if preserve_nulls {
+                        builder.append_null();
+                    } else {
+                        let u = sample_unit_signed(column, &0.0_f64.to_be_bytes(), prefix_ref)?;
+                        let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
+                        builder.append_value(p);
+                    }
+                } else {
+                    let raw_v = typed.value(i);
+                    if raw_v.is_finite() {
+                        let v = if raw_v == 0.0 { 0.0 } else { raw_v };
+                        let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                        let p = apply_perturbation(v, mode, scale_f, min_f, max_f, u);
+                        builder.append_value(p);
+                    } else {
+                        builder.append_value(raw_v);
+                    }
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        DataType::Decimal128(precision, dec_scale) => {
+            let precision = *precision;
+            let dec_scale = *dec_scale;
+            let typed = downcast::<Decimal128Array>(array, column, "noise")?;
+            let factor = 10_f64.powi(i32::from(dec_scale));
+            let mut builder = Decimal128Builder::with_capacity(n)
+                .with_data_type(DataType::Decimal128(precision, dec_scale));
+            for i in 0..n {
+                if typed.is_null(i) {
+                    if preserve_nulls {
+                        builder.append_null();
+                    } else {
+                        let u = sample_unit_signed(column, &0_i128.to_be_bytes(), prefix_ref)?;
+                        let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
+                        builder.append_value(clamp_to_decimal128(p, precision, dec_scale));
+                    }
+                } else {
+                    let raw_unscaled = typed.value(i);
+                    let v = (raw_unscaled as f64) / factor;
+                    let u = sample_unit_signed(column, &raw_unscaled.to_be_bytes(), prefix_ref)?;
+                    let p = apply_perturbation(v, mode, scale_f, min_f, max_f, u);
+                    builder.append_value(clamp_to_decimal128(p, precision, dec_scale));
+                }
+            }
+            Ok(Arc::new(builder.finish()))
+        }
+        other => Err(DeidError::UnsupportedType {
+            column: column.to_owned(),
+            operation: "noise",
+            data_type: format!("{other:?}"),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arrow_array::{
+        Decimal128Array, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array,
+        UInt8Array,
+    };
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn noise_array_supports_all_numeric_types_bounds_keyed_determinism_and_nulls() {
+        let key = SecretBytes::new(vec![0xAB; 32]);
+        let scale = FiniteF64::new(0.05).unwrap();
+        let min = Some(FiniteF64::new(0.0).unwrap());
+        let max = Some(FiniteF64::new(50_000.0).unwrap());
+
+        // Decimal128(10, 2) with multiplicative ±5%, keyed deterministic, preserve_nulls = true.
+        let dec_in: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(124_050), None, Some(8_900)])
+                .with_data_type(DataType::Decimal128(10, 2)),
+        );
+        let out1 = noise_array(
+            "billing_amount",
+            dec_in.as_ref(),
+            NoiseMode::Multiplicative,
+            scale,
+            min,
+            max,
+            true,
+            &EntityType::Patient,
+            Some(&key),
+        )
+        .expect("decimal noise succeeds");
+        let out2 = noise_array(
+            "billing_amount",
+            dec_in.as_ref(),
+            NoiseMode::Multiplicative,
+            scale,
+            min,
+            max,
+            true,
+            &EntityType::Patient,
+            Some(&key),
+        )
+        .expect("second decimal noise succeeds");
+        let dec1 = out1.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        let dec2 = out2.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(dec1.len(), 3);
+        assert!(dec1.is_null(1));
+        assert_eq!(dec1.value(0), dec2.value(0));
+        assert_eq!(dec1.value(2), dec2.value(2));
+        // Within ±5% of 1240.50 (1178.48..=1302.53).
+        assert!((117_847..=130_253).contains(&dec1.value(0)));
+
+        // preserve_nulls = false overwrites NULLs with bounded noisy value around 0.
+        let out_overwrite = noise_array(
+            "billing_amount",
+            dec_in.as_ref(),
+            NoiseMode::Additive,
+            FiniteF64::new(10.0).unwrap(),
+            min,
+            max,
+            false,
+            &EntityType::Patient,
+            Some(&key),
+        )
+        .expect("overwrite nulls succeeds");
+        let dec_ow = out_overwrite
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert!(!dec_ow.is_null(1));
+        assert!(dec_ow.value(1) >= 0);
+
+        // Verify all integer and float Arrow types + clamping to type limits.
+        let i8_arr: ArrayRef = Arc::new(Int8Array::from(vec![Some(127), Some(-128)]));
+        let i8_out = noise_array(
+            "c_i8",
+            i8_arr.as_ref(),
+            NoiseMode::Additive,
+            FiniteF64::new(50.0).unwrap(),
+            None,
+            None,
+            true,
+            &EntityType::Patient,
+            None,
+        )
+        .expect("i8 noise succeeds");
+        assert_eq!(i8_out.len(), 2);
+
+        let u8_arr: ArrayRef = Arc::new(UInt8Array::from(vec![Some(0), Some(255)]));
+        assert!(
+            noise_array(
+                "c_u8",
+                u8_arr.as_ref(),
+                NoiseMode::Additive,
+                FiniteF64::new(10.0).unwrap(),
+                None,
+                None,
+                true,
+                &EntityType::Patient,
+                None,
+            )
+            .is_ok()
+        );
+
+        for arr in [
+            Arc::new(Int16Array::from(vec![Some(100)])) as ArrayRef,
+            Arc::new(Int32Array::from(vec![Some(1000)])) as ArrayRef,
+            Arc::new(Int64Array::from(vec![Some(10_000)])) as ArrayRef,
+            Arc::new(Float32Array::from(vec![Some(12.5_f32)])) as ArrayRef,
+            Arc::new(Float64Array::from(vec![Some(99.95_f64)])) as ArrayRef,
+        ] {
+            let res = noise_array(
+                "num",
+                arr.as_ref(),
+                NoiseMode::Additive,
+                FiniteF64::new(5.0).unwrap(),
+                Some(FiniteF64::new(0.0).unwrap()),
+                Some(FiniteF64::new(20_000.0).unwrap()),
+                true,
+                &EntityType::Patient,
+                Some(&key),
+            )
+            .expect("numeric noise succeeds");
+            assert_eq!(res.len(), 1);
+        }
+    }
+}

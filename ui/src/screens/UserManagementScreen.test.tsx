@@ -92,7 +92,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.clear(screen.getByLabelText(/search users/i));
 
     // Create a new user with high-risk role guardrail + permission override.
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     await user.type(within(createForm).getByLabelText(/^username$/i), 'taylor.auditor');
     await user.type(within(createForm).getByLabelText(/display name/i), 'Taylor Auditor');
@@ -296,8 +296,8 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     await screen.findByText('Alex Chen');
 
-    // New user disclosure: aria-expanded, aria-controls, fieldset/legend, Cancel & Escape focus return.
-    const newUserBtn = screen.getByRole('button', { name: /new user/i });
+    // Create manually disclosure: aria-expanded, aria-controls, fieldset/legend, Cancel & Escape focus return.
+    const newUserBtn = screen.getByRole('button', { name: /create manually/i });
     expect(newUserBtn).toHaveAttribute('aria-expanded', 'false');
     expect(newUserBtn).not.toHaveAttribute('aria-controls');
 
@@ -458,7 +458,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const userAccountsRegion = within(usersPanel).getByRole('region', { name: /user accounts/i });
     expect(userAccountsRegion).toBeInTheDocument();
 
-    await user.click(within(usersPanel).getByRole('button', { name: /new user/i }));
+    await user.click(within(usersPanel).getByRole('button', { name: /create manually/i }));
     const usersHeadings = within(usersPanel).getAllByRole('heading');
     expect(usersHeadings[0]?.tagName).toBe('H2');
     expect(usersHeadings[0]).toHaveTextContent('User accounts');
@@ -502,7 +502,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     expect(await screen.findByText('Alex Chen')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     const createPermSelect = within(createForm).getByLabelText(/override permission/i);
     const createEffectSelect = within(createForm).getByLabelText(/override effect/i);
@@ -609,7 +609,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
 
     // 1. CreateUserForm tags Approver as Delegated and shows the separation-of-duties notice.
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     expect(within(createForm).getByText('Delegated')).toBeInTheDocument();
     await user.click(within(createForm).getByLabelText(/^approver$/i));
@@ -902,7 +902,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
 
       // 1. CreateUserForm: shows blocker banner, hides green Encrypted transport pill, disables Create user.
-      await user.click(screen.getByRole('button', { name: /new user/i }));
+      await user.click(screen.getByRole('button', { name: /create manually/i }));
       const createForm = screen.getByRole('form', { name: /create user/i });
       expect(within(createForm).getByRole('alert')).toHaveTextContent(
         /secure connection required/i,
@@ -1045,7 +1045,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
 
     // 1. CreateUserForm: fill override without clicking Add override, then submit.
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     await user.type(within(createForm).getByLabelText(/^username$/i), 'jordan.analyst');
     await user.type(within(createForm).getByLabelText(/display name/i), 'Jordan Analyst');
@@ -1456,7 +1456,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     renderAppAs('casey.admin', 'users');
     expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     const permissionSelect = within(createForm).getByLabelText(/override permission/i);
     const addOverrideBtn = within(createForm).getByRole('button', { name: /add override/i });
@@ -1712,7 +1712,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     );
 
     // 1. Dirty concurrent deletion preserves unsaved draft with amber banner, live announcement,
-    //    disabled save button, disabled dirty-guard save, and focus restore on Return to users.
+    //    disabled save button, cleared dirty guard, locked inputs, and focus restore on Return to users.
     const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
     const editForm = within(alexCard).getByRole('form', {
@@ -1721,6 +1721,10 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const displayNameInput = within(editForm).getByLabelText(/display name/i);
     await user.clear(displayNameInput);
     await user.type(displayNameInput, 'Alex Local Draft');
+    // Trigger an override and high-risk confirmation banner so we can verify both lock on deletion.
+    await user.selectOptions(within(editForm).getByLabelText(/edit override effect/i), 'grant');
+    await user.click(within(editForm).getByRole('button', { name: /apply override/i }));
+    await user.click(within(editForm).getByLabelText(/^approver$/i));
     expect(within(alexCard).getByTestId('user-unsaved-changes-badge')).toBeInTheDocument();
 
     currentUsers = currentUsers.filter((u) => u.id !== alexUser.id);
@@ -1733,6 +1737,23 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(deletedBanner).toHaveTextContent(/alex chen/i);
     expect(screen.queryByTestId('pinned-editing-user-banner')).not.toBeInTheDocument();
     expect(displayNameInput).toHaveValue('Alex Local Draft');
+    expect(displayNameInput).toHaveAttribute('readonly');
+    expect(displayNameInput).toBeEnabled();
+    await user.type(displayNameInput, 'X');
+    expect(displayNameInput).toHaveValue('Alex Local Draft');
+    expect(within(editForm).getByLabelText(/^data steward$/i)).toBeDisabled();
+    expect(within(editForm).getByLabelText(/^viewer$/i)).toBeDisabled();
+    expect(within(editForm).getByLabelText(/^approver$/i)).toBeDisabled();
+    expect(within(editForm).getByLabelText(/edit override permission/i)).toBeDisabled();
+    expect(within(editForm).getByLabelText(/edit override effect/i)).toBeDisabled();
+    expect(within(editForm).getByLabelText(/edit override reason/i)).toBeDisabled();
+    expect(within(editForm).getByRole('button', { name: /apply override/i })).toBeDisabled();
+    expect(
+      within(editForm).getByRole('button', { name: /remove audit:read override/i }),
+    ).toBeDisabled();
+    expect(
+      within(editForm).getByLabelText(/i confirm granting elevated high-risk permissions/i),
+    ).toBeDisabled();
     expect(within(editForm).getByRole('button', { name: /save user access/i })).toBeDisabled();
     expect(
       within(alexCard).queryByRole('button', { name: /more actions/i }),
@@ -1741,9 +1762,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       /user deleted by another admin/i,
     );
 
-    const latestGuard = dirtyGuardCalls.at(-1);
-    expect(latestGuard?.canSave).toBe(false);
-    expect(latestGuard?.saveDisabledReason).toMatch(/deleted by another administrator/i);
+    expect(dirtyGuardCalls.at(-1)).toBeNull();
 
     const returnBtn = within(deletedBanner).getByRole('button', { name: /return to users/i });
     returnBtn.focus();
@@ -1792,6 +1811,98 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     );
     expect(morganUser.username).toBe('morgan.approver');
   });
+
+  it.each([
+    {
+      path: 'Return to users',
+      dismiss: async (
+        user: ReturnType<typeof userEvent.setup>,
+        card: HTMLElement,
+        banner: HTMLElement,
+      ) => {
+        const returnBtn = within(banner).getByRole('button', { name: /return to users/i });
+        returnBtn.focus();
+        await user.keyboard('{Enter}');
+        expect(card).not.toBeInTheDocument();
+      },
+    },
+    {
+      path: 'Close editor',
+      dismiss: async (user: ReturnType<typeof userEvent.setup>, card: HTMLElement) => {
+        const closeBtn = within(card).getByRole('button', { name: /close editor/i });
+        closeBtn.focus();
+        await user.keyboard('{Enter}');
+      },
+    },
+    {
+      path: 'Escape',
+      dismiss: async (user: ReturnType<typeof userEvent.setup>, card: HTMLElement) => {
+        const displayNameInput = within(card).getByLabelText(/display name/i);
+        displayNameInput.focus();
+        await user.keyboard('{Escape}');
+      },
+    },
+    {
+      path: 'Cancel',
+      dismiss: async (user: ReturnType<typeof userEvent.setup>, card: HTMLElement) => {
+        const cancelBtn = within(card).getByRole('button', { name: /^cancel$/i });
+        cancelBtn.focus();
+        await user.keyboard('{Enter}');
+      },
+    },
+  ])(
+    'restores focus to Search users when dismissing a deleted user card via $path',
+    async ({ dismiss }) => {
+      const user = userEvent.setup();
+      const initialState = createInitialMockState();
+      let currentUsers: UserProfile[] = initialState.users.map((u) => toProfile(u, initialState));
+      const alexUser = currentUsers.find((u) => u.username === 'alex.steward')!;
+      const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+
+      server.use(
+        http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+        http.get(`${API_BASE}/roles`, () => HttpResponse.json(initialState.roles)),
+      );
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+
+      render(
+        <LiveAnnouncerProvider>
+          <QueryClientProvider client={queryClient}>
+            <main id="main-content" tabIndex={-1}>
+              <UsersTab
+                currentUserId={adminUser.id}
+                callerPermissions={adminUser.permissions}
+                permissions={PERMISSION_CATALOG}
+              />
+            </main>
+          </QueryClientProvider>
+        </LiveAnnouncerProvider>,
+      );
+
+      const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+      await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+      const displayNameInput = within(alexCard).getByLabelText(/display name/i);
+      await user.clear(displayNameInput);
+      await user.type(displayNameInput, 'Alex Local Draft');
+
+      currentUsers = currentUsers.filter((u) => u.id !== alexUser.id);
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['users'] });
+      });
+
+      const deletedBanner = await screen.findByTestId('user-deleted-banner');
+      await dismiss(user, alexCard, deletedBanner);
+
+      expect(screen.queryByTestId('user-deleted-banner')).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('article', { name: /user alex\.steward/i }),
+      ).not.toBeInTheDocument();
+      expect(screen.getByRole('searchbox', { name: /search users/i })).toHaveFocus();
+    },
+  );
 
   it('disables role filter, guards CreateUserForm and EditUserAccessPanel previews on rolesQuery failure, and recovers on retry', async () => {
     const user = userEvent.setup();
@@ -1844,7 +1955,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(roleFilter).toHaveTextContent(/roles unavailable/i);
 
     // CreateUserForm shows inline role error with Retry and disables Create user.
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     const createRolesError = within(createForm).getByTestId('create-user-roles-error-banner');
     expect(createRolesError).toHaveTextContent(/roles could not be loaded/i);
@@ -1895,5 +2006,208 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // Selecting Approver after recovery accurately computes newlyGrantedHighRisk.
     await user.click(within(editForm).getByLabelText(/^approver$/i));
     expect(within(editForm).getByText(/new high-risk permissions/i)).toBeInTheDocument();
+  });
+
+  it('dismisses deleted-user editors directly via Close editor and Cancel without triggering guardAction and restores focus', async () => {
+    const user = userEvent.setup();
+    const initialState = createInitialMockState();
+    let currentUsers: UserProfile[] = initialState.users.map((u) => toProfile(u, initialState));
+    const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+    const alexUser = currentUsers.find((u) => u.username === 'alex.steward')!;
+    const patUser = currentUsers.find((u) => u.username === 'pat.viewer')!;
+
+    server.use(
+      http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+      http.get(`${API_BASE}/roles`, () => HttpResponse.json(initialState.roles)),
+    );
+
+    const requestNavigation = vi.fn((action: () => void) => {
+      action();
+      return true;
+    });
+    const dirtyGuardCalls: Array<unknown> = [];
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <UsersTab
+              currentUserId={adminUser.id}
+              callerPermissions={adminUser.permissions}
+              permissions={PERMISSION_CATALOG}
+              onRegisterDirtyGuard={(guard) => dirtyGuardCalls.push(guard)}
+              onRequestNavigation={requestNavigation}
+            />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    // 1. Dismiss deleted user via Close editor without calling onRequestNavigation.
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const alexForm = within(alexCard).getByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
+    const alexDisplayName = within(alexForm).getByLabelText(/display name/i);
+    await user.type(alexDisplayName, ' Draft');
+
+    currentUsers = currentUsers.filter((u) => u.id !== alexUser.id);
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['users'] });
+    });
+
+    await screen.findByTestId('user-deleted-banner');
+    expect(dirtyGuardCalls.at(-1)).toBeNull();
+    requestNavigation.mockClear();
+
+    const closeEditorBtn = within(alexCard).getByRole('button', { name: /close editor/i });
+    await user.click(closeEditorBtn);
+    expect(requestNavigation).not.toHaveBeenCalled();
+    expect(screen.queryByRole('article', { name: /user alex\.steward/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('searchbox', { name: /search users/i })).toHaveFocus();
+
+    // 2. Dismiss deleted user via Cancel without calling onRequestNavigation.
+    const patCard = screen.getByRole('article', { name: /user pat\.viewer/i });
+    await user.click(within(patCard).getByRole('button', { name: /edit access/i }));
+    const patForm = within(patCard).getByRole('form', {
+      name: /edit access for pat\.viewer/i,
+    });
+    const patDisplayName = within(patForm).getByLabelText(/display name/i);
+    await user.type(patDisplayName, ' Draft');
+
+    currentUsers = currentUsers.filter((u) => u.id !== patUser.id);
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['users'] });
+    });
+
+    await screen.findByTestId('user-deleted-banner');
+    expect(dirtyGuardCalls.at(-1)).toBeNull();
+    requestNavigation.mockClear();
+
+    const cancelBtn = within(patForm).getByRole('button', { name: /^cancel$/i });
+    await user.click(cancelBtn);
+    expect(requestNavigation).not.toHaveBeenCalled();
+    expect(screen.queryByRole('article', { name: /user pat\.viewer/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('searchbox', { name: /search users/i })).toHaveFocus();
+  });
+
+  it('syncs user filtering on mid-session role load failure with inline Retry and Clear filter recovery controls', async () => {
+    const user = userEvent.setup();
+    const initialState = createInitialMockState();
+    const currentUsers: UserProfile[] = initialState.users.map((u) => toProfile(u, initialState));
+    let currentRoles = [...initialState.roles];
+    const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+    let failRoles = false;
+
+    server.use(
+      http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+      http.get(`${API_BASE}/roles`, () => {
+        if (failRoles) {
+          return HttpResponse.json({ error: 'Roles service unavailable' }, { status: 500 });
+        }
+        return HttpResponse.json(currentRoles);
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <UsersTab
+              currentUserId={adminUser.id}
+              callerPermissions={adminUser.permissions}
+              permissions={PERMISSION_CATALOG}
+            />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    await screen.findByRole('article', { name: /user alex\.steward/i });
+    const roleFilter = screen.getByLabelText(/filter by role/i);
+    await waitFor(() => {
+      expect(roleFilter).toBeEnabled();
+    });
+
+    // Select Data Steward role filter — only alex.steward should be visible.
+    await user.selectOptions(roleFilter, 'data_steward');
+    expect(screen.getByRole('article', { name: /user alex\.steward/i })).toBeInTheDocument();
+    expect(screen.queryByRole('article', { name: /user pat\.viewer/i })).not.toBeInTheDocument();
+
+    // Mid-session roles failure: directory becomes unfiltered and inline recovery controls appear.
+    failRoles = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['roles'] });
+    });
+
+    const inlineControls = await screen.findByTestId('role-filter-error-controls');
+    expect(roleFilter).toBeDisabled();
+    expect(roleFilter).toHaveValue('all');
+    expect(inlineControls).toHaveTextContent(/role filter paused/i);
+    expect(within(inlineControls).getByRole('button', { name: /retry/i })).toBeInTheDocument();
+    expect(
+      within(inlineControls).getByRole('button', { name: /clear filter/i }),
+    ).toBeInTheDocument();
+    // Non-matching accounts are visible again while role filtering is paused.
+    expect(screen.getByRole('article', { name: /user pat\.viewer/i })).toBeInTheDocument();
+    expect(screen.getByRole('article', { name: /user casey\.admin/i })).toBeInTheDocument();
+
+    // Clicking Retry restores the preserved Data Steward filter when that role still exists.
+    failRoles = false;
+    await user.click(within(inlineControls).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(roleFilter).toBeEnabled();
+    });
+    expect(roleFilter).toHaveValue('data_steward');
+    expect(screen.queryByTestId('role-filter-error-controls')).not.toBeInTheDocument();
+    expect(screen.getByRole('article', { name: /user alex\.steward/i })).toBeInTheDocument();
+    expect(screen.queryByRole('article', { name: /user pat\.viewer/i })).not.toBeInTheDocument();
+
+    // Trigger another mid-session failure and verify Clear filter resets filter & restores focus.
+    failRoles = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['roles'] });
+    });
+    const inlineControls2 = await screen.findByTestId('role-filter-error-controls');
+    const clearFilterBtn = within(inlineControls2).getByRole('button', { name: /clear filter/i });
+    clearFilterBtn.focus();
+    await user.click(clearFilterBtn);
+    expect(
+      within(inlineControls2).queryByRole('button', { name: /clear filter/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('searchbox', { name: /search users/i })).toHaveFocus();
+
+    // Recovering after Clear filter stays on All roles.
+    failRoles = false;
+    await user.click(within(inlineControls2).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(roleFilter).toBeEnabled();
+    });
+    expect(roleFilter).toHaveValue('all');
+    expect(screen.getByRole('article', { name: /user pat\.viewer/i })).toBeInTheDocument();
+
+    // If a preserved role no longer exists in the reloaded catalog, reset to All roles on Retry.
+    await user.selectOptions(roleFilter, 'data_steward');
+    failRoles = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['roles'] });
+    });
+    const inlineControls3 = await screen.findByTestId('role-filter-error-controls');
+    currentRoles = initialState.roles.filter((r) => r.name !== 'data_steward');
+    failRoles = false;
+    await user.click(within(inlineControls3).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(roleFilter).toBeEnabled();
+    });
+    expect(roleFilter).toHaveValue('all');
+    expect(screen.getByRole('article', { name: /user pat\.viewer/i })).toBeInTheDocument();
   });
 });

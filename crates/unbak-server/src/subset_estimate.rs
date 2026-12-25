@@ -282,6 +282,7 @@ fn compile_subset_plan(
                     name: stub_col,
                     rule: ColumnRule::Keep,
                     entity_override: None,
+                    comment: None,
                 }],
                 row_rules: Vec::new(),
             });
@@ -304,6 +305,7 @@ fn compile_subset_plan(
                 name: valid_col_name,
                 rule: ColumnRule::Keep,
                 entity_override: None,
+                comment: None,
             }],
             row_rules: Vec::new(),
         });
@@ -811,6 +813,7 @@ mod tests {
                 key_name: None,
                 transform_params: None,
                 preset_id: None,
+                comment: None,
             }],
             rows: Vec::new(),
         }

@@ -94,6 +94,7 @@ pub async fn setup_bench_pipeline(
             key_name: None,
             transform_params: None,
             preset_id: None,
+            comment: None,
         }],
         rows: vec![],
     }];
@@ -148,6 +149,7 @@ pub async fn setup_bench_pipeline(
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                tag_ids: Vec::new(),
             },
         )
         .await

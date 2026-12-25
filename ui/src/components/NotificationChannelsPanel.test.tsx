@@ -1146,4 +1146,273 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     expect(heading).toHaveClass('focus-ring-visible');
     expect(heading).not.toHaveClass('focus:outline-none');
   });
+
+  it('tests the saved SMTP relay from the status strip and tests draft SMTP settings in the modal without saving or closing', async () => {
+    const user = userEvent.setup();
+    interface SmtpTestBody {
+      host: string;
+      port: number;
+      tls_mode?: string;
+      username?: string | null;
+      secret_id?: string | null;
+      test_recipient?: string | null;
+    }
+    const smtpTestBodies: SmtpTestBody[] = [];
+    server.use(
+      http.post(`${API_BASE}/notifications/smtp/test`, async ({ request }) => {
+        const body = (await request.json()) as SmtpTestBody;
+        smtpTestBodies.push(body);
+        const tlsMode = body.tls_mode ?? 'starttls';
+        if (body.host === 'bad-auth.example.com') {
+          return HttpResponse.json({
+            status: 'failed',
+            mode: body.test_recipient ? 'test_email' : 'connection_check',
+            tls_mode: tlsMode,
+            authenticated: true,
+            smtp_status: 535,
+            latency_ms: 88,
+            detail: 'SMTP authentication failed. Verify username and selected password secret.',
+            response_snippet: '535 5.7.8 Authentication credentials invalid',
+            tested_at: '2026-12-25T00:00:00Z',
+          });
+        }
+        return HttpResponse.json({
+          status: 'delivered',
+          mode: body.test_recipient ? 'test_email' : 'connection_check',
+          tls_mode: tlsMode,
+          authenticated: Boolean(body.username || body.secret_id),
+          smtp_status: 250,
+          latency_ms: 42,
+          detail: body.test_recipient
+            ? `Test email accepted by ${body.host}:${String(body.port)}`
+            : `Connected to ${body.host}:${String(body.port)} (${tlsMode.toUpperCase()})`,
+          response_snippet: null,
+          tested_at: '2026-12-25T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    expect(await within(smtpRegion).findByText(/^configured$/i)).toBeInTheDocument();
+
+    // 1. Strip-level Test SMTP tests the saved relay inline without opening the modal
+    await user.click(within(smtpRegion).getByRole('button', { name: /test smtp/i }));
+    expect(
+      await within(smtpRegion).findByText(
+        /smtp relay verified: connected to smtp\.corp\.example\.com:587 \(starttls\) in 42 ms \(250 ok\)/i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('dialog', { name: /configure workspace smtp relay/i }),
+    ).not.toBeInTheDocument();
+
+    // 2. Open modal, edit draft fields + optional Test Recipient, and run Test SMTP without closing or persisting
+    await user.click(within(smtpRegion).getByRole('button', { name: /configure smtp/i }));
+    const modal = await screen.findByRole('dialog', { name: /configure workspace smtp relay/i });
+
+    const hostInput = within(modal).getByLabelText(/smtp host/i);
+    await user.clear(hostInput);
+    await user.type(hostInput, 'draft-relay.example.com');
+    await user.type(
+      within(modal).getByLabelText(/test recipient \(optional\)/i),
+      'ops@example.com',
+    );
+    await user.click(within(modal).getByRole('button', { name: /test smtp/i }));
+
+    expect(
+      await within(modal).findByText(
+        /smtp relay verified: test email accepted by draft-relay\.example\.com:587 to ops@example\.com in 42 ms \(250 ok\)/i,
+      ),
+    ).toBeInTheDocument();
+    // Modal stays open and strip still shows the saved relay
+    expect(
+      screen.getByRole('dialog', { name: /configure workspace smtp relay/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(smtpRegion).getByText(
+        /smtp\.corp\.example\.com:587 \(STARTTLS\) · alerts@unbak\.example\.com/i,
+      ),
+    ).toBeInTheDocument();
+
+    // 3. Failure diagnostic renders inline in the modal
+    await user.clear(hostInput);
+    await user.type(hostInput, 'bad-auth.example.com');
+    await user.click(within(modal).getByRole('button', { name: /test smtp/i }));
+    expect(
+      await within(modal).findByText(
+        /smtp relay test failed \(smtp 535\): smtp authentication failed/i,
+      ),
+    ).toBeInTheDocument();
+
+    expect(smtpTestBodies).toHaveLength(3);
+    expect(smtpTestBodies[1]).toMatchObject({
+      host: 'draft-relay.example.com',
+      test_recipient: 'ops@example.com',
+    });
+  });
+
+  it('sends a pre-save draft test from New Alert Channel and Edit Alert Channel without persisting the channel or delivery log', async () => {
+    const user = userEvent.setup();
+    const draftTestBodies: Record<string, unknown>[] = [];
+    server.use(
+      http.post(`${API_BASE}/notifications/channels/test`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        draftTestBodies.push(body);
+        if (body.url === 'https://failing.example.com/hook') {
+          return HttpResponse.json({
+            channel_kind: 'generic_webhook',
+            event_kind: 'run_failed',
+            status: 'failed',
+            http_status: 503,
+            latency_ms: 91,
+            error_detail: 'HTTP 503 Service Unavailable',
+            request_payload_preview: null,
+            response_body_snippet: 'upstream unavailable',
+            tested_at: '2026-12-25T00:00:00Z',
+          });
+        }
+        return HttpResponse.json({
+          channel_kind: 'generic_webhook',
+          event_kind: 'run_failed',
+          status: 'delivered',
+          http_status: 200,
+          latency_ms: 37,
+          error_detail: null,
+          request_payload_preview: null,
+          response_body_snippet: 'ok',
+          tested_at: '2026-12-25T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    const deliveriesRegion = screen.getByRole('region', {
+      name: /^recent notification deliveries$/i,
+    });
+    expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
+    const initialDeliveryRowCount = within(deliveriesRegion).getAllByRole('row').length;
+
+    // 1. Test an unsaved Generic HTTPS draft channel
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Unsaved SIEM Draft');
+    await user.type(
+      within(formRegion).getByLabelText(/endpoint url/i),
+      'https://siem.example.com/draft-hook',
+    );
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+
+    expect(
+      await within(formRegion).findByText(
+        /draft test delivered: http 200 ok in 37 ms \(not yet saved\)/i,
+      ),
+    ).toBeInTheDocument();
+    // Neither the channel list nor the Recent Deliveries table was mutated
+    expect(within(channelsRegion).queryByText('Unsaved SIEM Draft')).not.toBeInTheDocument();
+    expect(within(deliveriesRegion).getAllByRole('row')).toHaveLength(initialDeliveryRowCount);
+
+    // 2. Test a failing URL in the same draft form
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    await user.clear(urlInput);
+    await user.type(urlInput, 'https://failing.example.com/hook');
+    await user.click(within(formRegion).getByRole('button', { name: /send test/i }));
+    expect(
+      await within(formRegion).findByText(
+        /draft test failed: http 503 service unavailable \(not yet saved\)/i,
+      ),
+    ).toBeInTheDocument();
+
+    // 3. Edit an existing channel and click Send test -> includes channel_id in payload
+    const pagerDutyCard = within(channelsRegion)
+      .getByText('PagerDuty Security Webhook')
+      .closest('li')!;
+    await user.click(
+      within(pagerDutyCard).getByRole('button', { name: /^edit pagerduty security webhook$/i }),
+    );
+    await user.click(await screen.findByRole('button', { name: /discard changes/i }));
+    const editForm = screen.getByRole('region', { name: /edit alert channel/i });
+    await user.click(within(editForm).getByRole('button', { name: /send test/i }));
+    expect(
+      await within(editForm).findByText(
+        /draft test delivered: http 200 ok in 37 ms \(not yet saved\)/i,
+      ),
+    ).toBeInTheDocument();
+
+    expect(draftTestBodies).toHaveLength(3);
+    expect(draftTestBodies[0]).toMatchObject({
+      channel_id: null,
+      name: 'Unsaved SIEM Draft',
+      kind: 'generic_webhook',
+      url: 'https://siem.example.com/draft-hook',
+    });
+    expect(draftTestBodies[2]?.channel_id).toBeTruthy();
+  });
+
+  it('shows inline loading, error with Retry, and never false empty state when pipelinesQuery loads or fails', async () => {
+    const user = userEvent.setup();
+    let resolveLoading!: () => void;
+    const loadingGate = new Promise<void>((resolve) => {
+      resolveLoading = resolve;
+    });
+    let mode: 'fail' | 'empty' = 'fail';
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, async () => {
+        if (mode === 'fail') {
+          await loadingGate;
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'Pipeline catalog offline' } },
+            { status: 400 },
+          );
+        }
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    const pipelinesFieldset = within(formRegion)
+      .getByText(/^pipelines \(optional\)$/i)
+      .closest('fieldset')!;
+
+    // Loading state shows role="status" and never the false empty message.
+    expect(await within(pipelinesFieldset).findByRole('status')).toHaveTextContent(
+      /loading pipelines/i,
+    );
+    expect(
+      within(pipelinesFieldset).queryByText(
+        /no pipelines configured yet\. leave empty to match all pipelines\./i,
+      ),
+    ).not.toBeInTheDocument();
+
+    // Error state shows compact alert with Retry and never the false empty message.
+    resolveLoading();
+    const alert = await within(pipelinesFieldset).findByRole('alert');
+    expect(alert).toHaveTextContent(/could not load pipelines/i);
+    expect(alert).toHaveTextContent(/pipeline catalog offline/i);
+    expect(
+      within(pipelinesFieldset).queryByText(
+        /no pipelines configured yet\. leave empty to match all pipelines\./i,
+      ),
+    ).not.toBeInTheDocument();
+
+    // Retry recovers into the true empty state when the API returns [].
+    mode = 'empty';
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+    expect(
+      await within(pipelinesFieldset).findByText(
+        /no pipelines configured yet\. leave empty to match all pipelines\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(within(pipelinesFieldset).queryByRole('alert')).not.toBeInTheDocument();
+  });
 });

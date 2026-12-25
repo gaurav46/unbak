@@ -31,25 +31,16 @@ FROM chef AS cacher
 COPY --from=planner /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked --bin unbak-server --bin unbak-worker --recipe-path recipe.json
 
-FROM cacher AS build-server
+FROM cacher AS builder
 # Copy workspace manifests, crates, and SQL migrations (embedded by unbak-server).
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY migrations ./migrations
 RUN mkdir -p /out \
-    && cargo build --release --locked --bin unbak-server \
+    && cargo build --release --locked --bin unbak-server --bin unbak-worker \
     && cp /src/target/release/unbak-server /out/unbak-server \
-    && strip /out/unbak-server \
-    && rm -rf /src/target
-
-FROM cacher AS build-worker
-COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
-COPY migrations ./migrations
-RUN mkdir -p /out \
-    && cargo build --release --locked --bin unbak-worker \
     && cp /src/target/release/unbak-worker /out/unbak-worker \
-    && strip /out/unbak-worker \
+    && strip /out/unbak-server /out/unbak-worker \
     && rm -rf /src/target
 
 FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS unbak-server
@@ -59,7 +50,7 @@ LABEL org.opencontainers.image.source="https://github.com/gaurav46/unbak" \
       org.opencontainers.image.title="unbak-server" \
       org.opencontainers.image.description="unbak control-plane HTTP API server"
 
-COPY --from=build-server /out/unbak-server /usr/local/bin/unbak-server
+COPY --from=builder /out/unbak-server /usr/local/bin/unbak-server
 
 USER 65532:65532
 EXPOSE 8080
@@ -73,7 +64,7 @@ LABEL org.opencontainers.image.source="https://github.com/gaurav46/unbak" \
       org.opencontainers.image.title="unbak-worker" \
       org.opencontainers.image.description="unbak stateless partition worker"
 
-COPY --from=build-worker /out/unbak-worker /usr/local/bin/unbak-worker
+COPY --from=builder /out/unbak-worker /usr/local/bin/unbak-worker
 
 USER 65532:65532
 

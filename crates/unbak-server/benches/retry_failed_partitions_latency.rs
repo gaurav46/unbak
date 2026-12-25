@@ -91,6 +91,7 @@ fn build_failed_run(
         destination_targets: Vec::new(),
         selected_tables: None,
         policy_tables_total: None,
+        clear_only: false,
         partitions: stored_parts,
     };
     (run, keys)

@@ -209,10 +209,7 @@ impl CachedCatalog {
     }
 
     fn is_fresh(&self, ttl: Option<Duration>, now: Instant) -> bool {
-        match ttl {
-            None => true,
-            Some(ttl) => now.saturating_duration_since(self.fetched_at) < ttl,
-        }
+        ttl.is_none_or(|ttl| now.saturating_duration_since(self.fetched_at) < ttl)
     }
 
     fn table(&self, id: &TableId) -> Option<&TableMeta> {

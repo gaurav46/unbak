@@ -1,0 +1,43 @@
+# syntax=docker/dockerfile:1.7@sha256:a57df69d0ea827fb7266491f2813635de6f17269be881f696fbfdf2d83dda33e
+
+# Release container packaging Dockerfile for pre-built unbak-server and unbak-worker binaries.
+#
+# Expects a staging build context containing stripped Linux release binaries at:
+#   linux/amd64/unbak-server
+#   linux/arm64/unbak-server
+#   linux/amd64/unbak-worker
+#   linux/arm64/unbak-worker
+#
+# Both targets run as non-root UID/GID 65532:65532 on gcr.io/distroless/cc-debian12:nonroot
+# and are compatible with readOnlyRootFilesystem: true and dropped ALL capabilities.
+
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS unbak-server
+ARG TARGETOS
+ARG TARGETARCH
+
+LABEL org.opencontainers.image.source="https://github.com/gaurav46/unbak" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.title="unbak-server" \
+      org.opencontainers.image.description="unbak control-plane HTTP API server"
+
+COPY --chmod=0755 ${TARGETOS}/${TARGETARCH}/unbak-server /usr/local/bin/unbak-server
+
+USER 65532:65532
+EXPOSE 8080
+
+ENTRYPOINT ["/usr/local/bin/unbak-server"]
+
+FROM gcr.io/distroless/cc-debian12:nonroot@sha256:9dac0a79194e45a7da0158a9c6da57b217585af0786db3845d1f0ec1a0dd182f AS unbak-worker
+ARG TARGETOS
+ARG TARGETARCH
+
+LABEL org.opencontainers.image.source="https://github.com/gaurav46/unbak" \
+      org.opencontainers.image.licenses="Apache-2.0" \
+      org.opencontainers.image.title="unbak-worker" \
+      org.opencontainers.image.description="unbak stateless partition worker"
+
+COPY --chmod=0755 ${TARGETOS}/${TARGETARCH}/unbak-worker /usr/local/bin/unbak-worker
+
+USER 65532:65532
+
+ENTRYPOINT ["/usr/local/bin/unbak-worker"]

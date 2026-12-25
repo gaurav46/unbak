@@ -62,6 +62,7 @@ while IFS= read -r -d '' path; do
         | crates/unbak-server/src/models.rs \
         | crates/unbak-server/src/events.rs \
         | crates/unbak-server/src/store.rs \
+        | crates/unbak-server/src/store_memory.rs \
         | crates/unbak-worker/src/main.rs \
         | Cargo.toml \
         | crates/*/Cargo.toml \
@@ -69,6 +70,7 @@ while IFS= read -r -d '' path; do
         | deploy/docker-compose.yml \
         | deploy/helm/unbak/values.yaml \
         | deploy/helm/unbak/templates/NOTES.txt \
+        | migrations/* \
         | rust-toolchain.toml \
         | docs/api/openapi.json \
         | *.md)

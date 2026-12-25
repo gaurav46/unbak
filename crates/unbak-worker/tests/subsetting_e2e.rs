@@ -1779,3 +1779,181 @@ async fn related_parent_and_child_targets_retain_union_and_cascade_to_grandchild
     }
     assert_eq!(kept_item_order_ids, expected_item_order_ids);
 }
+
+#[tokio::test]
+async fn clear_only_run_truncates_without_source_reads_or_post_job_scripts() {
+    struct FailOnSourceAccess {
+        catalog: Catalog,
+        plan_calls: AtomicUsize,
+        read_calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Source for FailOnSourceAccess {
+        fn kind(&self) -> &'static str {
+            "fail-on-access"
+        }
+
+        fn capabilities(&self) -> SourceCaps {
+            SourceCaps::default()
+        }
+
+        async fn discover(&self, _ctx: &Ctx) -> unbak_core::Result<Catalog> {
+            Ok(self.catalog.clone())
+        }
+
+        async fn sample(
+            &self,
+            _ctx: &Ctx,
+            _req: SampleRequest,
+        ) -> unbak_core::Result<SendableBatchStream> {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
+        async fn plan(&self, _ctx: &Ctx, _sel: &Selection) -> unbak_core::Result<ReadPlan> {
+            self.plan_calls.fetch_add(1, Ordering::SeqCst);
+            Err(Error::bug("clear-only runs must never call source.plan"))
+        }
+
+        async fn read(
+            &self,
+            _ctx: &Ctx,
+            _part: &Partition,
+        ) -> unbak_core::Result<SendableBatchStream> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            Err(Error::bug("clear-only runs must never call source.read"))
+        }
+    }
+
+    let base_source = MultiTableSyntheticSource::new(2);
+    let source = Arc::new(FailOnSourceAccess {
+        catalog: base_source.catalog.clone(),
+        plan_calls: AtomicUsize::new(0),
+        read_calls: AtomicUsize::new(0),
+    });
+
+    let policy = PolicySpec {
+        id: "pol-clear-only".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![
+            TablePolicy {
+                table: TableId::new("dbo", "customers"),
+                mode: TableMode::DeIdentify,
+                row_rules: vec![],
+                columns: vec![ColumnPolicy::new("customer_id", ColumnRule::Keep)],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "orders"),
+                mode: TableMode::DeIdentify,
+                row_rules: vec![],
+                columns: vec![ColumnPolicy::new("order_id", ColumnRule::Keep)],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+        ],
+        subsetting: None,
+    };
+
+    let cls = BTreeMap::from([
+        (
+            TableId::new("dbo", "customers"),
+            BTreeMap::from([("customer_id".to_owned(), ClassificationLabel::Public)]),
+        ),
+        (
+            TableId::new("dbo", "orders"),
+            BTreeMap::from([("order_id".to_owned(), ClassificationLabel::Public)]),
+        ),
+    ]);
+
+    let plan = PolicyCompiler::compile_policy(&policy, &source.catalog, &cls)
+        .expect("compile clear-only policy");
+
+    let post_job_scripts = vec![unbak_worker::PostJobScriptSpec {
+        id: uuid::Uuid::new_v4(),
+        name: "post-sync-check".to_owned(),
+        sql: "SELECT 1".to_owned(),
+        enabled: true,
+        on_failure: unbak_worker::PostJobFailurePolicy::FailRun,
+        timeout: std::time::Duration::from_secs(5),
+    }];
+
+    // 1. Full clear: both tables truncated, 0 source calls, 0 rows written, 0 post-job scripts run.
+    let sink = Arc::new(MemoryMultiTableSink::new());
+    let ctx = Ctx::new(
+        RunId::new("run-clear-all"),
+        Arc::new(ByteBudget::new(8 * 1024 * 1024).unwrap()),
+        CancellationToken::new(),
+    );
+    let report = WorkerRunner::run_policy_plan_clear_only(
+        &ctx,
+        2,
+        2 * 1024 * 1024,
+        DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+        Arc::clone(&source) as Arc<dyn Source>,
+        Arc::clone(&sink) as Arc<dyn Sink>,
+        &plan,
+        WriteMode::Raw,
+        &BTreeMap::new(),
+        &post_job_scripts,
+        None,
+        None,
+    )
+    .await
+    .expect("run full clear_only plan");
+
+    assert_eq!(source.plan_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(source.read_calls.load(Ordering::SeqCst), 0);
+    assert!(report.post_job.outcomes.is_empty());
+    assert!(!report.post_job.failed);
+    assert_eq!(report.table_reports.len(), 2);
+    for table_report in report.table_reports.values() {
+        assert_eq!(table_report.mode, TableMode::Truncate);
+        assert_eq!(table_report.commit_info.total_rows, 0);
+    }
+    {
+        let committed = sink.committed.lock().unwrap();
+        assert_eq!(committed.len(), 2);
+        assert!(committed[&TableId::new("dbo", "customers")].is_empty());
+        assert!(committed[&TableId::new("dbo", "orders")].is_empty());
+    }
+
+    // 2. Single-table clear: only dbo.orders is truncated; dbo.customers is untouched.
+    let sink_single = Arc::new(MemoryMultiTableSink::new());
+    let selected = std::collections::HashSet::from([TableId::new("dbo", "orders")]);
+    let report_single = WorkerRunner::run_policy_plan_clear_only(
+        &ctx,
+        2,
+        2 * 1024 * 1024,
+        DEFAULT_KEPT_KEY_MEMORY_BUDGET,
+        Arc::clone(&source) as Arc<dyn Source>,
+        Arc::clone(&sink_single) as Arc<dyn Sink>,
+        &plan,
+        WriteMode::Raw,
+        &BTreeMap::new(),
+        &post_job_scripts,
+        None,
+        Some(&selected),
+    )
+    .await
+    .expect("run single-table clear_only plan");
+
+    assert_eq!(source.plan_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(source.read_calls.load(Ordering::SeqCst), 0);
+    assert!(report_single.post_job.outcomes.is_empty());
+    assert_eq!(report_single.table_reports.len(), 1);
+    assert!(
+        report_single
+            .table_reports
+            .contains_key(&TableId::new("dbo", "orders"))
+    );
+    {
+        let committed = sink_single.committed.lock().unwrap();
+        assert_eq!(committed.len(), 1);
+        assert!(committed.contains_key(&TableId::new("dbo", "orders")));
+        assert!(!committed.contains_key(&TableId::new("dbo", "customers")));
+    }
+}

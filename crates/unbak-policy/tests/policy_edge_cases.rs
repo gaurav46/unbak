@@ -1379,3 +1379,177 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
         "expected mismatched entity_type error, got {err:?}"
     );
 }
+
+#[test]
+fn categorical_custom_categorical_and_new_fake_kinds_validation() {
+    use unbak_policy::{CustomCategoryValue, TableMode};
+
+    let tbl = rich_table_meta();
+    let cls = rich_classifications();
+    let make_policy = |cols: Vec<ColumnPolicy>| PolicySpec {
+        subsetting: None,
+        id: "pol-cat".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            table: tbl.id.clone(),
+            mode: TableMode::default(),
+            columns: cols,
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: tbl.id.clone(),
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    // Valid: Categorical on quasi-identifier + CustomCategorical on phi.direct + new FakeKinds.
+    let valid = make_policy(vec![
+        ColumnPolicy::new("patient_id", ColumnRule::Keep),
+        ColumnPolicy::new("member_id", ColumnRule::Keep),
+        ColumnPolicy::new(
+            "name",
+            ColumnRule::CustomCategorical {
+                values: vec![
+                    CustomCategoryValue {
+                        value: "Gold".into(),
+                        weight: Some(60),
+                    },
+                    CustomCategoryValue {
+                        value: "Silver".into(),
+                        weight: Some(40),
+                    },
+                ],
+                consistent: true,
+                key_ref: Some("k-cat".to_owned()),
+            },
+        ),
+        ColumnPolicy::new(
+            "ssn",
+            ColumnRule::Fake {
+                key_ref: "k-fake".to_owned(),
+                kind: FakeKind::Ssn,
+                link_group: None,
+            },
+        ),
+        ColumnPolicy::new("dob", ColumnRule::Null),
+        ColumnPolicy::new("ts_us", ColumnRule::Null),
+        ColumnPolicy::new("ts_ns", ColumnRule::Null),
+        ColumnPolicy::new("age", ColumnRule::Null),
+        ColumnPolicy::new("score", ColumnRule::Keep),
+        ColumnPolicy::new(
+            "zip",
+            ColumnRule::Categorical {
+                consistent: false,
+                key_ref: None,
+                max_categories: Some(500),
+            },
+        ),
+        ColumnPolicy::new(
+            "tag",
+            ColumnRule::Fake {
+                key_ref: "k-fake".to_owned(),
+                kind: FakeKind::CreditCard,
+                link_group: None,
+            },
+        ),
+        ColumnPolicy::new(
+            "secret_val",
+            ColumnRule::Fake {
+                key_ref: "k-fake".to_owned(),
+                kind: FakeKind::Uuid,
+                link_group: None,
+            },
+        ),
+    ]);
+    let compiled = PolicyCompiler::compile(&valid, &tbl, &cls).expect("valid policy must compile");
+    assert!(compiled.required_key_refs.contains("k-cat"));
+    assert!(compiled.required_key_refs.contains("k-fake"));
+
+    // Categorical on phi.direct in lower-env must be rejected.
+    let mut bad_phi_cat = valid.clone();
+    bad_phi_cat.tables[0].columns[2] = ColumnPolicy::new(
+        "name",
+        ColumnRule::Categorical {
+            consistent: false,
+            key_ref: None,
+            max_categories: None,
+        },
+    );
+    let err = PolicyCompiler::compile(&bad_phi_cat, &tbl, &cls).unwrap_err();
+    assert!(
+        matches!(err, PolicyError::LowerEnvKeepForbidden { .. }),
+        "expected LowerEnvKeepForbidden for categorical on phi.direct, got {err:?}"
+    );
+
+    // Categorical on secret in lower-env must be rejected.
+    let mut bad_secret_cat = valid.clone();
+    bad_secret_cat.tables[0].columns[11] = ColumnPolicy::new(
+        "secret_val",
+        ColumnRule::Categorical {
+            consistent: false,
+            key_ref: None,
+            max_categories: None,
+        },
+    );
+    let err = PolicyCompiler::compile(&bad_secret_cat, &tbl, &cls).unwrap_err();
+    assert!(
+        matches!(err, PolicyError::LowerEnvKeepForbidden { .. }),
+        "expected LowerEnvKeepForbidden for categorical on secret, got {err:?}"
+    );
+
+    // Empty CustomCategorical values must be rejected.
+    let mut empty_vals = valid.clone();
+    empty_vals.tables[0].columns[2] = ColumnPolicy::new(
+        "name",
+        ColumnRule::CustomCategorical {
+            values: vec![],
+            consistent: false,
+            key_ref: None,
+        },
+    );
+    let err = PolicyCompiler::compile(&empty_vals, &tbl, &cls).unwrap_err();
+    assert!(
+        matches!(err, PolicyError::InvalidRule { .. }),
+        "expected InvalidRule for empty values, got {err:?}"
+    );
+
+    // Zero weight must be rejected.
+    let mut zero_weight = valid.clone();
+    zero_weight.tables[0].columns[2] = ColumnPolicy::new(
+        "name",
+        ColumnRule::CustomCategorical {
+            values: vec![CustomCategoryValue {
+                value: "Gold".into(),
+                weight: Some(0),
+            }],
+            consistent: false,
+            key_ref: None,
+        },
+    );
+    let err = PolicyCompiler::compile(&zero_weight, &tbl, &cls).unwrap_err();
+    assert!(
+        matches!(err, PolicyError::InvalidRule { .. }),
+        "expected InvalidRule for zero weight, got {err:?}"
+    );
+
+    // key_ref without consistent: true must be rejected.
+    let mut bad_key_ref = valid;
+    bad_key_ref.tables[0].columns[9] = ColumnPolicy::new(
+        "zip",
+        ColumnRule::Categorical {
+            consistent: false,
+            key_ref: Some("k-cat".to_owned()),
+            max_categories: None,
+        },
+    );
+    let err = PolicyCompiler::compile(&bad_key_ref, &tbl, &cls).unwrap_err();
+    assert!(
+        matches!(err, PolicyError::InvalidRule { .. }),
+        "expected InvalidRule for key_ref with consistent=false, got {err:?}"
+    );
+}

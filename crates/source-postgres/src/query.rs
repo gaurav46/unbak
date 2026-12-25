@@ -346,33 +346,11 @@ impl ParsedPredicate {
     /// # Errors
     /// Returns [`PgSourceError::InvalidPredicate`] if evaluation fails on `batch`.
     pub fn evaluate_mask(&self, batch: &RecordBatch, table: &TableId) -> PgResult<BooleanArray> {
-        let table_name = table.to_string();
-        match self {
-            Self::Include(pred) => {
-                pred.evaluate_mask(batch)
-                    .map_err(|_| PgSourceError::InvalidPredicate {
-                        table: table_name,
-                        reason: "predicate evaluation failed on Arrow batch".to_owned(),
-                    })
-            }
-            Self::ExcludeConjunction(preds) => {
-                let n = batch.num_rows();
-                let mut keep_builder = BooleanBufferBuilder::new(n);
-                keep_builder.append_n(n, true);
-                let mut keep = keep_builder.finish();
-                for pred in preds {
-                    let excluded =
-                        pred.evaluate_mask(batch)
-                            .map_err(|_| PgSourceError::InvalidPredicate {
-                                table: table_name.clone(),
-                                reason: "exclude predicate evaluation failed on Arrow batch"
-                                    .to_owned(),
-                            })?;
-                    keep = &keep & &(!excluded.values());
-                }
-                Ok(BooleanArray::new(keep, None))
-            }
-        }
+        let kind = match self {
+            Self::Include(pred) => PredicateRef::Include(pred),
+            Self::ExcludeConjunction(preds) => PredicateRef::ExcludeConjunction(preds),
+        };
+        evaluate_predicate_mask(&kind, batch, table, RowPredicate::evaluate_mask)
     }
 }
 
@@ -392,32 +370,46 @@ impl BoundParsedPredicate {
     /// # Errors
     /// Returns [`PgSourceError::InvalidPredicate`] if evaluation fails on `batch`.
     pub fn evaluate_mask(&self, batch: &RecordBatch, table: &TableId) -> PgResult<BooleanArray> {
-        let table_name = table.to_string();
-        match self {
-            Self::Include(pred) => {
-                pred.evaluate_mask(batch)
-                    .map_err(|_| PgSourceError::InvalidPredicate {
-                        table: table_name,
-                        reason: "predicate evaluation failed on Arrow batch".to_owned(),
-                    })
+        let kind = match self {
+            Self::Include(pred) => PredicateRef::Include(pred),
+            Self::ExcludeConjunction(preds) => PredicateRef::ExcludeConjunction(preds),
+        };
+        evaluate_predicate_mask(&kind, batch, table, BoundPredicate::evaluate_mask)
+    }
+}
+
+enum PredicateRef<'a, P> {
+    Include(&'a P),
+    ExcludeConjunction(&'a [P]),
+}
+
+fn evaluate_predicate_mask<P, E>(
+    predicate: &PredicateRef<'_, P>,
+    batch: &RecordBatch,
+    table: &TableId,
+    eval: impl Fn(&P, &RecordBatch) -> Result<BooleanArray, E>,
+) -> PgResult<BooleanArray> {
+    let table_name = table.to_string();
+    match predicate {
+        PredicateRef::Include(pred) => {
+            eval(pred, batch).map_err(|_| PgSourceError::InvalidPredicate {
+                table: table_name,
+                reason: "predicate evaluation failed on Arrow batch".to_owned(),
+            })
+        }
+        PredicateRef::ExcludeConjunction(preds) => {
+            let n = batch.num_rows();
+            let mut keep_builder = BooleanBufferBuilder::new(n);
+            keep_builder.append_n(n, true);
+            let mut keep = keep_builder.finish();
+            for pred in *preds {
+                let excluded = eval(pred, batch).map_err(|_| PgSourceError::InvalidPredicate {
+                    table: table_name.clone(),
+                    reason: "exclude predicate evaluation failed on Arrow batch".to_owned(),
+                })?;
+                keep = &keep & &(!excluded.values());
             }
-            Self::ExcludeConjunction(preds) => {
-                let n = batch.num_rows();
-                let mut keep_builder = BooleanBufferBuilder::new(n);
-                keep_builder.append_n(n, true);
-                let mut keep = keep_builder.finish();
-                for pred in preds {
-                    let excluded =
-                        pred.evaluate_mask(batch)
-                            .map_err(|_| PgSourceError::InvalidPredicate {
-                                table: table_name.clone(),
-                                reason: "exclude predicate evaluation failed on Arrow batch"
-                                    .to_owned(),
-                            })?;
-                    keep = &keep & &(!excluded.values());
-                }
-                Ok(BooleanArray::new(keep, None))
-            }
+            Ok(BooleanArray::new(keep, None))
         }
     }
 }
@@ -1202,5 +1194,109 @@ mod tests {
         let missing_schema = Schema::new(vec![Field::new("other", DataType::Int32, false)]);
         assert!(include.bind(&missing_schema, &table.id).is_err());
         assert!(excl.bind(&missing_schema, &table.id).is_err());
+    }
+
+    #[test]
+    fn evaluate_mask_error_messages_and_empty_edge_cases() {
+        use std::sync::Arc;
+
+        use arrow_schema::Field;
+
+        let table = sample_table();
+        let table_name = table.id.to_string();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Int32, false),
+            Field::new("notes", DataType::Utf8, true),
+        ]));
+        let mismatched_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "other",
+                DataType::Boolean,
+                false,
+            )])),
+            vec![Arc::new(BooleanArray::from(vec![true]))],
+        )
+        .expect("mismatched batch");
+
+        let include = ParsedPredicate::parse("patient_id >= 2", &table).expect("inc");
+        let bound_include = include.bind(schema.as_ref(), &table.id).expect("bind inc");
+        let excl =
+            ParsedPredicate::parse("NOT COALESCE((notes = 'drop'), FALSE)", &table).expect("excl");
+        let bound_excl = excl.bind(schema.as_ref(), &table.id).expect("bind excl");
+
+        for err in [
+            include
+                .evaluate_mask(&mismatched_batch, &table.id)
+                .expect_err("unbound include error"),
+            bound_include
+                .evaluate_mask(&mismatched_batch, &table.id)
+                .expect_err("bound include error"),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    PgSourceError::InvalidPredicate { ref table, ref reason }
+                        if table == &table_name
+                            && reason == "predicate evaluation failed on Arrow batch"
+                ),
+                "unexpected include error: {err:?}"
+            );
+        }
+
+        for err in [
+            excl.evaluate_mask(&mismatched_batch, &table.id)
+                .expect_err("unbound excl error"),
+            bound_excl
+                .evaluate_mask(&mismatched_batch, &table.id)
+                .expect_err("bound excl error"),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    PgSourceError::InvalidPredicate { ref table, ref reason }
+                        if table == &table_name
+                            && reason == "exclude predicate evaluation failed on Arrow batch"
+                ),
+                "unexpected exclude error: {err:?}"
+            );
+        }
+
+        let empty_batch = RecordBatch::new_empty(Arc::clone(&schema));
+        let empty_expected = BooleanArray::from(Vec::<bool>::new());
+        assert_eq!(
+            excl.evaluate_mask(&empty_batch, &table.id)
+                .expect("unbound empty batch"),
+            empty_expected
+        );
+        assert_eq!(
+            bound_excl
+                .evaluate_mask(&empty_batch, &table.id)
+                .expect("bound empty batch"),
+            empty_expected
+        );
+
+        let non_empty_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int32Array::from(vec![1, 2])),
+                Arc::new(arrow_array::StringArray::from(vec![Some("a"), Some("b")])),
+            ],
+        )
+        .expect("non-empty batch");
+        let all_true = BooleanArray::from(vec![true, true]);
+        let empty_excl = ParsedPredicate::ExcludeConjunction(Vec::new());
+        let bound_empty_excl = BoundParsedPredicate::ExcludeConjunction(Vec::new());
+        assert_eq!(
+            empty_excl
+                .evaluate_mask(&non_empty_batch, &table.id)
+                .expect("unbound empty excl"),
+            all_true
+        );
+        assert_eq!(
+            bound_empty_excl
+                .evaluate_mask(&non_empty_batch, &table.id)
+                .expect("bound empty excl"),
+            all_true
+        );
     }
 }

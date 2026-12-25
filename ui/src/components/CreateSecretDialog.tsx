@@ -17,6 +17,15 @@ import {
 } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 import {
+  ConnectionCredentialFields,
+  connectionCredentialFieldId,
+  createEmptyConnectionCredential,
+  validateAndSerializeConnectionCredential,
+  type ConnectionCredentialErrorField,
+  type ConnectionCredentialFormat,
+  type ConnectionCredentialValue,
+} from './ConnectionCredentialFields';
+import {
   SshCredentialFields,
   createEmptySshCredential,
   validateAndSerializeSshCredential,
@@ -84,6 +93,7 @@ export interface CreateSecretDialogProps {
   open: boolean;
   defaultPurpose?: SecretPurposeValue;
   defaultSshCredentialMode?: SshCredentialMode;
+  defaultConnectionCredentialFormat?: ConnectionCredentialFormat;
   allowedPurposes?: readonly SecretPurposeValue[];
   title?: string;
   onClose: () => void;
@@ -99,6 +109,7 @@ export function CreateSecretDialog({
   open,
   defaultPurpose = 'connection_credential',
   defaultSshCredentialMode = 'ssh_key',
+  defaultConnectionCredentialFormat = 'raw',
   allowedPurposes,
   title = 'New Envelope-Encrypted Secret',
   onClose,
@@ -118,11 +129,14 @@ export function CreateSecretDialog({
   const [name, setName] = useState('');
   const [purpose, setPurpose] = useState<string>(effectiveDefaultPurpose);
   const [prevSyncKey, setPrevSyncKey] = useState<string>(
-    `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}`,
+    `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}:${defaultConnectionCredentialFormat}`,
   );
   const [kekId, setKekId] = useState('');
   const [kekIdTouched, setKekIdTouched] = useState(false);
   const [secretValue, setSecretValue] = useState('');
+  const [connectionCredential, setConnectionCredential] = useState<ConnectionCredentialValue>(() =>
+    createEmptyConnectionCredential(defaultConnectionCredentialFormat),
+  );
   const [sshCredential, setSshCredential] = useState<SshCredentialValue>(() =>
     createEmptySshCredential(defaultSshCredentialMode),
   );
@@ -133,13 +147,14 @@ export function CreateSecretDialog({
   const [fieldErrors, setFieldErrors] = useState<{
     name?: string;
     secretValue?: string;
+    connectionCredentialField?: ConnectionCredentialErrorField;
     tlsCert?: string;
     tlsKey?: string;
   }>({});
   const [serverError, setServerError] = useState<string | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
-  const syncKey = `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}`;
+  const syncKey = `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}:${defaultConnectionCredentialFormat}`;
   if (syncKey !== prevSyncKey) {
     setPrevSyncKey(syncKey);
     if (open) {
@@ -148,6 +163,7 @@ export function CreateSecretDialog({
       setKekId('');
       setKekIdTouched(false);
       setSecretValue('');
+      setConnectionCredential(createEmptyConnectionCredential(defaultConnectionCredentialFormat));
       setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
       setTlsClientCert(createEmptyTlsClientCert());
       setFieldErrors({});
@@ -155,6 +171,7 @@ export function CreateSecretDialog({
     } else {
       setName('');
       setSecretValue('');
+      setConnectionCredential(createEmptyConnectionCredential(defaultConnectionCredentialFormat));
       setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
       setTlsClientCert(createEmptyTlsClientCert());
     }
@@ -164,6 +181,7 @@ export function CreateSecretDialog({
   const isSubmitting = createKey.isPending || sealing;
   const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
+  const isConnectionCredential = purpose === 'connection_credential';
   const isBackupCert = purpose === 'backup_cert';
   const isTlsClientCert = purpose === 'tls_client_cert';
   const isSshTunnelCredential = purpose === 'ssh_tunnel_credential';
@@ -171,6 +189,7 @@ export function CreateSecretDialog({
   const handleClose = () => {
     setName('');
     setSecretValue('');
+    setConnectionCredential(createEmptyConnectionCredential(defaultConnectionCredentialFormat));
     setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
     setTlsClientCert(createEmptyTlsClientCert());
     onClose();
@@ -183,6 +202,7 @@ export function CreateSecretDialog({
     const nextFieldErrors: {
       name?: string;
       secretValue?: string;
+      connectionCredentialField?: ConnectionCredentialErrorField;
       tlsCert?: string;
       tlsKey?: string;
     } = {};
@@ -193,7 +213,20 @@ export function CreateSecretDialog({
       nextFieldErrors.name = 'Secret name is required.';
     }
     if (!isServerGenerated) {
-      if (isSshTunnelCredential) {
+      if (isConnectionCredential) {
+        const connValidation = validateAndSerializeConnectionCredential(connectionCredential, {
+          required: true,
+        });
+        if (connValidation.error) {
+          nextFieldErrors.secretValue = connValidation.error;
+          nextFieldErrors.connectionCredentialField = connValidation.errorField;
+          focusTargetId = connValidation.errorField
+            ? connectionCredentialFieldId('create-connection-credential', connValidation.errorField)
+            : 'create-connection-credential-raw-value';
+        } else {
+          secretPayload = connValidation.payload;
+        }
+      } else if (isSshTunnelCredential) {
         const sshValidation = validateAndSerializeSshCredential(sshCredential, { required: true });
         if (sshValidation.error) {
           nextFieldErrors.secretValue = sshValidation.error;
@@ -275,6 +308,9 @@ export function CreateSecretDialog({
         onSuccess: (created) => {
           setName('');
           setSecretValue('');
+          setConnectionCredential(
+            createEmptyConnectionCredential(defaultConnectionCredentialFormat),
+          );
           setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
           setTlsClientCert(createEmptyTlsClientCert());
           setFieldErrors({});
@@ -379,6 +415,9 @@ export function CreateSecretDialog({
           onChange={(e) => {
             setPurpose(e.target.value);
             setSecretValue('');
+            setConnectionCredential(
+              createEmptyConnectionCredential(defaultConnectionCredentialFormat),
+            );
             setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
             setTlsClientCert(createEmptyTlsClientCert());
             setFieldErrors({});
@@ -429,6 +468,25 @@ export function CreateSecretDialog({
           </span>{' '}
           (AES-256-GCM). Plaintext is never returned.
         </p>
+      ) : isConnectionCredential ? (
+        <ConnectionCredentialFields
+          idPrefix="create-connection-credential"
+          variant="create"
+          value={connectionCredential}
+          onChange={(next) => {
+            setConnectionCredential(next);
+            if (fieldErrors.secretValue || fieldErrors.connectionCredentialField) {
+              setFieldErrors((prev) => ({
+                ...prev,
+                secretValue: undefined,
+                connectionCredentialField: undefined,
+              }));
+            }
+          }}
+          error={fieldErrors.secretValue}
+          errorField={fieldErrors.connectionCredentialField}
+          disabled={isSubmitting}
+        />
       ) : isSshTunnelCredential ? (
         <SshCredentialFields
           idPrefix="create-ssh-credential"

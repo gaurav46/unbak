@@ -189,6 +189,69 @@ const COMPANIES: [&str; 16] = [
     "Timberline Networks",
 ];
 
+const US_STATES: [&str; 50] = [
+    "AL", "AK", "AZ", "AR", "CA", "CO", "CT", "DE", "FL", "GA", "HI", "ID", "IL", "IN", "IA", "KS",
+    "KY", "LA", "ME", "MD", "MA", "MI", "MN", "MS", "MO", "MT", "NE", "NV", "NH", "NJ", "NM", "NY",
+    "NC", "ND", "OH", "OK", "OR", "PA", "RI", "SC", "SD", "TN", "TX", "UT", "VT", "VA", "WA", "WV",
+    "WI", "WY",
+];
+
+const COUNTRIES: [&str; 32] = [
+    "United States",
+    "Canada",
+    "United Kingdom",
+    "Germany",
+    "France",
+    "Japan",
+    "Australia",
+    "Brazil",
+    "India",
+    "Mexico",
+    "Spain",
+    "Italy",
+    "Netherlands",
+    "Sweden",
+    "Norway",
+    "Switzerland",
+    "Singapore",
+    "South Korea",
+    "Ireland",
+    "New Zealand",
+    "Belgium",
+    "Austria",
+    "Denmark",
+    "Finland",
+    "Portugal",
+    "Poland",
+    "Czechia",
+    "Argentina",
+    "Chile",
+    "Colombia",
+    "South Africa",
+    "Thailand",
+];
+
+/// RFC 5737 documentation/test IPv4 /24 prefixes (TEST-NET-1, TEST-NET-2, TEST-NET-3).
+const RFC5737_PREFIXES: [&str; 3] = ["192.0.2", "198.51.100", "203.0.113"];
+
+/// Compute the Luhn check digit (`0..=9`) for a 15-digit card prefix so the 16-digit card number
+/// passes standard Luhn validation.
+fn luhn_check_digit(digits: &[u8; 15]) -> u8 {
+    let mut sum: u32 = 0;
+    for (idx, &d) in digits.iter().enumerate() {
+        let mut val = u32::from(d);
+        // For a 16-digit number (check digit at index 15), even indices (0, 2, ..., 14) are doubled.
+        if idx % 2 == 0 {
+            val *= 2;
+            if val > 9 {
+                val -= 9;
+            }
+        }
+        sum += val;
+    }
+    u8::try_from((10 - (sum % 10)) % 10).unwrap_or(0)
+}
+
 /// Generate a deterministic synthetic fake string seeded by length-prefixed, domain-separated
 /// `HMAC-SHA256(key, DOMAIN_FAKE, [entity_type, 0x01, entity_key, column_name])`.
 #[cfg(any(test, feature = "test-support"))]
@@ -247,6 +310,7 @@ pub fn generate_fake_opt(
 ///
 /// When `linked` is `true`, [`FakeKind::LastName`] reads word `b` to match [`FakeKind::FullName`]
 /// and [`FakeKind::Email`]; when `linked` is `false`, existing unlinked indexing is preserved.
+#[expect(clippy::too_many_lines)]
 pub(crate) fn format_fake_into(
     kind: FakeKind,
     seed: &[u8; 32],
@@ -310,6 +374,79 @@ pub(crate) fn format_fake_into(
         }
         FakeKind::City => Some(pick(&CITIES, a)),
         FakeKind::Company => Some(pick(&COMPANIES, a)),
+        FakeKind::Ssn => {
+            // Strictly within the SSA never-issued 900..=999 area range, group 01..=99, serial 0001..=9999.
+            buf.clear();
+            let area = 900 + (a % 100);
+            let group = 1 + (b % 99);
+            let serial = 1 + (c % 9999);
+            let _ = write!(buf, "{area:03}-{group:02}-{serial:04}");
+            None
+        }
+        FakeKind::CreditCard => {
+            // 16-digit Luhn-valid synthetic test card starting with non-issued Visa test BIN 400000.
+            buf.clear();
+            let mut digits = [0_u8; 15];
+            digits[0] = 4;
+            let body = a % 1_000_000_000;
+            let mut rem = body;
+            for idx in (6..15).rev() {
+                digits[idx] = u8::try_from(rem % 10).unwrap_or(0);
+                rem /= 10;
+            }
+            let check = luhn_check_digit(&digits);
+            for d in digits {
+                buf.push(char::from(b'0' + d));
+            }
+            buf.push(char::from(b'0' + check));
+            None
+        }
+        FakeKind::IpAddress => {
+            // RFC 5737 documentation IPv4 address (TEST-NET-1 / 2 / 3), host octet 1..=254.
+            buf.clear();
+            let prefix = pick(&RFC5737_PREFIXES, a);
+            let host = 1 + (b % 254);
+            let _ = write!(buf, "{prefix}.{host}");
+            None
+        }
+        FakeKind::Uuid => {
+            // RFC 4122 version 4 UUID derived deterministically from seed[0..16].
+            buf.clear();
+            let mut bytes = [0_u8; 16];
+            bytes.copy_from_slice(&seed[..16]);
+            bytes[6] = (bytes[6] & 0x0F) | 0x40;
+            bytes[8] = (bytes[8] & 0x3F) | 0x80;
+            let _ = write!(
+                buf,
+                "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                bytes[0],
+                bytes[1],
+                bytes[2],
+                bytes[3],
+                bytes[4],
+                bytes[5],
+                bytes[6],
+                bytes[7],
+                bytes[8],
+                bytes[9],
+                bytes[10],
+                bytes[11],
+                bytes[12],
+                bytes[13],
+                bytes[14],
+                bytes[15],
+            );
+            None
+        }
+        FakeKind::State => Some(pick(&US_STATES, a)),
+        FakeKind::Zip => {
+            // Valid 5-digit US ZIP code format (10001..=99900).
+            buf.clear();
+            let zip = 10_001 + (a % 89_900);
+            let _ = write!(buf, "{zip:05}");
+            None
+        }
+        FakeKind::Country => Some(pick(&COUNTRIES, a)),
     }
 }
 
@@ -581,4 +718,109 @@ fn pick<'a>(table: &'a [&'a str], val: u64) -> &'a str {
     let len = u64::try_from(table.len()).unwrap_or(1);
     let idx = usize::try_from(val % len).unwrap_or(0);
     table[idx]
+}
+
+#[cfg(test)]
+mod new_fake_kind_tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn luhn_valid(digits: &str) -> bool {
+        let mut sum = 0_u32;
+        let mut double = false;
+        for ch in digits.chars().rev() {
+            let Some(mut d) = ch.to_digit(10) else {
+                return false;
+            };
+            if double {
+                d *= 2;
+                if d > 9 {
+                    d -= 9;
+                }
+            }
+            sum += d;
+            double = !double;
+        }
+        sum.is_multiple_of(10)
+    }
+
+    fn render(kind: FakeKind, seed: &[u8; 32]) -> String {
+        let mut buf = String::new();
+        match format_fake_into(kind, seed, false, &mut buf) {
+            Some(static_val) => static_val.to_owned(),
+            None => buf,
+        }
+    }
+
+    #[test]
+    fn new_fake_kinds_are_format_valid_and_deterministic() {
+        let key = SecretBytes::new(vec![0x42; 32]);
+        let prefix = FramedHmacPrefix::new(&key, DOMAIN_FAKE)
+            .with_part(EntityType::Patient.domain_tag().as_bytes())
+            .with_part(ENTITY_KEY_PRESENT_TAG);
+        for i in 0..200_u32 {
+            let entity = format!("patient-{i}");
+            let seed = prefix.finalize_with(&[entity.as_bytes(), b"col"]);
+            let seed2 = prefix.finalize_with(&[entity.as_bytes(), b"col"]);
+            assert_eq!(seed, seed2);
+
+            // SSN: 900..=999-01..=99-0001..=9999
+            let fake_tax_id = render(FakeKind::Ssn, &seed);
+            let parts: Vec<&str> = fake_tax_id.split('-').collect();
+            assert_eq!(parts.len(), 3, "fake_tax_id={fake_tax_id}");
+            let area: u32 = parts[0].parse().expect("area");
+            let group: u32 = parts[1].parse().expect("group");
+            let serial: u32 = parts[2].parse().expect("serial");
+            assert!((900..=999).contains(&area), "fake_tax_id={fake_tax_id}");
+            assert!((1..=99).contains(&group), "fake_tax_id={fake_tax_id}");
+            assert!((1..=9999).contains(&serial), "fake_tax_id={fake_tax_id}");
+
+            // CreditCard: 16 digits starting with 400000 and Luhn-valid
+            let fake_pan = render(FakeKind::CreditCard, &seed);
+            assert_eq!(fake_pan.len(), 16, "fake_pan={fake_pan}");
+            assert!(fake_pan.starts_with("400000"), "fake_pan={fake_pan}");
+            assert!(luhn_valid(&fake_pan), "fake_pan={fake_pan} failed Luhn");
+
+            // IpAddress: RFC 5737 TEST-NET-1/2/3
+            let ip_str = render(FakeKind::IpAddress, &seed);
+            let ip: Ipv4Addr = ip_str.parse().expect("valid IPv4");
+            let octets = ip.octets();
+            assert!(
+                matches!(
+                    (octets[0], octets[1], octets[2]),
+                    (192, 0, 2) | (198, 51, 100) | (203, 0, 113)
+                ),
+                "ip={ip_str} not in RFC 5737 ranges"
+            );
+            assert!((1..=254).contains(&octets[3]), "ip={ip_str}");
+
+            // Uuid: RFC 4122 v4
+            let id_val = render(FakeKind::Uuid, &seed);
+            assert_eq!(id_val.len(), 36, "id_val={id_val}");
+            let bytes = id_val.as_bytes();
+            assert_eq!(bytes[8], b'-');
+            assert_eq!(bytes[13], b'-');
+            assert_eq!(bytes[18], b'-');
+            assert_eq!(bytes[23], b'-');
+            assert_eq!(bytes[14], b'4', "v4 nibble: {id_val}");
+            assert!(
+                matches!(bytes[19], b'8' | b'9' | b'a' | b'b'),
+                "v4 variant nibble: {id_val}"
+            );
+
+            // State: 2-letter US state code
+            let state = render(FakeKind::State, &seed);
+            assert_eq!(state.len(), 2, "state={state}");
+            assert!(US_STATES.contains(&state.as_str()), "state={state}");
+
+            // Zip: 5 ASCII digits
+            let zip = render(FakeKind::Zip, &seed);
+            assert_eq!(zip.len(), 5, "zip={zip}");
+            assert!(zip.bytes().all(|b| b.is_ascii_digit()), "zip={zip}");
+
+            // Country: ISO country name from table
+            let country = render(FakeKind::Country, &seed);
+            assert!(COUNTRIES.contains(&country.as_str()), "country={country}");
+        }
+    }
 }

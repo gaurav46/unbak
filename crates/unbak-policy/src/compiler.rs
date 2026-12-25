@@ -12,7 +12,8 @@ use crate::error::{PolicyError, Result};
 use crate::model::{
     ClassificationLabel, ColumnRule, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
     NoMatchFallback, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule,
-    RowRule, TableMode, TablePolicy, validate_link_group,
+    RowRule, TableMode, TablePolicy, validate_custom_categories, validate_link_group,
+    validate_max_categories,
 };
 use crate::predicate::RowPredicate;
 use crate::regex_mask::{
@@ -669,6 +670,15 @@ fn map_semi_structured_error(
                 reason: format!("nested `regex_mask` is forbidden at path_rules[{index}]"),
             }
         }
+        SemiStructuredValidationError::NestedCategoricalForbidden { index, .. } => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!(
+                    "`categorical` is forbidden at path_rules[{index}]; use `custom_categorical` instead"
+                ),
+            }
+        }
         SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, .. }
         | SemiStructuredValidationError::LowerEnvSubRuleForbidden { label, .. } => {
             PolicyError::LowerEnvKeepForbidden {
@@ -722,7 +732,11 @@ fn enforce_lower_env_rule(
     }
     let forbidden = match label {
         ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => match rule {
-            ColumnRule::Keep | ColumnRule::Cast(_) | ColumnRule::Generalize { .. } => true,
+            ColumnRule::Keep
+            | ColumnRule::Cast(_)
+            | ColumnRule::Generalize { .. }
+            | ColumnRule::Categorical { .. } => true,
+            ColumnRule::Noise { scale, .. } => scale.get() <= 0.0,
             ColumnRule::Redact { keep_last, .. } => *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
             ColumnRule::JsonMask {
                 path_rules,
@@ -743,7 +757,9 @@ fn enforce_lower_env_rule(
             ColumnRule::Keep
             | ColumnRule::Cast(_)
             | ColumnRule::Redact { .. }
-            | ColumnRule::Generalize { .. } => true,
+            | ColumnRule::Generalize { .. }
+            | ColumnRule::Categorical { .. } => true,
+            ColumnRule::Noise { scale, .. } => scale.get() <= 0.0,
             ColumnRule::JsonMask {
                 path_rules,
                 on_parse_error,
@@ -1122,6 +1138,169 @@ fn validate_column_rule(
             entity_keys,
             required_key_refs,
         ),
+        ColumnRule::Noise {
+            scale,
+            min,
+            max,
+            consistent,
+            key_ref,
+            preserve_nulls,
+            ..
+        } => {
+            if !is_numeric_logical_type(&col_meta.logical_type) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`noise` requires a numeric column (Int8..Int64, UInt8, Float32, Float64, or Decimal), got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            validate_noise_params(
+                table_name,
+                &col_meta.name,
+                None,
+                scale.get(),
+                min.map(crate::model::FiniteF64::get),
+                max.map(crate::model::FiniteF64::get),
+                *consistent,
+                key_ref.as_deref(),
+                required_key_refs,
+            )?;
+            let nullable = col_meta.nullable && *preserve_nulls;
+            if *consistent {
+                let effective_entity = entity_override
+                    .cloned()
+                    .or(default_entity)
+                    .unwrap_or(EntityType::Patient);
+                Ok((
+                    col_meta.logical_type.clone(),
+                    nullable,
+                    Some(effective_entity),
+                    None,
+                    None,
+                ))
+            } else {
+                Ok(plain_rule(col_meta.logical_type.clone(), nullable))
+            }
+        }
+        ColumnRule::Constant {
+            value,
+            preserve_nulls,
+        } => {
+            crate::constant_literal::parse_constant_literal(&col_meta.logical_type, value)
+                .map_err(|reason| PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`constant` literal invalid for `{}`: {reason}",
+                        col_meta.logical_type
+                    ),
+                })?;
+            let nullable = col_meta.nullable && *preserve_nulls;
+            Ok(plain_rule(col_meta.logical_type.clone(), nullable))
+        }
+        ColumnRule::Categorical {
+            consistent,
+            key_ref,
+            max_categories,
+        } => {
+            require_utf8(table_name, col_meta, "categorical")?;
+            validate_max_categories(*max_categories).map_err(|reason| {
+                PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason,
+                }
+            })?;
+            validate_optional_consistent_key(
+                table_name,
+                col_meta,
+                "categorical",
+                *consistent,
+                key_ref.as_deref(),
+                entity_override,
+                default_entity,
+                entity_keys,
+                required_key_refs,
+            )
+        }
+        ColumnRule::CustomCategorical {
+            values,
+            consistent,
+            key_ref,
+        } => {
+            require_utf8(table_name, col_meta, "custom_categorical")?;
+            validate_custom_categories(values).map_err(|reason| PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason,
+            })?;
+            validate_optional_consistent_key(
+                table_name,
+                col_meta,
+                "custom_categorical",
+                *consistent,
+                key_ref.as_deref(),
+                entity_override,
+                default_entity,
+                entity_keys,
+                required_key_refs,
+            )
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn validate_optional_consistent_key(
+    table_name: &str,
+    col_meta: &ColumnMeta,
+    rule_label: &str,
+    consistent: bool,
+    key_ref: Option<&str>,
+    entity_override: Option<&EntityType>,
+    default_entity: Option<EntityType>,
+    entity_keys: &BTreeMap<EntityType, String>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<ValidatedColumnRule> {
+    if consistent {
+        let kr = key_ref.unwrap_or("");
+        require_key_ref(
+            table_name,
+            &col_meta.name,
+            rule_label,
+            kr,
+            required_key_refs,
+        )?;
+        let preferred = entity_override.cloned().or(default_entity);
+        let (effective, key_col) = if let Some(ent) = preferred {
+            let (resolved_ent, resolved_col) =
+                resolve_entity_key(table_name, &col_meta.name, Some(ent), entity_keys)?;
+            (resolved_ent, Some(resolved_col))
+        } else {
+            (EntityType::Patient, None)
+        };
+        Ok((
+            col_meta.logical_type.clone(),
+            col_meta.nullable,
+            Some(effective),
+            key_col,
+            None,
+        ))
+    } else {
+        if let Some(kr) = key_ref
+            && !kr.trim().is_empty()
+        {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason: format!(
+                    "`{rule_label}` cannot specify `key_ref` when `consistent` is false"
+                ),
+            });
+        }
+        Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
     }
 }
 
@@ -1186,7 +1365,7 @@ fn validate_composite_leaf_rule(
         ColumnRule::JsonMask { .. } | ColumnRule::XmlMask { .. } | ColumnRule::RegexMask { .. } => {
             unreachable!("nested composite masks are rejected before leaf validation")
         }
-        ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null => {}
+        ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null | ColumnRule::Constant { .. } => {}
         ColumnRule::Redact { keep_last, .. } => {
             if *keep_last > MAX_REDACT_KEEP_LAST {
                 return Err(PolicyError::InvalidRule {
@@ -1299,6 +1478,76 @@ fn validate_composite_leaf_rule(
         }
         ColumnRule::Cast(target) => {
             target.validate()?;
+        }
+        ColumnRule::Noise {
+            scale,
+            min,
+            max,
+            consistent,
+            key_ref,
+            ..
+        } => {
+            validate_noise_params(
+                table_name,
+                col_name,
+                Some(location),
+                scale.get(),
+                min.map(crate::model::FiniteF64::get),
+                max.map(crate::model::FiniteF64::get),
+                *consistent,
+                key_ref.as_deref(),
+                required_key_refs,
+            )?;
+            if *consistent && resolved_entity.is_none() {
+                *resolved_entity = Some(
+                    entity_override
+                        .cloned()
+                        .or_else(|| default_entity.cloned())
+                        .unwrap_or(EntityType::Patient),
+                );
+            }
+        }
+        ColumnRule::Categorical { .. } => {
+            unreachable!("nested categorical rules are rejected by leaf validation")
+        }
+        ColumnRule::CustomCategorical {
+            values,
+            consistent,
+            key_ref,
+        } => {
+            validate_custom_categories(values).map_err(|reason| PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!("{reason} (at {location})"),
+            })?;
+            if *consistent {
+                let kr = key_ref.as_deref().unwrap_or("");
+                require_key_ref(
+                    table_name,
+                    col_name,
+                    "custom_categorical",
+                    kr,
+                    required_key_refs,
+                )?;
+                if resolved_entity.is_none() {
+                    *resolved_entity = Some(
+                        entity_override
+                            .cloned()
+                            .or_else(|| default_entity.cloned())
+                            .unwrap_or(EntityType::Patient),
+                    );
+                }
+            } else if let Some(kr) = key_ref.as_deref()
+                && !kr.trim().is_empty()
+            {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`custom_categorical` at {location} cannot specify `key_ref` when `consistent` is false"
+                    ),
+                });
+            }
         }
     }
     Ok(())
@@ -1426,6 +1675,66 @@ fn validate_regex_mask(
         resolved_key_col,
         None,
     ))
+}
+
+const fn is_numeric_logical_type(ty: &LogicalType) -> bool {
+    matches!(
+        ty,
+        LogicalType::Int8
+            | LogicalType::Int16
+            | LogicalType::Int32
+            | LogicalType::Int64
+            | LogicalType::UInt8
+            | LogicalType::Float32
+            | LogicalType::Float64
+            | LogicalType::Decimal { .. }
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn validate_noise_params(
+    table_name: &str,
+    col_name: &str,
+    location: Option<&str>,
+    scale: f64,
+    min: Option<f64>,
+    max: Option<f64>,
+    consistent: bool,
+    key_ref: Option<&str>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<()> {
+    let at = location.map_or_else(String::new, |loc| format!(" at {loc}"));
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!(
+                "`noise`{at} requires a strictly positive finite `scale` (> 0.0); zero scale is a no-op"
+            ),
+        });
+    }
+    if let (Some(lo), Some(hi)) = (min, max)
+        && lo > hi
+    {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!("`noise`{at} `min` bound ({lo}) cannot exceed `max` bound ({hi})"),
+        });
+    }
+    if consistent {
+        let kr = key_ref.unwrap_or("");
+        require_key_ref(table_name, col_name, "noise", kr, required_key_refs)?;
+    } else if let Some(kr) = key_ref
+        && !kr.trim().is_empty()
+    {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!("`noise`{at} cannot specify `key_ref` when `consistent` is false"),
+        });
+    }
+    Ok(())
 }
 
 fn validate_generalize(
@@ -1573,11 +1882,13 @@ mod semi_structured_tests {
                             format_preserving: false,
                         },
                         entity_override: None,
+                        comment: None,
                     },
                     ColumnPolicy {
                         name: col_name.to_owned(),
                         rule,
                         entity_override: None,
+                        comment: None,
                     },
                 ],
                 row_rules: Vec::new(),
@@ -1827,5 +2138,292 @@ mod semi_structured_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn noise_and_constant_rules_validate_types_bounds_keys_and_lower_env() {
+        use crate::constant_literal::parse_constant_literal;
+        use crate::model::{FiniteF64, NoiseMode};
+
+        // FiniteF64 canonicalizes -0.0 to +0.0 for deterministic Eq/Hash/JSON.
+        let neg_zero = FiniteF64::new(-0.0).expect("finite");
+        let pos_zero = FiniteF64::new(0.0).expect("finite");
+        assert_eq!(neg_zero, pos_zero);
+        assert!(FiniteF64::new(f64::NAN).is_none());
+        assert!(FiniteF64::new(f64::INFINITY).is_none());
+
+        // Helper to compile a single column with a given LogicalType and rule.
+        let compile_typed =
+            |env: EnvironmentTag, label: ClassificationLabel, ty: LogicalType, rule: ColumnRule| {
+                let table_id = TableId::new("dbo", "Billing");
+                let meta = TableMeta {
+                    id: table_id.clone(),
+                    columns: vec![
+                        ColumnMeta {
+                            name: "patient_id".to_owned(),
+                            ordinal: 0,
+                            logical_type: LogicalType::Int64,
+                            native_type: NativeType::new("bigint"),
+                            nullable: false,
+                            is_primary_key: true,
+                        },
+                        ColumnMeta {
+                            name: "amount".to_owned(),
+                            ordinal: 1,
+                            logical_type: ty,
+                            native_type: NativeType::new("numeric"),
+                            nullable: true,
+                            is_primary_key: false,
+                        },
+                    ],
+                    primary_key: vec!["patient_id".to_owned()],
+                    foreign_keys: Vec::new(),
+                    estimated_rows: None,
+                    estimated_bytes: None,
+                };
+                let spec = PolicySpec {
+                    subsetting: None,
+                    id: "pol-noise-const".to_owned(),
+                    version: 1,
+                    state: PolicyState::Approved,
+                    environment: env,
+                    tables: vec![TablePolicy {
+                        mode: TableMode::DeIdentify,
+                        table: table_id.clone(),
+                        entity_binding: Some(EntityBinding {
+                            table: table_id,
+                            primary_entity: EntityType::Patient,
+                            key_column: "patient_id".to_owned(),
+                            link_entity: None,
+                        }),
+                        extra_entity_keys: BTreeMap::new(),
+                        columns: vec![
+                            ColumnPolicy {
+                                name: "patient_id".to_owned(),
+                                rule: ColumnRule::Tokenize {
+                                    key_ref: "k1".to_owned(),
+                                    format_preserving: false,
+                                },
+                                entity_override: None,
+                                comment: None,
+                            },
+                            ColumnPolicy {
+                                name: "amount".to_owned(),
+                                rule,
+                                entity_override: None,
+                                comment: None,
+                            },
+                        ],
+                        row_rules: Vec::new(),
+                    }],
+                };
+                let classifications = BTreeMap::from([
+                    ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+                    ("amount".to_owned(), label),
+                ]);
+                PolicyCompiler::compile(&spec, &meta, &classifications)
+            };
+
+        let valid_noise = ColumnRule::Noise {
+            mode: NoiseMode::Multiplicative,
+            scale: FiniteF64::new(0.05).unwrap(),
+            min: Some(FiniteF64::new(0.0).unwrap()),
+            max: Some(FiniteF64::new(50_000.0).unwrap()),
+            consistent: true,
+            key_ref: Some("finance-noise-key".to_owned()),
+            preserve_nulls: true,
+        };
+
+        // Valid across all numeric logical types including Decimal.
+        for ty in [
+            LogicalType::Int8,
+            LogicalType::Int16,
+            LogicalType::Int32,
+            LogicalType::Int64,
+            LogicalType::UInt8,
+            LogicalType::Float32,
+            LogicalType::Float64,
+            LogicalType::decimal(10, 2).unwrap(),
+        ] {
+            let compiled = compile_typed(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::PhiDirect,
+                ty,
+                valid_noise.clone(),
+            )
+            .expect("noise should compile on numeric types");
+            assert!(compiled.required_key_refs.contains("finance-noise-key"));
+        }
+
+        // Rejected on non-numeric types.
+        for ty in [LogicalType::Utf8, LogicalType::Boolean, LogicalType::Date32] {
+            assert!(
+                compile_typed(
+                    EnvironmentTag::LowerEnv,
+                    ClassificationLabel::Public,
+                    ty,
+                    valid_noise.clone()
+                )
+                .is_err(),
+                "noise must reject non-numeric type"
+            );
+        }
+
+        // Zero scale rejected both by compiler validation and by lower-env safety checks.
+        let zero_noise = ColumnRule::Noise {
+            mode: NoiseMode::Additive,
+            scale: FiniteF64::new(0.0).unwrap(),
+            min: None,
+            max: None,
+            consistent: false,
+            key_ref: None,
+            preserve_nulls: true,
+        };
+        assert!(
+            compile_typed(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::PhiDirect,
+                LogicalType::Float64,
+                zero_noise.clone(),
+            )
+            .is_err()
+        );
+        let lower_env_err = enforce_lower_env_rule(
+            EnvironmentTag::LowerEnv,
+            "dbo.Billing",
+            "amount",
+            ClassificationLabel::PhiDirect,
+            &zero_noise,
+        )
+        .expect_err("lower-env guardrail must reject zero-scale noise on PHI");
+        assert!(matches!(
+            lower_env_err,
+            PolicyError::LowerEnvKeepForbidden { .. }
+        ));
+
+        // Zero scale also rejected generally as invalid scale.
+        assert!(
+            compile_typed(
+                EnvironmentTag::ProdAnalytics,
+                ClassificationLabel::Public,
+                LogicalType::Float64,
+                zero_noise
+            )
+            .is_err()
+        );
+
+        // min > max rejected.
+        let bad_bounds = ColumnRule::Noise {
+            mode: NoiseMode::Additive,
+            scale: FiniteF64::new(5.0).unwrap(),
+            min: Some(FiniteF64::new(100.0).unwrap()),
+            max: Some(FiniteF64::new(10.0).unwrap()),
+            consistent: false,
+            key_ref: None,
+            preserve_nulls: true,
+        };
+        assert!(
+            compile_typed(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::Public,
+                LogicalType::Float64,
+                bad_bounds
+            )
+            .is_err()
+        );
+
+        // consistent: true without key_ref rejected; consistent: false with key_ref rejected.
+        let missing_key = ColumnRule::Noise {
+            mode: NoiseMode::Additive,
+            scale: FiniteF64::new(5.0).unwrap(),
+            min: None,
+            max: None,
+            consistent: true,
+            key_ref: None,
+            preserve_nulls: true,
+        };
+        assert!(
+            compile_typed(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::Public,
+                LogicalType::Int32,
+                missing_key
+            )
+            .is_err()
+        );
+        let stray_key = ColumnRule::Noise {
+            mode: NoiseMode::Additive,
+            scale: FiniteF64::new(5.0).unwrap(),
+            min: None,
+            max: None,
+            consistent: false,
+            key_ref: Some("k".to_owned()),
+            preserve_nulls: true,
+        };
+        assert!(
+            compile_typed(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::Public,
+                LogicalType::Int32,
+                stray_key
+            )
+            .is_err()
+        );
+
+        // Constant literal parsing across all 19 LogicalType variants.
+        let valid_literals: Vec<(LogicalType, &str)> = vec![
+            (LogicalType::Boolean, "true"),
+            (LogicalType::Int8, "-42"),
+            (LogicalType::Int16, "1024"),
+            (LogicalType::Int32, "99999"),
+            (LogicalType::Int64, "9000000000"),
+            (LogicalType::UInt8, "255"),
+            (LogicalType::Float32, "3.14"),
+            (LogicalType::Float64, "-0.001"),
+            (LogicalType::decimal(10, 2).unwrap(), "1234.56"),
+            (LogicalType::Utf8, "ACTIVE"),
+            (LogicalType::LargeUtf8, "REDACTED"),
+            (LogicalType::Binary, "deadbeef"),
+            (LogicalType::LargeBinary, "0x0102"),
+            (LogicalType::FixedSizeBinary(4), "0x01020304"),
+            (LogicalType::Date32, "2024-06-15"),
+            (LogicalType::Time64Nanosecond, "12:34:56.789"),
+            (LogicalType::TimestampMicrosecond, "2024-06-15T12:34:56Z"),
+            (
+                LogicalType::TimestampNanosecond,
+                "2024-06-15T12:34:56.123456789Z",
+            ),
+            (LogicalType::Uuid, "550e8400-e29b-41d4-a716-446655440000"),
+        ];
+        for (ty, raw) in valid_literals {
+            parse_constant_literal(&ty, raw)
+                .unwrap_or_else(|e| panic!("expected literal `{raw}` to parse for {ty:?}: {e}"));
+            let compiled = compile_typed(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::PhiDirect,
+                ty,
+                ColumnRule::Constant {
+                    value: raw.to_owned(),
+                    preserve_nulls: true,
+                },
+            )
+            .expect("constant rule should compile");
+            assert_eq!(compiled.policy_id, "pol-noise-const");
+        }
+
+        // Invalid constant literal is rejected without echoing raw literal value.
+        let secret_bad = "SUPER_SECRET_NOT_AN_INT";
+        let err = compile_typed(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            LogicalType::Int32,
+            ColumnRule::Constant {
+                value: secret_bad.to_owned(),
+                preserve_nulls: true,
+            },
+        )
+        .expect_err("invalid int constant must be rejected");
+        assert!(!err.to_string().contains(secret_bad));
     }
 }
