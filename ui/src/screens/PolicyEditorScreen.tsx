@@ -1561,9 +1561,11 @@ function PolicyVersionEditor({
     recommendationsOpen ||
     (initialPanel === 'recommendations' &&
       !panelDismissed &&
-      Boolean(privacySummary && privacySummary.total_recommendations > 0));
+      !isSyncingCoverage &&
+      Boolean(resolvedPrivacySummary && resolvedPrivacySummary.summary.total_recommendations > 0));
 
   const openRecommendationsDrawer = () => {
+    if (isSyncingCoverage || !resolvedPrivacySummary) return;
     setRecommendationsOpenKey((k) => k + 1);
     setRecommendationsOpen(true);
   };
@@ -3574,6 +3576,7 @@ function PolicyVersionEditor({
           canAuthor={canAuthor}
           editable={editable}
           canPreview={canPreview}
+          isSyncing={isSyncingCoverage}
           onClose={closeRecommendationsDrawer}
           onApplyRules={handleApplyRecommendedRules}
         />
