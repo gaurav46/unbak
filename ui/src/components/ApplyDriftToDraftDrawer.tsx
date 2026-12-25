@@ -22,7 +22,11 @@ import type {
   PolicyEnvironment,
   SchemaChange,
 } from '../api/types';
-import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
+import {
+  formatChangeKindLabel,
+  formatClassificationLabel,
+  formatColumnAction,
+} from '../lib/presentation';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { ActionButton, OutlinedButton, Select } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
@@ -55,6 +59,10 @@ const PREVIEW_ROW_ESTIMATE_PX = 80;
 const PREVIEW_LIST_OVERSCAN = 6;
 const PREVIEW_LIST_INITIAL_RECT = { width: 400, height: 360 } as const;
 
+interface ConsolidatedDriftPreviewRow extends DriftPreviewRow {
+  kinds: DriftPreviewRow['change_kind'][];
+}
+
 function previewRowKey(row: DriftPreviewRow): string {
   return row.column_name
     ? `${row.schema_name}.${row.table_name}.${row.column_name}`
@@ -62,15 +70,91 @@ function previewRowKey(row: DriftPreviewRow): string {
 }
 
 function getPreviewRowKey(row: DriftPreviewRow): string {
-  return `${row.change_kind}:${previewRowKey(row)}`;
+  return row.column_name !== null
+    ? `col:${row.schema_name}\0${row.table_name}\0${row.column_name}`
+    : `tbl:${row.schema_name}\0${row.table_name}`;
 }
 
-function getPreviewRowItemClassName(_row: DriftPreviewRow, index: number): string | undefined {
+function unionForbiddenActions(
+  a: readonly ColumnAction[],
+  b: readonly ColumnAction[],
+): ColumnAction[] {
+  const merged = new Set<ColumnAction>(a);
+  for (const action of b) {
+    merged.add(action);
+  }
+  return Array.from(merged);
+}
+
+function mergeDriftPreviewRow(
+  existing: ConsolidatedDriftPreviewRow,
+  incoming: DriftPreviewRow,
+): ConsolidatedDriftPreviewRow {
+  const kinds = existing.kinds.includes(incoming.change_kind)
+    ? existing.kinds
+    : [...existing.kinds, incoming.change_kind];
+
+  const isColumnRemoval =
+    existing.change_kind === 'column_removed' || incoming.change_kind === 'column_removed';
+  const isTableRemoval =
+    existing.change_kind === 'table_removed' || incoming.change_kind === 'table_removed';
+  if (isColumnRemoval || isTableRemoval) {
+    return {
+      ...existing,
+      change_kind: isColumnRemoval ? 'column_removed' : 'table_removed',
+      kinds,
+      type_hint: existing.type_hint ?? incoming.type_hint,
+      classification: existing.classification ?? incoming.classification,
+      existing_rule: existing.existing_rule ?? incoming.existing_rule,
+      default_action: null,
+      forbidden_actions: [],
+      editable: false,
+    };
+  }
+
+  const forbidden_actions = unionForbiddenActions(
+    existing.forbidden_actions,
+    incoming.forbidden_actions,
+  );
+  const existingIsAddition =
+    existing.change_kind === 'column_added' || existing.change_kind === 'table_added';
+  const incomingIsAddition =
+    incoming.change_kind === 'column_added' || incoming.change_kind === 'table_added';
+  if (incomingIsAddition && !existingIsAddition) {
+    return {
+      ...existing,
+      change_kind: incoming.change_kind,
+      kinds,
+      type_hint: existing.type_hint ?? incoming.type_hint,
+      classification: existing.classification ?? incoming.classification,
+      existing_rule: existing.existing_rule ?? incoming.existing_rule,
+      default_action: incoming.default_action ?? existing.default_action,
+      forbidden_actions,
+      editable: incoming.editable || existing.editable,
+    };
+  }
+
+  return {
+    ...existing,
+    kinds,
+    type_hint: existing.type_hint ?? incoming.type_hint,
+    classification: existing.classification ?? incoming.classification,
+    existing_rule: existing.existing_rule ?? incoming.existing_rule,
+    default_action: existing.default_action ?? incoming.default_action,
+    forbidden_actions,
+    editable: existing.editable || incoming.editable,
+  };
+}
+
+function getPreviewRowItemClassName(
+  _row: ConsolidatedDriftPreviewRow,
+  index: number,
+): string | undefined {
   return index > 0 ? 'border-t border-slate-200' : undefined;
 }
 
 interface ApplyDriftPreviewRowProps {
-  row: DriftPreviewRow;
+  row: ConsolidatedDriftPreviewRow;
   rowKey: string;
   currentValue: ColumnAction;
   environment: PolicyEnvironment;
@@ -86,6 +170,7 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
   disabled,
   onActionChange,
 }: ApplyDriftPreviewRowProps) {
+  const actionSelectId = useId();
   const isRemoval = row.change_kind === 'column_removed' || row.change_kind === 'table_removed';
   const isAddition = row.change_kind === 'column_added' || row.change_kind === 'table_added';
   const identifier = row.column_name
@@ -104,20 +189,44 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
       className="px-3.5 py-3 space-y-2 bg-white"
     >
       <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0 flex items-center gap-1.5">
+        <div className="min-w-0 flex items-start gap-1.5">
           {isRemoval ? (
-            <MinusCircle className="h-3.5 w-3.5 text-rose-600 shrink-0" aria-hidden="true" />
+            <MinusCircle className="mt-0.5 h-3.5 w-3.5 text-rose-600 shrink-0" aria-hidden="true" />
           ) : isAddition ? (
-            <PlusCircle className="h-3.5 w-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+            <PlusCircle
+              className="mt-0.5 h-3.5 w-3.5 text-emerald-700 shrink-0"
+              aria-hidden="true"
+            />
           ) : (
-            <RefreshCw className="h-3.5 w-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+            <RefreshCw className="mt-0.5 h-3.5 w-3.5 text-amber-700 shrink-0" aria-hidden="true" />
           )}
-          <span className="font-mono text-xs font-medium text-slate-900 truncate">
-            {identifier}
-          </span>
-          {row.type_hint && (
-            <span className="font-mono text-[11px] text-slate-600 shrink-0">({row.type_hint})</span>
-          )}
+          <div className="min-w-0 space-y-1.5">
+            <div className="min-w-0 flex items-center gap-1.5">
+              <span className="font-mono text-xs font-medium text-slate-900 truncate">
+                {identifier}
+              </span>
+              {row.type_hint && (
+                <span className="font-mono text-[11px] text-slate-600 shrink-0">
+                  ({row.type_hint})
+                </span>
+              )}
+            </div>
+            {row.kinds.length > 1 && (
+              <div
+                data-testid={`apply-drift-row-kinds-${row.column_name ?? row.table_name}`}
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                {row.kinds.map((kind) => (
+                  <span
+                    key={kind}
+                    className="inline-flex items-center rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-700"
+                  >
+                    {formatChangeKindLabel(kind)}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
 
         {isRemoval ? (
@@ -146,11 +255,11 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
       ) : row.editable ? (
         <div className="space-y-1.5 pl-5">
           <div className="flex items-center justify-between gap-3">
-            <label htmlFor={`drift-action-${rowKey}`} className="text-xs text-slate-600">
+            <label htmlFor={actionSelectId} className="text-xs text-slate-600">
               {labelText}
             </label>
             <Select
-              id={`drift-action-${rowKey}`}
+              id={actionSelectId}
               aria-label={`${labelText} for ${identifier}`}
               value={currentValue}
               disabled={disabled}
@@ -263,7 +372,20 @@ function ApplyDriftToDraftDrawerContent({
       : (targetPolicy.latest_approved_version ??
         (targetPolicy.latest_version > 0 ? targetPolicy.latest_version : null));
   const nextDraftVersion = targetPolicy.latest_version + 1;
-  const previewRows = previewQuery.data?.rows ?? [];
+  const previewRows = useMemo<ConsolidatedDriftPreviewRow[]>(() => {
+    const rawRows = previewQuery.data?.rows ?? [];
+    const rowMap = new Map<string, ConsolidatedDriftPreviewRow>();
+    for (const row of rawRows) {
+      const targetKey = getPreviewRowKey(row);
+      const existing = rowMap.get(targetKey);
+      if (existing) {
+        rowMap.set(targetKey, mergeDriftPreviewRow(existing, row));
+      } else {
+        rowMap.set(targetKey, { ...row, kinds: [row.change_kind] });
+      }
+    }
+    return Array.from(rowMap.values());
+  }, [previewQuery.data?.rows]);
 
   const isPreviewLoading = previewQuery.isPending && !previewQuery.isError;
   const canSubmit =
@@ -295,11 +417,15 @@ function ApplyDriftToDraftDrawerContent({
     if (!previewQuery.data || !canSubmit) return;
     setSubmitError(null);
     const columnOverrides: ApplyDriftColumnOverride[] = [];
-    for (const row of previewQuery.data.rows) {
+    const seenOverrideKeys = new Set<string>();
+    for (const row of previewRows) {
       if (!row.editable || !row.column_name) continue;
       const key = previewRowKey(row);
       const chosenAction = actionOverrides[key];
       if (!chosenAction) continue;
+      const overrideKey = `${row.schema_name}\0${row.table_name}\0${row.column_name}`;
+      if (seenOverrideKeys.has(overrideKey)) continue;
+      seenOverrideKeys.add(overrideKey);
       columnOverrides.push({
         schema_name: row.schema_name,
         table_name: row.table_name,
