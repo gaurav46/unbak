@@ -21,6 +21,7 @@ import type {
 } from '../api/types';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import type { RealtimeConnectionState } from '../lib/realtime/types';
+import { useHoverFocusTooltip } from '../lib/useHoverFocusTooltip';
 import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
 import { LoadingStatus } from './LiveStatusRegion';
 import { OutlinedButton } from './FormControls';
@@ -411,10 +412,13 @@ export function PipelineSyncStatusPanel({
   const activeIsFetching =
     activeTab === 'timeline' ? timelineQuery.isFetching : summaryQuery.isFetching;
   const liveNowMs = useLiveClock(activeUpdatedAt > 0, 1_000);
-  const [hoveredStreamsIndex, setHoveredStreamsIndex] = useState<number | null>(null);
-  const [hoveredRowsIndex, setHoveredRowsIndex] = useState<number | null>(null);
+  const runsCount = summaryQuery.data?.runs.length ?? 0;
+  const streamsTooltip = useHoverFocusTooltip({ itemCount: runsCount });
+  const rowsTooltip = useHoverFocusTooltip({ itemCount: runsCount });
   const patternBaseId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const failedHatchPatternId = `rows-failed-hatch-${patternBaseId}`;
+  const streamsTooltipId = useId();
+  const rowsTooltipId = useId();
   const syncTabId = `pipeline-sync-tab-${patternBaseId}`;
   const timelineTabId = `pipeline-timeline-tab-${patternBaseId}`;
   const syncPanelId = `pipeline-sync-tabpanel-${patternBaseId}`;
@@ -458,7 +462,7 @@ export function PipelineSyncStatusPanel({
   const showStatusStrip =
     activeTab === 'timeline'
       ? !timelineQuery.isPending && !timelineQuery.isError
-      : !summaryQuery.isPending && !summaryQuery.isError;
+      : !summaryQuery.isPending && !(summaryQuery.isError && !summaryQuery.data);
 
   const panelHeader = (
     <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
@@ -473,7 +477,9 @@ export function PipelineSyncStatusPanel({
           role="tab"
           aria-selected={activeTab === 'sync_status'}
           aria-controls={
-            activeTab === 'sync_status' && !summaryQuery.isPending && !summaryQuery.isError
+            activeTab === 'sync_status' &&
+            !summaryQuery.isPending &&
+            !(summaryQuery.isError && !summaryQuery.data)
               ? syncPanelId
               : undefined
           }
@@ -790,7 +796,7 @@ export function PipelineSyncStatusPanel({
     );
   }
 
-  if (summaryQuery.isError) {
+  if (summaryQuery.isError && !summaryQuery.data) {
     return (
       <div className="border-t border-slate-200 pt-4 space-y-4">
         {panelHeader}
@@ -805,6 +811,19 @@ export function PipelineSyncStatusPanel({
     );
   }
 
+  const refreshErrorBanner =
+    summaryQuery.isError && summary ? (
+      <QueryErrorBanner
+        tone="warning"
+        compact
+        title="Unable to refresh sync summary. Showing last known data."
+        error={summaryQuery.error}
+        onRetry={handleManualRefresh}
+        isRetrying={summaryQuery.isFetching}
+        testId={`pipeline-sync-summary-refresh-error-${pipelineId}`}
+      />
+    ) : null;
+
   if (!summary || summary.runs.length === 0) {
     return (
       <div
@@ -812,6 +831,7 @@ export function PipelineSyncStatusPanel({
         className="border-t border-slate-200 pt-4 space-y-4"
       >
         {panelHeader}
+        {refreshErrorBanner}
         <div
           id={syncPanelId}
           role="tabpanel"
@@ -844,16 +864,18 @@ export function PipelineSyncStatusPanel({
   const slotWidth = svgWidth / Math.max(runs.length, 1);
   const barWidth = Math.min(30, Math.max(14, slotWidth * 0.52));
 
+  const activeStreamsIndex = streamsTooltip.activeIndex;
+  const activeRowsIndex = rowsTooltip.activeIndex;
   const activeStreamsRun =
-    hoveredStreamsIndex !== null && hoveredStreamsIndex < runs.length
-      ? runs[hoveredStreamsIndex]
+    activeStreamsIndex !== null && activeStreamsIndex < runs.length
+      ? runs[activeStreamsIndex]
       : null;
   const activeRowsRun =
-    hoveredRowsIndex !== null && hoveredRowsIndex < runs.length ? runs[hoveredRowsIndex] : null;
+    activeRowsIndex !== null && activeRowsIndex < runs.length ? runs[activeRowsIndex] : null;
   const streamsTooltipAnchorPct =
-    hoveredStreamsIndex !== null ? tooltipAnchorPercent(hoveredStreamsIndex, runs.length) : 50;
+    activeStreamsIndex !== null ? tooltipAnchorPercent(activeStreamsIndex, runs.length) : 50;
   const rowsTooltipAnchorPct =
-    hoveredRowsIndex !== null ? tooltipAnchorPercent(hoveredRowsIndex, runs.length) : 50;
+    activeRowsIndex !== null ? tooltipAnchorPercent(activeRowsIndex, runs.length) : 50;
 
   return (
     <div
@@ -861,6 +883,7 @@ export function PipelineSyncStatusPanel({
       className="border-t border-slate-200 pt-4 space-y-5"
     >
       {panelHeader}
+      {refreshErrorBanner}
 
       <div id={syncPanelId} role="tabpanel" aria-labelledby={syncTabId} className="space-y-5">
         {/* Side-by-side inline SVG bar charts */}
@@ -886,13 +909,16 @@ export function PipelineSyncStatusPanel({
             <div className="relative pt-9">
               {activeStreamsRun && (
                 <div
+                  id={streamsTooltipId}
                   role="tooltip"
                   data-testid={`streams-chart-tooltip-${pipelineId}`}
+                  onMouseEnter={streamsTooltip.onTooltipMouseEnter}
+                  onMouseLeave={streamsTooltip.onTooltipMouseLeave}
                   style={{
                     left: `${streamsTooltipAnchorPct}%`,
                     transform: `translateX(-${streamsTooltipAnchorPct}%)`,
                   }}
-                  className="pointer-events-none absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
+                  className="absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
                 >
                   <span>{formatShortRunId(activeStreamsRun.run_id)}</span>
                   <span aria-hidden="true">·</span>
@@ -931,7 +957,8 @@ export function PipelineSyncStatusPanel({
                   const x = cx - barWidth / 2;
                   const total = run.tables_total;
                   const isSelected = selectedRunId === run.run_id;
-                  const isHovered = hoveredStreamsIndex === idx;
+                  const isHovered = activeStreamsIndex === idx;
+                  const hasStreamsTooltip = activeStreamsRun !== null && isHovered;
 
                   const barTotalHeight = plotHeight;
                   const syncedHeight = total > 0 ? (run.tables_synced / total) * barTotalHeight : 0;
@@ -942,7 +969,7 @@ export function PipelineSyncStatusPanel({
                   const failedY = syncedY - failedHeight;
                   const otherY = plotTop;
 
-                  const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.tables_synced} of ${total} tables synced, ${run.tables_failed} failed, status ${run.status}. Click to open run details.`;
+                  const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.tables_synced} of ${total} tables synced, ${run.tables_failed} failed, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`;
 
                   return (
                     <g
@@ -951,16 +978,15 @@ export function PipelineSyncStatusPanel({
                       tabIndex={0}
                       aria-pressed={isSelected}
                       aria-label={ariaLabel}
+                      aria-describedby={hasStreamsTooltip ? streamsTooltipId : undefined}
                       data-testid={`streams-bar-${run.run_id}`}
                       className="cursor-pointer focus-ring-visible"
                       onClick={() => onSelectRun(run.run_id)}
                       onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
-                      onMouseEnter={() => setHoveredStreamsIndex(idx)}
-                      onMouseLeave={() =>
-                        setHoveredStreamsIndex((cur) => (cur === idx ? null : cur))
-                      }
-                      onFocus={() => setHoveredStreamsIndex(idx)}
-                      onBlur={() => setHoveredStreamsIndex((cur) => (cur === idx ? null : cur))}
+                      onMouseEnter={() => streamsTooltip.onTriggerMouseEnter(idx)}
+                      onMouseLeave={() => streamsTooltip.onTriggerMouseLeave(idx)}
+                      onFocus={() => streamsTooltip.onTriggerFocus(idx)}
+                      onBlur={() => streamsTooltip.onTriggerBlur(idx)}
                     >
                       {(isHovered || isSelected) && (
                         <rect
@@ -1074,13 +1100,16 @@ export function PipelineSyncStatusPanel({
             <div className="relative pt-9">
               {activeRowsRun && (
                 <div
+                  id={rowsTooltipId}
                   role="tooltip"
                   data-testid={`rows-chart-tooltip-${pipelineId}`}
+                  onMouseEnter={rowsTooltip.onTooltipMouseEnter}
+                  onMouseLeave={rowsTooltip.onTooltipMouseLeave}
                   style={{
                     left: `${rowsTooltipAnchorPct}%`,
                     transform: `translateX(-${rowsTooltipAnchorPct}%)`,
                   }}
-                  className="pointer-events-none absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
+                  className="absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
                 >
                   <span>{formatShortRunId(activeRowsRun.run_id)}</span>
                   <span aria-hidden="true">·</span>
@@ -1136,7 +1165,8 @@ export function PipelineSyncStatusPanel({
                   const cx = slotWidth * idx + slotWidth / 2;
                   const x = cx - barWidth / 2;
                   const isSelected = selectedRunId === run.run_id;
-                  const isHovered = hoveredRowsIndex === idx;
+                  const isHovered = activeRowsIndex === idx;
+                  const hasRowsTooltip = activeRowsRun !== null && isHovered;
                   const isFailed = run.status === 'failed';
                   const ratio = maxRows > 0 ? run.rows_out / maxRows : 0;
                   const barHeight = Math.max(6, Math.round(ratio * plotHeight));
@@ -1151,14 +1181,15 @@ export function PipelineSyncStatusPanel({
                       tabIndex={0}
                       aria-pressed={isSelected}
                       aria-label={ariaLabel}
+                      aria-describedby={hasRowsTooltip ? rowsTooltipId : undefined}
                       data-testid={`rows-bar-${run.run_id}`}
                       className="cursor-pointer focus-ring-visible"
                       onClick={() => onSelectRun(run.run_id)}
                       onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
-                      onMouseEnter={() => setHoveredRowsIndex(idx)}
-                      onMouseLeave={() => setHoveredRowsIndex((cur) => (cur === idx ? null : cur))}
-                      onFocus={() => setHoveredRowsIndex(idx)}
-                      onBlur={() => setHoveredRowsIndex((cur) => (cur === idx ? null : cur))}
+                      onMouseEnter={() => rowsTooltip.onTriggerMouseEnter(idx)}
+                      onMouseLeave={() => rowsTooltip.onTriggerMouseLeave(idx)}
+                      onFocus={() => rowsTooltip.onTriggerFocus(idx)}
+                      onBlur={() => rowsTooltip.onTriggerBlur(idx)}
                     >
                       {(isHovered || isSelected) && (
                         <rect

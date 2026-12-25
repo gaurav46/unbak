@@ -8622,7 +8622,10 @@ export const handlers: HttpHandler[] = [
       const preRunFreshnessCheckEnabled =
         body.pre_run_freshness_check_enabled ?? driftPolicy !== 'warn';
       const sink = state.sinks.find((s) => s.id === body.sink_id);
-      const destMode = body.destination_namespace_mode ?? defaultNamespaceModeForSink(sink);
+      const destMode =
+        body.destination_namespace_mode ??
+        defaultNamespaceModeForSink(sink) ??
+        'destination_defined';
       const destFormat =
         destMode === 'custom' ? body.destination_namespace_format?.trim() || null : null;
       const destPrefix = body.destination_table_prefix?.trim() || null;

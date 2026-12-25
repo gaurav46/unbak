@@ -90,10 +90,8 @@ async function writeToClipboard(
  * and explicit timer/state reset.
  */
 export function useCopyFeedback<TKey extends string = string>(
-  optionsOrResetMs?: number | UseCopyFeedbackOptions<TKey>,
+  options: UseCopyFeedbackOptions<TKey> = {},
 ): UseCopyFeedbackResult<TKey> {
-  const options: UseCopyFeedbackOptions<TKey> =
-    typeof optionsOrResetMs === 'number' ? { resetMs: optionsOrResetMs } : (optionsOrResetMs ?? {});
   const resetMs = options.resetMs ?? DEFAULT_RESET_MS;
   const allowExecCommandFallback = options.allowExecCommandFallback ?? false;
   const resetStatusOnTimeout = options.resetStatusOnTimeout ?? false;

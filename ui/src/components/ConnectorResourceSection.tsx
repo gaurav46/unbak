@@ -1,9 +1,18 @@
-import { useRef, type ComponentType, type ReactNode, type RefObject } from 'react';
-import { Loader2, Plus, Trash2 } from 'lucide-react';
+import {
+  useRef,
+  useState,
+  type ComponentType,
+  type FocusEvent,
+  type ReactNode,
+  type RefObject,
+} from 'react';
+import { BookOpen, Loader2, Plus, Trash2 } from 'lucide-react';
 import type { SecretRef } from '../api/types';
+import { isGuideSectionId, type GuideSectionId } from '../lib/connectorSetupGuides';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { AsyncSection } from './AsyncSection';
 import { TestResultBox } from './ConnectorFormFields';
+import { useSetupGuideVisibility } from './ConnectorSetupGuidePanel';
 import { EmptyState, type EmptyStateIconComponent } from './EmptyState';
 import { ActionButton, FormErrorSummary, OutlinedButton } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
@@ -39,12 +48,29 @@ interface ConnectorEmptyStateConfig {
   secondaryAction?: ReactNode;
 }
 
+interface ConnectorSetupGuideRenderProps<TForm> {
+  id: string;
+  mode: 'add' | 'edit';
+  value: TForm;
+  activeSection: GuideSectionId | null;
+  onSelectSection: (sectionId: GuideSectionId) => void;
+}
+
+function readFocusedGuideSection(event: FocusEvent<HTMLElement>): GuideSectionId | null {
+  const target = event.target;
+  if (!(target instanceof Element)) return null;
+  const region = target.closest<HTMLElement>('[data-guide-section]');
+  const section = region?.dataset.guideSection;
+  return isGuideSectionId(section) ? section : null;
+}
+
 export interface ConnectorResourceSectionProps<
   TItem extends ConnectorResourceItem,
   TForm extends { secretId: string },
 > {
   headingId: string;
   headingRef?: RefObject<HTMLHeadingElement | null>;
+  className?: string;
   title: string;
   subtitle: string;
   headerIcon: EmptyStateIconComponent;
@@ -71,6 +97,8 @@ export interface ConnectorResourceSectionProps<
   crud: ConnectorResourceCrudState<TItem, TForm>;
   selectedItemId?: string | null;
   renderFields: (props: ConnectorFieldRenderProps<TForm>) => ReactNode;
+  renderSetupGuide?: (props: ConnectorSetupGuideRenderProps<TForm>) => ReactNode;
+  getAutoHighlightSection?: (prev: TForm, next: TForm) => GuideSectionId | null;
   renderRowExtra?: (item: TItem) => ReactNode;
   onRequestDelete: (item: TItem) => void;
   onCreateSecret: (mode: 'add' | 'edit') => void;
@@ -132,7 +160,10 @@ function ConnectorResourceRow<
   keysById,
   crud,
   renderFields,
+  renderSetupGuide,
+  getAutoHighlightSection,
   renderRowExtra,
+  isGuideVisible,
   onRequestDelete,
   onCreateSecret,
   onCreateSshTunnelSecret,
@@ -151,13 +182,26 @@ function ConnectorResourceRow<
   keysById: Map<string, SecretRef>;
   crud: ConnectorResourceCrudState<TItem, TForm>;
   renderFields: (props: ConnectorFieldRenderProps<TForm>) => ReactNode;
+  renderSetupGuide?: (props: ConnectorSetupGuideRenderProps<TForm>) => ReactNode;
+  getAutoHighlightSection?: (prev: TForm, next: TForm) => GuideSectionId | null;
   renderRowExtra?: (item: TItem) => ReactNode;
+  isGuideVisible: boolean;
   onRequestDelete: (item: TItem) => void;
   onCreateSecret: (mode: 'add' | 'edit') => void;
   onCreateSshTunnelSecret?: (mode: 'add' | 'edit') => void;
 }) {
   const rowTestButtonRef = useRef<HTMLButtonElement | null>(null);
   const editTestButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [editActiveSection, setEditActiveSection] = useState<GuideSectionId | null>(null);
+  const editGuideId = `edit-${idPrefix}-${item.id}-setup-guide`;
+
+  const handleEditFormChange = (next: TForm) => {
+    const autoSection = getAutoHighlightSection?.(crud.editForm, next) ?? null;
+    if (autoSection) {
+      setEditActiveSection(autoSection);
+    }
+    crud.handleEditFormChange(next);
+  };
 
   const isEditing = crud.editingId === item.id;
   const isProbingRow = crud.probingId === item.id;
@@ -285,68 +329,103 @@ function ConnectorResourceRow<
 
           {isEditOpen && (
             <div {...panelProps}>
-              <form
-                onSubmit={(e) => crud.handleSaveEdit(e, item.id)}
-                noValidate
-                aria-label={`${editFormAriaLabel} ${item.name}`}
-                className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80 p-4 space-y-3.5"
-              >
-                {renderFields({
-                  mode: 'edit',
-                  idPrefix: `edit-${idPrefix}-${item.id}`,
-                  value: crud.editForm,
-                  onChange: crud.handleEditFormChange,
-                  fieldErrors: crud.editFieldErrors,
-                  onCreateSecret: () => onCreateSecret('edit'),
-                  onCreateSshTunnelSecret: onCreateSshTunnelSecret
-                    ? () => onCreateSshTunnelSecret('edit')
-                    : undefined,
-                })}
-                <FormErrorSummary error={crud.editError} />
-                {crud.editProbe && (
-                  <TestResultBox
-                    result={crud.editProbe}
-                    onDismiss={crud.dismissEditProbe}
-                    returnFocusRef={editTestButtonRef}
-                    onRetry={crud.handleTestEdit}
-                    retrying={crud.isTesting}
-                    onSaveWithoutLiveVerification={() =>
-                      void crud.handleSaveEditWithoutLiveVerification(item.id)
-                    }
-                    savingWithoutLiveVerification={crud.isUpdating}
-                  />
-                )}
-                <div className="flex flex-wrap justify-end gap-2 pt-1">
-                  <OutlinedButton
-                    onClick={crud.handleCancelEdit}
-                    disabled={crud.isTesting || crud.isUpdating}
-                    className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+              <div className="mt-3.5 rounded-lg border border-slate-200 bg-slate-50/80">
+                <div className="grid grid-cols-1 lg:grid-cols-12">
+                  <div
+                    className={`min-w-0 p-4 ${
+                      renderSetupGuide && isGuideVisible ? 'lg:col-span-7' : 'lg:col-span-12'
+                    }`}
                   >
-                    Cancel
-                  </OutlinedButton>
-                  <OutlinedButton
-                    ref={editTestButtonRef}
-                    onClick={crud.handleTestEdit}
-                    disabled={isSample || crud.isTesting || crud.isUpdating}
-                    disabledReason={isSample ? sampleTestDisabledReason : undefined}
-                    className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                  >
-                    {crud.isTesting && (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    {renderSetupGuide && (
+                      <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-semibold text-slate-900 truncate">
+                          {editFormAriaLabel}
+                        </h3>
+                        <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 shrink-0">
+                          Editing
+                        </span>
+                      </div>
                     )}
-                    {testButtonLabel}
-                  </OutlinedButton>
-                  <ActionButton
-                    type="submit"
-                    disabled={crud.isTesting}
-                    pending={crud.isUpdating}
-                    pendingLabel="Saving…"
-                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                  >
-                    Save Changes
-                  </ActionButton>
+                    <form
+                      onSubmit={(e) => crud.handleSaveEdit(e, item.id)}
+                      onFocusCapture={(e) => {
+                        const focused = readFocusedGuideSection(e);
+                        if (focused) setEditActiveSection(focused);
+                      }}
+                      noValidate
+                      aria-label={`${editFormAriaLabel} ${item.name}`}
+                      className="space-y-3.5"
+                    >
+                      {renderFields({
+                        mode: 'edit',
+                        idPrefix: `edit-${idPrefix}-${item.id}`,
+                        value: crud.editForm,
+                        onChange: handleEditFormChange,
+                        fieldErrors: crud.editFieldErrors,
+                        onCreateSecret: () => onCreateSecret('edit'),
+                        onCreateSshTunnelSecret: onCreateSshTunnelSecret
+                          ? () => onCreateSshTunnelSecret('edit')
+                          : undefined,
+                      })}
+                      <FormErrorSummary error={crud.editError} />
+                      {crud.editProbe && (
+                        <TestResultBox
+                          result={crud.editProbe}
+                          onDismiss={crud.dismissEditProbe}
+                          returnFocusRef={editTestButtonRef}
+                          onRetry={crud.handleTestEdit}
+                          retrying={crud.isTesting}
+                          onSaveWithoutLiveVerification={() =>
+                            void crud.handleSaveEditWithoutLiveVerification(item.id)
+                          }
+                          savingWithoutLiveVerification={crud.isUpdating}
+                        />
+                      )}
+                      <div className="flex flex-wrap justify-end gap-2 pt-1">
+                        <OutlinedButton
+                          onClick={crud.handleCancelEdit}
+                          disabled={crud.isTesting || crud.isUpdating}
+                          className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                        >
+                          Cancel
+                        </OutlinedButton>
+                        <OutlinedButton
+                          ref={editTestButtonRef}
+                          onClick={crud.handleTestEdit}
+                          disabled={isSample || crud.isTesting || crud.isUpdating}
+                          disabledReason={isSample ? sampleTestDisabledReason : undefined}
+                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                        >
+                          {crud.isTesting && (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          )}
+                          {testButtonLabel}
+                        </OutlinedButton>
+                        <ActionButton
+                          type="submit"
+                          disabled={crud.isTesting}
+                          pending={crud.isUpdating}
+                          pendingLabel="Saving…"
+                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                        >
+                          Save Changes
+                        </ActionButton>
+                      </div>
+                    </form>
+                  </div>
+                  {renderSetupGuide && isGuideVisible && (
+                    <div className="lg:col-span-5 min-w-0 border-t lg:border-t-0 lg:border-l border-slate-200 bg-white rounded-b-lg lg:rounded-bl-none lg:rounded-r-lg">
+                      {renderSetupGuide({
+                        id: editGuideId,
+                        mode: 'edit',
+                        value: crud.editForm,
+                        activeSection: editActiveSection,
+                        onSelectSection: setEditActiveSection,
+                      })}
+                    </div>
+                  )}
                 </div>
-              </form>
+              </div>
             </div>
           )}
         </div>
@@ -361,6 +440,7 @@ export function ConnectorResourceSection<
 >({
   headingId,
   headingRef,
+  className,
   title,
   subtitle,
   headerIcon: HeaderIcon,
@@ -387,17 +467,36 @@ export function ConnectorResourceSection<
   crud,
   selectedItemId,
   renderFields,
+  renderSetupGuide,
+  getAutoHighlightSection,
   renderRowExtra,
   onRequestDelete,
   onCreateSecret,
   onCreateSshTunnelSecret,
 }: ConnectorResourceSectionProps<TItem, TForm>) {
   const addTestButtonRef = useRef<HTMLButtonElement | null>(null);
+  const { isGuideVisible, toggleGuideVisibility } = useSetupGuideVisibility();
+  const [addActiveSection, setAddActiveSection] = useState<GuideSectionId | null>(null);
+  const addGuideId = `add-${idPrefix}-setup-guide`;
+  const isAnyFormOpen = crud.showForm || crud.editingId !== null;
+  const controlledGuideId = crud.showForm
+    ? addGuideId
+    : crud.editingId !== null
+      ? `edit-${idPrefix}-${crud.editingId}-setup-guide`
+      : undefined;
+
+  const handleAddFormChange = (next: TForm) => {
+    const autoSection = getAutoHighlightSection?.(crud.addForm, next) ?? null;
+    if (autoSection) {
+      setAddActiveSection(autoSection);
+    }
+    crud.handleAddFormChange(next);
+  };
 
   return (
     <section
       aria-labelledby={headingId}
-      className="rounded-xl border border-slate-200 bg-white shadow-xs"
+      className={`rounded-xl border border-slate-200 bg-white shadow-xs${className ? ` ${className}` : ''}`}
     >
       <InlineDisclosure open={crud.showForm} onOpenChange={crud.handleAddDisclosureChange}>
         {({ open, triggerProps, panelProps, toggle }) => (
@@ -417,80 +516,125 @@ export function ConnectorResourceSection<
                   <p className="text-xs text-slate-500">{subtitle}</p>
                 </div>
               </div>
-              <ActionButton
-                {...triggerProps}
-                disabled={!canRegister}
-                disabledReason={`Registering ${resourcePluralLabel} requires the Operator or Admin role.`}
-                onClick={toggle}
-                icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
-              >
-                {addButtonLabel}
-              </ActionButton>
+              <div className="flex items-center gap-2 shrink-0">
+                {renderSetupGuide && isAnyFormOpen && (
+                  <button
+                    type="button"
+                    onClick={toggleGuideVisibility}
+                    aria-expanded={isGuideVisible}
+                    aria-controls={isGuideVisible ? controlledGuideId : undefined}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-outline bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 hover:text-slate-900 focus-ring-visible transition-colors whitespace-nowrap shrink-0"
+                  >
+                    <BookOpen className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
+                    <span>{isGuideVisible ? 'Hide Guide' : 'Show Guide'}</span>
+                  </button>
+                )}
+                <ActionButton
+                  {...triggerProps}
+                  disabled={!canRegister}
+                  disabledReason={`Registering ${resourcePluralLabel} requires the Operator or Admin role.`}
+                  onClick={toggle}
+                  icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                  className="rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                >
+                  {addButtonLabel}
+                </ActionButton>
+              </div>
             </div>
 
             {open && (
-              <div {...panelProps}>
-                <form
-                  onSubmit={crud.handleCreate}
-                  noValidate
-                  className="border-b border-slate-200 bg-slate-50 px-5 py-4 space-y-3.5"
-                  aria-label={addFormAriaLabel}
-                >
-                  {renderFields({
-                    mode: 'add',
-                    idPrefix: `add-${idPrefix}`,
-                    value: crud.addForm,
-                    onChange: crud.handleAddFormChange,
-                    fieldErrors: crud.addFieldErrors,
-                    onCreateSecret: () => onCreateSecret('add'),
-                    onCreateSshTunnelSecret: onCreateSshTunnelSecret
-                      ? () => onCreateSshTunnelSecret('add')
-                      : undefined,
-                  })}
-                  <FormErrorSummary error={crud.addError} />
-                  {crud.addProbe && (
-                    <TestResultBox
-                      result={crud.addProbe}
-                      onDismiss={crud.dismissAddProbe}
-                      returnFocusRef={addTestButtonRef}
-                      onRetry={crud.handleTestAdd}
-                      retrying={crud.isTesting}
-                      onSaveWithoutLiveVerification={() =>
-                        void crud.handleCreateWithoutLiveVerification()
-                      }
-                      savingWithoutLiveVerification={crud.isCreating}
-                    />
-                  )}
-                  <div className="flex flex-wrap justify-end gap-2">
-                    <OutlinedButton
-                      onClick={() => crud.handleAddDisclosureChange(false)}
-                      className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+              <div {...panelProps} className="border-b border-slate-200 bg-slate-50">
+                <div className="grid grid-cols-1 lg:grid-cols-12">
+                  <div
+                    className={`min-w-0 px-5 py-4 ${
+                      renderSetupGuide && isGuideVisible ? 'lg:col-span-7' : 'lg:col-span-12'
+                    }`}
+                  >
+                    {renderSetupGuide && (
+                      <div className="mb-3.5 flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-semibold text-slate-900">{addFormAriaLabel}</h3>
+                        <span className="rounded-full bg-indigo-100 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 shrink-0">
+                          New
+                        </span>
+                      </div>
+                    )}
+                    <form
+                      onSubmit={crud.handleCreate}
+                      onFocusCapture={(e) => {
+                        const focused = readFocusedGuideSection(e);
+                        if (focused) setAddActiveSection(focused);
+                      }}
+                      noValidate
+                      className="space-y-3.5"
+                      aria-label={addFormAriaLabel}
                     >
-                      Cancel
-                    </OutlinedButton>
-                    <OutlinedButton
-                      ref={addTestButtonRef}
-                      onClick={crud.handleTestAdd}
-                      disabled={crud.isTesting || crud.isCreating}
-                      className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
-                    >
-                      {crud.isTesting && (
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                      {renderFields({
+                        mode: 'add',
+                        idPrefix: `add-${idPrefix}`,
+                        value: crud.addForm,
+                        onChange: handleAddFormChange,
+                        fieldErrors: crud.addFieldErrors,
+                        onCreateSecret: () => onCreateSecret('add'),
+                        onCreateSshTunnelSecret: onCreateSshTunnelSecret
+                          ? () => onCreateSshTunnelSecret('add')
+                          : undefined,
+                      })}
+                      <FormErrorSummary error={crud.addError} />
+                      {crud.addProbe && (
+                        <TestResultBox
+                          result={crud.addProbe}
+                          onDismiss={crud.dismissAddProbe}
+                          returnFocusRef={addTestButtonRef}
+                          onRetry={crud.handleTestAdd}
+                          retrying={crud.isTesting}
+                          onSaveWithoutLiveVerification={() =>
+                            void crud.handleCreateWithoutLiveVerification()
+                          }
+                          savingWithoutLiveVerification={crud.isCreating}
+                        />
                       )}
-                      {testButtonLabel}
-                    </OutlinedButton>
-                    <ActionButton
-                      type="submit"
-                      disabled={crud.isTesting}
-                      pending={crud.isCreating}
-                      pendingLabel="Saving…"
-                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-                    >
-                      {saveAddButtonLabel}
-                    </ActionButton>
+                      <div className="flex flex-wrap justify-end gap-2">
+                        <OutlinedButton
+                          onClick={() => crud.handleAddDisclosureChange(false)}
+                          className="rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                        >
+                          Cancel
+                        </OutlinedButton>
+                        <OutlinedButton
+                          ref={addTestButtonRef}
+                          onClick={crud.handleTestAdd}
+                          disabled={crud.isTesting || crud.isCreating}
+                          className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium hover:bg-slate-100"
+                        >
+                          {crud.isTesting && (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          )}
+                          {testButtonLabel}
+                        </OutlinedButton>
+                        <ActionButton
+                          type="submit"
+                          disabled={crud.isTesting}
+                          pending={crud.isCreating}
+                          pendingLabel="Saving…"
+                          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                        >
+                          {saveAddButtonLabel}
+                        </ActionButton>
+                      </div>
+                    </form>
                   </div>
-                </form>
+                  {renderSetupGuide && isGuideVisible && (
+                    <div className="lg:col-span-5 min-w-0 border-t lg:border-t-0 lg:border-l border-slate-200 bg-white">
+                      {renderSetupGuide({
+                        id: addGuideId,
+                        mode: 'add',
+                        value: crud.addForm,
+                        activeSection: addActiveSection,
+                        onSelectSection: setAddActiveSection,
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </>
@@ -549,7 +693,10 @@ export function ConnectorResourceSection<
               keysById={keysById}
               crud={crud}
               renderFields={renderFields}
+              renderSetupGuide={renderSetupGuide}
+              getAutoHighlightSection={getAutoHighlightSection}
               renderRowExtra={renderRowExtra}
+              isGuideVisible={isGuideVisible}
               onRequestDelete={onRequestDelete}
               onCreateSecret={onCreateSecret}
               onCreateSshTunnelSecret={onCreateSshTunnelSecret}

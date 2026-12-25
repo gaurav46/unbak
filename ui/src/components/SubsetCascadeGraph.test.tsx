@@ -3,6 +3,7 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { TableSubsetEstimate } from '../api/types';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import type { SubsetGraphPreview, SubsetPreviewRole } from '../lib/subsetGraph';
 import { layoutSubsetGraph } from '../lib/subsetGraphLayout';
 import { setSubsetGraphRenderObserver, SubsetCascadeGraph } from './SubsetCascadeGraph';
@@ -519,6 +520,180 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
     });
     expect(firstBtnRef.current).toBe(virtualActionBtn);
   });
+
+  it('makes the canvas inert and skips obscured table node buttons in Tab order when zero tables match', async () => {
+    const user = userEvent.setup();
+    const onClearFilters = vi.fn();
+
+    const { rerender } = render(
+      <>
+        <button type="button">Before graph</button>
+        <GraphHarness
+          activeRoleFilter="downstream"
+          roleFilterLabel="Downstream FK"
+          searchQuery="invoices_v2"
+          onClearFilters={onClearFilters}
+        />
+      </>,
+    );
+
+    const canvas = document.querySelector<HTMLDivElement>(
+      '[aria-label="Foreign-key cascade diagram canvas"]',
+    );
+    expect(canvas).not.toBeNull();
+    expect(canvas).toHaveAttribute('inert');
+    expect(canvas).not.toHaveAttribute('tabindex');
+
+    for (const tableId of ['dbo.Patients', 'dbo.Encounters', 'dbo.Payments']) {
+      expect(screen.getByTestId(`subset-graph-node-${tableId}`)).toHaveAttribute('tabindex', '-1');
+    }
+
+    const beforeBtn = screen.getByRole('button', { name: 'Before graph' });
+    beforeBtn.focus();
+    await user.tab();
+
+    const overlay = screen.getByTestId('subset-graph-empty-overlay');
+    const overlayClearBtn = within(overlay).getByRole('button', { name: 'Clear filters' });
+    expect(overlayClearBtn).toHaveFocus();
+
+    rerender(
+      <>
+        <button type="button">Before graph</button>
+        <GraphHarness activeRoleFilter={null} searchQuery="" onClearFilters={onClearFilters} />
+      </>,
+    );
+
+    expect(canvas).not.toHaveAttribute('inert');
+    expect(canvas).toHaveAttribute('tabindex', '0');
+    for (const tableId of ['dbo.Patients', 'dbo.Encounters', 'dbo.Payments']) {
+      expect(screen.getByTestId(`subset-graph-node-${tableId}`)).not.toHaveAttribute('tabindex');
+    }
+  });
+
+  it('restores focus to the overlay Clear filters button or #main-content when closing Table Inspector during zero matches', async () => {
+    const user = userEvent.setup();
+
+    const { unmount } = render(
+      <GraphHarness
+        initialSelectedTable="dbo.Encounters"
+        activeRoleFilter="downstream"
+        roleFilterLabel="Downstream FK"
+        searchQuery="invoices_v2"
+        onClearFilters={vi.fn()}
+      />,
+    );
+
+    const closeBtn = screen.getByRole('button', { name: 'Close table inspector selection' });
+    closeBtn.focus();
+    await user.keyboard('{Enter}');
+
+    const overlay = screen.getByTestId('subset-graph-empty-overlay');
+    expect(within(overlay).getByRole('button', { name: 'Clear filters' })).toHaveFocus();
+
+    unmount();
+
+    render(
+      <GraphHarness
+        initialSelectedTable="dbo.Encounters"
+        activeRoleFilter="downstream"
+        roleFilterLabel="Downstream FK"
+        searchQuery="invoices_v2"
+      />,
+    );
+
+    const closeBtnWithoutClear = screen.getByRole('button', {
+      name: 'Close table inspector selection',
+    });
+    closeBtnWithoutClear.focus();
+    await user.keyboard('{Enter}');
+
+    expect(document.getElementById('main-content')).toHaveFocus();
+  });
+
+  it('announces filter count changes and empty states via LiveAnnouncerProvider without announcing on initial mount, zoom, or hover', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <LiveAnnouncerProvider>
+        <GraphHarness activeRoleFilter={null} searchQuery="" zoom={1} />
+      </LiveAnnouncerProvider>,
+    );
+
+    const liveRegion = screen.getByTestId('live-announcer');
+    expect(liveRegion).toHaveAttribute('role', 'status');
+    expect(liveRegion).toHaveAttribute('aria-live', 'polite');
+    expect(liveRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(liveRegion).toHaveTextContent('');
+
+    // Zoom and hover changes must not trigger filter announcements.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness activeRoleFilter={null} searchQuery="" zoom={1.4} />
+      </LiveAnnouncerProvider>,
+    );
+    await user.hover(screen.getByTestId('subset-graph-node-dbo.Patients'));
+    await user.unhover(screen.getByTestId('subset-graph-node-dbo.Patients'));
+    expect(liveRegion).toHaveTextContent('');
+
+    // Non-zero filtered match announces matching count of total tables.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness
+          activeRoleFilter="downstream"
+          roleFilterLabel="Downstream FK"
+          searchQuery=""
+          zoom={1.4}
+        />
+      </LiveAnnouncerProvider>,
+    );
+    expect(liveRegion).toHaveTextContent('Showing 2 of 3 tables.');
+
+    // Zero matches with role + search announces emptyDetailText and keeps no duplicate live attributes.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness
+          activeRoleFilter="downstream"
+          roleFilterLabel="Downstream FK"
+          searchQuery="invoices_v2"
+          zoom={1.4}
+        />
+      </LiveAnnouncerProvider>,
+    );
+    expect(liveRegion).toHaveTextContent('0 Downstream FK tables match "invoices_v2".');
+    expect(screen.getByTestId('subset-graph-empty-overlay')).not.toHaveAttribute('role', 'status');
+    expect(screen.getByTestId('subset-inspector-matching-count')).not.toHaveAttribute(
+      'role',
+      'status',
+    );
+
+    // Zero matches with search-only filter.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness activeRoleFilter={null} searchQuery="nonexistent" zoom={1.4} />
+      </LiveAnnouncerProvider>,
+    );
+    expect(liveRegion).toHaveTextContent('0 tables match "nonexistent".');
+
+    // Zero matches with role-only filter.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness
+          activeRoleFilter="upstream_lookup"
+          roleFilterLabel="Lookup"
+          searchQuery=""
+          zoom={1.4}
+        />
+      </LiveAnnouncerProvider>,
+    );
+    expect(liveRegion).toHaveTextContent('0 tables match the Lookup role.');
+
+    // Clearing filters announces all tables restored.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness activeRoleFilter={null} searchQuery="" zoom={1.4} />
+      </LiveAnnouncerProvider>,
+    );
+    expect(liveRegion).toHaveTextContent('Showing all 3 tables.');
+  });
 });
 
 const MULTI_BRANCH_PREVIEW: SubsetGraphPreview = {
@@ -707,6 +882,210 @@ describe('SubsetCascadeGraph hover render isolation', () => {
       expect(renderedEdges[0]).toContain('vfk_payments_encounter');
     } finally {
       setSubsetGraphRenderObserver(null);
+    }
+  });
+
+  it('stacks DAG card headers with full-width table names above wide role badges and exposes title tooltips in cycle mode', () => {
+    const longCyclePreview: SubsetGraphPreview = {
+      ...CYCLE_PREVIEW,
+      cycle: [
+        'billing.customer_accounts',
+        'billing.payment_ledger_entries',
+        'billing.customer_accounts',
+      ],
+      cycleEdgeCandidates: [
+        {
+          fromSchema: 'billing',
+          fromTable: 'payment_ledger_entries',
+          toTable: 'billing.customer_accounts',
+          constraintName: 'fk_ledger_customer',
+          origin: 'physical',
+        },
+        {
+          fromSchema: 'billing',
+          fromTable: 'customer_accounts',
+          toTable: 'billing.payment_ledger_entries',
+          constraintName: 'vfk_customer_ledger',
+          origin: 'virtual',
+        },
+      ],
+    };
+
+    const unionPreview: SubsetGraphPreview = {
+      ...DAG_PREVIEW,
+      waves: [
+        {
+          index: 0,
+          steps: [
+            {
+              table: 'billing.customer_accounts',
+              mode: 'de_identify',
+              role: 'root',
+              waveIndex: 0,
+              samplePercent: 10,
+              isUnionTarget: true,
+              incomingEdges: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    const wideRoleLabel = (
+      role: SubsetPreviewRole,
+      _samplePercent?: number,
+      isUnionTarget?: boolean,
+    ) => (role === 'root' && isUnionTarget ? 'Root + Downstream (Union)' : role);
+
+    const { unmount } = render(
+      <SubsetCascadeGraph
+        preview={unionPreview}
+        estimateByTable={ESTIMATES}
+        activeRoleFilter={null}
+        searchQuery=""
+        selectedTable={null}
+        onSelectTable={vi.fn()}
+        zoom={1}
+        viewportRef={{ current: null }}
+        editable={true}
+        onAddCycleBreak={vi.fn()}
+        onRemoveVirtualFkByName={vi.fn()}
+        roleBadgeClass={roleBadgeClass}
+        roleLabel={wideRoleLabel}
+        formatTableRowFlow={formatFlow}
+        formatTableByteFlow={formatFlow}
+      />,
+    );
+
+    const dagNode = screen.getByTestId('subset-graph-node-billing.customer_accounts');
+    const dagNameSpan = within(dagNode).getByText('billing.customer_accounts');
+    const dagRoleBadge = within(dagNode).getByText('Root + Downstream (Union)');
+    expect(dagNameSpan).toHaveAttribute('title', 'billing.customer_accounts');
+    expect(dagNameSpan.parentElement).toBe(dagNode);
+    expect(dagRoleBadge.parentElement).not.toBe(dagNameSpan.parentElement);
+
+    unmount();
+
+    render(<GraphHarness initialPreview={longCyclePreview} />);
+    const cycleNode = screen.getByTestId('subset-graph-node-billing.payment_ledger_entries');
+    const cycleNameSpan = within(cycleNode).getByText('billing.payment_ledger_entries');
+    const cycleBadge = within(cycleNode).getByText('Cycle');
+    expect(cycleNameSpan).toHaveAttribute('title', 'billing.payment_ledger_entries');
+    expect(cycleNameSpan.parentElement).toBe(cycleNode);
+    expect(cycleBadge.parentElement).not.toBe(cycleNameSpan.parentElement);
+  });
+
+  it('renders active edge-label pills in a foreground pointer-events-none overlay above node cards with clamped x and centered text', () => {
+    const skipWavePreview: SubsetGraphPreview = {
+      valid: true,
+      error: null,
+      cycle: null,
+      cycleEdgeCandidates: [],
+      orphanedVirtualFks: [],
+      waves: [
+        {
+          index: 0,
+          steps: [
+            {
+              table: 'billing.customer_accounts',
+              mode: 'de_identify',
+              role: 'root',
+              waveIndex: 0,
+              samplePercent: 10,
+              incomingEdges: [],
+            },
+          ],
+        },
+        {
+          index: 1,
+          steps: [
+            {
+              table: 'billing.invoice_headers',
+              mode: 'de_identify',
+              role: 'downstream',
+              waveIndex: 1,
+              incomingEdges: [
+                {
+                  fromTable: 'billing.customer_accounts',
+                  toTable: 'billing.invoice_headers',
+                  constraintName: 'fk_invoices_customer',
+                  columns: ['customer_account_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'physical',
+                },
+              ],
+            },
+          ],
+        },
+        {
+          index: 2,
+          steps: [
+            {
+              table: 'billing.payment_ledger_entries',
+              mode: 'de_identify',
+              role: 'downstream',
+              waveIndex: 2,
+              incomingEdges: [
+                {
+                  fromTable: 'billing.invoice_headers',
+                  toTable: 'billing.payment_ledger_entries',
+                  constraintName: 'fk_ledger_invoice',
+                  columns: ['invoice_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'physical',
+                },
+                {
+                  fromTable: 'billing.customer_accounts',
+                  toTable: 'billing.payment_ledger_entries',
+                  constraintName: 'vfk_ledger_customer_account',
+                  columns: ['customer_account_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'virtual',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const layout = layoutSubsetGraph(skipWavePreview);
+    render(
+      <GraphHarness
+        initialPreview={skipWavePreview}
+        initialSelectedTable="billing.customer_accounts"
+      />,
+    );
+
+    const baseSvg = screen.getByRole('img', { name: 'Foreign-key cascade DAG diagram' });
+    expect(baseSvg.querySelectorAll('rect')).toHaveLength(0);
+    expect(baseSvg.querySelectorAll('text')).toHaveLength(0);
+
+    const foregroundOverlay = screen.getByTestId('subset-dag-edge-labels');
+    expect(foregroundOverlay).toHaveClass('pointer-events-none', 'z-30');
+
+    // Foreground overlay must follow node cards in DOM order so pills render above opaque cards.
+    const middleCard = screen.getByTestId('subset-graph-node-billing.invoice_headers');
+    expect(
+      middleCard.compareDocumentPosition(foregroundOverlay) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    const pills = within(foregroundOverlay).getAllByTestId('subset-dag-edge-label');
+    expect(pills).toHaveLength(2);
+
+    for (const pill of pills) {
+      const rect = pill.querySelector('rect')!;
+      const text = pill.querySelector('text')!;
+      const rectX = Number(rect.getAttribute('x'));
+      const rectW = Number(rect.getAttribute('width'));
+      const textX = Number(text.getAttribute('x'));
+
+      expect(rectX).toBeGreaterThanOrEqual(8);
+      expect(rectX + rectW).toBeLessThanOrEqual(layout.width - 8);
+      expect(textX).toBeCloseTo(rectX + rectW / 2, 3);
     }
   });
 });
