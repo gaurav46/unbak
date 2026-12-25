@@ -28,56 +28,65 @@ use crate::auth::{
     Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, hash_bearer_token,
     secret_string,
 };
-use crate::error::{ApiJson, ApiPath, ApiQuery, Result, ServerError};
+use crate::error::{ApiJson, ApiPath, ApiQuery, OptionalApiJson, Result, ServerError};
 use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
 use crate::models::{
-    AbortRunRequest, ActiveSessionSummary, ApiTokenSummary, ApplySchemaChangesToDraftRequest,
-    ApplySchemaChangesToDraftResponse, ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry,
-    AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleRequest,
-    BulkPipelineScheduleResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
-    ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
+    AbortRunRequest, AcceptInvitationRequest, ActiveSessionSummary, ApiTokenSummary,
+    ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse, ApprovalDecisionRequest,
+    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
+    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogResponse,
+    ChangePasswordRequest, ChangePasswordResponse, ClassificationRecord,
+    ClassificationRulePackRecord, ClassificationSuggestion, ClearPipelineRequest,
     ClonePipelineRequest, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
     CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
-    ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
-    CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
-    CreateConnectionRequest, CreateNotificationChannelRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, CreateTransformPresetRequest, CreateUserRequest,
-    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
-    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
-    FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness,
-    HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
-    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
-    LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutOtherSessionsResponse,
-    LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
-    PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
-    PipelineSyncSummaryResponse, PipelineTimelineCategory, PipelineTimelineResponse, Policy,
+    ComplianceReport, ConfirmPasswordResetRequest, ConfirmPasswordResetResponse, Connection,
+    ConnectionOverview, ConnectionTestResponse, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
+    CreatePipelineRequest, CreatePipelineTagRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    CreateTransformPresetRequest, CreateUserInvitationRequest, CreateUserInvitationResponse,
+    CreateUserRequest, DEFAULT_INVITATION_EXPIRY_HOURS, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
+    DeletePipelineTagResponse, DeleteRoleResponse, DeleteSampleDatasetResponse,
+    DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
+    DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
+    FailProbeJobRequest, GovernanceReadiness, HealthResponse, HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest, InvitationDeliveryStatus, KeyMetadataResponse, LeaseDiscoveryJobRequest,
+    LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest,
+    LeaseProbeJobResponse, LeaseWorkRequest, LeasedWork, LineageEdge, ListUserInvitationsResponse,
+    LoginRequest, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
+    NotificationDelivery, PartitionStatus, PasswordResetStatusResponse, Permission, PermissionInfo,
+    Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PipelineSyncSummaryResponse,
+    PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse, Policy,
     PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
-    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
     PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
+    ReportProbeProgressRequest, RequestPasswordResetRequest, RequestPasswordResetResponse,
+    ResetPasswordRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
     RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
     SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SystemStatusResponse, TestConnectionRequest, TestSinkRequest, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    SystemStatusResponse, TestConnectionRequest, TestNotificationChannelDraftRequest,
+    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
+    TestWorkspaceSmtpSettingsResponse, TransformPresetRecord, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
     UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
-    WorkerStatus, WorkspaceSmtpSettings,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
-    NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
-    send_test_notification,
+    NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
+    build_password_reset_email_content, publish_delivery_recorded_event,
+    replay_notification_delivery, send_test_notification, send_transactional_email,
+    test_notification_channel_draft, test_workspace_smtp_settings,
 };
 use crate::openapi::openapi_json_bytes;
 use crate::probes::{
@@ -176,6 +185,8 @@ pub struct AppState {
     pub argon2_limiter: Argon2Limiter,
     /// Network SSRF policy enforced by connection/sink test probes.
     pub probe_policy: ProbePolicy,
+    /// Outbound notification/SMTP delivery configuration (reuses `probe_policy` by default).
+    pub notification_config: NotificationDispatcherConfig,
     /// Maximum simultaneous in-flight test probes before returning HTTP 429.
     pub probe_concurrency_limit: usize,
     probe_semaphore: Arc<Semaphore>,
@@ -217,6 +228,7 @@ impl AppState {
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
             probe_policy: ProbePolicy::strict(),
+            notification_config: NotificationDispatcherConfig::production(ProbePolicy::strict()),
             probe_concurrency_limit,
             probe_semaphore: Arc::new(Semaphore::new(probe_concurrency_limit)),
             probe_long_poll_timeout: DEFAULT_PROBE_LONG_POLL_TIMEOUT,
@@ -244,6 +256,15 @@ impl AppState {
     #[must_use]
     pub fn with_probe_policy(mut self, policy: ProbePolicy) -> Self {
         self.probe_policy = policy;
+        self.notification_config.probe_policy = policy;
+        self
+    }
+
+    /// Override the outbound notification / SMTP delivery configuration (used by integration tests
+    /// targeting ephemeral localhost SMTP servers).
+    #[must_use]
+    pub fn with_notification_config(mut self, config: NotificationDispatcherConfig) -> Self {
+        self.notification_config = config;
         self
     }
 
@@ -452,6 +473,27 @@ pub fn build_router(mut state: AppState) -> Router {
     let login_route = Router::new()
         .route("/api/auth/login", post(login))
         .route("/api/auth/change-password", post(change_password))
+        .route("/api/invitations/{token}", get(validate_user_invitation))
+        .route(
+            "/api/invitations/{token}/accept",
+            post(accept_user_invitation),
+        )
+        .route(
+            "/api/auth/password-reset/status",
+            get(get_password_reset_status),
+        )
+        .route(
+            "/api/auth/password-reset/request",
+            post(request_password_reset),
+        )
+        .route(
+            "/api/auth/password-reset/{token}",
+            get(validate_password_reset),
+        )
+        .route(
+            "/api/auth/password-reset/{token}/confirm",
+            post(confirm_password_reset),
+        )
         .layer(DefaultBodyLimit::max(LOGIN_MAX_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(LOGIN_MAX_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(
@@ -530,6 +572,18 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/auth/sessions/{id}", delete(revoke_session))
         .route("/api/permissions", get(list_permissions))
         .route("/api/users", get(list_users).post(create_user))
+        .route(
+            "/api/users/invitations",
+            get(list_user_invitations).post(create_user_invitation),
+        )
+        .route(
+            "/api/users/invitations/{id}/resend",
+            post(resend_user_invitation),
+        )
+        .route(
+            "/api/users/invitations/{id}/revoke",
+            post(revoke_user_invitation),
+        )
         .route("/api/users/{id}", patch(update_user).delete(delete_user))
         .route("/api/users/{id}/reset-password", post(reset_user_password))
         .route(
@@ -578,6 +632,10 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/snapshots/{id}/catalog", get(get_catalog))
         .route("/api/schema-changes", get(list_schema_changes))
+        .route(
+            "/api/schema-changes/preview-draft",
+            post(preview_schema_changes_for_draft),
+        )
         .route(
             "/api/schema-changes/apply-to-draft",
             post(apply_schema_changes_to_draft),
@@ -635,6 +693,14 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/policies/{id}/export", get(export_policy))
         .route("/api/approvals/queue", get(list_approval_queue))
+        .route(
+            "/api/pipeline-tags",
+            get(list_pipeline_tags).post(create_pipeline_tag),
+        )
+        .route(
+            "/api/pipeline-tags/{id}",
+            patch(update_pipeline_tag).delete(delete_pipeline_tag),
+        )
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route(
             "/api/pipelines/bulk-schedule",
@@ -656,6 +722,7 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/pipelines/{id}/timeline", get(get_pipeline_timeline))
         .route("/api/pipelines/{id}/runs", post(start_run))
+        .route("/api/pipelines/{id}/clear", post(clear_pipeline))
         .route("/api/runs", get(list_runs))
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/commit", post(commit_run))
@@ -726,8 +793,16 @@ pub fn build_router(mut state: AppState) -> Router {
                 .delete(clear_workspace_smtp_settings),
         )
         .route(
+            "/api/notifications/smtp/test",
+            post(test_workspace_smtp_settings_handler),
+        )
+        .route(
             "/api/notifications/channels",
             get(list_notification_channels).post(create_notification_channel),
+        )
+        .route(
+            "/api/notifications/channels/test",
+            post(test_notification_channel_draft_handler),
         )
         .route(
             "/api/notifications/channels/{id}",
@@ -1248,6 +1323,7 @@ async fn create_user(
             &user,
             req.username,
             req.display_name,
+            req.email,
             password_hash,
             req.roles,
             req.permission_overrides,
@@ -1269,6 +1345,346 @@ async fn create_user(
         EventSeverity::Success,
     );
     Ok((StatusCode::CREATED, Json(created)))
+}
+
+fn extract_console_origin(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(header::ORIGIN)?.to_str().ok()?.trim();
+    if raw.len() > 256 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let normalized = raw.trim_end_matches('/');
+    let rest = normalized
+        .strip_prefix("https://")
+        .or_else(|| normalized.strip_prefix("http://"))?;
+    if rest.is_empty() || rest.contains('/') || rest.contains('?') || rest.contains('#') {
+        return None;
+    }
+    Some(normalized.to_owned())
+}
+
+async fn deliver_invitation_email(
+    state: &AppState,
+    created: crate::store::CreatedUserInvitation,
+    origin: Option<&str>,
+) -> Result<CreateUserInvitationResponse> {
+    let invite_path = format!("/invite/{}", created.raw_token.expose_secret().as_str());
+    let invite_url = origin.map(|base| format!("{base}{invite_path}"));
+    let link_for_email = invite_url.as_deref().unwrap_or(&invite_path);
+
+    let remaining_hours = created
+        .invitation
+        .expires_at
+        .duration_since(Timestamp::now())
+        .as_hours()
+        .max(1);
+    let expires_in_hours =
+        u32::try_from(remaining_hours).unwrap_or(DEFAULT_INVITATION_EXPIRY_HOURS);
+
+    let email_content = build_invitation_email_content(
+        &created.invitation.display_name,
+        &created.invitation.username,
+        &created.invitation.invited_by_username,
+        &created.invitation.roles,
+        link_for_email,
+        expires_in_hours,
+    );
+    let outcome = send_transactional_email(
+        state.store.as_ref(),
+        &created.invitation.email,
+        email_content,
+        state.notification_config,
+    )
+    .await;
+
+    let (delivery_status, delivery_error, sent_at, smtp_configured) = match outcome {
+        TransactionalEmailOutcome::NotConfigured => {
+            (InvitationDeliveryStatus::ManualLink, None, None, false)
+        }
+        TransactionalEmailOutcome::Sent => (
+            InvitationDeliveryStatus::EmailSent,
+            None,
+            Some(Timestamp::now()),
+            true,
+        ),
+        TransactionalEmailOutcome::Failed(detail) => (
+            InvitationDeliveryStatus::EmailFailed,
+            Some(detail),
+            None,
+            true,
+        ),
+    };
+
+    let invitation = state
+        .store
+        .record_user_invitation_delivery(
+            created.invitation.id,
+            delivery_status,
+            delivery_error,
+            sent_at,
+        )
+        .await?;
+
+    Ok(CreateUserInvitationResponse {
+        invitation,
+        invite_path,
+        invite_url,
+        smtp_configured,
+    })
+}
+
+async fn list_user_invitations(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<ListUserInvitationsResponse>> {
+    user.require_permission(Permission::UsersManage)?;
+    let invitations = state.store.list_user_invitations().await?;
+    let smtp = state.store.get_smtp_settings().await?;
+    Ok(Json(ListUserInvitationsResponse {
+        invitations,
+        smtp_configured: smtp.configured,
+        default_expiry_hours: DEFAULT_INVITATION_EXPIRY_HOURS,
+    }))
+}
+
+async fn create_user_invitation(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<CreateUserInvitationRequest>,
+) -> Result<(StatusCode, Json<CreateUserInvitationResponse>)> {
+    user.require_permission(Permission::UsersManage)?;
+    let created = state.store.create_user_invitation(&user, req).await?;
+    let origin = extract_console_origin(&headers);
+    let response = deliver_invitation_email(&state, created, origin.as_deref()).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserUpdated,
+        "user_invitation",
+        response.invitation.id.to_string(),
+        None,
+        format!(
+            "{} invited {} ({})",
+            user.profile.username, response.invitation.username, response.invitation.email
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn resend_user_invitation(
+    user: AuthUser,
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiPath(invitation_id): ApiPath<Uuid>,
+) -> Result<Json<CreateUserInvitationResponse>> {
+    user.require_permission(Permission::UsersManage)?;
+    let created = state
+        .store
+        .resend_user_invitation(&user, invitation_id)
+        .await?;
+    let origin = extract_console_origin(&headers);
+    let response = deliver_invitation_email(&state, created, origin.as_deref()).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserUpdated,
+        "user_invitation",
+        response.invitation.id.to_string(),
+        None,
+        format!(
+            "{} resent invitation for {}",
+            user.profile.username, response.invitation.username
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(response))
+}
+
+async fn revoke_user_invitation(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(invitation_id): ApiPath<Uuid>,
+) -> Result<Json<RevokeUserInvitationResponse>> {
+    user.require_permission(Permission::UsersManage)?;
+    let invitation = state
+        .store
+        .revoke_user_invitation(&user, invitation_id)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::UserUpdated,
+        "user_invitation",
+        invitation.id.to_string(),
+        None,
+        format!(
+            "{} revoked invitation for {}",
+            user.profile.username, invitation.username
+        ),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(RevokeUserInvitationResponse { invitation }))
+}
+
+async fn validate_user_invitation(
+    State(state): State<AppState>,
+    ApiPath(token): ApiPath<String>,
+) -> Result<Json<ValidateInvitationResponse>> {
+    let info = state.store.validate_user_invitation(&token).await?;
+    Ok(Json(info))
+}
+
+async fn accept_user_invitation(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiPath(token): ApiPath<String>,
+    ApiJson(req): ApiJson<AcceptInvitationRequest>,
+) -> Result<Json<LoginResponse>> {
+    let _permit = state.login_semaphore.try_acquire().map_err(|_| {
+        ServerError::TooManyRequests(
+            "authentication concurrency limit reached; retry shortly".to_owned(),
+        )
+    })?;
+    let info = state.store.validate_user_invitation(&token).await?;
+    let aad = format!("auth.invite.accept:{}", info.invitation_id);
+    let (password, pqc_transport) = resolve_credential_password(
+        &state,
+        &aad,
+        req.pqc_encrypted_password.as_ref(),
+        req.password.as_deref(),
+    )
+    .await?;
+    validate_password_strength(&password)?;
+    let password_hash = state.argon2_limiter.hash_password_async(password).await?;
+    let device = crate::store::summarize_user_agent(
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let login_res = state
+        .store
+        .accept_user_invitation(&token, password_hash, pqc_transport, &device)
+        .await?;
+
+    state.events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::UserCreated,
+        actor_id: Some(login_res.user.id),
+        actor_username: login_res.user.username.clone(),
+        actor_role: login_res
+            .user
+            .roles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "viewer".to_owned()),
+        resource_kind: "user".to_owned(),
+        resource_id: login_res.user.id.to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: format!(
+            "{} activated their invited account",
+            login_res.user.username
+        ),
+        affected_user_ids: Some(vec![login_res.user.id]),
+        severity: EventSeverity::Success,
+    });
+    Ok(Json(login_res))
+}
+
+async fn get_password_reset_status(
+    State(state): State<AppState>,
+) -> Result<Json<PasswordResetStatusResponse>> {
+    let smtp = state.store.get_smtp_settings().await?;
+    Ok(Json(PasswordResetStatusResponse {
+        smtp_configured: smtp.configured,
+    }))
+}
+
+async fn request_password_reset(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<RequestPasswordResetRequest>,
+) -> Result<Json<RequestPasswordResetResponse>> {
+    let smtp = state.store.get_smtp_settings().await?;
+    if !smtp.configured {
+        return Ok(Json(RequestPasswordResetResponse {
+            accepted: false,
+            smtp_configured: false,
+            message: "Workspace SMTP relay is not configured. Contact a workspace administrator to reset your password in Users & Access.".to_owned(),
+        }));
+    }
+
+    if let Some(created) = state
+        .store
+        .create_password_reset_for_identifier(&req.identifier)
+        .await?
+    {
+        let origin = extract_console_origin(&headers);
+        let reset_path = format!(
+            "/reset-password/{}",
+            created.raw_token.expose_secret().as_str()
+        );
+        let reset_link = origin
+            .as_deref()
+            .map_or(reset_path.clone(), |base| format!("{base}{reset_path}"));
+        let content = build_password_reset_email_content(
+            &created.display_name,
+            &created.username,
+            &reset_link,
+        );
+        let _ = send_transactional_email(
+            state.store.as_ref(),
+            &created.email,
+            content,
+            state.notification_config,
+        )
+        .await;
+    }
+
+    Ok(Json(RequestPasswordResetResponse {
+        accepted: true,
+        smtp_configured: true,
+        message: "If an active account matches that email or username, a password reset link has been sent (valid for 1 hour).".to_owned(),
+    }))
+}
+
+async fn validate_password_reset(
+    State(state): State<AppState>,
+    ApiPath(token): ApiPath<String>,
+) -> Result<Json<ValidatePasswordResetResponse>> {
+    let info = state.store.validate_password_reset(&token).await?;
+    Ok(Json(info))
+}
+
+async fn confirm_password_reset(
+    State(state): State<AppState>,
+    ApiPath(token): ApiPath<String>,
+    ApiJson(req): ApiJson<ConfirmPasswordResetRequest>,
+) -> Result<Json<ConfirmPasswordResetResponse>> {
+    let _permit = state.login_semaphore.try_acquire().map_err(|_| {
+        ServerError::TooManyRequests(
+            "authentication concurrency limit reached; retry shortly".to_owned(),
+        )
+    })?;
+    let info = state.store.validate_password_reset(&token).await?;
+    let aad = format!("auth.password-reset.confirm:{}", info.reset_id);
+    let (password, pqc_transport) = resolve_credential_password(
+        &state,
+        &aad,
+        req.pqc_encrypted_password.as_ref(),
+        req.password.as_deref(),
+    )
+    .await?;
+    validate_password_strength(&password)?;
+    let password_hash = state.argon2_limiter.hash_password_async(password).await?;
+    let res = state
+        .store
+        .confirm_password_reset(&token, password_hash, pqc_transport)
+        .await?;
+    Ok(Json(res))
 }
 
 async fn update_user(
@@ -2416,6 +2832,16 @@ async fn resolve_schema_change(
     Ok(Json(updated))
 }
 
+async fn preview_schema_changes_for_draft(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<PreviewSchemaChangesForDraftRequest>,
+) -> Result<Json<PreviewSchemaChangesForDraftResponse>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let preview = state.store.preview_schema_changes_for_draft(req).await?;
+    Ok(Json(preview))
+}
+
 async fn apply_schema_changes_to_draft(
     user: AuthUser,
     State(state): State<AppState>,
@@ -3197,10 +3623,109 @@ async fn policy_subset_estimate(
     Ok(Json(resp))
 }
 
+async fn list_pipeline_tags(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<PipelineTag>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_pipeline_tags().await?))
+}
+
+async fn create_pipeline_tag(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreatePipelineTagRequest>,
+) -> Result<(StatusCode, Json<PipelineTag>)> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let created = state.store.create_pipeline_tag(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline_tag",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} created pipeline tag \"{}\"",
+            user.profile.username, created.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_pipeline_tag(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(tag_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdatePipelineTagRequest>,
+) -> Result<Json<PipelineTag>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let updated = state.store.update_pipeline_tag(&user, tag_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline_tag",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated pipeline tag \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_pipeline_tag(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(tag_id): ApiPath<Uuid>,
+) -> Result<Json<DeletePipelineTagResponse>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let deleted = state.store.delete_pipeline_tag(&user, tag_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline_tag",
+        tag_id.to_string(),
+        None,
+        format!("{} deleted a pipeline tag", user.profile.username),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
+}
+
 #[derive(Debug, Deserialize)]
 struct PipelineListQuery {
     q: Option<String>,
     schedule_status: Option<PipelineScheduleStatus>,
+    tag_ids: Option<String>,
+}
+
+fn parse_csv_uuids(raw: Option<&str>, field_name: &str) -> Result<Vec<Uuid>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut ids = Vec::new();
+    for segment in raw.split(',') {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id = Uuid::parse_str(trimmed).map_err(|_| {
+            ServerError::BadRequest(format!(
+                "invalid UUID `{trimmed}` in `{field_name}` query parameter"
+            ))
+        })?;
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 async fn list_pipelines(
@@ -3209,12 +3734,14 @@ async fn list_pipelines(
     ApiQuery(query): ApiQuery<PipelineListQuery>,
 ) -> Result<Json<Vec<Pipeline>>> {
     user.require_permission(Permission::CatalogRead)?;
+    let tag_ids = parse_csv_uuids(query.tag_ids.as_deref(), "tag_ids")?;
     Ok(Json(
         state
             .store
             .list_pipelines_filtered(PipelineListParams {
                 q: query.q,
                 schedule_status: query.schedule_status,
+                tag_ids,
             })
             .await?,
     ))
@@ -3509,6 +4036,33 @@ async fn start_run(
         ),
         None,
         EventSeverity::Info,
+    );
+    Ok((StatusCode::CREATED, Json(run)))
+}
+
+async fn clear_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    OptionalApiJson(req): OptionalApiJson<ClearPipelineRequest>,
+) -> Result<(StatusCode, Json<Run>)> {
+    user.require_permission(Permission::RunsExecute)?;
+    let run = state.store.clear_pipeline(&user, pipeline_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunStarted,
+        "run",
+        run.id.to_string(),
+        Some(pipeline_id.to_string()),
+        format!(
+            "{} queued destination clear run {} ({} table(s))",
+            user.profile.username,
+            &run.id.to_string()[..8],
+            run.partitions.len()
+        ),
+        None,
+        EventSeverity::Warning,
     );
     Ok((StatusCode::CREATED, Json(run)))
 }
@@ -5037,6 +5591,52 @@ async fn clear_workspace_smtp_settings(
     user.require_permission(Permission::NotificationsManage)?;
     let cleared = state.store.clear_smtp_settings(&user).await?;
     Ok(Json(cleared))
+}
+
+async fn test_workspace_smtp_settings_handler(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<TestWorkspaceSmtpSettingsRequest>,
+) -> Result<Json<TestWorkspaceSmtpSettingsResponse>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let _permit = Arc::clone(&state.probe_semaphore)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "too many concurrent outbound test requests in flight; retry shortly".to_owned(),
+            )
+        })?;
+    let result = test_workspace_smtp_settings(
+        state.store.as_ref(),
+        &user,
+        req,
+        NotificationDispatcherConfig::production(state.probe_policy),
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+async fn test_notification_channel_draft_handler(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<TestNotificationChannelDraftRequest>,
+) -> Result<Json<TestNotificationChannelDraftResponse>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let _permit = Arc::clone(&state.probe_semaphore)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "too many concurrent outbound test requests in flight; retry shortly".to_owned(),
+            )
+        })?;
+    let result = test_notification_channel_draft(
+        state.store.as_ref(),
+        &user,
+        req,
+        NotificationDispatcherConfig::production(state.probe_policy),
+    )
+    .await?;
+    Ok(Json(result))
 }
 
 async fn list_notification_channels(

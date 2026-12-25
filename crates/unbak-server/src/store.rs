@@ -36,26 +36,29 @@ use crate::models::{
     ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
     BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
     CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
-    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport, Connection,
-    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
+    ClassificationSuggestion, ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest,
+    ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport,
+    ConfirmPasswordResetResponse, Connection, ConnectionOverview, CreateApiTokenRequest,
+    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
+    CreateNotificationChannelRequest, CreatePipelineRequest, CreatePipelineTagRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, CreateTransformPresetRequest, CreateUserInvitationRequest,
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
+    DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
     FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
     FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
-    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse,
-    LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
-    Pipeline, PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTimelineCategory,
+    InvitationDeliveryStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest,
+    LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
+    LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
+    NotificationChannelKind, NotificationDelivery, Permission, PermissionOverride, Pipeline,
+    PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory,
     PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
     PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
     RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
@@ -66,9 +69,10 @@ use crate::models::{
     SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
     UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
     UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
+    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
+    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
+    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation,
+    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
     WorkerFleetSummary, WorkerFleetTransition, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
@@ -1717,6 +1721,8 @@ pub struct PipelineListParams {
     pub q: Option<String>,
     /// Optional schedule status filter (`active`, `paused`, or `manual`).
     pub schedule_status: Option<PipelineScheduleStatus>,
+    /// Optional workspace tag IDs filter (pipelines must have all specified tags).
+    pub tag_ids: Vec<Uuid>,
 }
 
 /// Filter and pagination parameters for [`MetadataStore::list_runs`].
@@ -1829,6 +1835,31 @@ pub struct NewUser {
     pub password_hash: String,
     /// Assigned RBAC roles.
     pub roles: Vec<Role>,
+}
+
+/// Internal result of creating or resending a user invitation, carrying the one-time raw token
+/// inside a zeroizing redacted wrapper.
+#[derive(Debug)]
+pub struct CreatedUserInvitation {
+    /// Persisted invitation metadata (never contains raw token material).
+    pub invitation: UserInvitation,
+    /// One-time raw invitation token (`unbak_inv_<id>.<secret>`), shown only on create/resend.
+    pub raw_token: ZeroizingSecret,
+}
+
+/// Internal result of creating a self-service password reset token for a matching active user.
+#[derive(Debug)]
+pub struct CreatedPasswordReset {
+    /// Reset request UUID.
+    pub reset_id: Uuid,
+    /// Recipient email address on file for the matched user.
+    pub email: String,
+    /// Login username of the matched user.
+    pub username: String,
+    /// Display name of the matched user.
+    pub display_name: String,
+    /// One-time raw password reset token (`unbak_rst_<id>.<secret>`).
+    pub raw_token: ZeroizingSecret,
 }
 
 /// Persistence contract for the unbak control plane (ADR 0003, ADR 0008, ADR 0010).
@@ -2129,6 +2160,14 @@ pub trait MetadataStore: Send + Sync {
         req: ResolveSchemaChangeRequest,
     ) -> Result<SchemaChange>;
 
+    /// Compute authoritative read-only preview rows (resolved classification, recommended default
+    /// action, lower-env forbidden actions, and existing base policy rule) for applying selected
+    /// schema drift changes to a target policy draft without mutating any state or audit logs.
+    async fn preview_schema_changes_for_draft(
+        &self,
+        req: PreviewSchemaChangesForDraftRequest,
+    ) -> Result<PreviewSchemaChangesForDraftResponse>;
+
     /// Clone the latest approved policy definition for `req.policy_id`, apply the selected schema
     /// drift changes (with safe classification-recommended defaults or explicit exclusion and
     /// optional steward overrides), persist a new `Draft` policy version, and record a linked
@@ -2353,6 +2392,31 @@ pub trait MetadataStore: Send + Sync {
         req: &crate::models::PolicySubsetEstimateRequest,
     ) -> Result<crate::subset_estimate::PolicySubsetEstimateContext>;
 
+    /// List all workspace-managed pipeline tags sorted deterministically by name.
+    async fn list_pipeline_tags(&self) -> Result<Vec<PipelineTag>>;
+
+    /// Create a workspace-managed pipeline tag and append an audit entry.
+    async fn create_pipeline_tag(
+        &self,
+        actor: &AuthUser,
+        req: CreatePipelineTagRequest,
+    ) -> Result<PipelineTag>;
+
+    /// Update a workspace-managed pipeline tag, propagating changes to all assigned pipelines, and append an audit entry.
+    async fn update_pipeline_tag(
+        &self,
+        actor: &AuthUser,
+        tag_id: Uuid,
+        req: UpdatePipelineTagRequest,
+    ) -> Result<PipelineTag>;
+
+    /// Delete a workspace-managed pipeline tag, removing it from all assigned pipelines, and append an audit entry.
+    async fn delete_pipeline_tag(
+        &self,
+        actor: &AuthUser,
+        tag_id: Uuid,
+    ) -> Result<DeletePipelineTagResponse>;
+
     /// List all pipelines.
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>>;
 
@@ -2444,6 +2508,15 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         pipeline_id: Uuid,
         req: StartRunRequest,
+    ) -> Result<Run>;
+
+    /// Queue a destination clear-only run (one clear partition per target table) without reading
+    /// source data or modifying the approved policy, and append a `pipeline.clear` audit entry.
+    async fn clear_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: ClearPipelineRequest,
     ) -> Result<Run>;
 
     /// List pipeline runs sorted by `started_at` descending with optional filters and pagination.
@@ -2733,11 +2806,81 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         username: String,
         display_name: String,
+        email: Option<String>,
         password_hash: String,
         roles: Vec<String>,
         permission_overrides: Vec<PermissionOverride>,
         pqc_transport: &str,
     ) -> Result<UserProfile>;
+
+    /// List workspace user invitations (never includes raw invitation tokens).
+    async fn list_user_invitations(&self) -> Result<Vec<UserInvitation>>;
+
+    /// Create a single-use signed user invitation with salted token hash storage.
+    async fn create_user_invitation(
+        &self,
+        actor: &AuthUser,
+        req: CreateUserInvitationRequest,
+    ) -> Result<CreatedUserInvitation>;
+
+    /// Record the SMTP or manual-link delivery outcome for an existing invitation.
+    async fn record_user_invitation_delivery(
+        &self,
+        invitation_id: Uuid,
+        delivery_status: InvitationDeliveryStatus,
+        delivery_error: Option<String>,
+        sent_at: Option<Timestamp>,
+    ) -> Result<UserInvitation>;
+
+    /// Rotate an open or expired invitation's token (invalidating the prior token) and extend expiry.
+    async fn resend_user_invitation(
+        &self,
+        actor: &AuthUser,
+        invitation_id: Uuid,
+    ) -> Result<CreatedUserInvitation>;
+
+    /// Revoke a pending invitation so its token can no longer be redeemed.
+    async fn revoke_user_invitation(
+        &self,
+        actor: &AuthUser,
+        invitation_id: Uuid,
+    ) -> Result<UserInvitation>;
+
+    /// Validate a public invitation token without redeeming it.
+    async fn validate_user_invitation(&self, raw_token: &str)
+    -> Result<ValidateInvitationResponse>;
+
+    /// Atomically redeem a valid single-use invitation token, create the user account, and mint
+    /// an interactive bearer session.
+    async fn accept_user_invitation(
+        &self,
+        raw_token: &str,
+        password_hash: String,
+        pqc_transport: &str,
+        device: &str,
+    ) -> Result<LoginResponse>;
+
+    /// Create a 1-hour single-use password reset token if `identifier` matches an active user with
+    /// a configured email address; returns `Ok(None)` otherwise to avoid leaking account existence.
+    async fn create_password_reset_for_identifier(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<CreatedPasswordReset>>;
+
+    /// Validate a public password reset token without redeeming it.
+    async fn validate_password_reset(
+        &self,
+        raw_token: &str,
+    ) -> Result<ValidatePasswordResetResponse>;
+
+    /// Atomically redeem a valid single-use password reset token, update the user's password hash,
+    /// and revoke all existing active sessions.
+    async fn confirm_password_reset(
+        &self,
+        raw_token: &str,
+        password_hash: String,
+        pqc_transport: &str,
+    ) -> Result<ConfirmPasswordResetResponse>;
 
     /// Update a user's display name, active status, roles, or permission overrides.
     ///
@@ -2977,6 +3120,27 @@ pub trait MetadataStore: Send + Sync {
     /// Clear the workspace-level SMTP relay configuration and append an `ML-DSA-65`-signed audit
     /// entry.
     async fn clear_smtp_settings(&self, actor: &AuthUser) -> Result<WorkspaceSmtpSettings>;
+
+    /// Validate that `actor` is authorized to bind or reuse `secret_id` for a draft SMTP relay
+    /// test targeting `(host, port)` without persisting any changes.
+    async fn validate_smtp_secret_binding(
+        &self,
+        actor: &AuthUser,
+        host: &str,
+        port: u16,
+        secret_id: Option<Uuid>,
+    ) -> Result<()>;
+
+    /// Validate that `actor` is authorized to bind or reuse `secret_id` for a draft notification
+    /// channel test targeting `(kind, url)` without persisting any changes.
+    async fn validate_notification_channel_secret_binding(
+        &self,
+        actor: &AuthUser,
+        channel_id: Option<Uuid>,
+        kind: NotificationChannelKind,
+        url: &str,
+        secret_id: Option<Uuid>,
+    ) -> Result<()>;
 }
 
 /// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).
@@ -3052,11 +3216,17 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
 /// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
 /// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, and `generalize`.
 /// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
-const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: ColumnAction) -> bool {
+pub(crate) const fn is_lower_env_action_forbidden(
+    label: ClassificationLabel,
+    action: ColumnAction,
+) -> bool {
     match label {
         ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => matches!(
             action,
-            ColumnAction::Keep | ColumnAction::Cast | ColumnAction::Generalize
+            ColumnAction::Keep
+                | ColumnAction::Cast
+                | ColumnAction::Generalize
+                | ColumnAction::Categorical
         ),
         ClassificationLabel::Secret => matches!(
             action,
@@ -3064,12 +3234,50 @@ const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: Colum
                 | ColumnAction::Cast
                 | ColumnAction::Redact
                 | ColumnAction::Generalize
+                | ColumnAction::Categorical
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii
         | ClassificationLabel::Confidential
         | ClassificationLabel::Public => false,
     }
+}
+
+/// Canonical ordering of [`ColumnAction`] variants used when computing deterministic
+/// `forbidden_actions` lists for drift preview responses.
+const ALL_COLUMN_ACTIONS: [ColumnAction; 13] = [
+    ColumnAction::Keep,
+    ColumnAction::Drop,
+    ColumnAction::Null,
+    ColumnAction::Redact,
+    ColumnAction::Tokenize,
+    ColumnAction::Fake,
+    ColumnAction::DateShift,
+    ColumnAction::Generalize,
+    ColumnAction::Cast,
+    ColumnAction::JsonMask,
+    ColumnAction::XmlMask,
+    ColumnAction::CharacterScramble,
+    ColumnAction::RegexMask,
+];
+
+/// Return the authoritative list of [`ColumnAction`] values forbidden for a column with `label`
+/// in `environment`, derived directly from [`is_lower_env_action_forbidden`].
+#[must_use]
+pub(crate) fn forbidden_actions_for_column(
+    environment: PolicyEnvironment,
+    label: Option<ClassificationLabel>,
+) -> Vec<ColumnAction> {
+    if !matches!(environment, PolicyEnvironment::LowerEnv) {
+        return Vec::new();
+    }
+    let Some(label) = label else {
+        return Vec::new();
+    };
+    ALL_COLUMN_ACTIONS
+        .into_iter()
+        .filter(|&action| is_lower_env_action_forbidden(label, action))
+        .collect()
 }
 
 /// Validate a declarative [`PolicyDefinition`] against deny-by-default (ADR 0006) and lower-env
@@ -3112,6 +3320,27 @@ pub fn validate_policy_definition_with_catalog(
             .get(&(schema.to_owned(), table.to_owned(), column.to_owned()))
             .copied()
     })
+}
+
+/// Maximum character length allowed for a per-column policy comment.
+pub const MAX_POLICY_COLUMN_COMMENT_LEN: usize = 500;
+
+/// Normalize an optional per-column policy comment by trimming leading/trailing whitespace and
+/// collapsing whitespace-only values to `None`.
+#[must_use]
+pub fn normalize_policy_column_comment(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Normalize per-column comments in a [`PolicyDefinition`] in place.
+pub fn normalize_policy_definition_comments(definition: &mut PolicyDefinition) {
+    for table in &mut definition.tables {
+        for col in &mut table.columns {
+            col.comment = normalize_policy_column_comment(col.comment.as_deref());
+        }
+    }
 }
 
 /// Validate a declarative [`PolicyDefinition`] using a borrowed-key lookup closure for reviewed
@@ -3168,6 +3397,14 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     col.column
                 )));
             }
+            if let Some(comment) = col.comment.as_deref()
+                && comment.chars().count() > MAX_POLICY_COLUMN_COMMENT_LEN
+            {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` comment must be at most {MAX_POLICY_COLUMN_COMMENT_LEN} characters",
+                    col.column
+                )));
+            }
 
             let effective_label = if environment == PolicyEnvironment::LowerEnv {
                 let catalog_label = catalog_lookup(
@@ -3204,14 +3441,20 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 col.classification
             };
 
-            if col.action == ColumnAction::CharacterScramble
-                && let Some(key) = col.key_name.as_deref()
+            if matches!(
+                col.action,
+                ColumnAction::CharacterScramble
+                    | ColumnAction::Noise
+                    | ColumnAction::Categorical
+                    | ColumnAction::CustomCategorical
+            ) && let Some(key) = col.key_name.as_deref()
                 && !key.trim().is_empty()
                 && !action_supports_key_name_with_params(col.action, col.transform_params.as_ref())
             {
                 return Err(ServerError::Validation(format!(
-                    "column `{table_key}.{}` `key_name` for `character_scramble` requires `transform_params.consistent: true`",
-                    col.column
+                    "column `{table_key}.{}` `key_name` for `{}` requires `transform_params.consistent: true`",
+                    col.column,
+                    col.action.as_str()
                 )));
             }
 
@@ -3274,6 +3517,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
             } else if col.action == ColumnAction::RegexMask {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule",
+                    col.column
+                )));
+            } else if col.action == ColumnAction::CustomCategorical {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `custom_categorical` requires `transform_params.values` with at least one category value",
                     col.column
                 )));
             }
@@ -3348,6 +3596,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 } else if override_action == ColumnAction::RegexMask {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule"
+                    )));
+                } else if override_action == ColumnAction::CustomCategorical {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `custom_categorical` requires `transform_params.values` with at least one category value"
                     )));
                 }
             }
@@ -3503,6 +3755,10 @@ pub fn validate_transform_params(
         SemiStructured,
         CharacterScramble,
         RegexMask,
+        Noise,
+        Constant,
+        Categorical,
+        CustomCategorical,
     }
 
     let allowed_group = match action {
@@ -3516,6 +3772,10 @@ pub fn validate_transform_params(
         ColumnAction::JsonMask | ColumnAction::XmlMask => Some(ParamGroup::SemiStructured),
         ColumnAction::CharacterScramble => Some(ParamGroup::CharacterScramble),
         ColumnAction::RegexMask => Some(ParamGroup::RegexMask),
+        ColumnAction::Noise => Some(ParamGroup::Noise),
+        ColumnAction::Constant => Some(ParamGroup::Constant),
+        ColumnAction::Categorical => Some(ParamGroup::Categorical),
+        ColumnAction::CustomCategorical => Some(ParamGroup::CustomCategorical),
     };
 
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
@@ -3524,7 +3784,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 9] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 13] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -3558,8 +3818,7 @@ pub fn validate_transform_params(
         ),
         (
             ParamGroup::CharacterScramble,
-            (params.preserve_case.is_some() || params.consistent.is_some())
-                .then_some("preserve_case/consistent"),
+            params.preserve_case.is_some().then_some("preserve_case"),
         ),
         (
             ParamGroup::RegexMask,
@@ -3568,13 +3827,49 @@ pub fn validate_transform_params(
                 || params.on_no_match.is_some())
             .then_some("regex_rules/replace_all/on_no_match"),
         ),
+        (
+            ParamGroup::Noise,
+            (params.noise_mode.is_some()
+                || params.scale.is_some()
+                || params.min.is_some()
+                || params.max.is_some())
+            .then_some("noise_mode/scale/min/max"),
+        ),
+        (
+            ParamGroup::Constant,
+            params.value.is_some().then_some("value"),
+        ),
+        (
+            ParamGroup::Categorical,
+            params.max_categories.is_some().then_some("max_categories"),
+        ),
+        (
+            ParamGroup::CustomCategorical,
+            params.values.is_some().then_some("values"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
         None => (!params.is_empty()).then_some("transform_params"),
         Some(allowed) => set_groups
             .into_iter()
-            .find_map(|(group, field)| if group != allowed { field } else { None }),
+            .find_map(|(group, field)| if group != allowed { field } else { None })
+            .or_else(|| {
+                (params.consistent.is_some()
+                    && !matches!(
+                        allowed,
+                        ParamGroup::CharacterScramble
+                            | ParamGroup::Noise
+                            | ParamGroup::Categorical
+                            | ParamGroup::CustomCategorical
+                    ))
+                .then_some("consistent")
+            })
+            .or_else(|| {
+                (params.preserve_nulls.is_some()
+                    && !matches!(allowed, ParamGroup::Noise | ParamGroup::Constant))
+                .then_some("preserve_nulls")
+            }),
     };
 
     if let Some(field) = wrong_field {
@@ -3582,6 +3877,25 @@ pub fn validate_transform_params(
             "{target_desc} sets `{field}`, which is not valid for action `{}`",
             action.as_str()
         )));
+    }
+
+    if action == ColumnAction::Noise {
+        if let Some(scale) = params.scale
+            && scale.get() <= 0.0
+        {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `noise` requires a strictly positive `scale` (> 0.0); zero scale is a no-op"
+            )));
+        }
+        if let (Some(min), Some(max)) = (params.min, params.max)
+            && min.get() > max.get()
+        {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `noise` `min` bound ({}) cannot exceed `max` bound ({})",
+                min.get(),
+                max.get()
+            )));
+        }
     }
 
     if let Some(mask_char) = params.mask_char.as_deref() {
@@ -3647,6 +3961,25 @@ pub fn validate_transform_params(
         )));
     }
 
+    if let Err(reason) = unbak_policy::validate_max_categories(params.max_categories) {
+        return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if action == ColumnAction::CustomCategorical {
+        let Some(values) = params.values.as_ref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `custom_categorical` requires `values` with at least one category value"
+            )));
+        };
+        if let Err(reason) = unbak_policy::validate_custom_categories(values) {
+            return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+        }
+    } else if let Some(values) = params.values.as_ref()
+        && let Err(reason) = unbak_policy::validate_custom_categories(values)
+    {
+        return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
     if let Some(format) = semi_structured_format(action) {
         let Some(path_rules) = params.path_rules.as_ref() else {
             return Err(ServerError::Validation(format!(
@@ -3704,6 +4037,10 @@ pub fn validate_transform_params(
                     effective_label,
                     &sub_desc,
                 )?;
+            } else if sub.action == ColumnAction::CustomCategorical {
+                return Err(ServerError::Validation(format!(
+                    "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
+                )));
             }
         }
     }
@@ -3777,6 +4114,10 @@ pub fn validate_transform_params(
                         effective_label,
                         &sub_desc,
                     )?;
+                } else if group.action == ColumnAction::CustomCategorical {
+                    return Err(ServerError::Validation(format!(
+                        "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
+                    )));
                 }
             }
         }
@@ -3816,6 +4157,10 @@ const fn semi_structured_leaf_action(
         ColumnAction::XmlMask => SemiStructuredLeafAction::XmlMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
+        ColumnAction::Noise => SemiStructuredLeafAction::Noise { zero_scale: false },
+        ColumnAction::Constant => SemiStructuredLeafAction::Constant,
+        ColumnAction::Categorical => SemiStructuredLeafAction::Categorical,
+        ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
     }
 }
 
@@ -3864,6 +4209,15 @@ fn map_semi_structured_validation_error(
         } => {
             format!(
                 "{target_desc} path_rules[{index}] cannot nest `regex_mask` inside `{}`",
+                outer_format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::NestedCategoricalForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot use `categorical` inside `{}`; use `custom_categorical` instead",
                 outer_format.rule_label()
             )
         }
@@ -5673,7 +6027,10 @@ pub const fn action_supports_key_name_with_params(
 ) -> bool {
     match action {
         ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => true,
-        ColumnAction::CharacterScramble => match params {
+        ColumnAction::CharacterScramble
+        | ColumnAction::Noise
+        | ColumnAction::Categorical
+        | ColumnAction::CustomCategorical => match params {
             Some(p) => matches!(p.consistent, Some(true)),
             None => false,
         },
@@ -5864,6 +6221,10 @@ pub fn validate_custom_transform_preset(
         return Err(ServerError::Validation(
             "transform preset action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule".to_owned(),
         ));
+    } else if action == ColumnAction::CustomCategorical {
+        return Err(ServerError::Validation(
+            "transform preset action `custom_categorical` requires `transform_params.values` with at least one category value".to_owned(),
+        ));
     }
     Ok(())
 }
@@ -6037,6 +6398,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: vec![],
             }],
@@ -6454,6 +6816,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         }],
                         rows: vec![],
                     },
@@ -6471,6 +6834,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         }],
                         rows: vec![],
                     },
@@ -7105,6 +7469,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         })
                         .collect(),
                     rows: Vec::new(),
@@ -8540,6 +8905,14 @@ mod tests {
             regex_rules: None,
             replace_all: None,
             on_no_match: None,
+            noise_mode: None,
+            scale: None,
+            min: None,
+            max: None,
+            value: None,
+            preserve_nulls: None,
+            values: None,
+            max_categories: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.
@@ -8815,5 +9188,54 @@ mod tests {
         // "ab" (2) + "漢" (3) + "cd" (2) = 7 bytes.
         let cjk = "ab漢cd";
         assert_eq!(truncate_utf8_bytes(cjk, 6), "ab...");
+    }
+
+    #[test]
+    fn validate_policy_column_comment_length_and_normalization() {
+        assert_eq!(
+            normalize_policy_column_comment(Some("  Keep deterministic joins  ")),
+            Some("Keep deterministic joins".to_owned())
+        );
+        assert_eq!(normalize_policy_column_comment(Some("   \n\t  ")), None);
+        assert_eq!(normalize_policy_column_comment(None), None);
+
+        let make_def = |comment: Option<String>| PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "mrn".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Tokenize,
+                    entity_type: None,
+                    key_name: Some("patient-key".to_owned()),
+                    transform_params: None,
+                    preset_id: None,
+                    comment,
+                }],
+                rows: vec![],
+            }],
+            subsetting: None,
+        };
+
+        assert!(
+            validate_policy_definition(
+                PolicyEnvironment::LowerEnv,
+                &make_def(Some("a".repeat(MAX_POLICY_COLUMN_COMMENT_LEN)))
+            )
+            .is_ok()
+        );
+
+        let err = validate_policy_definition(
+            PolicyEnvironment::LowerEnv,
+            &make_def(Some("a".repeat(MAX_POLICY_COLUMN_COMMENT_LEN + 1))),
+        )
+        .expect_err("over-length comment must fail validation");
+        assert!(err.to_string().contains(&format!(
+            "at most {MAX_POLICY_COLUMN_COMMENT_LEN} characters"
+        )));
     }
 }

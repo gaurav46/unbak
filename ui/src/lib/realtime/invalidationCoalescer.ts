@@ -189,6 +189,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         : (['pipeline-timeline'] as const);
       return [
         opTarget(['pipelines']),
+        ...(event.resource_kind === 'pipeline_tag' ? [opTarget(['pipeline-tags'])] : []),
         opTarget(['connections'], { exact: true }),
         opTarget(['sinks']),
         opTarget(timelineKey, { immediate: event.kind === 'pipeline_auto_disabled' }),

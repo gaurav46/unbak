@@ -6057,6 +6057,268 @@ async fn pipeline_sync_summary_enforces_rbac_computes_trends_and_deduplicates_ta
 }
 
 #[tokio::test]
+async fn pipeline_clear_endpoint_rbac_validation_audit_and_post_job_guard() {
+    let h = setup_harness().await;
+
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "clear-test-conn",
+            "kind": "mssql-bak",
+            "config": { "bucket": "synthetic-baks" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "clear-test-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://ch.local:8123", "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "clear-test-policy",
+            "description": "Two-table policy for clear endpoint tests",
+            "environment": "lower-env",
+            "target_mode": "raw",
+            "connection_id": conn_id,
+            "sink_id": sink_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id = policy["id"].as_str().expect("policy id");
+
+    let (st, pv) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [
+                    {
+                        "schema_name": "dbo",
+                        "table_name": "patients",
+                        "columns": [
+                            { "column": "patient_id", "classification": "public", "action": "keep" }
+                        ],
+                        "rows": []
+                    },
+                    {
+                        "schema_name": "dbo",
+                        "table_name": "encounters",
+                        "columns": [
+                            { "column": "encounter_id", "classification": "public", "action": "keep" }
+                        ],
+                        "rows": []
+                    }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_version_id = pv["id"].as_str().expect("pv id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approved for clear tests" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "clear-test-pipe",
+            "connection_id": conn_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "sink_id": sink_id,
+            "target_mode": "raw",
+            "drift_policy": "block_breaking"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_id = pipe["id"].as_str().expect("pipe id");
+
+    // Viewer, Steward, and Approver lack runs:execute -> 403 Forbidden.
+    for tok in [&h.viewer_tok, &h.steward_tok, &h.approver_tok] {
+        let (st, _) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/pipelines/{pipe_id}/clear"),
+            Some(tok),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // Empty body queues a clear_only run for all tables in the approved policy -> 201 Created.
+    let (st, full_clear) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/clear"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(full_clear["clear_only"], true);
+    assert!(full_clear["snapshot_id"].is_null());
+    assert!(full_clear["selected_tables"].is_null());
+    assert_eq!(full_clear["policy_tables_total"], 2);
+    let full_parts = full_clear["partitions"].as_array().expect("partitions");
+    assert_eq!(full_parts.len(), 2);
+    assert!(full_parts.iter().all(|p| p["spec"]["kind"] == "clear"));
+    let full_targets = full_clear["destination_targets"]
+        .as_array()
+        .expect("destination_targets");
+    assert_eq!(full_targets.len(), 2);
+
+    // Selected tables validates against approved policy -> 201 Created with 1 partition.
+    let (st, single_clear) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/clear"),
+        Some(&h.operator_tok),
+        Some(json!({ "selected_tables": ["dbo.patients"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(single_clear["clear_only"], true);
+    assert_eq!(single_clear["selected_tables"], json!(["dbo.patients"]));
+    let single_parts = single_clear["partitions"].as_array().expect("partitions");
+    assert_eq!(single_parts.len(), 1);
+    assert_eq!(single_parts[0]["table_schema"], "dbo");
+    assert_eq!(single_parts[0]["table_name"], "patients");
+
+    // Unknown table in selected_tables is rejected with HTTP 400.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/clear"),
+        Some(&h.operator_tok),
+        Some(json!({ "selected_tables": ["dbo.nonexistent"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Empty selected_tables array is rejected with HTTP 400.
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/clear"),
+        Some(&h.operator_tok),
+        Some(json!({ "selected_tables": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Complete the single clear partition and verify post-job stage is rejected for clear_only runs.
+    let single_run_id = single_clear["id"].as_str().expect("single run id");
+    let (st, leased) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&h.operator_tok),
+        Some(json!({ "worker_id": "worker-clear-1", "run_id": single_run_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let part_row_id = leased["partition"]["id"].as_str().expect("part row id");
+    let part_hex = leased["partition"]["partition_id"]
+        .as_str()
+        .expect("part hex");
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{part_row_id}/complete"),
+        Some(&h.operator_tok),
+        Some(json!({
+            "worker_id": "worker-clear-1",
+            "write_manifest": {
+                "partition_id": part_hex,
+                "rows_in": 0,
+                "rows_out": 0,
+                "bytes_written": 0,
+                "artifact_ids": []
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/runs/{single_run_id}/post-job"),
+        Some(&h.operator_tok),
+        Some(json!({ "commit_id": "clear-commit-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+
+    // Verify pipeline.clear audit entries contain pipeline_id, policy_version_id, destination_targets, selected_tables.
+    let (st, audit) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/audit?action=pipeline.clear",
+        Some(&h.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let entries = audit["entries"].as_array().expect("audit entries");
+    assert_eq!(entries.len(), 2);
+    for entry in entries {
+        assert_eq!(entry["action"], "pipeline.clear");
+        assert_eq!(entry["metadata"]["pipeline_id"], pipe_id);
+        assert_eq!(entry["metadata"]["policy_version_id"], policy_version_id);
+        assert!(entry["metadata"]["destination_targets"].is_array());
+        assert!(entry["metadata"].get("selected_tables").is_some());
+    }
+}
+
+#[tokio::test]
 async fn pipeline_timeline_enforces_rbac_merges_sources_filters_and_preserves_auto_pause() {
     let h = setup_harness().await;
     let missing_id = Uuid::new_v4();

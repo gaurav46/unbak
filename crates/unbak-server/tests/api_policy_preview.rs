@@ -836,6 +836,7 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
                 key_name: None,
                 transform_params: None,
                 preset_id: None,
+                comment: None,
             }],
             rows: Vec::new(),
         },
@@ -1633,15 +1634,11 @@ async fn unmasked_preview_audits_and_projects_all_accessed_columns() {
         .expect("load preview context");
     let loaded_rows = ctx.table_rows.expect("table_rows loaded");
     assert_eq!(
-        loaded_rows.columns,
-        vec!["patient_id".to_owned(), "ssn".to_owned()]
+        loaded_rows.columns(),
+        &["patient_id".to_owned(), "ssn".to_owned()]
     );
     assert!(
-        loaded_rows
-            .rows
-            .expose_secret()
-            .iter()
-            .all(|r| r.len() == 2),
+        loaded_rows.rows().iter().all(|r| r.len() == 2),
         "projected rows must contain only the 2 audited columns"
     );
 
@@ -1703,13 +1700,13 @@ async fn unmasked_preview_audits_and_projects_all_accessed_columns() {
     let rules_table = rules_ctx.table_rows.expect("rules table_rows loaded");
     assert!(
         !rules_table
-            .columns
+            .columns()
             .iter()
             .any(|c| c == "ssn" || c == "secret_note")
     );
     assert_eq!(
-        rules_table.columns,
-        vec![
+        rules_table.columns(),
+        &[
             "patient_id".to_owned(),
             "mrn".to_owned(),
             "status".to_owned(),
