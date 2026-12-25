@@ -94,20 +94,23 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `ALLOWED_SSH_TUNNEL_SECRET_PURPOSES` (`ssh_tunnel_credential`,
   `is_allowed_ssh_tunnel_secret_purpose`) for SSH bastion tunnels, and
   `ALLOWED_TLS_CLIENT_SECRET_PURPOSES` (`tls_client_cert`,
-  `is_allowed_tls_client_secret_purpose`) for PostgreSQL mTLS in `unbak-server`, so `tokenization`,
-  `kek`, or cross-purpose private-key secrets
-  (`crates/unbak-worker/src/probes.rs`) before KEK unwrapping — rejecting non-credential or
-  wrong-role purposes (such as de-identification, signing, or mTLS/SSH keys in primary `secret_id`)
-  fail-closed — and then unwrapped locally via
-  `--kek-file` (or the `UNBAK_KEK_FILE` environment fallback) into zeroizing `SecretBytes` buffers
-  and dropped immediately on completion. Each probe enforces a hard `WORKER_PROBE_TIMEOUT` (`15 s`) wall-clock
+  `is_allowed_tls_client_secret_purpose`) for PostgreSQL mTLS in `unbak-server`, and `unbak-worker`
+  (`crates/unbak-worker/src/probes.rs`) rejects `tokenization`, `kek`, or cross-purpose private-key
+  secrets fail-closed before KEK unwrapping (including non-credential or wrong-role purposes such as
+  de-identification, signing, or mTLS/SSH keys in primary `secret_id`), then unwraps permitted
+  envelopes locally via `--kek-file` (or the `UNBAK_KEK_FILE` environment fallback) into zeroizing
+  `SecretBytes` buffers and drops them immediately on completion. Each probe enforces a hard `WORKER_PROBE_TIMEOUT` (`15 s`) wall-clock
   cap and per-worker concurrency limit (`DEFAULT_MAX_CONCURRENT_PROBES = 4`), applies SSRF and
   DNS-rebinding defenses (blocking RFC 1918, CGNAT, and IPv6 ULA private networks by default unless
   `--allow-private-probe-networks` is explicitly passed, blocking loopback by default unless
   dev-only `--allow-loopback-probes` is explicitly passed, and always blocking link-local and cloud
   metadata addresses), and confines local `file://` backup and warehouse
   probes to `--allowed-backup-dir` (collapsing confinement and I/O failures into
-  `UNIFORM_LOCAL_PROBE_ERROR` to prevent filesystem existence oracles).
+  `UNIFORM_LOCAL_PROBE_ERROR` to prevent filesystem existence oracles). For object-store Iceberg
+  warehouses, `probe_gcs_iceberg_warehouse_write` and `probe_azure_iceberg_warehouse_write` perform
+  non-destructive marker upload and delete checks while rejecting `.` or `..` URI path segments via
+  `has_dot_path_segment` and validating Azure storage `account_name` values (3–24 ASCII
+  alphanumeric characters) via `is_valid_azure_account_name` when no custom endpoint is set.
 - **Pure-Rust SSH bastion tunneling (`ssh.rs`):** `crates/unbak-worker/src/ssh.rs` (`russh` +
   `aws-lc-rs`, zero OpenSSL) provides bastion tunneling for `postgres` sources and `clickhouse`
   sinks: `SshTunnelCredentials` wraps zeroizing PEM private-key, passphrase, and password buffers
