@@ -115,6 +115,8 @@ def _create_valid_fixture(root: Path) -> None:
     _write(root, "ui/src/screens/SecurityAuditScreen.tsx", "export {};\n")
     _write(root, "ui/src/screens/UserManagementScreen.tsx", "export {};\n")
     _write(root, "ui/src/screens/LoginScreen.tsx", "export {};\n")
+    _write(root, "ui/src/screens/InviteActivationScreen.tsx", "export {};\n")
+    _write(root, "ui/src/screens/PasswordResetScreen.tsx", "export {};\n")
     _write(root, "ui/src/screens/SecurityAuditScreen.test.tsx", "export {};\n")
     _write(
         root,
@@ -596,7 +598,7 @@ class CheckDocSyncTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
         self.assertIn("Doc-sync contract check passed", proc.stdout)
         self.assertIn("23 migration(s)", proc.stdout)
-        self.assertIn("31 workspace benchmark(s)", proc.stdout)
+        self.assertIn("32 workspace benchmark(s)", proc.stdout)
 
     def test_valid_fixture_passes_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

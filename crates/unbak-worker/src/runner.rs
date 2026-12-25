@@ -1350,7 +1350,7 @@ impl WorkerRunner {
     /// and retried with bounded backoff instead of terminating the worker process, while
     /// non-retryable fatal authentication/authorization errors (HTTP 401/403) log at `error` level
     /// and return `Err` immediately. Partition execution failures are still reported via
-    /// [`PartitionLeaseClient::fail`] (except graceful cancellation and lease loss, which skip
+    /// [`PartitionLeaseClient::fail_with_logs`] (except graceful cancellation and lease loss, which skip
     /// completion and failure reporting).
     pub async fn run_lease_loop_with_discovery<C, F, Fut>(
         &self,
@@ -2095,23 +2095,25 @@ mod tests {
                 unreachable!("unused")
             }
 
-            async fn complete(
+            async fn complete_with_logs(
                 &self,
                 _partition_row_id: uuid::Uuid,
                 _worker_id: &str,
                 _write_manifest: unbak_server::models::PartitionWriteManifest,
                 _lineage_edges: Vec<unbak_server::models::ReportedLineageEdge>,
+                _log_entries: Vec<PushPartitionLogItem>,
             ) -> Result<unbak_server::models::RunPartition> {
                 unreachable!("unused")
             }
 
-            async fn fail(
+            async fn fail_with_logs(
                 &self,
                 _partition_row_id: uuid::Uuid,
                 _worker_id: &str,
                 _error_kind: &str,
                 _error_detail: &str,
                 _retryable: bool,
+                _log_entries: Vec<PushPartitionLogItem>,
             ) -> Result<unbak_server::models::RunPartition> {
                 unreachable!("unused")
             }
@@ -2409,12 +2411,13 @@ mod tests {
                 Ok(part)
             }
 
-            async fn complete(
+            async fn complete_with_logs(
                 &self,
                 partition_row_id: uuid::Uuid,
                 _worker_id: &str,
                 _write_manifest: PartitionWriteManifest,
                 _lineage_edges: Vec<ReportedLineageEdge>,
+                _log_entries: Vec<PushPartitionLogItem>,
             ) -> Result<unbak_server::models::RunPartition> {
                 let mut part = sample_run_partition("done");
                 part.id = partition_row_id;
@@ -2422,13 +2425,14 @@ mod tests {
                 Ok(part)
             }
 
-            async fn fail(
+            async fn fail_with_logs(
                 &self,
                 _partition_row_id: uuid::Uuid,
                 _worker_id: &str,
                 _error_kind: &str,
                 _error_detail: &str,
                 _retryable: bool,
+                _log_entries: Vec<PushPartitionLogItem>,
             ) -> Result<unbak_server::models::RunPartition> {
                 unreachable!("unused")
             }

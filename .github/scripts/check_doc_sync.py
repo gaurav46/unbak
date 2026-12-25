@@ -364,6 +364,11 @@ def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
     if not readme_path.is_file():
         return 0, [f"{readme_path}: file does not exist"]
 
+    unauthenticated_screens = {
+        "LoginScreen.tsx",
+        "InviteActivationScreen.tsx",
+        "PasswordResetScreen.tsx",
+    }
     screen_files = sorted(
         p.name
         for p in screens_dir.iterdir()
@@ -371,7 +376,7 @@ def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
         and p.name.endswith("Screen.tsx")
         and not p.name.endswith(".test.tsx")
         and not p.name.endswith(".spec.tsx")
-        and p.name != "LoginScreen.tsx"
+        and p.name not in unauthenticated_screens
     )
     if not screen_files:
         return 0, [f"{screens_dir}: no *Screen.tsx components found"]

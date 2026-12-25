@@ -14,9 +14,13 @@
 //! - Cancellable bounded `mpsc` channel helpers: [`SendOutcome`], [`ReserveOutcome`],
 //!   [`RecvOutcome`], [`send_cancellable`], [`send_cancellable_blocking`],
 //!   [`reserve_cancellable`], and [`recv_cancellable`].
+//! - Arrow batch capacity-sizing heuristics: [`INITIAL_VARLEN_BYTES_PER_ROW`],
+//!   [`is_varlen_logical`], [`fixed_row_bytes`], [`scale_bytes`], and
+//!   [`compute_initial_capacities`].
 
 #![forbid(unsafe_code)]
 
+pub mod batch_capacity;
 pub mod budget;
 pub mod calendar;
 pub mod catalog;
@@ -31,6 +35,10 @@ pub mod sensitive;
 pub mod sink;
 pub mod traits;
 
+pub use batch_capacity::{
+    INITIAL_VARLEN_BYTES_PER_ROW, compute_initial_capacities, fixed_row_bytes, is_varlen_logical,
+    scale_bytes,
+};
 pub use budget::{BudgetPermit, BudgetStats, ByteBudget, MAX_BUDGET_CAPACITY};
 pub use calendar::{civil_from_days, civil_from_unix_days, days_from_civil};
 pub use catalog::{Catalog, ColumnMeta, ForeignKeyMeta, SourceCaps, TableId, TableMeta};

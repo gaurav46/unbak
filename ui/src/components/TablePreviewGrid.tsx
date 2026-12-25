@@ -14,7 +14,7 @@ export interface TablePreviewGridProps {
   showDiff: boolean;
   selectedColumn: string | null;
   highlightedColumnSet: ReadonlySet<string>;
-  onSelectColumn: (columnName: string) => void;
+  onSelectColumn: (columnName: string, triggerElement: HTMLButtonElement) => void;
 }
 
 interface TablePreviewRowProps {
@@ -195,7 +195,7 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                     type="button"
                     data-testid={`table-preview-col-header-${col.column}`}
                     aria-pressed={isSelected}
-                    onClick={() => onSelectColumn(col.column)}
+                    onClick={(event) => onSelectColumn(col.column, event.currentTarget)}
                     className={`flex w-full flex-col gap-1 px-3 py-2 text-left transition-colors hover:bg-indigo-50/60 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-indigo-600 ${
                       isSelected ? 'border-b-2 border-indigo-600' : ''
                     }`}
@@ -251,7 +251,9 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                 data-testid="table-preview-no-matching-rows"
                 className="px-4 py-8 text-center text-xs text-slate-500"
               >
-                No cached rows match the current filter predicate.
+                <span role="status" aria-live="polite" aria-atomic="true">
+                  No cached rows match the current filter predicate.
+                </span>
               </td>
             </tr>
           ) : (

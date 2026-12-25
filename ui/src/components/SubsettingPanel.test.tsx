@@ -242,8 +242,9 @@ describe('SubsettingPanel', () => {
     expect(alert).toHaveTextContent(/cycle/i);
     expect(within(alert).queryByRole('button')).not.toBeInTheDocument();
 
-    const breakBtn = within(previewRegion).getByRole('button', {
-      name: /break edge: dbo\.orders \(FK_Orders_Invoices\)/i,
+    const inspector = within(previewRegion).getByTestId('subset-table-inspector');
+    const breakBtn = within(inspector).getByRole('button', {
+      name: /break physical edge \(FK_Orders_Invoices\)/i,
     });
     await user.click(breakBtn);
 
@@ -362,11 +363,11 @@ describe('SubsettingPanel', () => {
     });
     expect(removeSecond).toHaveFocus();
 
-    // Remove last chip -> cycle reappears, so focus falls back to the first Break edge button.
+    // Remove last chip -> cycle reappears in Graph view, so focus falls back to the first Cycle Inspector action button.
     await user.keyboard('{Enter}');
     expect(document.activeElement).not.toBe(document.body);
     expect(
-      screen.getByRole('button', { name: /break edge: dbo\.invoices \(FK_Invoices_Orders\)/i }),
+      screen.getByRole('button', { name: /break physical edge \(FK_Invoices_Orders\)/i }),
     ).toHaveFocus();
   });
 
@@ -860,7 +861,7 @@ describe('SubsettingPanel', () => {
     expect(preview).toHaveTextContent('Downstream FK');
     expect(preview).toHaveTextContent('Virtual');
 
-    // Add a second virtual FK creating a cycle (dbo.customers -> dbo.orders), then remove it from the cycle banner.
+    // Add a second virtual FK creating a cycle (dbo.customers -> dbo.orders), then remove it from the Cycle Inspector.
     await user.click(screen.getByRole('button', { name: /add virtual fk/i }));
     const cycleEditor = screen.getByTestId('virtual-fk-editor');
     await user.selectOptions(
@@ -875,8 +876,8 @@ describe('SubsettingPanel', () => {
     await user.type(within(cycleEditor).getByRole('combobox', { name: 'Parent column' }), 'id');
     await user.click(within(cycleEditor).getByRole('button', { name: 'Save' }));
 
-    const removeCycleVfkBtn = screen.getByRole('button', {
-      name: /remove virtual fk: dbo\.customers \(vfk_customers_orders\)/i,
+    const removeCycleVfkBtn = within(preview).getByRole('button', {
+      name: /remove virtual fk \(vfk_customers_orders\)/i,
     });
     await user.click(removeCycleVfkBtn);
     expect(preview).toHaveTextContent('2 execution waves');
@@ -2502,7 +2503,19 @@ describe('SubsettingPanel', () => {
 
     render(<CyclicGraphHarness />);
     const preview = screen.getByTestId('fk-cascade-preview');
-    await user.click(within(preview).getByRole('button', { name: 'Graph' }));
+
+    // Graph view opens automatically when a cycle exists without requiring a click on Graph.
+    const graphBtn = within(preview).getByRole('button', { name: 'Graph' });
+    const wavesBtn = within(preview).getByRole('button', { name: 'Waves' });
+    const tableBtn = within(preview).getByRole('button', { name: 'Table' });
+    expect(graphBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(wavesBtn).toBeDisabled();
+    expect(tableBtn).toBeDisabled();
+    expect(wavesBtn).toHaveAccessibleDescription('Resolve cycle to view waves and table');
+    expect(tableBtn).toHaveAccessibleDescription('Resolve cycle to view waves and table');
+
+    // Top alert banner does not repeat cycle-break pill buttons.
+    expect(within(preview).queryByRole('button', { name: /break edge:/i })).not.toBeInTheDocument();
 
     const graph = within(preview).getByTestId('subset-dag-graph');
     expect(within(graph).getByTestId('subset-graph-node-dbo.Orders')).toBeInTheDocument();
@@ -2519,9 +2532,166 @@ describe('SubsettingPanel', () => {
       }),
     );
 
-    // Cycle is now resolved and the valid layered DAG renders.
+    // Cycle is now resolved and the default valid Waves view is restored.
     expect(within(preview).queryByRole('alert')).not.toBeInTheDocument();
     expect(within(preview).getByText('2 execution waves')).toBeInTheDocument();
+    expect(within(preview).getByRole('button', { name: 'Waves' })).toBeEnabled();
+    expect(within(preview).getByRole('button', { name: 'Waves' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(preview).getByRole('button', { name: 'Table' })).toBeEnabled();
+  });
+
+  it('remembers the user valid-state viewMode (Table or Graph) across a cycle and restores it when resolved', async () => {
+    const user = userEvent.setup();
+    const cyclicCatalog: CatalogTable[] = [
+      {
+        id: 'c1',
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['order_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Orders_Invoices',
+            columns: ['invoice_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Invoices',
+            referenced_columns: ['invoice_id'],
+          },
+        ],
+        columns: [],
+      },
+      {
+        id: 'c2',
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['invoice_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Invoices_Orders',
+            columns: ['order_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Orders',
+            referenced_columns: ['order_id'],
+          },
+        ],
+        columns: [],
+      },
+    ];
+    const cyclicTables: PolicyTableRule[] = [
+      {
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        mode: 'de_identify',
+        columns: [{ column: 'order_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        mode: 'de_identify',
+        columns: [{ column: 'invoice_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+    ];
+
+    function ViewRestoreHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Orders',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
+        seed_ref: 'seed-view-restore',
+        lookup_mode: 'full',
+        cycle_break_edges: [
+          {
+            from_schema: 'dbo',
+            from_table: 'Orders',
+            constraint_name: 'FK_Orders_Invoices',
+          },
+        ],
+      });
+      return (
+        <SubsettingPanel
+          tables={cyclicTables}
+          catalogTables={cyclicCatalog}
+          subsetting={subsetting}
+          editable={true}
+          onChange={setSubsetting}
+        />
+      );
+    }
+
+    render(<ViewRestoreHarness />);
+    const preview = screen.getByTestId('fk-cascade-preview');
+    const viewSwitcher = within(preview).getByRole('group', { name: 'Cascade preview view' });
+
+    // Switch to Table view while valid.
+    await user.click(within(viewSwitcher).getByRole('button', { name: 'Table' }));
+    expect(within(viewSwitcher).getByRole('button', { name: 'Table' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(preview).getByRole('table')).toBeInTheDocument();
+
+    // Remove the cycle-breaking edge chip to reintroduce the cycle -> auto-switches to Graph.
+    await user.click(
+      screen.getByRole('button', { name: 'Remove cycle-breaking edge FK_Orders_Invoices' }),
+    );
+    expect(within(preview).getByTestId('subset-dag-graph')).toBeInTheDocument();
+    expect(within(viewSwitcher).getByRole('button', { name: 'Graph' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(viewSwitcher).getByRole('button', { name: 'Table' })).toBeDisabled();
+    expect(within(viewSwitcher).getByRole('button', { name: 'Waves' })).toBeDisabled();
+
+    // Clicking the already-active Graph button during a cycle does not clobber the remembered Table view.
+    await user.click(within(viewSwitcher).getByRole('button', { name: 'Graph' }));
+
+    // Break the cycle from the Cycle Inspector -> restores Table view automatically.
+    const inspector = within(preview).getByTestId('subset-table-inspector');
+    await user.click(
+      within(inspector).getByRole('button', {
+        name: /Break physical edge \(FK_Orders_Invoices\)/i,
+      }),
+    );
+    expect(within(viewSwitcher).getByRole('button', { name: 'Table' })).toBeEnabled();
+    expect(within(viewSwitcher).getByRole('button', { name: 'Table' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(preview).getByRole('table')).toBeInTheDocument();
+
+    // Switch to Graph view while valid, reintroduce cycle, resolve -> remains in Graph view.
+    await user.click(within(viewSwitcher).getByRole('button', { name: 'Graph' }));
+    expect(within(preview).getByTestId('subset-dag-graph')).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole('button', { name: 'Remove cycle-breaking edge FK_Orders_Invoices' }),
+    );
+    const inspector2 = within(preview).getByTestId('subset-table-inspector');
+    await user.click(
+      within(inspector2).getByRole('button', {
+        name: /Break physical edge \(FK_Orders_Invoices\)/i,
+      }),
+    );
+    expect(within(viewSwitcher).getByRole('button', { name: 'Graph' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(preview).getByTestId('subset-dag-graph')).toBeInTheDocument();
   });
 
   it('renders Clear table search with >= 24px target classes and restores focus on pointer and keyboard activation', async () => {
@@ -2636,7 +2806,8 @@ describe('SubsettingPanel', () => {
     expect(searchInput).toHaveFocus();
 
     // Keyboard Space activation
-    await user.click(within(filterGroup).getByRole('button', { name: 'Lookup (0)' }));
+    await user.click(within(filterGroup).getByRole('button', { name: 'Truncate (1)' }));
+    await user.type(searchInput, 'missing-space');
     const clearFiltersSpace = await within(preview).findByRole('button', {
       name: 'Clear filters',
     });
@@ -2740,15 +2911,25 @@ describe('SubsettingPanel', () => {
     fireEvent.blur(firstSelect);
     expect(targetsSection.querySelectorAll('option')).toHaveLength(targetCount);
 
-    // Table view virtualizes <tbody> rows while preserving semantic <table> and 8 <th scope="col">.
+    // Table view virtualizes <tbody> rows while preserving semantic <table>, 8 <th scope="col">,
+    // and accurate aria-rowcount / aria-rowindex metadata across unmounted rows.
     const preview = screen.getByTestId('fk-cascade-preview');
     await user.click(within(preview).getByRole('button', { name: 'Table' }));
     const table = within(preview).getByRole('table');
+    expect(table).toHaveAttribute('aria-rowcount', String(tableCount + 1));
+    expect(table.querySelector('thead tr')).toHaveAttribute('aria-rowindex', '1');
     expect(within(table).getAllByRole('columnheader')).toHaveLength(8);
     const renderedBodyRows = table.querySelectorAll('tbody tr:not([aria-hidden="true"])');
     expect(renderedBodyRows.length).toBeGreaterThan(0);
     expect(renderedBodyRows.length).toBeLessThan(60);
-    expect(table.querySelectorAll('tbody tr[aria-hidden="true"]').length).toBeGreaterThan(0);
+    renderedBodyRows.forEach((row, index) => {
+      expect(row).toHaveAttribute('aria-rowindex', String(index + 2));
+    });
+    const spacerRows = table.querySelectorAll('tbody tr[aria-hidden="true"]');
+    expect(spacerRows.length).toBeGreaterThan(0);
+    spacerRows.forEach((spacer) => {
+      expect(spacer).not.toHaveAttribute('aria-rowindex');
+    });
   });
 
   it('preserves invalid target option and field error on initial render when lazy select mode is active', () => {
@@ -2901,5 +3082,341 @@ describe('SubsettingPanel', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('updates aria-rowcount and aria-rowindex across column sorting and filtered empty state in Table view', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'aria-rowindex-seed',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    await user.click(within(preview).getByRole('button', { name: 'Table' }));
+
+    const table = within(preview).getByRole('table');
+    expect(table).toHaveAttribute('aria-rowcount', String(TABLES.length + 1));
+    expect(table.querySelector('thead tr')).toHaveAttribute('aria-rowindex', '1');
+
+    // Sort by Table ascending and verify row names and 1-based aria-rowindex values.
+    const tableSortBtn = within(table).getByRole('button', { name: /^Table$/i });
+    await user.click(tableSortBtn);
+    const ascRows = Array.from(table.querySelectorAll('tbody tr:not([aria-hidden="true"])'));
+    expect(ascRows).toHaveLength(TABLES.length);
+    const ascTableRefs = ascRows.map((row) => row.querySelector('td')?.textContent);
+    ascRows.forEach((row, index) => {
+      expect(row).toHaveAttribute('aria-rowindex', String(index + 2));
+    });
+
+    // Toggle to descending sort and verify reversed order with updated aria-rowindex values.
+    await user.click(tableSortBtn);
+    const descRows = Array.from(table.querySelectorAll('tbody tr:not([aria-hidden="true"])'));
+    expect(descRows).toHaveLength(TABLES.length);
+    const descTableRefs = descRows.map((row) => row.querySelector('td')?.textContent);
+    expect(descTableRefs).toEqual([...ascTableRefs].reverse());
+    descRows.forEach((row, index) => {
+      expect(row).toHaveAttribute('aria-rowindex', String(index + 2));
+    });
+
+    // Filter to a non-matching query and verify empty-state aria-rowcount="2" and aria-rowindex="2".
+    const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+    await user.type(searchInput, 'NoSuchTableMatches');
+    const emptyCell = await within(table).findByText('No tables match the active filter.');
+    expect(table).toHaveAttribute('aria-rowcount', '2');
+    expect(table.querySelector('thead tr')).toHaveAttribute('aria-rowindex', '1');
+    expect(emptyCell.closest('tr')).toHaveAttribute('aria-rowindex', '2');
+  });
+
+  it('disables inactive zero-count role filter chips while keeping an active zero-count chip clickable', async () => {
+    const user = userEvent.setup();
+    const subsetting: PolicySubsettingConfig = {
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
+      seed_ref: 'seed-disabled-chips',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    };
+
+    const { rerender } = render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={subsetting}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    const filterGroup = within(preview).getByRole('group', { name: 'Filter tables by role' });
+
+    // Inactive zero-count chips are disabled.
+    expect(within(filterGroup).getByRole('button', { name: 'Lookup (0)' })).toBeDisabled();
+    expect(within(filterGroup).getByRole('button', { name: 'Full copy (0)' })).toBeDisabled();
+    expect(within(filterGroup).getByRole('button', { name: 'Preserved (0)' })).toBeDisabled();
+
+    // Non-zero chips are enabled.
+    const truncateChip = within(filterGroup).getByRole('button', { name: 'Truncate (1)' });
+    expect(truncateChip).toBeEnabled();
+    await user.click(truncateChip);
+    expect(truncateChip).toHaveAttribute('aria-pressed', 'true');
+
+    // If the active role's count drops to 0, the active chip stays enabled so the user can toggle it off.
+    const noTruncateTables: PolicyTableRule[] = TABLES.map((t) =>
+      t.table_name === 'AuditLogs' ? { ...t, mode: 'de_identify' } : t,
+    );
+    rerender(
+      <SubsettingPanel
+        tables={noTruncateTables}
+        catalogTables={CATALOG}
+        subsetting={subsetting}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const activeZeroChip = within(filterGroup).getByRole('button', { name: 'Truncate (0)' });
+    expect(activeZeroChip).toHaveAttribute('aria-pressed', 'true');
+    expect(activeZeroChip).toBeEnabled();
+
+    await user.click(activeZeroChip);
+    expect(activeZeroChip).toHaveAttribute('aria-pressed', 'false');
+    expect(activeZeroChip).toBeDisabled();
+  });
+
+  it('selects the first matching table in filtered barycenter dagLayout.nodes order on Enter and preserves zoom scroll position', async () => {
+    const user = userEvent.setup();
+    const baryCatalog: CatalogTable[] = [
+      {
+        id: 'b1',
+        schema_name: 'dbo',
+        table_name: 'Alpha',
+        description: null,
+        estimated_rows: 100,
+        estimated_bytes: 1000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [],
+      },
+      {
+        id: 'b2',
+        schema_name: 'dbo',
+        table_name: 'Zeta',
+        description: null,
+        estimated_rows: 100,
+        estimated_bytes: 1000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [],
+      },
+      {
+        id: 'b3',
+        schema_name: 'dbo',
+        table_name: 'ItemFirst',
+        description: null,
+        estimated_rows: 200,
+        estimated_bytes: 2000,
+        primary_key: ['id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_ItemFirst_Zeta',
+            columns: ['zeta_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Zeta',
+            referenced_columns: ['id'],
+          },
+        ],
+        columns: [],
+      },
+      {
+        id: 'b4',
+        schema_name: 'dbo',
+        table_name: 'ItemSecond',
+        description: null,
+        estimated_rows: 200,
+        estimated_bytes: 2000,
+        primary_key: ['id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_ItemSecond_Alpha',
+            columns: ['alpha_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Alpha',
+            referenced_columns: ['id'],
+          },
+        ],
+        columns: [],
+      },
+    ];
+    const baryTables: PolicyTableRule[] = baryCatalog.map((t) => ({
+      schema_name: t.schema_name,
+      table_name: t.table_name,
+      mode: 'de_identify',
+      columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+      rows: [],
+    }));
+
+    render(
+      <SubsettingPanel
+        tables={baryTables}
+        catalogTables={baryCatalog}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Alpha',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+            {
+              target_schema: 'dbo',
+              target_table: 'Zeta',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'seed-barycenter',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    await user.click(within(preview).getByRole('button', { name: 'Graph' }));
+
+    const filterGroup = within(preview).getByRole('group', { name: 'Filter tables by role' });
+    const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+    const inspector = within(preview).getByTestId('subset-table-inspector');
+
+    // Filter to Downstream FK: pressing Enter for "Alpha" (a Root table) must NOT select it.
+    await user.click(within(filterGroup).getByRole('button', { name: 'Downstream FK (2)' }));
+    await user.type(searchInput, 'Alpha{Enter}');
+    expect(inspector).not.toHaveTextContent('dbo.Alpha');
+
+    // In preview.waves order, ItemFirst precedes ItemSecond; in barycenter dagLayout.nodes order,
+    // ItemSecond (parent Alpha at xOrder 0) precedes ItemFirst (parent Zeta at xOrder 1).
+    await user.clear(searchInput);
+    await user.type(searchInput, 'Item{Enter}');
+    expect(inspector).toHaveTextContent('dbo.ItemSecond');
+
+    // Wait for debounced search auto-scroll to finish, then verify zoom controls do not re-scroll.
+    const canvas = within(preview).getByRole('region', {
+      name: 'Foreign-key cascade diagram canvas',
+    });
+    const scrollToSpy = vi.fn();
+    canvas.scrollTo = scrollToSpy;
+    Object.defineProperty(canvas, 'clientWidth', { configurable: true, value: 400 });
+    Object.defineProperty(canvas, 'clientHeight', { configurable: true, value: 300 });
+
+    await waitFor(() => {
+      expect(within(preview).getByTestId('subset-graph-node-dbo.ItemFirst')).toHaveClass(
+        'border-indigo-400',
+      );
+    });
+    scrollToSpy.mockClear();
+
+    await user.click(within(preview).getByRole('button', { name: 'Zoom in' }));
+    await user.click(within(preview).getByRole('button', { name: 'Zoom out' }));
+    expect(scrollToSpy).not.toHaveBeenCalled();
+
+    await user.click(within(preview).getByRole('button', { name: 'Fit to view' }));
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ left: 0, top: 0 });
+  });
+
+  it('shows Clear filters in Graph empty overlay and Table empty row and restores focus to Find table', async () => {
+    const user = userEvent.setup();
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'seed-empty-states',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    const filterGroup = within(preview).getByRole('group', { name: 'Filter tables by role' });
+    const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+
+    // Graph view empty-state overlay and Table Inspector matching count.
+    await user.click(within(preview).getByRole('button', { name: 'Graph' }));
+    await user.click(within(filterGroup).getByRole('button', { name: 'Downstream FK (1)' }));
+    await user.type(searchInput, 'invoices_v2');
+
+    const overlay = await within(preview).findByTestId('subset-graph-empty-overlay');
+    expect(overlay).toHaveTextContent('No tables match the active filter.');
+    expect(within(preview).getByTestId('subset-inspector-matching-count')).toHaveTextContent(
+      '0 of 3',
+    );
+
+    await user.click(within(overlay).getByRole('button', { name: 'Clear filters' }));
+    expect(searchInput).toHaveValue('');
+    expect(within(filterGroup).getByRole('button', { name: 'All (3)' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(searchInput).toHaveFocus();
+    expect(within(preview).queryByTestId('subset-graph-empty-overlay')).not.toBeInTheDocument();
+
+    // Table view empty row with Clear filters and focus restoration.
+    await user.click(within(preview).getByRole('button', { name: 'Table' }));
+    await user.click(within(filterGroup).getByRole('button', { name: 'Downstream FK (1)' }));
+    await user.type(searchInput, 'invoices_v2');
+
+    const table = within(preview).getByRole('table');
+    const tableClearBtn = await within(table).findByRole('button', { name: 'Clear filters' });
+    expect(table).toHaveTextContent('No tables match the active filter.');
+
+    tableClearBtn.focus();
+    expect(tableClearBtn).toHaveFocus();
+    await user.keyboard('{Enter}');
+
+    expect(searchInput).toHaveValue('');
+    expect(within(filterGroup).getByRole('button', { name: 'All (3)' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(searchInput).toHaveFocus();
   });
 });

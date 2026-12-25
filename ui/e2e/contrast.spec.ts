@@ -1132,7 +1132,7 @@ test.describe('Dark-aware violet palette and Copy ID focus ring contrast in Ligh
       await vfkEditor.getByRole('button', { name: /^save$/i }).click();
 
       const removeVfkBtn = subsettingPanel.getByRole('button', {
-        name: /Remove virtual FK: dbo\.Patients \(vfk_patients_cycle\)/i,
+        name: /Remove virtual FK \(vfk_patients_cycle\)/i,
       });
       await expect(removeVfkBtn).toBeVisible();
 
@@ -1154,8 +1154,8 @@ test.describe('Dark-aware violet palette and Copy ID focus ring contrast in Ligh
           return Number(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)).toFixed(2));
         };
         const style = getComputedStyle(el);
-        const containerBg = el.parentElement?.parentElement
-          ? getComputedStyle(el.parentElement.parentElement).backgroundColor
+        const containerBg = el.parentElement
+          ? getComputedStyle(el.parentElement).backgroundColor
           : style.backgroundColor;
         return {
           textColor: style.color,

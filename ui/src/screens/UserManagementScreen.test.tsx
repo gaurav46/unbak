@@ -1666,4 +1666,234 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.keyboard('{Enter}');
     expect(searchInput).toHaveFocus();
   });
+
+  it('preserves dirty edits on concurrent user deletion, closes clean editors with a status notice, and skips the banner on self-deletion', async () => {
+    const user = userEvent.setup();
+    const initialState = createInitialMockState();
+    let currentUsers: UserProfile[] = initialState.users.map((u) => toProfile(u, initialState));
+    const alexUser = currentUsers.find((u) => u.username === 'alex.steward')!;
+    const patUser = currentUsers.find((u) => u.username === 'pat.viewer')!;
+    const morganUser = currentUsers.find((u) => u.username === 'morgan.approver')!;
+    const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+
+    server.use(
+      http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+      http.get(`${API_BASE}/roles`, () => HttpResponse.json(initialState.roles)),
+      http.delete(`${API_BASE}/users/:userId`, ({ params }) => {
+        currentUsers = currentUsers.filter((u) => u.id !== params.userId);
+        return HttpResponse.json({ deleted: true });
+      }),
+    );
+
+    const dirtyGuardCalls: Array<{ canSave?: boolean; saveDisabledReason?: string } | null> = [];
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <UsersTab
+              currentUserId={adminUser.id}
+              callerPermissions={adminUser.permissions}
+              permissions={PERMISSION_CATALOG}
+              onRegisterDirtyGuard={(guard) => {
+                dirtyGuardCalls.push(
+                  guard
+                    ? { canSave: guard.canSave, saveDisabledReason: guard.saveDisabledReason }
+                    : null,
+                );
+              }}
+            />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    // 1. Dirty concurrent deletion preserves unsaved draft with amber banner, live announcement,
+    //    disabled save button, disabled dirty-guard save, and focus restore on Return to users.
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const editForm = within(alexCard).getByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
+    const displayNameInput = within(editForm).getByLabelText(/display name/i);
+    await user.clear(displayNameInput);
+    await user.type(displayNameInput, 'Alex Local Draft');
+    expect(within(alexCard).getByTestId('user-unsaved-changes-badge')).toBeInTheDocument();
+
+    currentUsers = currentUsers.filter((u) => u.id !== alexUser.id);
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['users'] });
+    });
+
+    const deletedBanner = await screen.findByTestId('user-deleted-banner');
+    expect(deletedBanner).toHaveTextContent(/user deleted by another admin/i);
+    expect(deletedBanner).toHaveTextContent(/alex chen/i);
+    expect(screen.queryByTestId('pinned-editing-user-banner')).not.toBeInTheDocument();
+    expect(displayNameInput).toHaveValue('Alex Local Draft');
+    expect(within(editForm).getByRole('button', { name: /save user access/i })).toBeDisabled();
+    expect(
+      within(alexCard).queryByRole('button', { name: /more actions/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /user deleted by another admin/i,
+    );
+
+    const latestGuard = dirtyGuardCalls.at(-1);
+    expect(latestGuard?.canSave).toBe(false);
+    expect(latestGuard?.saveDisabledReason).toMatch(/deleted by another administrator/i);
+
+    const returnBtn = within(deletedBanner).getByRole('button', { name: /return to users/i });
+    returnBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByTestId('user-deleted-banner')).not.toBeInTheDocument();
+    expect(screen.queryByRole('article', { name: /user alex\.steward/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('searchbox', { name: /search users/i })).toHaveFocus();
+    expect(dirtyGuardCalls.at(-1)).toBeNull();
+
+    // 2. Clean concurrent deletion closes the editor, displays a status notice, and announces it.
+    const patCard = screen.getByRole('article', { name: /user pat\.viewer/i });
+    await user.click(within(patCard).getByRole('button', { name: /edit access/i }));
+    expect(
+      within(patCard).getByRole('form', { name: /edit access for pat\.viewer/i }),
+    ).toBeInTheDocument();
+
+    currentUsers = currentUsers.filter((u) => u.id !== patUser.id);
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['users'] });
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByRole('article', { name: /user pat\.viewer/i })).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('user-deleted-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('users-status-region')).toHaveTextContent(
+      /pat\.viewer.*deleted by another administrator/i,
+    );
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /pat\.viewer.*deleted by another administrator/i,
+    );
+
+    // 3. Self-deletion closes cleanly with standard deleted feedback and no concurrent-deletion banner.
+    const morganCard = screen.getByRole('article', { name: /user morgan\.approver/i });
+    const morganMenu = await openMoreMenu(user, morganCard);
+    await user.click(within(morganMenu).getByRole('menuitem', { name: /^delete$/i }));
+    await user.click(within(morganCard).getByRole('button', { name: /confirm delete/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('article', { name: /user morgan\.approver/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('user-deleted-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('users-status-region')).toHaveTextContent(
+      /deleted user morgan\.approver\./i,
+    );
+    expect(morganUser.username).toBe('morgan.approver');
+  });
+
+  it('disables role filter, guards CreateUserForm and EditUserAccessPanel previews on rolesQuery failure, and recovers on retry', async () => {
+    const user = userEvent.setup();
+    const initialState = createInitialMockState();
+    const currentUsers: UserProfile[] = initialState.users.map((u) => toProfile(u, initialState));
+    const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+    let failRoles = true;
+
+    server.use(
+      http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+      http.get(`${API_BASE}/roles`, () => {
+        if (failRoles) {
+          return HttpResponse.json({ error: 'Roles service unavailable' }, { status: 500 });
+        }
+        return HttpResponse.json(initialState.roles);
+      }),
+    );
+
+    const dirtyGuardCalls: Array<{ canSave?: boolean; saveDisabledReason?: string } | null> = [];
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <UsersTab
+            currentUserId={adminUser.id}
+            callerPermissions={adminUser.permissions}
+            permissions={PERMISSION_CATALOG}
+            onRegisterDirtyGuard={(guard) => {
+              dirtyGuardCalls.push(
+                guard
+                  ? { canSave: guard.canSave, saveDisabledReason: guard.saveDisabledReason }
+                  : null,
+              );
+            }}
+          />
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+
+    // Role filter is disabled while roles fail to load.
+    const roleFilter = screen.getByLabelText(/filter by role/i);
+    await waitFor(() => {
+      expect(roleFilter).toBeDisabled();
+    });
+    expect(roleFilter).toHaveTextContent(/roles unavailable/i);
+
+    // CreateUserForm shows inline role error with Retry and disables Create user.
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createRolesError = within(createForm).getByTestId('create-user-roles-error-banner');
+    expect(createRolesError).toHaveTextContent(/roles could not be loaded/i);
+    expect(within(createForm).getByRole('button', { name: /^create user$/i })).toBeDisabled();
+
+    // EditUserAccessPanel shows inline role error, replaces preview with unavailable notice,
+    // disables Save user access, and reports saveDisabledReason in the dirty guard.
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const editForm = within(alexCard).getByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
+    const editRolesError = within(editForm).getByTestId('edit-user-roles-error-banner');
+    expect(editRolesError).toHaveTextContent(/roles could not be loaded/i);
+    expect(within(editForm).getByTestId('effective-permissions-unavailable')).toHaveTextContent(
+      /effective permissions preview is unavailable until roles load/i,
+    );
+    expect(within(editForm).queryByText(/0 granted/i)).not.toBeInTheDocument();
+    expect(within(editForm).getByRole('button', { name: /save user access/i })).toBeDisabled();
+
+    const displayNameInput = within(editForm).getByLabelText(/display name/i);
+    await user.type(displayNameInput, ' (Edited)');
+    expect(dirtyGuardCalls.at(-1)?.canSave).toBe(false);
+    expect(dirtyGuardCalls.at(-1)?.saveDisabledReason).toMatch(/roles failed to load/i);
+
+    // Recovering via Retry clears errors, re-enables filter/buttons, and recomputes preview + high-risk checks.
+    failRoles = false;
+    await user.click(within(editRolesError).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(roleFilter).toBeEnabled();
+    });
+    expect(roleFilter).toHaveTextContent(/all roles/i);
+    expect(
+      within(createForm).queryByTestId('create-user-roles-error-banner'),
+    ).not.toBeInTheDocument();
+    expect(within(createForm).getByRole('button', { name: /^create user$/i })).toBeEnabled();
+
+    expect(within(editForm).queryByTestId('edit-user-roles-error-banner')).not.toBeInTheDocument();
+    expect(
+      within(editForm).queryByTestId('effective-permissions-unavailable'),
+    ).not.toBeInTheDocument();
+    expect(within(editForm).getByTestId('effective-permissions-preview')).toHaveTextContent(
+      /effective permissions preview \(\d+ granted\)/i,
+    );
+    expect(within(editForm).getByRole('button', { name: /save user access/i })).toBeEnabled();
+    expect(dirtyGuardCalls.at(-1)?.canSave).toBe(true);
+
+    // Selecting Approver after recovery accurately computes newlyGrantedHighRisk.
+    await user.click(within(editForm).getByLabelText(/^approver$/i));
+    expect(within(editForm).getByText(/new high-risk permissions/i)).toBeInTheDocument();
+  });
 });

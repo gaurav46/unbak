@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useMemo, useState, type SubmitEvent } from 'react';
+import { memo, useCallback, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   AlertTriangle,
   Eye,
@@ -17,6 +17,7 @@ import type {
   TransformPresetRecord,
 } from '../api/types';
 import { useSession } from '../context/SessionContext';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   ActionButton,
   ClearableTextInput,
@@ -123,6 +124,7 @@ export function TablePreviewPanel({
   const { hasPermission } = useSession();
   const canUnmask = hasPermission('samples:unmask');
   const filterInputId = useId();
+  const filterErrorId = `${filterInputId}-error`;
 
   const [displayMode, setDisplayMode] = useState<PreviewDisplayMode>('preview');
   const [showDiff, setShowDiff] = useState(false);
@@ -133,8 +135,27 @@ export function TablePreviewPanel({
   const [showUnmaskForm, setShowUnmaskForm] = useState(false);
   const [unmaskedReason, setUnmaskedReason] = useState<string | null>(null);
 
+  const drawerReturnFocusRef = useRef<HTMLButtonElement | null>(null);
+  const unmaskButtonRef = useRef<HTMLButtonElement | null>(null);
+  const returnToMaskedButtonRef = useRef<HTMLButtonElement | null>(null);
+
   const effectiveUnmaskedReason = canUnmask ? unmaskedReason : null;
+  const isUnmasked = effectiveUnmaskedReason !== null;
+  const isUnmaskFormVisible = showUnmaskForm && !isUnmasked && canUnmask;
   const tableRef = `${tableRule.schema_name}.${tableRule.table_name}`;
+
+  const armUnmaskSubmitFocusRestore = useDismissFocusRestore({
+    isVisible: isUnmaskFormVisible,
+    returnFocusRef: returnToMaskedButtonRef,
+  });
+  const armUnmaskCancelFocusRestore = useDismissFocusRestore({
+    isVisible: isUnmaskFormVisible,
+    returnFocusRef: unmaskButtonRef,
+  });
+  const armReturnToMaskedFocusRestore = useDismissFocusRestore({
+    isVisible: isUnmasked,
+    returnFocusRef: unmaskButtonRef,
+  });
 
   const { preview, error, filterError, isLoading, retry } = useTablePreview({
     policyId,
@@ -190,22 +211,32 @@ export function TablePreviewPanel({
     return items;
   }, [preview]);
 
-  const handleSubmitUnmaskReason = useCallback((trimmedReason: string) => {
-    setUnmaskedReason(trimmedReason);
-    setShowUnmaskForm(false);
-  }, []);
+  const handleSubmitUnmaskReason = useCallback(
+    (trimmedReason: string) => {
+      armUnmaskSubmitFocusRestore();
+      setUnmaskedReason(trimmedReason);
+      setShowUnmaskForm(false);
+    },
+    [armUnmaskSubmitFocusRestore],
+  );
 
   const handleCancelUnmaskForm = useCallback(() => {
+    armUnmaskCancelFocusRestore();
     setShowUnmaskForm(false);
-  }, []);
+  }, [armUnmaskCancelFocusRestore]);
 
   const handleReturnToMasked = useCallback(() => {
+    armReturnToMaskedFocusRestore();
     setUnmaskedReason(null);
-  }, []);
+  }, [armReturnToMaskedFocusRestore]);
 
-  const handleSelectColumn = useCallback((columnName: string) => {
-    setSelectedColumn((prev) => (prev === columnName ? null : columnName));
-  }, []);
+  const handleSelectColumn = useCallback(
+    (columnName: string, triggerElement: HTMLButtonElement) => {
+      drawerReturnFocusRef.current = triggerElement;
+      setSelectedColumn((prev) => (prev === columnName ? null : columnName));
+    },
+    [],
+  );
 
   const activeColumnName = activeColumnRule?.column ?? null;
   const handleUpdateActiveColumn = useCallback(
@@ -319,6 +350,7 @@ export function TablePreviewPanel({
                   {preview?.audit_entry_id ? ` · Audit ${preview.audit_entry_id.slice(0, 8)}` : ''}
                 </span>
                 <button
+                  ref={returnToMaskedButtonRef}
                   type="button"
                   data-testid="table-preview-return-masked-btn"
                   onClick={handleReturnToMasked}
@@ -329,6 +361,7 @@ export function TablePreviewPanel({
               </div>
             ) : canUnmask ? (
               <OutlinedButton
+                ref={unmaskButtonRef}
                 type="button"
                 data-testid="table-preview-unmask-btn"
                 aria-expanded={showUnmaskForm}
@@ -353,7 +386,7 @@ export function TablePreviewPanel({
         </div>
 
         {/* Audited Unmask Reason Form */}
-        {showUnmaskForm && effectiveUnmaskedReason === null && canUnmask && (
+        {isUnmaskFormVisible && (
           <UnmaskReasonForm
             onSubmitReason={handleSubmitUnmaskReason}
             onCancel={handleCancelUnmaskForm}
@@ -373,6 +406,7 @@ export function TablePreviewPanel({
                 data-testid="table-preview-row-filter"
                 aria-label="Filter cached rows with RowPredicate expression"
                 aria-invalid={Boolean(filterError)}
+                aria-describedby={filterError ? filterErrorId : undefined}
                 value={rowFilter}
                 onChange={(e) => setRowFilter(e.target.value)}
                 onClear={() => setRowFilter('')}
@@ -399,6 +433,9 @@ export function TablePreviewPanel({
               )}
               <span
                 data-testid="table-preview-row-count"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
                 className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-medium text-slate-700"
               >
                 {rowCountLabel}
@@ -408,6 +445,7 @@ export function TablePreviewPanel({
 
           {Boolean(filterError) && (
             <p
+              id={filterErrorId}
               data-testid="table-preview-filter-error"
               role="alert"
               className="flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-800"
@@ -478,32 +516,39 @@ export function TablePreviewPanel({
         {Boolean(error) && <QueryErrorBanner error={error} onRetry={retry} />}
 
         {/* Policy warnings summary */}
-        {allWarnings.length > 0 && (
-          <div
-            data-testid="table-preview-warnings"
-            className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 space-y-1"
-          >
-            <div className="flex items-center gap-1.5 font-semibold">
-              <AlertTriangle className="h-3.5 w-3.5 text-amber-700" aria-hidden="true" />
-              <span>
-                {allWarnings.length} policy validation{' '}
-                {allWarnings.length === 1 ? 'warning' : 'warnings'}
-              </span>
+        <div
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          data-testid="table-preview-warnings-live-region"
+        >
+          {allWarnings.length > 0 && (
+            <div
+              data-testid="table-preview-warnings"
+              className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 space-y-1"
+            >
+              <div className="flex items-center gap-1.5 font-semibold">
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-700" aria-hidden="true" />
+                <span>
+                  {allWarnings.length} policy validation{' '}
+                  {allWarnings.length === 1 ? 'warning' : 'warnings'}
+                </span>
+              </div>
+              <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
+                {allWarnings.slice(0, 4).map((item, idx) => (
+                  <li key={`${item.column}-${idx}`}>
+                    <code className="font-mono font-semibold">{item.column}</code>: {item.warning}
+                  </li>
+                ))}
+                {allWarnings.length > 4 && (
+                  <li className="list-none -ml-4 text-amber-800">
+                    +{allWarnings.length - 4} more warnings
+                  </li>
+                )}
+              </ul>
             </div>
-            <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
-              {allWarnings.slice(0, 4).map((item, idx) => (
-                <li key={`${item.column}-${idx}`}>
-                  <code className="font-mono font-semibold">{item.column}</code>: {item.warning}
-                </li>
-              ))}
-              {allWarnings.length > 4 && (
-                <li className="list-none -ml-4 text-amber-800">
-                  +{allWarnings.length - 4} more warnings
-                </li>
-              )}
-            </ul>
-          </div>
-        )}
+          )}
+        </div>
 
         {/* Row-aligned multi-column grid */}
         {preview && (
@@ -542,6 +587,7 @@ export function TablePreviewPanel({
           canPreview={canPreview}
           onUpdateColumn={handleUpdateActiveColumn}
           onClose={handleCloseDrawer}
+          returnFocusRef={drawerReturnFocusRef}
         />
       )}
     </div>

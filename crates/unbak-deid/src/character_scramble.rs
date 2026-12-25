@@ -3,8 +3,9 @@
 //! Replaces ASCII and Unicode letters with letters and ASCII and Unicode digits with digits while
 //! preserving punctuation, whitespace, and symbols verbatim.
 //!
-//! - When `consistent == false` (default), uses an unkeyed CSPRNG (`getrandom::fill`) buffered in
-//!   zeroized scratch memory with no cryptographic key required.
+//! - When `consistent == false` (default), lazily seeds a counter-mode `HMAC-SHA256` CSPRNG
+//!   stream once per `ScrambleScratch` from OS entropy (`getrandom::fill`) in zeroized scratch
+//!   memory with no cryptographic key required.
 //! - When `consistent == true`, derives deterministic pseudorandom bytes via domain-separated
 //!   HMAC-SHA256 (`DOMAIN_CHAR_SCRAMBLE`) over `(entity_type, value, block_counter)` so identical
 //!   inputs map to identical scrambled outputs across tables and batches.
@@ -15,6 +16,8 @@ use std::sync::Arc;
 use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::Sha256;
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::EntityType;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
@@ -28,33 +31,111 @@ const LOWER_ALPHABET: &[u8; 26] = b"abcdefghijklmnopqrstuvwxyz";
 const MIXED_ALPHABET: &[u8; 52] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const DIGIT_ALPHABET: &[u8; 10] = b"0123456789";
 
+struct CsprngStream {
+    mac: Option<Hmac<Sha256>>,
+    counter: u64,
+    rng_buf: [u8; 32],
+    rng_pos: usize,
+}
+
+impl Default for CsprngStream {
+    fn default() -> Self {
+        Self {
+            mac: None,
+            counter: 0,
+            rng_buf: [0_u8; 32],
+            rng_pos: 32,
+        }
+    }
+}
+
+impl CsprngStream {
+    fn seed_mac(column: &str) -> Result<Hmac<Sha256>> {
+        let mut seed = Zeroizing::new([0_u8; 32]);
+        getrandom::fill(&mut seed[..]).map_err(|_| DeidError::RngFailed {
+            column: column.to_owned(),
+            operation: "character_scramble",
+        })?;
+        // HMAC-SHA256 accepts keys of any length (RFC 2104); `new_from_slice` is infallible for HMAC.
+        #[allow(clippy::expect_used)]
+        Ok(Hmac::<Sha256>::new_from_slice(&seed[..]).expect("HMAC-SHA256 accepts any key size"))
+    }
+
+    fn refill(&mut self, column: &str) -> Result<()> {
+        if self.counter == u64::MAX {
+            self.mac = None;
+            self.counter = 0;
+        }
+        let base_mac = if let Some(mac) = self.mac.as_ref() {
+            mac
+        } else {
+            let mac = Self::seed_mac(column)?;
+            self.counter = 0;
+            self.mac.insert(mac)
+        };
+        let mut block_mac = base_mac.clone();
+        block_mac.update(&self.counter.to_be_bytes());
+        let digest = block_mac.finalize().into_bytes();
+        self.rng_buf.copy_from_slice(&digest);
+        self.counter += 1;
+        self.rng_pos = 0;
+        Ok(())
+    }
+
+    fn next_byte(&mut self, column: &str) -> Result<u8> {
+        if self.rng_pos >= self.rng_buf.len() {
+            self.refill(column)?;
+        }
+        let b = self.rng_buf[self.rng_pos];
+        self.rng_pos += 1;
+        Ok(b)
+    }
+}
+
+impl Zeroize for CsprngStream {
+    fn zeroize(&mut self) {
+        self.mac = None;
+        self.counter.zeroize();
+        self.rng_buf.zeroize();
+        self.rng_pos = self.rng_buf.len();
+    }
+}
+
 /// Redacted, automatically zeroized per-batch scratch buffer for character scrambling.
-#[derive(Zeroize, ZeroizeOnDrop)]
 pub(crate) struct ScrambleScratch {
     out: String,
-    rng_buf: [u8; 64],
-    rng_pos: usize,
-    rng_len: usize,
+    stream: CsprngStream,
 }
 
 impl Default for ScrambleScratch {
     fn default() -> Self {
         Self {
             out: String::with_capacity(64),
-            rng_buf: [0_u8; 64],
-            rng_pos: 0,
-            rng_len: 0,
+            stream: CsprngStream::default(),
         }
     }
 }
+
+impl Zeroize for ScrambleScratch {
+    fn zeroize(&mut self) {
+        self.out.zeroize();
+        self.stream.zeroize();
+    }
+}
+
+impl Drop for ScrambleScratch {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for ScrambleScratch {}
 
 impl ScrambleScratch {
     pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
             out: String::with_capacity(cap),
-            rng_buf: [0_u8; 64],
-            rng_pos: 0,
-            rng_len: 0,
+            stream: CsprngStream::default(),
         }
     }
 
@@ -67,17 +148,7 @@ impl ScrambleScratch {
     }
 
     fn next_csprng_byte(&mut self, column: &str) -> Result<u8> {
-        if self.rng_pos >= self.rng_len {
-            getrandom::fill(&mut self.rng_buf).map_err(|_| DeidError::RngFailed {
-                column: column.to_owned(),
-                operation: "character_scramble",
-            })?;
-            self.rng_pos = 0;
-            self.rng_len = self.rng_buf.len();
-        }
-        let b = self.rng_buf[self.rng_pos];
-        self.rng_pos += 1;
-        Ok(b)
+        self.stream.next_byte(column)
     }
 }
 
@@ -499,6 +570,146 @@ mod tests {
             character_scramble_str(punct, true, &entity, Some(&key)).expect("punct"),
             punct
         );
+    }
+
+    #[test]
+    fn unkeyed_character_scramble_handles_multiblock_strings_and_advances_stream_counter() {
+        let mut scratch = ScrambleScratch::with_capacity(64);
+        let inputs = [
+            make_ascii_string(64),
+            make_ascii_string(512),
+            make_ascii_string(4096),
+            "café-日本語-Ω9-🎉 ".repeat(40),
+        ];
+
+        for input in &inputs {
+            for preserve_case in [true, false] {
+                let prev_counter = scratch.stream.counter;
+                character_scramble_str_into("col", input, preserve_case, None, &mut scratch)
+                    .expect("unkeyed multiblock scramble");
+                let out = scratch.as_str();
+                assert_eq!(out.chars().count(), input.chars().count());
+                for (orig, masked) in input.chars().zip(out.chars()) {
+                    if orig.is_ascii_digit() || (!orig.is_ascii() && orig.is_numeric()) {
+                        assert!(masked.is_ascii_digit());
+                    } else if orig.is_alphabetic() {
+                        if preserve_case {
+                            if orig.is_uppercase() {
+                                assert!(masked.is_ascii_uppercase());
+                            } else {
+                                assert!(masked.is_ascii_lowercase());
+                            }
+                        } else {
+                            assert!(masked.is_ascii_alphabetic());
+                        }
+                    } else {
+                        assert_eq!(orig, masked);
+                    }
+                }
+                assert!(scratch.stream.mac.is_some());
+                assert!(
+                    scratch.stream.counter > prev_counter,
+                    "multi-block input len {} must advance stream counter",
+                    input.len()
+                );
+                scratch.clear_output_and_zeroize();
+            }
+        }
+    }
+
+    #[test]
+    fn unkeyed_character_scramble_produces_distinct_outputs_across_instances() {
+        let input = make_ascii_string(128);
+        let out1 = character_scramble_str(&input, true, &EntityType::Patient, None)
+            .expect("unkeyed scramble 1");
+        let out2 = character_scramble_str(&input, true, &EntityType::Patient, None)
+            .expect("unkeyed scramble 2");
+        assert_ne!(out1, out2);
+
+        let arr = StringArray::from(vec![Some(input.as_str()), Some(input.as_str())]);
+        let arr_out1 = character_scramble_array("code", &arr, true, &EntityType::Patient, None)
+            .expect("array scramble 1");
+        let arr_out2 = character_scramble_array("code", &arr, true, &EntityType::Patient, None)
+            .expect("array scramble 2");
+        let a1 = arr_out1
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        let a2 = arr_out2
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_ne!(a1.value(0), a1.value(1));
+        assert_ne!(a1.value(0), a2.value(0));
+    }
+
+    #[test]
+    fn unkeyed_scramble_scratch_is_lazily_seeded_on_empty_and_punctuation_inputs() {
+        let mut scratch = ScrambleScratch::default();
+        assert!(scratch.stream.mac.is_none());
+        assert_eq!(scratch.stream.counter, 0);
+        assert_eq!(scratch.stream.rng_pos, 32);
+
+        let non_alnum_inputs = ["", "--- !!! ... \t\n @#$%^&*()_+={}[]|;:',.<>?/", "🎉🚀✨"];
+        for input in non_alnum_inputs {
+            character_scramble_str_into("col", input, true, None, &mut scratch)
+                .expect("non-alnum scramble");
+            assert_eq!(scratch.as_str(), input);
+            assert!(
+                scratch.stream.mac.is_none(),
+                "stream must remain unseeded for non-alphanumeric input {input:?}"
+            );
+            assert_eq!(scratch.stream.counter, 0);
+            assert_eq!(scratch.stream.rng_pos, 32);
+            scratch.clear_output_and_zeroize();
+        }
+    }
+
+    #[test]
+    fn scramble_scratch_zeroize_resets_stream_state_and_clear_output_preserves_stream() {
+        let mut scratch = ScrambleScratch::with_capacity(64);
+        character_scramble_str_into("col", &make_ascii_string(128), true, None, &mut scratch)
+            .expect("scramble");
+        assert!(scratch.stream.mac.is_some());
+        let counter_after_first = scratch.stream.counter;
+        assert!(counter_after_first >= 4);
+
+        // `clear_output_and_zeroize` must clear `out` while keeping the seeded stream active.
+        scratch.clear_output_and_zeroize();
+        assert_eq!(scratch.as_str(), "");
+        assert!(scratch.stream.mac.is_some());
+        assert_eq!(scratch.stream.counter, counter_after_first);
+
+        // `zeroize` must drop the HMAC state, zero `rng_buf`, and reset `counter` and `rng_pos`.
+        scratch.zeroize();
+        assert_eq!(scratch.as_str(), "");
+        assert!(scratch.stream.mac.is_none());
+        assert_eq!(scratch.stream.counter, 0);
+        assert_eq!(scratch.stream.rng_buf, [0_u8; 32]);
+        assert_eq!(scratch.stream.rng_pos, 32);
+
+        // Reusing after `zeroize` lazily reseeds and produces valid scrambled output.
+        character_scramble_str_into("col", "AbCd-1234", true, None, &mut scratch)
+            .expect("scramble after zeroize");
+        assert!(scratch.stream.mac.is_some());
+        assert_eq!(scratch.stream.counter, 1);
+        assert_eq!(scratch.as_str().len(), 9);
+    }
+
+    #[test]
+    fn csprng_stream_reseeds_and_resets_counter_at_u64_max() {
+        let mut scratch = ScrambleScratch::default();
+        let _ = scratch.next_csprng_byte("col").expect("initial seed");
+        assert!(scratch.stream.mac.is_some());
+        assert_eq!(scratch.stream.counter, 1);
+
+        // Force counter to u64::MAX and exhaust current buffer; next byte must reseed and reset counter.
+        scratch.stream.counter = u64::MAX;
+        scratch.stream.rng_pos = scratch.stream.rng_buf.len();
+        let _ = scratch.next_csprng_byte("col").expect("reseed at u64::MAX");
+        assert!(scratch.stream.mac.is_some());
+        assert_eq!(scratch.stream.counter, 1);
+        assert_eq!(scratch.stream.rng_pos, 1);
     }
 
     proptest! {
