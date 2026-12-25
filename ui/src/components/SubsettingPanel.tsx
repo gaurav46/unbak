@@ -605,7 +605,9 @@ function CascadePreviewBody({
     height: 320,
   });
 
+  const cycleViewHintId = useId();
   const hasCycle = !preview.valid && Boolean(preview.cycle && preview.cycle.length > 0);
+  const activeViewMode: CascadeViewMode = hasCycle ? 'graph' : viewMode;
   const hasEstimateError = Boolean(isEstimateError || estimateError);
   const isShowingPreviousEstimate = isEstimating && isEstimatePlaceholderData;
 
@@ -675,7 +677,7 @@ function CascadePreviewBody({
   );
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' && normalizedLiveSearch.length > 0 && viewMode === 'graph') {
+    if (e.key === 'Enter' && normalizedLiveSearch.length > 0 && activeViewMode === 'graph') {
       const match = allTableRefs.find((ref) => ref.toLowerCase().includes(normalizedLiveSearch));
       if (match) {
         e.preventDefault();
@@ -685,7 +687,7 @@ function CascadePreviewBody({
   };
 
   const tableRows = useMemo<FormattedTableRow[]>(() => {
-    if (viewMode !== 'table') {
+    if (activeViewMode !== 'table') {
       return [];
     }
     const rows: FormattedTableRow[] = [];
@@ -764,10 +766,10 @@ function CascadePreviewBody({
       return cmp !== 0 ? cmp : a.table_ref.localeCompare(b.table_ref);
     });
     return rows;
-  }, [viewMode, preview.waves, estimateByTable, sortField, sortDir]);
+  }, [activeViewMode, preview.waves, estimateByTable, sortField, sortDir]);
 
   const filteredTableRows = useMemo(() => {
-    if (viewMode !== 'table') {
+    if (activeViewMode !== 'table') {
       return [];
     }
     if (activeRoleFilter === null && normalizedSearch.length === 0) {
@@ -780,10 +782,10 @@ function CascadePreviewBody({
       }
       return true;
     });
-  }, [viewMode, tableRows, activeRoleFilter, normalizedSearch]);
+  }, [activeViewMode, tableRows, activeRoleFilter, normalizedSearch]);
 
   const filteredWaves = useMemo(() => {
-    if (viewMode !== 'waves') {
+    if (activeViewMode !== 'waves') {
       return [];
     }
     if (activeRoleFilter === null && normalizedSearch.length === 0) {
@@ -801,15 +803,15 @@ function CascadePreviewBody({
         }),
       }))
       .filter((wave) => wave.steps.length > 0);
-  }, [viewMode, preview.waves, activeRoleFilter, normalizedSearch]);
+  }, [activeViewMode, preview.waves, activeRoleFilter, normalizedSearch]);
 
   const armWavesEmptyClearFocus = useDismissFocusRestore({
-    isVisible: viewMode === 'waves' && filteredWaves.length === 0,
+    isVisible: activeViewMode === 'waves' && filteredWaves.length === 0,
     returnFocusRef: searchInputRef,
   });
 
   const flattenedWaveItems = useMemo<FlattenedWaveItem[]>(() => {
-    if (viewMode !== 'waves') {
+    if (activeViewMode !== 'waves') {
       return [];
     }
     const items: FlattenedWaveItem[] = [];
@@ -832,7 +834,7 @@ function CascadePreviewBody({
       }
     }
     return items;
-  }, [viewMode, filteredWaves]);
+  }, [activeViewMode, filteredWaves]);
 
   const estimateWaveItemSize = useCallback(
     (index: number) =>
@@ -904,6 +906,11 @@ function CascadePreviewBody({
                 {provenanceLabel(estimate.provenance)}
               </span>
             )}
+            {hasCycle && (
+              <span id={cycleViewHintId} className="text-[11px] text-slate-600">
+                Resolve cycle to view waves and table
+              </span>
+            )}
             <div
               role="group"
               aria-label="Cascade preview view"
@@ -911,10 +918,14 @@ function CascadePreviewBody({
             >
               <button
                 type="button"
-                aria-pressed={viewMode === 'graph'}
-                onClick={() => setViewMode('graph')}
+                aria-pressed={activeViewMode === 'graph'}
+                onClick={() => {
+                  if (!hasCycle) {
+                    setViewMode('graph');
+                  }
+                }}
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
-                  viewMode === 'graph'
+                  activeViewMode === 'graph'
                     ? 'bg-indigo-50 text-indigo-900'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -923,25 +934,39 @@ function CascadePreviewBody({
               </button>
               <button
                 type="button"
-                aria-pressed={viewMode === 'waves'}
+                disabled={hasCycle}
+                aria-describedby={hasCycle ? cycleViewHintId : undefined}
+                title={
+                  hasCycle
+                    ? 'Resolve the foreign-key cycle to view execution waves and table estimates.'
+                    : undefined
+                }
+                aria-pressed={activeViewMode === 'waves'}
                 onClick={() => setViewMode('waves')}
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
-                  viewMode === 'waves'
+                  activeViewMode === 'waves'
                     ? 'bg-indigo-50 text-indigo-900'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
+                    : 'text-slate-600 enabled:hover:text-slate-900'
+                } disabled:cursor-not-allowed disabled:opacity-50`}
               >
                 Waves
               </button>
               <button
                 type="button"
-                aria-pressed={viewMode === 'table'}
+                disabled={hasCycle}
+                aria-describedby={hasCycle ? cycleViewHintId : undefined}
+                title={
+                  hasCycle
+                    ? 'Resolve the foreign-key cycle to view execution waves and table estimates.'
+                    : undefined
+                }
+                aria-pressed={activeViewMode === 'table'}
                 onClick={() => setViewMode('table')}
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
-                  viewMode === 'table'
+                  activeViewMode === 'table'
                     ? 'bg-indigo-50 text-indigo-900'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
+                    : 'text-slate-600 enabled:hover:text-slate-900'
+                } disabled:cursor-not-allowed disabled:opacity-50`}
               >
                 Table
               </button>
@@ -983,41 +1008,8 @@ function CascadePreviewBody({
                 })}
               </div>
             )}
-            {editable && preview.cycleEdgeCandidates.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pl-6">
-                {preview.cycleEdgeCandidates.map((cand, index) =>
-                  cand.origin === 'virtual' ? (
-                    <button
-                      key={`virtual:${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
-                      ref={index === 0 ? firstCycleBreakBtnRef : undefined}
-                      type="button"
-                      onClick={() => onRemoveVirtualFkByName(cand.constraintName)}
-                      className="rounded-full border border-violet-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-violet-800 hover:bg-violet-100"
-                    >
-                      Remove virtual FK: {cand.fromSchema}.{cand.fromTable} ({cand.constraintName})
-                    </button>
-                  ) : (
-                    <button
-                      key={`physical:${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
-                      ref={index === 0 ? firstCycleBreakBtnRef : undefined}
-                      type="button"
-                      onClick={() =>
-                        onAddCycleBreak({
-                          from_schema: cand.fromSchema,
-                          from_table: cand.fromTable,
-                          constraint_name: cand.constraintName,
-                        })
-                      }
-                      className="rounded-full border border-rose-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-rose-800 hover:bg-rose-100"
-                    >
-                      Break edge: {cand.fromSchema}.{cand.fromTable} ({cand.constraintName})
-                    </button>
-                  ),
-                )}
-              </div>
-            )}
           </div>
-          {hasCycle && viewMode === 'graph' && (
+          {hasCycle && (
             <div className="space-y-2">
               <div className="flex justify-end">
                 <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white divide-x divide-slate-200">
@@ -1063,6 +1055,7 @@ function CascadePreviewBody({
                 viewportRef={graphViewportRef}
                 onLayoutSizeChange={handleLayoutSizeChange}
                 editable={editable}
+                firstCycleBreakBtnRef={firstCycleBreakBtnRef}
                 onAddCycleBreak={onAddCycleBreak}
                 onRemoveVirtualFkByName={onRemoveVirtualFkByName}
                 roleBadgeClass={roleBadgeClass}
@@ -1232,7 +1225,7 @@ function CascadePreviewBody({
                   className="h-8 rounded-lg pr-2.5 text-xs [&::-webkit-search-cancel-button]:appearance-none"
                 />
 
-                {viewMode === 'graph' && (
+                {activeViewMode === 'graph' && (
                   <div className="inline-flex items-center rounded-lg border border-slate-300 bg-white divide-x divide-slate-200">
                     <button
                       type="button"
@@ -1269,7 +1262,7 @@ function CascadePreviewBody({
             </div>
           )}
 
-          {viewMode === 'graph' ? (
+          {activeViewMode === 'graph' ? (
             <SubsetCascadeGraph
               preview={preview}
               estimateByTable={estimateByTable}
@@ -1288,7 +1281,7 @@ function CascadePreviewBody({
               formatTableRowFlow={formatTableRowFlow}
               formatTableByteFlow={formatTableByteFlow}
             />
-          ) : viewMode === 'waves' ? (
+          ) : activeViewMode === 'waves' ? (
             flattenedWaveItems.length === 0 ? (
               <div className="rounded-md border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-600 space-y-2">
                 <p>No tables match the active filter.</p>
