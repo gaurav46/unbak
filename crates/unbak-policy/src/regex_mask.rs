@@ -10,9 +10,8 @@ use std::fmt;
 use regex::{Regex, RegexBuilder};
 use regex_syntax::hir::{Hir, HirKind};
 
-use crate::compiler::MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST;
 use crate::model::{ClassificationLabel, NoMatchFallback, RegexMaskRule};
-use crate::semi_structured::SemiStructuredLeafAction;
+use crate::semi_structured::{SemiStructuredLeafAction, is_lower_env_leaf_action_forbidden};
 
 /// Maximum number of ordered regex rules permitted in a single `regex_mask` column rule.
 pub const MAX_REGEX_RULES: usize = 32;
@@ -417,30 +416,7 @@ pub const fn validate_lower_env_regex_sub_rule(
     group_index: usize,
     action: SemiStructuredLeafAction,
 ) -> std::result::Result<(), RegexMaskValidationError> {
-    let forbidden = match label {
-        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => match action {
-            SemiStructuredLeafAction::Keep
-            | SemiStructuredLeafAction::Cast
-            | SemiStructuredLeafAction::Generalize => true,
-            SemiStructuredLeafAction::Redact { keep_last } => {
-                keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
-            }
-            _ => false,
-        },
-        ClassificationLabel::Secret => matches!(
-            action,
-            SemiStructuredLeafAction::Keep
-                | SemiStructuredLeafAction::Cast
-                | SemiStructuredLeafAction::Redact { .. }
-                | SemiStructuredLeafAction::Generalize
-        ),
-        ClassificationLabel::PhiQuasi
-        | ClassificationLabel::Pii
-        | ClassificationLabel::Confidential
-        | ClassificationLabel::Public => false,
-    };
-
-    if forbidden {
+    if is_lower_env_leaf_action_forbidden(label, action) {
         return Err(RegexMaskValidationError::LowerEnvSubRuleForbidden {
             label,
             rule_index,
