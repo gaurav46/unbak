@@ -928,4 +928,105 @@ mod tests {
         assert_eq!(ctx.scratch.out_buf.capacity(), initial_cap);
         assert_eq!(ctx.scratch.out_buf.as_ptr(), initial_ptr);
     }
+
+    #[test]
+    fn regex_mask_handles_extended_mode_comments_and_rejects_missing_group_rules() {
+        let keys = BTreeMap::new();
+        let pattern = "(?x)\n(\\d)\n# [\n(\\d{3}$)";
+        let arr = StringArray::from(vec![Some("***-**-1000")]);
+
+        // Only 1 group rule for a pattern with 2 top-level groups must be rejected instead of
+        // silently leaving capture group 2 unmasked.
+        let mismatched = vec![RegexMaskRule {
+            pattern: pattern.to_owned(),
+            group_rules: vec![ColumnRule::Redact {
+                mask_char: 'X',
+                keep_last: 0,
+            }],
+        }];
+        let err = regex_mask_array(
+            "ssn",
+            &arr,
+            &mismatched,
+            true,
+            NoMatchFallback::Null,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        );
+        assert!(
+            matches!(
+                err,
+                Err(DeidError::Policy(PolicyError::InvalidRule { ref reason, .. }))
+                    if reason.contains("has 2 top-level capture groups, got 1 group_rules")
+            ),
+            "expected capture group count mismatch error, got {err:?}"
+        );
+
+        // Providing rules for both top-level groups masks both groups completely.
+        let valid = vec![RegexMaskRule {
+            pattern: pattern.to_owned(),
+            group_rules: vec![
+                ColumnRule::Redact {
+                    mask_char: 'X',
+                    keep_last: 0,
+                },
+                ColumnRule::Redact {
+                    mask_char: 'X',
+                    keep_last: 0,
+                },
+            ],
+        }];
+        let out = regex_mask_array(
+            "ssn",
+            &arr,
+            &valid,
+            true,
+            NoMatchFallback::Null,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("extended-mode pattern with 2 group rules succeeds");
+        let out = out.as_any().downcast_ref::<StringArray>().expect("utf8");
+        assert_eq!(out.value(0), "***-**-XXXX");
+
+        // Scoped `(?x:...)`, `(?-x)`, and escaped `[\#]` inside `(?x)` mode mask every group.
+        let complex = vec![RegexMaskRule {
+            pattern: "(?x)[\\#](\\d+)\n# ([\n(?-x)-([a-z]+)".to_owned(),
+            group_rules: vec![
+                ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 0,
+                },
+                ColumnRule::Redact {
+                    mask_char: '#',
+                    keep_last: 0,
+                },
+            ],
+        }];
+        let complex_arr = StringArray::from(vec![Some("#123-abc")]);
+        let complex_out = regex_mask_array(
+            "tag",
+            &complex_arr,
+            &complex,
+            true,
+            NoMatchFallback::Null,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("complex extended-mode pattern succeeds");
+        let complex_out = complex_out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(complex_out.value(0), "#***-###");
+    }
 }
