@@ -1105,10 +1105,8 @@ fn table_matches_selection(
     table_name: &str,
     selected_tables: Option<&HashSet<String>>,
 ) -> bool {
-    match selected_tables {
-        None => true,
-        Some(selected) => selected.contains(&qualified_table_name(schema_name, table_name)),
-    }
+    selected_tables
+        .is_none_or(|selected| selected.contains(&qualified_table_name(schema_name, table_name)))
 }
 
 fn validate_selected_tables(
@@ -2543,10 +2541,10 @@ impl PolicyTargetIndex {
         else {
             return false;
         };
-        match change.column_name.as_deref() {
-            Some(col) => cols.contains(col),
-            None => true,
-        }
+        change
+            .column_name
+            .as_deref()
+            .is_none_or(|col| cols.contains(col))
     }
 }
 
@@ -5308,12 +5306,9 @@ impl StoreInner {
             {
                 continue;
             }
-            let is_better = match &best {
-                None => true,
-                Some((best_pid, best_id)) => {
-                    (part.partition_id.as_str(), part.id) < (best_pid.as_str(), *best_id)
-                }
-            };
+            let is_better = best.as_ref().is_none_or(|(best_pid, best_id)| {
+                (part.partition_id.as_str(), part.id) < (best_pid.as_str(), *best_id)
+            });
             if is_better {
                 best = Some((part.partition_id.clone(), part.id));
             }
@@ -5333,12 +5328,9 @@ impl StoreInner {
             {
                 continue;
             }
-            let is_better = match &best {
-                None => true,
-                Some((best_pid, best_id)) => {
-                    (part.partition_id.as_str(), part.id) < (best_pid.as_str(), *best_id)
-                }
-            };
+            let is_better = best.as_ref().is_none_or(|(best_pid, best_id)| {
+                (part.partition_id.as_str(), part.id) < (best_pid.as_str(), *best_id)
+            });
             if is_better {
                 best = Some((part.partition_id.clone(), part.id));
             }
@@ -8180,12 +8172,9 @@ impl MetadataStore for InMemoryStore {
             }
             let should_touch_personal = tok.personal_token_id.and_then(|pid| {
                 let rec = guard.personal_tokens.get(&pid)?;
-                let needs_update = match rec.last_used_at {
-                    None => true,
-                    Some(prev) => {
-                        now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
-                    }
-                };
+                let needs_update = rec.last_used_at.is_none_or(|prev| {
+                    now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+                });
                 needs_update.then_some(pid)
             });
             let should_touch_session = tok.personal_token_id.is_none()
@@ -8205,12 +8194,9 @@ impl MetadataStore for InMemoryStore {
             && let Ok(mut wguard) = self.inner.try_write()
             && let Some(rec) = wguard.personal_tokens.get_mut(&pid)
         {
-            let still_stale = match rec.last_used_at {
-                None => true,
-                Some(prev) => {
-                    now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
-                }
-            };
+            let still_stale = rec.last_used_at.is_none_or(|prev| {
+                now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+            });
             if still_stale {
                 rec.last_used_at = Some(now);
                 #[cfg(any(test, feature = "test-support"))]

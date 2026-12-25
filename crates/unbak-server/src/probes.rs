@@ -554,10 +554,9 @@ fn parse_optional_http_probe_target(
 }
 
 fn is_local_mssql_bak_location(location: &str) -> bool {
-    match location.split_once("://") {
-        Some((scheme, _)) => scheme.eq_ignore_ascii_case("file"),
-        None => true,
-    }
+    location
+        .split_once("://")
+        .is_none_or(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
 }
 
 fn validate_connection_config(
