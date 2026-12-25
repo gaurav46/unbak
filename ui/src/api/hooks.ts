@@ -17,6 +17,7 @@ import { queryRetryDelay, shouldRetryQuery } from '../lib/queryRetry';
 import { recordClassificationReviewEcho } from '../lib/realtime/classificationReviewEchoRegistry';
 import { apiCall, apiDownload } from './client';
 import type {
+  AcceptInvitationRequest,
   AbortRunRequest,
   ApprovalDecisionRequest,
   ApprovalQueueEntry,
@@ -26,6 +27,7 @@ import type {
   ClassificationRecord,
   ClonePipelineRequest,
   ClonePolicyRequest,
+  ConfirmPasswordResetRequest,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
@@ -37,6 +39,7 @@ import type {
   CreateSecretRequest,
   CreateSinkRequest,
   CreateTransformPresetRequest,
+  CreateUserInvitationRequest,
   CreateUserRequest,
   Pipeline,
   PipelineScheduleStatus,
@@ -48,6 +51,7 @@ import type {
   PolicySubsetEstimateRequest,
   PolicyVersionState,
   PreviewSchemaChangesForDraftResponse,
+  RequestPasswordResetRequest,
   ResetPasswordRequest,
   ApplySchemaChangesToDraftRequest,
   ResolveSchemaChangeRequest,
@@ -1865,6 +1869,123 @@ export function useDeleteUser() {
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
       void invalidateGovernanceReadiness(queryClient);
     },
+  });
+}
+
+export function useUserInvitations(enabled = true) {
+  return useQuery({
+    queryKey: ['users', 'invitations'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/users/invitations', { signal }),
+  });
+}
+
+export function useCreateUserInvitation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateUserInvitationRequest) =>
+      apiCall('post', '/users/invitations', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['users', 'invitations'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useResendUserInvitation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (invitationId: string) =>
+      apiCall('post', '/users/invitations/{id}/resend', { path: { id: invitationId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['users', 'invitations'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRevokeUserInvitation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (invitationId: string) =>
+      apiCall('post', '/users/invitations/{id}/revoke', { path: { id: invitationId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['users', 'invitations'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useValidateInvitation(token: string) {
+  return useQuery({
+    queryKey: ['invitations', 'validate', token],
+    enabled: token.length > 0,
+    retry: false,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/invitations/{token}', {
+        path: { token },
+        signal,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useAcceptInvitation() {
+  return useMutation({
+    mutationFn: ({ token, body }: { token: string; body: AcceptInvitationRequest }) =>
+      apiCall('post', '/invitations/{token}/accept', {
+        path: { token },
+        body,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function usePasswordResetStatus(enabled = true) {
+  return useQuery({
+    queryKey: ['auth', 'password-reset', 'status'],
+    enabled,
+    retry: false,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/auth/password-reset/status', {
+        signal,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useRequestPasswordReset() {
+  return useMutation({
+    mutationFn: (body: RequestPasswordResetRequest) =>
+      apiCall('post', '/auth/password-reset/request', {
+        body,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useValidatePasswordReset(token: string) {
+  return useQuery({
+    queryKey: ['auth', 'password-reset', 'validate', token],
+    enabled: token.length > 0,
+    retry: false,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/auth/password-reset/{token}', {
+        path: { token },
+        signal,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useConfirmPasswordReset() {
+  return useMutation({
+    mutationFn: ({ token, body }: { token: string; body: ConfirmPasswordResetRequest }) =>
+      apiCall('post', '/auth/password-reset/{token}/confirm', {
+        path: { token },
+        body,
+        skipUnauthorizedHandler: true,
+      }),
   });
 }
 

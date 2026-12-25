@@ -29,6 +29,7 @@ import {
   normalizeRowOverride,
 } from '../lib/transformParams';
 import type {
+  AcceptInvitationRequest,
   AbortRunRequest,
   ApiTokenStatus,
   ApiTokenSummary,
@@ -44,6 +45,7 @@ import type {
   ColumnAction,
   ColumnPreviewResult,
   ComplianceReport,
+  ConfirmPasswordResetRequest,
   ConnectionTestResponse,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
@@ -57,6 +59,7 @@ import type {
   CreateSecretRequest,
   CreateSinkRequest,
   CreateTransformPresetRequest,
+  CreateUserInvitationRequest,
   CreateUserRequest,
   DeleteSampleDatasetResponse,
   DiscoveryJob,
@@ -146,6 +149,7 @@ import type {
   UpdateTransformPresetRequest,
   UpdateUserRequest,
   UpdateWorkspaceSmtpSettingsRequest,
+  RequestPasswordResetRequest,
   UserProfile,
   WorkerFleetStatus,
   WorkerStatus,
@@ -183,6 +187,7 @@ import {
   recommendedV1Action,
   resolveEffectivePermissions,
   toProfile,
+  toPublicInvitation,
   validatePolicyDefinition,
   validateTransformParams,
   type MockPqcKeyRuntime,
@@ -3220,6 +3225,379 @@ export const handlers: HttpHandler[] = [
     });
     return { revoked_count: revokedCount };
   }),
+  // --- user invitations & self-service password reset -----------------------------------------
+  route('get', '/users/invitations', ({ caller }) => {
+    requirePermission(caller, 'users:manage');
+    return {
+      invitations: [...state.invitations]
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+        .map(toPublicInvitation),
+      smtp_configured: state.smtpSettings.configured,
+      default_expiry_hours: 72,
+    };
+  }),
+  route(
+    'post',
+    '/users/invitations',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'users:manage');
+      const body = await jsonBody<CreateUserInvitationRequest>(request);
+      const email = body.email?.trim().toLowerCase() ?? '';
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw validation('email must be a valid email address');
+      }
+      const displayName = body.display_name?.trim() ?? '';
+      if (!displayName) throw validation('display_name must be non-empty');
+      const username = body.username?.trim() ?? '';
+      if (!/^[A-Za-z0-9._-]{2,64}$/.test(username)) {
+        throw validation('username must be 2–64 ASCII letters, digits, `.`, `_`, or `-`');
+      }
+      if (state.users.some((u) => u.username === username)) {
+        throw conflict(`username \`${username}\` already exists`);
+      }
+      if (
+        state.invitations.some(
+          (inv) =>
+            inv.status === 'pending' &&
+            Date.parse(inv.expires_at) > Date.now() &&
+            (inv.username === username || inv.email === email),
+        )
+      ) {
+        throw conflict('a pending invitation already exists for that email or username');
+      }
+      const roles = validateRolesList(body.roles ?? []);
+      const overrides = validateOverrides(body.permission_overrides ?? []);
+      const grantedPerms = resolveEffectivePermissions(roles, overrides, state.roles);
+      requirePermissionSubset(
+        delegablePermissionsFor(caller.permissions),
+        grantedPerms,
+        'privilege escalation blocked: cannot invite a user with permissions you do not hold',
+      );
+      const hours = body.expires_in_hours ?? 72;
+      if (hours < 1 || hours > 168) {
+        throw validation('expires_in_hours must be between 1 and 168');
+      }
+      const id = nextMockId(MOCK_ID_KIND.user);
+      const rawToken = `unbak_inv_${id.replace(/-/g, '')}.${Math.random().toString(36).slice(2, 14)}`;
+      const nowIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+      const smtpActive = state.smtpSettings.configured;
+      const inv = {
+        id,
+        email,
+        display_name: displayName,
+        username,
+        roles,
+        permission_overrides: overrides,
+        status: 'pending' as const,
+        delivery_status: smtpActive ? ('email_sent' as const) : ('manual_link' as const),
+        delivery_error: null,
+        invited_by: caller.id,
+        invited_by_username: caller.username,
+        created_at: nowIso,
+        expires_at: expiresAt,
+        redeemed_at: null,
+        revoked_at: null,
+        last_sent_at: smtpActive ? nowIso : null,
+        raw_token: rawToken,
+      };
+      state.invitations.unshift(inv);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'user.invitation.create',
+        resource_kind: 'user_invitation',
+        resource_id: id,
+        metadata: {
+          email,
+          username,
+          roles,
+          delivery_status: inv.delivery_status,
+        },
+      });
+      return {
+        invitation: toPublicInvitation(inv),
+        invite_path: `/invite/${rawToken}`,
+        smtp_configured: smtpActive,
+      };
+    },
+    { status: 201 },
+  ),
+  route('post', '/users/invitations/{id}/resend', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const id = params.id ?? '';
+    const inv = state.invitations.find((item) => item.id === id);
+    if (!inv) throw notFound('invitation', id);
+    if (inv.status !== 'pending') {
+      throw conflict(`cannot resend invitation in status \`${inv.status}\``);
+    }
+    const rawToken = `unbak_inv_${inv.id.replace(/-/g, '')}.${Math.random().toString(36).slice(2, 14)}`;
+    const nowIso = new Date().toISOString();
+    inv.raw_token = rawToken;
+    inv.expires_at = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
+    inv.delivery_status = state.smtpSettings.configured ? 'email_sent' : 'manual_link';
+    inv.delivery_error = null;
+    inv.last_sent_at = state.smtpSettings.configured ? nowIso : null;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'user.invitation.resend',
+      resource_kind: 'user_invitation',
+      resource_id: inv.id,
+      metadata: {
+        email: inv.email,
+        username: inv.username,
+        delivery_status: inv.delivery_status,
+      },
+    });
+    return {
+      invitation: toPublicInvitation(inv),
+      invite_path: `/invite/${rawToken}`,
+      smtp_configured: state.smtpSettings.configured,
+    };
+  }),
+  route('post', '/users/invitations/{id}/revoke', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const id = params.id ?? '';
+    const inv = state.invitations.find((item) => item.id === id);
+    if (!inv) throw notFound('invitation', id);
+    if (inv.status !== 'pending') {
+      throw conflict(`cannot revoke invitation in status \`${inv.status}\``);
+    }
+    inv.status = 'revoked';
+    inv.revoked_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'user.invitation.revoke',
+      resource_kind: 'user_invitation',
+      resource_id: inv.id,
+      metadata: { email: inv.email, username: inv.username },
+    });
+    return { invitation: toPublicInvitation(inv) };
+  }),
+  route(
+    'get',
+    '/invitations/{token}',
+    ({ params }) => {
+      const token = params.token ?? '';
+      const inv = state.invitations.find((item) => item.raw_token === token);
+      if (!inv) throw notFound('invitation', 'token');
+      if (inv.status === 'revoked') throw conflict('this invitation has been revoked');
+      if (inv.status === 'redeemed') throw conflict('this invitation has already been redeemed');
+      if (Date.parse(inv.expires_at) <= Date.now()) {
+        throw conflict('this invitation has expired');
+      }
+      return {
+        valid: true,
+        invitation_id: inv.id,
+        email: inv.email,
+        display_name: inv.display_name,
+        username: inv.username,
+        roles: [...inv.roles],
+        invited_by_username: inv.invited_by_username,
+        expires_at: inv.expires_at,
+      };
+    },
+    { public: true },
+  ),
+  route(
+    'post',
+    '/invitations/{token}/accept',
+    async ({ params, request }) => {
+      const token = params.token ?? '';
+      const inv = state.invitations.find((item) => item.raw_token === token);
+      if (!inv) throw notFound('invitation', 'token');
+      if (inv.status !== 'pending' || Date.parse(inv.expires_at) <= Date.now()) {
+        throw conflict('invitation is no longer valid');
+      }
+      const body = await jsonBody<AcceptInvitationRequest>(request);
+      const { password, transport } = await resolvePasswordInput(
+        `auth.invite.accept:${inv.id}`,
+        body.pqc_encrypted_password,
+        body.password,
+      );
+      if (password.length < 8 || password.length > 256) {
+        throw validation('password must be between 8 and 256 characters');
+      }
+      if (state.users.some((u) => u.username === inv.username)) {
+        throw conflict(`username \`${inv.username}\` already exists`);
+      }
+      const nowIso = new Date().toISOString();
+      const created = {
+        id: nextMockId(MOCK_ID_KIND.user),
+        username: inv.username,
+        display_name: inv.display_name,
+        email: inv.email,
+        roles: [...inv.roles],
+        permission_overrides: inv.permission_overrides.map((ov) => ({ ...ov })),
+        active: true,
+        created_at: nowIso,
+        password,
+      };
+      state.users.push(created);
+      inv.status = 'redeemed';
+      inv.redeemed_at = nowIso;
+
+      const accessToken = `unbak_pqt_mock_${created.username}_${state.tokens.size + 1}`;
+      state.tokens.set(accessToken, created.id);
+      const expiresAt = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+      registerMockInteractiveSession(accessToken, created.id, {
+        device: 'Chrome 134 on macOS',
+        clientIp: '10.24.8.14',
+        expiresAt,
+      });
+      const profile = toProfile(created, state);
+      await appendMockAuditEntry(state, {
+        actor_id: profile.id,
+        actor_role: primaryRoleOf(profile),
+        action: 'user.invitation.redeem',
+        resource_kind: 'user_invitation',
+        resource_id: inv.id,
+        metadata: {
+          username: profile.username,
+          email: inv.email,
+          transport_crypto: transport,
+        },
+      });
+      return {
+        access_token: accessToken,
+        token_type: 'Bearer',
+        expires_at: expiresAt,
+        pqc_transport: transport,
+        token_signature_algorithm: PQC_SIG_ALGORITHM,
+        user: profile,
+      };
+    },
+    { public: true },
+  ),
+  route(
+    'get',
+    '/auth/password-reset/status',
+    () => ({
+      smtp_configured: state.smtpSettings.configured,
+    }),
+    { public: true },
+  ),
+  route(
+    'post',
+    '/auth/password-reset/request',
+    async ({ request }) => {
+      const body = await jsonBody<RequestPasswordResetRequest>(request);
+      const identifier = body.identifier?.trim().toLowerCase() ?? '';
+      if (!identifier) {
+        throw validation('identifier must be non-empty');
+      }
+      if (!state.smtpSettings.configured) {
+        return {
+          accepted: false,
+          smtp_configured: false,
+          message:
+            'Self-service password reset is unavailable because workspace SMTP is not configured. Contact your workspace administrator to reset your password.',
+        };
+      }
+      const matched = state.users.find(
+        (u) =>
+          u.active &&
+          (u.username.toLowerCase() === identifier ||
+            (u.email?.toLowerCase() ?? '') === identifier),
+      );
+      if (matched && matched.email) {
+        const id = nextMockId(MOCK_ID_KIND.user);
+        const rawToken = `unbak_rst_${id.replace(/-/g, '')}.${Math.random().toString(36).slice(2, 14)}`;
+        state.passwordResets.push({
+          id,
+          user_id: matched.id,
+          username: matched.username,
+          display_name: matched.display_name,
+          expires_at: new Date(Date.now() + 3600 * 1000).toISOString(),
+          used_at: null,
+          raw_token: rawToken,
+        });
+        await appendMockAuditEntry(state, {
+          actor_id: matched.id,
+          actor_role: primaryRoleOf(toProfile(matched, state)),
+          action: 'auth.password_reset.request',
+          resource_kind: 'user',
+          resource_id: matched.id,
+          metadata: { username: matched.username },
+        });
+      }
+      return {
+        accepted: true,
+        smtp_configured: true,
+        message:
+          'If an active account with a verified email matches that identifier, a password reset link has been sent.',
+      };
+    },
+    { public: true },
+  ),
+  route(
+    'get',
+    '/auth/password-reset/{token}',
+    ({ params }) => {
+      const token = params.token ?? '';
+      const reset = state.passwordResets.find((item) => item.raw_token === token);
+      if (!reset) throw notFound('password_reset', 'token');
+      if (reset.used_at || Date.parse(reset.expires_at) <= Date.now()) {
+        throw conflict('this password reset link is expired or has already been used');
+      }
+      return {
+        valid: true,
+        reset_id: reset.id,
+        username: reset.username,
+        display_name: reset.display_name,
+        expires_at: reset.expires_at,
+      };
+    },
+    { public: true },
+  ),
+  route(
+    'post',
+    '/auth/password-reset/{token}/confirm',
+    async ({ params, request }) => {
+      const token = params.token ?? '';
+      const reset = state.passwordResets.find((item) => item.raw_token === token);
+      if (!reset) throw notFound('password_reset', 'token');
+      if (reset.used_at || Date.parse(reset.expires_at) <= Date.now()) {
+        throw conflict('this password reset link is expired or has already been used');
+      }
+      const body = await jsonBody<ConfirmPasswordResetRequest>(request);
+      const { password, transport } = await resolvePasswordInput(
+        `auth.password-reset.confirm:${reset.id}`,
+        body.pqc_encrypted_password,
+        body.password,
+      );
+      if (password.length < 8 || password.length > 256) {
+        throw validation('password must be between 8 and 256 characters');
+      }
+      const user = state.users.find((u) => u.id === reset.user_id);
+      if (!user || !user.active) {
+        throw conflict('account is inactive or no longer exists');
+      }
+      user.password = password;
+      reset.used_at = new Date().toISOString();
+      const revoked = revokeUserTokens(user.id, true).total;
+      await appendMockAuditEntry(state, {
+        actor_id: user.id,
+        actor_role: primaryRoleOf(toProfile(user, state)),
+        action: 'auth.password_reset.confirm',
+        resource_kind: 'user',
+        resource_id: user.id,
+        metadata: {
+          username: user.username,
+          revoked_sessions: revoked,
+          transport_crypto: transport,
+        },
+      });
+      return {
+        reset: true,
+        username: user.username,
+        revoked_sessions: revoked,
+      };
+    },
+    { public: true },
+  ),
 
   // --- permissions, users & roles (Admin RBAC) ------------------------------------------------
   route('get', '/permissions', () => [...PERMISSION_CATALOG]),
@@ -3260,10 +3638,16 @@ export const handlers: HttpHandler[] = [
         grantedPerms,
         'privilege escalation blocked: cannot grant permissions you do not hold',
       );
+      const rawEmail = body.email?.trim() ?? '';
+      const normalizedEmail = rawEmail ? rawEmail.toLowerCase() : null;
+      if (normalizedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+        throw validation('email must be a valid email address');
+      }
       const created = {
         id: nextMockId(MOCK_ID_KIND.user),
         username,
         display_name: displayName,
+        email: normalizedEmail,
         roles,
         permission_overrides: overrides,
         active: true,
@@ -3374,6 +3758,18 @@ export const handlers: HttpHandler[] = [
     if (body.display_name !== undefined && body.display_name !== null) {
       if (!body.display_name.trim()) throw validation('display_name must be non-empty');
       existing.display_name = body.display_name.trim();
+    }
+    if (body.email !== undefined && body.email !== null) {
+      const trimmed = body.email.trim();
+      if (!trimmed) {
+        existing.email = null;
+      } else {
+        const normalized = trimmed.toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+          throw validation('email must be a valid email address');
+        }
+        existing.email = normalized;
+      }
     }
     existing.active = nextActive;
     existing.roles = nextRoles;

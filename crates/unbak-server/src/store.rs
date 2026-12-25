@@ -36,41 +36,154 @@ use crate::models::{
     ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
     BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
     CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest,
-    ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport, Connection,
-    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
-    CreatePipelineRequest, CreatePipelineTagRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateTransformPresetRequest, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
-    DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
-    DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
-    FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
-    FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
-    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse,
-    LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery, Permission,
-    PermissionOverride, Pipeline, PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag,
-    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
-    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
-    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
-    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile,
-    WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition, WorkerStatus,
+    ClassificationSuggestion,
+    ClearPipelineRequest,
+    ClonePipelineRequest,
+    ClonePolicyRequest,
+    ColumnAction,
+    CommitRunRequest,
+    CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse,
+    CompletePartitionRequest,
+    CompleteProbeJobRequest,
+    ComplianceReport,
+    ConfirmPasswordResetResponse,
+    Connection,
+    ConnectionOverview,
+    CreateApiTokenRequest,
+    CreateApiTokenResponse,
+    CreateClassificationRulePackRequest,
+    CreateConnectionRequest,
+    CreateNotificationChannelRequest,
+    CreatePipelineRequest,
+    CreatePipelineTagRequest,
+    CreatePolicyRequest,
+    CreatePolicyVersionRequest,
+    CreateRoleRequest,
+    CreateSecretRequest,
+    CreateSinkRequest,
+    CreateTransformPresetRequest,
+    CreateUserInvitationRequest,
+    DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse,
+    DeleteNotificationChannelResponse,
+    DeletePipelineResponse,
+    DeletePipelineTagResponse,
+    DeleteRoleResponse,
+    DeleteSampleDatasetResponse,
+    DeleteSecretResponse,
+    DeleteSinkResponse,
+    DeleteTransformPresetResponse,
+    DeleteUserResponse,
+    DiscoveryJob,
+    DocEntry,
+    DryRunResponse,
+    FailDiscoveryJobRequest,
+    FailPartitionOutcome,
+    FailPartitionRequest,
+    FailProbeJobRequest,
+    FakeKind,
+    GeneralizeMode,
+    GovernanceReadiness,
+    HeartbeatDiscoveryJobRequest,
+    HeartbeatRequest,
+    InvitationDeliveryStatus,
+    LeaseDiscoveryJobRequest,
+    LeasePartitionRequest,
+    LeaseProbeJobRequest,
+    LeaseWorkRequest,
+    LeasedDiscoveryJob,
+    LeasedProbeJob,
+    LeasedWork,
+    LineageEdge,
+    LoginResponse,
+    LogoutOtherSessionsResponse,
+    LogoutResponse,
+    NotificationChannel,
+    NotificationChannelKind,
+    NotificationDelivery,
+    Permission,
+    PermissionOverride,
+    Pipeline,
+    PipelineScheduleStatus,
+    PipelineSyncSummaryResponse,
+    PipelineTag,
+    Policy,
+    PolicyDecisionResponse,
+    PolicyDefinition,
+    PolicyEnvironment,
+    PolicyExport,
+    PolicyVersion,
+    PolicyVersionState,
+    PolicyVersionSummary,
+    PqcChallengeResponse,
+    PqcEncryptedEnvelope,
+    PqcPublicKeysResponse,
+    PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse,
+    ProbeJob,
+    ProbeJobTargetKind,
+    ProbeJobTargetSpec,
+    ProbeStepResult,
+    PushPartitionLogsRequest,
+    PushPartitionLogsResponse,
+    RecordPostJobResultRequest,
+    ReportProbeProgressRequest,
+    ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest,
+    ReviewClassificationRequest,
+    RevokeApiTokenResponse,
+    RevokeSessionResponse,
+    RevokeSessionsResponse,
+    Role,
+    RoleRecord,
+    RotatePqcKeysRequest,
+    RotateSecretRequest,
+    RulePack,
+    Run,
+    RunListResponse,
+    RunLogEntry,
+    RunLogLevel,
+    RunLogsResponse,
+    RunPartition,
+    RunStatus,
+    ScheduledTickOutcome,
+    SchemaChange,
+    SchemaChangeKind,
+    SchemaChangeSeverity,
+    SchemaChangeStatus,
+    SecretRef,
+    SeedSampleDatasetResponse,
+    SinkRecord,
+    SourceSnapshot,
+    StartPostJobRequest,
+    StartRunRequest,
+    TransformParams,
+    TransformPresetRecord,
+    UnmaskSampleRequest,
+    UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest,
+    UpdateNotificationChannelRequest,
+    UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest,
+    UpdatePolicyRequest,
+    UpdateRoleRequest,
+    UpdateSecretRequest,
+    UpdateSinkRequest,
+    UpdateTransformPresetRequest,
+    UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest,
+    UserInvitation,
+    UserProfile,
+    ValidateInvitationResponse,
+    ValidatePasswordResetResponse,
+    WorkerActivityKind,
+    WorkerFleetSummary,
+    WorkerFleetTransition,
+    WorkerStatus,
     WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
@@ -1800,6 +1913,31 @@ pub struct NewUser {
     pub roles: Vec<Role>,
 }
 
+/// Internal result of creating or resending a user invitation, carrying the one-time raw token
+/// inside a zeroizing redacted wrapper.
+#[derive(Debug)]
+pub struct CreatedUserInvitation {
+    /// Persisted invitation metadata (never contains raw token material).
+    pub invitation: UserInvitation,
+    /// One-time raw invitation token (`unbak_inv_<id>.<secret>`), shown only on create/resend.
+    pub raw_token: ZeroizingSecret,
+}
+
+/// Internal result of creating a self-service password reset token for a matching active user.
+#[derive(Debug)]
+pub struct CreatedPasswordReset {
+    /// Reset request UUID.
+    pub reset_id: Uuid,
+    /// Recipient email address on file for the matched user.
+    pub email: String,
+    /// Login username of the matched user.
+    pub username: String,
+    /// Display name of the matched user.
+    pub display_name: String,
+    /// One-time raw password reset token (`unbak_rst_<id>.<secret>`).
+    pub raw_token: ZeroizingSecret,
+}
+
 /// Persistence contract for the unbak control plane (ADR 0003, ADR 0008, ADR 0010).
 ///
 /// Implemented by [`crate::store_memory::InMemoryStore`] for fast offline tests and local dev,
@@ -2736,11 +2874,81 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         username: String,
         display_name: String,
+        email: Option<String>,
         password_hash: String,
         roles: Vec<String>,
         permission_overrides: Vec<PermissionOverride>,
         pqc_transport: &str,
     ) -> Result<UserProfile>;
+
+    /// List workspace user invitations (never includes raw invitation tokens).
+    async fn list_user_invitations(&self) -> Result<Vec<UserInvitation>>;
+
+    /// Create a single-use signed user invitation with salted token hash storage.
+    async fn create_user_invitation(
+        &self,
+        actor: &AuthUser,
+        req: CreateUserInvitationRequest,
+    ) -> Result<CreatedUserInvitation>;
+
+    /// Record the SMTP or manual-link delivery outcome for an existing invitation.
+    async fn record_user_invitation_delivery(
+        &self,
+        invitation_id: Uuid,
+        delivery_status: InvitationDeliveryStatus,
+        delivery_error: Option<String>,
+        sent_at: Option<Timestamp>,
+    ) -> Result<UserInvitation>;
+
+    /// Rotate an open or expired invitation's token (invalidating the prior token) and extend expiry.
+    async fn resend_user_invitation(
+        &self,
+        actor: &AuthUser,
+        invitation_id: Uuid,
+    ) -> Result<CreatedUserInvitation>;
+
+    /// Revoke a pending invitation so its token can no longer be redeemed.
+    async fn revoke_user_invitation(
+        &self,
+        actor: &AuthUser,
+        invitation_id: Uuid,
+    ) -> Result<UserInvitation>;
+
+    /// Validate a public invitation token without redeeming it.
+    async fn validate_user_invitation(&self, raw_token: &str)
+    -> Result<ValidateInvitationResponse>;
+
+    /// Atomically redeem a valid single-use invitation token, create the user account, and mint
+    /// an interactive bearer session.
+    async fn accept_user_invitation(
+        &self,
+        raw_token: &str,
+        password_hash: String,
+        pqc_transport: &str,
+        device: &str,
+    ) -> Result<LoginResponse>;
+
+    /// Create a 1-hour single-use password reset token if `identifier` matches an active user with
+    /// a configured email address; returns `Ok(None)` otherwise to avoid leaking account existence.
+    async fn create_password_reset_for_identifier(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<CreatedPasswordReset>>;
+
+    /// Validate a public password reset token without redeeming it.
+    async fn validate_password_reset(
+        &self,
+        raw_token: &str,
+    ) -> Result<ValidatePasswordResetResponse>;
+
+    /// Atomically redeem a valid single-use password reset token, update the user's password hash,
+    /// and revoke all existing active sessions.
+    async fn confirm_password_reset(
+        &self,
+        raw_token: &str,
+        password_hash: String,
+        pqc_transport: &str,
+    ) -> Result<ConfirmPasswordResetResponse>;
 
     /// Update a user's display name, active status, roles, or permission overrides.
     ///

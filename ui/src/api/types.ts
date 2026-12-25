@@ -177,6 +177,14 @@ export type CreateUserRequest = Schemas['CreateUserRequest'];
 export type UpdateUserRequest = Schemas['UpdateUserRequest'];
 export type ResetPasswordRequest = Schemas['ResetPasswordRequest'];
 
+export type InvitationStatus = Schemas['InvitationStatus'];
+export type InvitationDeliveryStatus = Schemas['InvitationDeliveryStatus'];
+export type UserInvitation = Schemas['UserInvitation'];
+export type CreateUserInvitationRequest = Schemas['CreateUserInvitationRequest'];
+export type AcceptInvitationRequest = Schemas['AcceptInvitationRequest'];
+export type RequestPasswordResetRequest = Schemas['RequestPasswordResetRequest'];
+export type ConfirmPasswordResetRequest = Schemas['ConfirmPasswordResetRequest'];
+
 export type PqcChallengeResponse = Schemas['PqcChallengeResponse'];
 export type PqcEncryptedEnvelope = Schemas['PqcEncryptedEnvelope'];
 export type PqcKeySummary = Schemas['PqcKeySummary'];

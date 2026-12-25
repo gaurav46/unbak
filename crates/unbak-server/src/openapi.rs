@@ -431,11 +431,72 @@ fn build_paths() -> Value {
         "/api/permissions",
         json!({ "get": op("listPermissions", "rbac", "List all granular control-plane permissions with metadata and risk classification", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("PermissionInfo") })) }),
     );
+    let token_param = json!({
+        "name": "token",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" }
+    });
     add(
         "/api/users",
         json!({
             "get": op("listUsers", "users", "List all user accounts, roles, effective permissions, overrides, and session counts (users:manage)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("UserProfile") })),
             "post": op("createUser", "users", "Create a new local user with ML-KEM-768 protected password (users:manage)", true, json!([]), Some(req_body("CreateUserRequest")), "201", ref_schema("UserProfile"))
+        }),
+    );
+    add(
+        "/api/users/invitations",
+        json!({
+            "get": op("listUserInvitations", "users", "List workspace user invitations with delivery status and expiry (never returns raw tokens; users:manage)", true, json!([]), None, "200", ref_schema("ListUserInvitationsResponse")),
+            "post": op("createUserInvitation", "users", "Create a time-limited email invitation, send via workspace SMTP when configured, and return a one-time activation link (users:manage)", true, json!([]), Some(req_body("CreateUserInvitationRequest")), "201", ref_schema("CreateUserInvitationResponse"))
+        }),
+    );
+    add(
+        "/api/users/invitations/{id}/resend",
+        json!({
+            "post": op("resendUserInvitation", "users", "Rotate a pending or expired invitation token, re-attempt SMTP delivery, and return a one-time activation link (users:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("CreateUserInvitationResponse"))
+        }),
+    );
+    add(
+        "/api/users/invitations/{id}/revoke",
+        json!({
+            "post": op("revokeUserInvitation", "users", "Revoke an open user invitation so it can no longer be redeemed (users:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("RevokeUserInvitationResponse"))
+        }),
+    );
+    add(
+        "/api/invitations/{token}",
+        json!({
+            "get": op("validateUserInvitation", "auth", "Validate a public invitation token before self-service account activation", false, json!([token_param.clone()]), None, "200", ref_schema("ValidateInvitationResponse"))
+        }),
+    );
+    add(
+        "/api/invitations/{token}/accept",
+        json!({
+            "post": op("acceptUserInvitation", "auth", "Redeem a single-use invitation token with a user-chosen password (ML-KEM-768 or TLS) and sign in", false, json!([token_param.clone()]), Some(req_body("AcceptInvitationRequest")), "200", ref_schema("LoginResponse"))
+        }),
+    );
+    add(
+        "/api/auth/password-reset/status",
+        json!({
+            "get": op("getPasswordResetStatus", "auth", "Check whether workspace SMTP relay is active for self-service password recovery", false, json!([]), None, "200", ref_schema("PasswordResetStatusResponse"))
+        }),
+    );
+    add(
+        "/api/auth/password-reset/request",
+        json!({
+            "post": op("requestPasswordReset", "auth", "Request a 1-hour self-service password reset email via workspace SMTP", false, json!([]), Some(req_body("RequestPasswordResetRequest")), "200", ref_schema("RequestPasswordResetResponse"))
+        }),
+    );
+    add(
+        "/api/auth/password-reset/{token}",
+        json!({
+            "get": op("validatePasswordReset", "auth", "Validate a public self-service password reset token", false, json!([token_param.clone()]), None, "200", ref_schema("ValidatePasswordResetResponse"))
+        }),
+    );
+    add(
+        "/api/auth/password-reset/{token}/confirm",
+        json!({
+            "post": op("confirmPasswordReset", "auth", "Redeem a single-use password reset token with a new password (ML-KEM-768 or TLS) and revoke active sessions", false, json!([token_param]), Some(req_body("ConfirmPasswordResetRequest")), "200", ref_schema("ConfirmPasswordResetResponse"))
         }),
     );
     add(
@@ -2392,6 +2453,7 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "username": { "type": "string" },
                 "display_name": { "type": "string" },
+                "email": { "type": ["string", "null"], "format": "email" },
                 "roles": { "type": "array", "items": { "type": "string" } },
                 "permissions": { "type": "array", "items": ref_schema("Permission") },
                 "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
@@ -2409,6 +2471,7 @@ fn build_schemas() -> Value {
             "properties": {
                 "username": { "type": "string" },
                 "display_name": { "type": "string" },
+                "email": { "type": ["string", "null"], "format": "email" },
                 "password": { "type": ["string", "null"], "format": "password" },
                 "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
                 "roles": { "type": "array", "items": { "type": "string" } },
@@ -2422,9 +2485,198 @@ fn build_schemas() -> Value {
             "type": "object",
             "properties": {
                 "display_name": { "type": ["string", "null"] },
+                "email": { "type": ["string", "null"] },
                 "active": { "type": ["boolean", "null"] },
                 "roles": { "type": ["array", "null"], "items": { "type": "string" } },
                 "permission_overrides": { "type": ["array", "null"], "items": ref_schema("PermissionOverride") }
+            }
+        }),
+    );
+    add(
+        "InvitationStatus",
+        json!({
+            "type": "string",
+            "enum": ["pending", "redeemed", "revoked", "expired"]
+        }),
+    );
+    add(
+        "InvitationDeliveryStatus",
+        json!({
+            "type": "string",
+            "enum": ["email_sent", "manual_link", "email_failed"]
+        }),
+    );
+    add(
+        "UserInvitation",
+        json!({
+            "type": "object",
+            "required": ["id", "email", "username", "display_name", "roles", "permission_overrides", "status", "delivery_status", "invited_by_user_id", "invited_by_username", "created_at", "expires_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "email": { "type": "string", "format": "email" },
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
+                "status": ref_schema("InvitationStatus"),
+                "delivery_status": ref_schema("InvitationDeliveryStatus"),
+                "delivery_error": { "type": ["string", "null"] },
+                "invited_by_user_id": { "type": "string", "format": "uuid" },
+                "invited_by_username": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "last_sent_at": { "type": ["string", "null"], "format": "date-time" },
+                "redeemed_at": { "type": ["string", "null"], "format": "date-time" },
+                "revoked_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateUserInvitationRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["email", "username", "display_name", "roles"],
+            "properties": {
+                "email": { "type": "string", "format": "email" },
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
+                "expires_in_hours": { "type": ["integer", "null"], "minimum": 1, "maximum": 168 }
+            }
+        }),
+    );
+    add(
+        "CreateUserInvitationResponse",
+        json!({
+            "type": "object",
+            "required": ["invitation", "invite_path", "smtp_configured"],
+            "properties": {
+                "invitation": ref_schema("UserInvitation"),
+                "invite_path": { "type": "string" },
+                "invite_url": { "type": ["string", "null"] },
+                "smtp_configured": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "ListUserInvitationsResponse",
+        json!({
+            "type": "object",
+            "required": ["invitations", "smtp_configured", "default_expiry_hours"],
+            "properties": {
+                "invitations": { "type": "array", "items": ref_schema("UserInvitation") },
+                "smtp_configured": { "type": "boolean" },
+                "default_expiry_hours": { "type": "integer", "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "RevokeUserInvitationResponse",
+        json!({
+            "type": "object",
+            "required": ["invitation"],
+            "properties": {
+                "invitation": ref_schema("UserInvitation")
+            }
+        }),
+    );
+    add(
+        "ValidateInvitationResponse",
+        json!({
+            "type": "object",
+            "required": ["valid", "invitation_id", "email", "username", "display_name", "roles", "expires_at", "invited_by_username"],
+            "properties": {
+                "valid": { "type": "boolean" },
+                "invitation_id": { "type": "string", "format": "uuid" },
+                "email": { "type": "string", "format": "email" },
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "invited_by_username": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "AcceptInvitationRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "password": { "type": ["string", "null"], "format": "password" },
+                "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "PasswordResetStatusResponse",
+        json!({
+            "type": "object",
+            "required": ["smtp_configured"],
+            "properties": {
+                "smtp_configured": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "RequestPasswordResetRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["identifier"],
+            "properties": {
+                "identifier": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "RequestPasswordResetResponse",
+        json!({
+            "type": "object",
+            "required": ["accepted", "smtp_configured", "message"],
+            "properties": {
+                "accepted": { "type": "boolean" },
+                "smtp_configured": { "type": "boolean" },
+                "message": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "ValidatePasswordResetResponse",
+        json!({
+            "type": "object",
+            "required": ["valid", "reset_id", "username", "display_name", "expires_at"],
+            "properties": {
+                "valid": { "type": "boolean" },
+                "reset_id": { "type": "string", "format": "uuid" },
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "expires_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "ConfirmPasswordResetRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "password": { "type": ["string", "null"], "format": "password" },
+                "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ConfirmPasswordResetResponse",
+        json!({
+            "type": "object",
+            "required": ["reset", "username", "revoked_sessions"],
+            "properties": {
+                "reset": { "type": "boolean" },
+                "username": { "type": "string" },
+                "revoked_sessions": { "type": "integer", "minimum": 0 }
             }
         }),
     );
