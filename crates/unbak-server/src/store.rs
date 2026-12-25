@@ -5131,10 +5131,10 @@ pub fn policy_definition_references_change(
     definition.tables.iter().any(|t| {
         t.schema_name == change.schema_name
             && t.table_name == change.table_name
-            && match change.column_name.as_deref() {
-                Some(col) => t.columns.iter().any(|c| c.column == col),
-                None => true,
-            }
+            && change
+                .column_name
+                .as_deref()
+                .is_none_or(|col| t.columns.iter().any(|c| c.column == col))
     })
 }
 
