@@ -5268,16 +5268,18 @@ impl StoreInner {
         self.active_discovery_by_connection.remove(&connection_id);
     }
 
+    fn run_partitions_iter(&self, run_id: Uuid) -> impl Iterator<Item = &RunPartition> {
+        self.partitions_by_run
+            .get(&run_id)
+            .into_iter()
+            .flat_map(|entries| entries.iter())
+            .filter_map(|(_, part_row_id)| self.partitions.get(part_row_id))
+    }
+
     fn run_partitions_for(&self, run_id: Uuid) -> Vec<RunPartition> {
-        let Some(entries) = self.partitions_by_run.get(&run_id) else {
-            return Vec::new();
-        };
-        let mut parts = Vec::with_capacity(entries.len());
-        for (_, part_row_id) in entries {
-            if let Some(part) = self.partitions.get(part_row_id) {
-                parts.push(part.clone());
-            }
-        }
+        let capacity = self.partitions_by_run.get(&run_id).map_or(0, BTreeSet::len);
+        let mut parts = Vec::with_capacity(capacity);
+        parts.extend(self.run_partitions_iter(run_id).cloned());
         parts
     }
 
@@ -14169,30 +14171,28 @@ impl MetadataStore for InMemoryStore {
         };
 
         #[derive(Default)]
-        struct TableRunAgg {
+        struct TableRunAgg<'a> {
             total_parts: u32,
             completed_parts: u32,
             failed_parts: u32,
             leased_parts: u32,
             rows_out: u64,
             bytes_written: u64,
-            error_kind: Option<String>,
+            error_kind: Option<&'a str>,
             latest_finished_at: Option<Timestamp>,
         }
 
         let mut run_points = Vec::with_capacity(effective_limit.min(index.len()));
-        let mut table_freshness: BTreeMap<(String, String), PipelineTableFreshness> =
-            BTreeMap::new();
+        let mut table_freshness: BTreeMap<(&str, &str), PipelineTableFreshness> = BTreeMap::new();
 
         for (_, run_id) in index.iter().rev().take(effective_limit) {
             let Some(run) = guard.runs.get(run_id) else {
                 continue;
             };
-            let partitions = guard.run_partitions_for(run.id);
-            let mut per_table: BTreeMap<(String, String), TableRunAgg> = BTreeMap::new();
-            for part in &partitions {
+            let mut per_table: BTreeMap<(&str, &str), TableRunAgg<'_>> = BTreeMap::new();
+            for part in guard.run_partitions_iter(run.id) {
                 let agg = per_table
-                    .entry((part.table_schema.clone(), part.table_name.clone()))
+                    .entry((part.table_schema.as_str(), part.table_name.as_str()))
                     .or_default();
                 agg.total_parts = agg.total_parts.saturating_add(1);
                 match part.status {
@@ -14213,7 +14213,7 @@ impl MetadataStore for InMemoryStore {
                     PartitionStatus::Failed => {
                         agg.failed_parts = agg.failed_parts.saturating_add(1);
                         if agg.error_kind.is_none() {
-                            agg.error_kind = part.error_kind.clone();
+                            agg.error_kind = part.error_kind.as_deref();
                         }
                     }
                     PartitionStatus::Leased => {
@@ -14247,7 +14247,7 @@ impl MetadataStore for InMemoryStore {
                     None
                 };
 
-                let key = (table_schema.clone(), table_name.clone());
+                let key = (table_schema, table_name);
                 if let Some(existing) = table_freshness.get_mut(&key) {
                     if existing.last_committed_at.is_none() && committed_ts.is_some() {
                         existing.last_committed_at = committed_ts;
@@ -14275,13 +14275,13 @@ impl MetadataStore for InMemoryStore {
                     table_freshness.insert(
                         key,
                         PipelineTableFreshness {
-                            table_schema,
-                            table_name,
+                            table_schema: table_schema.to_owned(),
+                            table_name: table_name.to_owned(),
                             latest_status,
                             last_committed_at: committed_ts,
                             rows_out: stats.rows_out,
                             bytes_written: stats.bytes_written,
-                            error_kind: stats.error_kind,
+                            error_kind: stats.error_kind.map(str::to_owned),
                             latest_run_id: run.id,
                         },
                     );
@@ -14727,17 +14727,19 @@ impl MetadataStore for InMemoryStore {
         let audit_permit = self.reserve_audit_slot().await?;
         let outcome = {
             let mut guard = self.write()?;
-            let parts = guard.run_partitions_for(run_id);
-            if parts.is_empty() {
-                return Err(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
-                });
-            }
-            if !parts.iter().all(|p| p.status == PartitionStatus::Completed) {
-                return Err(ServerError::Conflict(
-                    "cannot commit run until all partitions are completed".to_owned(),
-                ));
+            {
+                let mut parts = guard.run_partitions_iter(run_id).peekable();
+                if parts.peek().is_none() {
+                    return Err(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    });
+                }
+                if !parts.all(|p| p.status == PartitionStatus::Completed) {
+                    return Err(ServerError::Conflict(
+                        "cannot commit run until all partitions are completed".to_owned(),
+                    ));
+                }
             }
 
             {
@@ -14934,7 +14936,7 @@ impl MetadataStore for InMemoryStore {
                             resource: "run",
                             id: run_id.to_string(),
                         })?;
-                final_run.partitions = parts;
+                final_run.partitions = guard.run_partitions_for(run_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -14985,17 +14987,19 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         self.audited_write(|guard| {
-            let parts = guard.run_partitions_for(run_id);
-            if parts.is_empty() {
-                return Err(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
-                });
-            }
-            if !parts.iter().all(|p| p.status == PartitionStatus::Completed) {
-                return Err(ServerError::Conflict(
-                    "cannot enter post-job stage until all partitions are completed".to_owned(),
-                ));
+            {
+                let mut parts = guard.run_partitions_iter(run_id).peekable();
+                if parts.peek().is_none() {
+                    return Err(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    });
+                }
+                if !parts.all(|p| p.status == PartitionStatus::Completed) {
+                    return Err(ServerError::Conflict(
+                        "cannot enter post-job stage until all partitions are completed".to_owned(),
+                    ));
+                }
             }
             let (pipeline_id, mut final_run) = {
                 let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
@@ -15012,10 +15016,9 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
                 run.commit_id = Some(req.commit_id.clone());
-                let mut cloned = run.clone();
-                cloned.partitions = parts;
-                (run.pipeline_id, cloned)
+                (run.pipeline_id, run.clone())
             };
+            final_run.partitions = guard.run_partitions_for(run_id);
             guard.mark_run_data_committed(run_id);
             guard.set_run_status(run_id, RunStatus::PostJob);
             final_run.data_committed = true;
@@ -15050,7 +15053,6 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         self.audited_write(|guard| {
-            let parts = guard.run_partitions_for(run_id);
             let (pipeline_id, execution, mut final_run, entered_post_job) = {
                 let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
                     resource: "run",
@@ -15065,10 +15067,9 @@ impl MetadataStore for InMemoryStore {
                 let entered_post_job = run.status != RunStatus::PostJob;
                 let execution = build_post_job_execution(&req, Timestamp::now());
                 upsert_post_job_execution(&mut run.post_job_results, execution.clone());
-                let mut cloned = run.clone();
-                cloned.partitions = parts;
-                (run.pipeline_id, execution, cloned, entered_post_job)
+                (run.pipeline_id, execution, run.clone(), entered_post_job)
             };
+            final_run.partitions = guard.run_partitions_for(run_id);
             if entered_post_job {
                 guard.mark_run_data_committed(run_id);
                 guard.set_run_status(run_id, RunStatus::PostJob);
@@ -40606,6 +40607,815 @@ mod tests {
         assert!(
             resolve_elapsed.as_secs() < 2,
             "resolve_deferred_pipelines_for_discovery_job latency too high: {resolve_elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn pipeline_sync_summary_handles_multi_partition_tables_error_precedence_and_ordering() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let t0 = Timestamp::now() - SignedDuration::from_secs(600);
+        let t1 = t0 + SignedDuration::from_secs(60);
+        let t2 = t0 + SignedDuration::from_secs(120);
+        let t1_fin = t0 + SignedDuration::from_secs(30);
+
+        let run1_id = Uuid::new_v4();
+        let run2_id = Uuid::new_v4();
+        let run3_id = Uuid::new_v4();
+
+        let make_part = |run_id: Uuid,
+                         partition_id: &str,
+                         table_schema: &str,
+                         table_name: &str,
+                         status: PartitionStatus,
+                         rows_out: u64,
+                         bytes_written: u64,
+                         error_kind: Option<&str>,
+                         finished_at: Option<Timestamp>| RunPartition {
+            id: Uuid::new_v4(),
+            run_id,
+            partition_id: partition_id.to_owned(),
+            table_schema: table_schema.to_owned(),
+            table_name: table_name.to_owned(),
+            spec: json!({ "range": [0, 1000] }),
+            status,
+            lease_owner: None,
+            lease_expires_at: None,
+            next_attempt_at: None,
+            attempts: 1,
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            checkpoint: None,
+            write_manifest: if status == PartitionStatus::Completed {
+                Some(crate::models::PartitionWriteManifest {
+                    partition_id: partition_id.to_owned(),
+                    rows_in: rows_out,
+                    rows_out,
+                    bytes_written,
+                    artifact_ids: vec![format!("artifact-{partition_id}")],
+                })
+            } else {
+                None
+            },
+            error_kind: error_kind.map(str::to_owned),
+            error_detail: error_kind.map(|k| format!("synthetic {k} error")),
+            started_at: Some(t0),
+            finished_at,
+        };
+
+        let make_run = |id: Uuid,
+                        status: RunStatus,
+                        started_at: Timestamp,
+                        finished_at: Option<Timestamp>,
+                        data_committed: bool,
+                        partitions_total: u32,
+                        partitions_completed: u32| Run {
+            id,
+            pipeline_id: Some(pipeline.id),
+            pipeline_name: Some(pipeline.name.clone()),
+            snapshot_id: None,
+            policy_version_id: Uuid::new_v4(),
+            status,
+            read_mode: crate::models::PlannedReadMode::Selective,
+            stage_id: Some(format!("stage-{id}")),
+            commit_id: if data_committed {
+                Some(format!("commit-{id}"))
+            } else {
+                None
+            },
+            key_versions: BTreeMap::new(),
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: op.id(),
+            started_at,
+            finished_at,
+            partitions_total,
+            partitions_completed,
+            data_committed,
+            post_job_results: Vec::new(),
+            partitions: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
+        };
+
+        {
+            let mut guard = store.write().expect("write");
+
+            // Run 1 (oldest, Committed): all three tables succeed.
+            let run1_parts = vec![
+                make_part(
+                    run1_id,
+                    "dbo.orders:p00",
+                    "dbo",
+                    "orders",
+                    PartitionStatus::Completed,
+                    100,
+                    1_000,
+                    None,
+                    Some(t0 + SignedDuration::from_secs(10)),
+                ),
+                make_part(
+                    run1_id,
+                    "dbo.orders:p01",
+                    "dbo",
+                    "orders",
+                    PartitionStatus::Completed,
+                    250,
+                    2_500,
+                    None,
+                    Some(t0 + SignedDuration::from_secs(20)),
+                ),
+                make_part(
+                    run1_id,
+                    "dbo.accounts:p00",
+                    "dbo",
+                    "accounts",
+                    PartitionStatus::Completed,
+                    50,
+                    500,
+                    None,
+                    Some(t0 + SignedDuration::from_secs(15)),
+                ),
+                make_part(
+                    run1_id,
+                    "analytics.events:p00",
+                    "analytics",
+                    "events",
+                    PartitionStatus::Completed,
+                    400,
+                    4_000,
+                    None,
+                    Some(t0 + SignedDuration::from_secs(25)),
+                ),
+            ];
+            let mut by_run1 = BTreeSet::new();
+            for p in run1_parts {
+                by_run1.insert((p.partition_id.clone(), p.id));
+                guard.partitions.insert(p.id, p);
+            }
+            guard.partitions_by_run.insert(run1_id, by_run1);
+            guard.insert_run(make_run(
+                run1_id,
+                RunStatus::Committed,
+                t0,
+                Some(t1_fin),
+                true,
+                4,
+                4,
+            ));
+
+            // Run 2 (middle, Failed): dbo.accounts has a completed + leased partition;
+            // dbo.orders has failed partitions testing error_kind precedence (None skipped, first Some wins).
+            let run2_parts = vec![
+                make_part(
+                    run2_id,
+                    "dbo.orders:p00",
+                    "dbo",
+                    "orders",
+                    PartitionStatus::Completed,
+                    80,
+                    800,
+                    None,
+                    Some(t1 + SignedDuration::from_secs(5)),
+                ),
+                make_part(
+                    run2_id,
+                    "dbo.orders:p01",
+                    "dbo",
+                    "orders",
+                    PartitionStatus::Failed,
+                    0,
+                    0,
+                    None,
+                    Some(t1 + SignedDuration::from_secs(6)),
+                ),
+                make_part(
+                    run2_id,
+                    "dbo.orders:p02",
+                    "dbo",
+                    "orders",
+                    PartitionStatus::Failed,
+                    0,
+                    0,
+                    Some("data"),
+                    Some(t1 + SignedDuration::from_secs(7)),
+                ),
+                make_part(
+                    run2_id,
+                    "dbo.orders:p03",
+                    "dbo",
+                    "orders",
+                    PartitionStatus::Failed,
+                    0,
+                    0,
+                    Some("bug"),
+                    Some(t1 + SignedDuration::from_secs(8)),
+                ),
+                make_part(
+                    run2_id,
+                    "dbo.accounts:p00",
+                    "dbo",
+                    "accounts",
+                    PartitionStatus::Completed,
+                    30,
+                    300,
+                    None,
+                    Some(t1 + SignedDuration::from_secs(5)),
+                ),
+                make_part(
+                    run2_id,
+                    "dbo.accounts:p01",
+                    "dbo",
+                    "accounts",
+                    PartitionStatus::Leased,
+                    0,
+                    0,
+                    None,
+                    None,
+                ),
+            ];
+            let mut by_run2 = BTreeSet::new();
+            for p in run2_parts {
+                by_run2.insert((p.partition_id.clone(), p.id));
+                guard.partitions.insert(p.id, p);
+            }
+            guard.partitions_by_run.insert(run2_id, by_run2);
+            guard.insert_run(make_run(
+                run2_id,
+                RunStatus::Failed,
+                t1,
+                Some(t1 + SignedDuration::from_secs(10)),
+                false,
+                6,
+                2,
+            ));
+
+            // Run 3 (newest, Running): dbo.orders has 1 completed + 2 failed partitions
+            // (first failed has None, second has "transient", third has "bug");
+            // analytics.events is leased; dbo.accounts is absent so Run 2 remains its latest.
+            let run3_parts = vec![
+                make_part(
+                    run3_id,
+                    "dbo.orders:p00",
+                    "dbo",
+                    "orders",
+                    PartitionStatus::Completed,
+                    60,
+                    600,
+                    None,
+                    Some(t2 + SignedDuration::from_secs(3)),
+                ),
+                make_part(
+                    run3_id,
+                    "dbo.orders:p01",
+                    "dbo",
+                    "orders",
+                    PartitionStatus::Failed,
+                    0,
+                    0,
+                    None,
+                    Some(t2 + SignedDuration::from_secs(4)),
+                ),
+                make_part(
+                    run3_id,
+                    "dbo.orders:p02",
+                    "dbo",
+                    "orders",
+                    PartitionStatus::Failed,
+                    0,
+                    0,
+                    Some("transient"),
+                    Some(t2 + SignedDuration::from_secs(5)),
+                ),
+                make_part(
+                    run3_id,
+                    "dbo.orders:p03",
+                    "dbo",
+                    "orders",
+                    PartitionStatus::Failed,
+                    0,
+                    0,
+                    Some("bug"),
+                    Some(t2 + SignedDuration::from_secs(6)),
+                ),
+                make_part(
+                    run3_id,
+                    "analytics.events:p00",
+                    "analytics",
+                    "events",
+                    PartitionStatus::Leased,
+                    0,
+                    0,
+                    None,
+                    None,
+                ),
+            ];
+            let mut by_run3 = BTreeSet::new();
+            for p in run3_parts {
+                by_run3.insert((p.partition_id.clone(), p.id));
+                guard.partitions.insert(p.id, p);
+            }
+            guard.partitions_by_run.insert(run3_id, by_run3);
+            guard.insert_run(make_run(run3_id, RunStatus::Running, t2, None, false, 5, 1));
+        }
+
+        let summary = store
+            .get_pipeline_sync_summary(pipeline.id, Some(10))
+            .await
+            .expect("get_pipeline_sync_summary");
+
+        // Runs are returned in chronological order (oldest to newest).
+        let run_ids: Vec<Uuid> = summary.runs.iter().map(|r| r.run_id).collect();
+        assert_eq!(run_ids, vec![run1_id, run2_id, run3_id]);
+
+        assert_eq!(summary.runs[0].tables_total, 3);
+        assert_eq!(summary.runs[0].tables_synced, 3);
+        assert_eq!(summary.runs[0].tables_failed, 0);
+
+        assert_eq!(summary.runs[1].tables_total, 2);
+        assert_eq!(summary.runs[1].tables_synced, 0);
+        assert_eq!(summary.runs[1].tables_failed, 1);
+
+        assert_eq!(summary.runs[2].tables_total, 2);
+        assert_eq!(summary.runs[2].tables_synced, 0);
+        assert_eq!(summary.runs[2].tables_failed, 1);
+
+        // Tables are returned in lexicographical (table_schema, table_name) order.
+        let table_keys: Vec<(&str, &str)> = summary
+            .tables
+            .iter()
+            .map(|t| (t.table_schema.as_str(), t.table_name.as_str()))
+            .collect();
+        assert_eq!(
+            table_keys,
+            vec![
+                ("analytics", "events"),
+                ("dbo", "accounts"),
+                ("dbo", "orders"),
+            ]
+        );
+
+        let events = &summary.tables[0];
+        assert_eq!(events.latest_status, TableSyncStatus::Running);
+        assert_eq!(events.last_committed_at, Some(t1_fin));
+        assert_eq!(events.rows_out, 0);
+        assert_eq!(events.bytes_written, 0);
+        assert_eq!(events.error_kind, None);
+        assert_eq!(events.latest_run_id, run3_id);
+
+        let accounts = &summary.tables[1];
+        assert_eq!(accounts.latest_status, TableSyncStatus::Failed);
+        assert_eq!(accounts.last_committed_at, Some(t1_fin));
+        assert_eq!(accounts.rows_out, 30);
+        assert_eq!(accounts.bytes_written, 300);
+        assert_eq!(accounts.error_kind, None);
+        assert_eq!(accounts.latest_run_id, run2_id);
+
+        let orders = &summary.tables[2];
+        assert_eq!(orders.latest_status, TableSyncStatus::Failed);
+        assert_eq!(orders.last_committed_at, Some(t1_fin));
+        assert_eq!(orders.rows_out, 60);
+        assert_eq!(orders.bytes_written, 600);
+        assert_eq!(orders.error_kind.as_deref(), Some("transient"));
+        assert_eq!(orders.latest_run_id, run3_id);
+    }
+
+    #[tokio::test]
+    async fn pipeline_sync_summary_30_runs_x_200_partitions_benchmark() {
+        use std::time::Instant;
+
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let t0 = Timestamp::now() - SignedDuration::from_secs(3600);
+        let num_runs = MAX_PIPELINE_SYNC_SUMMARY_LIMIT;
+        let num_tables = 10usize;
+        let parts_per_table = 20usize;
+        let parts_per_run = num_tables * parts_per_table;
+
+        {
+            let mut guard = store.write().expect("write");
+            for run_idx in 0..num_runs {
+                let run_id = Uuid::new_v4();
+                let started_at =
+                    t0 + SignedDuration::from_secs(i64::try_from(run_idx * 60).unwrap());
+                let finished_at = started_at + SignedDuration::from_secs(45);
+                let mut by_run = BTreeSet::new();
+
+                for table_idx in 0..num_tables {
+                    let schema = if table_idx % 2 == 0 {
+                        "dbo"
+                    } else {
+                        "analytics"
+                    };
+                    let table = format!("synthetic_table_{table_idx:02}");
+                    for part_idx in 0..parts_per_table {
+                        let part_row_id = Uuid::new_v4();
+                        let partition_id = format!("{schema}.{table}:p{part_idx:03}");
+                        let is_failed = run_idx == num_runs - 1 && table_idx == 0 && part_idx == 19;
+                        by_run.insert((partition_id.clone(), part_row_id));
+                        guard.partitions.insert(
+                            part_row_id,
+                            RunPartition {
+                                id: part_row_id,
+                                run_id,
+                                partition_id: partition_id.clone(),
+                                table_schema: schema.to_owned(),
+                                table_name: table.clone(),
+                                spec: json!({
+                                    "schema": schema,
+                                    "table": table,
+                                    "page_range": [part_idx * 1024, (part_idx + 1) * 1024],
+                                    "columns": ["id", "created_at", "status", "amount", "region"]
+                                }),
+                                status: if is_failed {
+                                    PartitionStatus::Failed
+                                } else {
+                                    PartitionStatus::Completed
+                                },
+                                lease_owner: Some("bench-worker-01".to_owned()),
+                                lease_expires_at: None,
+                                next_attempt_at: None,
+                                attempts: 1,
+                                max_attempts: DEFAULT_MAX_ATTEMPTS,
+                                checkpoint: Some(json!({
+                                    "last_page_id": (part_idx + 1) * 1024,
+                                    "rows_processed": 50_000,
+                                    "cursor": format!("cur-{run_idx}-{table_idx}-{part_idx}")
+                                })),
+                                write_manifest: if is_failed {
+                                    None
+                                } else {
+                                    Some(crate::models::PartitionWriteManifest {
+                                        partition_id: partition_id.clone(),
+                                        rows_in: 50_000,
+                                        rows_out: 50_000,
+                                        bytes_written: 4_194_304,
+                                        artifact_ids: vec![
+                                            format!("s3://bucket/runs/{run_id}/{partition_id}/part-000.parquet"),
+                                            format!("s3://bucket/runs/{run_id}/{partition_id}/part-001.parquet"),
+                                        ],
+                                    })
+                                },
+                                error_kind: if is_failed {
+                                    Some("transient".to_owned())
+                                } else {
+                                    None
+                                },
+                                error_detail: if is_failed {
+                                    Some("synthetic transient sink timeout".to_owned())
+                                } else {
+                                    None
+                                },
+                                started_at: Some(started_at),
+                                finished_at: Some(finished_at),
+                            },
+                        );
+                    }
+                }
+
+                guard.partitions_by_run.insert(run_id, by_run);
+                let is_last = run_idx == num_runs - 1;
+                guard.insert_run(Run {
+                    id: run_id,
+                    pipeline_id: Some(pipeline.id),
+                    pipeline_name: Some(pipeline.name.clone()),
+                    snapshot_id: None,
+                    policy_version_id: Uuid::new_v4(),
+                    status: if is_last {
+                        RunStatus::Failed
+                    } else {
+                        RunStatus::Committed
+                    },
+                    read_mode: crate::models::PlannedReadMode::Selective,
+                    stage_id: Some(format!("stage-{run_idx}")),
+                    commit_id: if is_last {
+                        None
+                    } else {
+                        Some(format!("commit-{run_idx}"))
+                    },
+                    key_versions: BTreeMap::new(),
+                    rows_in: (parts_per_run as u64) * 50_000,
+                    rows_out: (parts_per_run as u64) * 50_000,
+                    bytes_written: (parts_per_run as u64) * 4_194_304,
+                    triggered_by: op.id(),
+                    started_at,
+                    finished_at: Some(finished_at),
+                    partitions_total: u32::try_from(parts_per_run).unwrap(),
+                    partitions_completed: u32::try_from(if is_last {
+                        parts_per_run - 1
+                    } else {
+                        parts_per_run
+                    })
+                    .unwrap(),
+                    data_committed: !is_last,
+                    post_job_results: Vec::new(),
+                    partitions: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
+                });
+            }
+        }
+
+        // Verify correctness once before timing.
+        let summary = store
+            .get_pipeline_sync_summary(pipeline.id, Some(MAX_PIPELINE_SYNC_SUMMARY_LIMIT))
+            .await
+            .expect("get_pipeline_sync_summary");
+        assert_eq!(summary.runs.len(), num_runs);
+        assert_eq!(summary.tables.len(), num_tables);
+        let failed_table = summary
+            .tables
+            .iter()
+            .find(|t| t.table_schema == "dbo" && t.table_name == "synthetic_table_00")
+            .expect("dbo.synthetic_table_00");
+        assert_eq!(failed_table.latest_status, TableSyncStatus::Failed);
+        assert_eq!(failed_table.error_kind.as_deref(), Some("transient"));
+        assert!(failed_table.last_committed_at.is_some());
+
+        const ITERS: usize = 50;
+        let t_start = Instant::now();
+        for _ in 0..ITERS {
+            let res = store
+                .get_pipeline_sync_summary(pipeline.id, Some(MAX_PIPELINE_SYNC_SUMMARY_LIMIT))
+                .await
+                .expect("get_pipeline_sync_summary");
+            assert_eq!(res.runs.len(), num_runs);
+            assert_eq!(res.tables.len(), num_tables);
+        }
+        let elapsed = t_start.elapsed();
+        eprintln!(
+            "30-run x 200-partition sync-summary benchmark: {ITERS}x get_pipeline_sync_summary={elapsed:?} ({:?}/call)",
+            elapsed / u32::try_from(ITERS).unwrap()
+        );
+
+        // Guard against severe regressions while remaining safe on slow debug CI runners.
+        assert!(
+            elapsed.as_secs() < 5,
+            "get_pipeline_sync_summary latency too high: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_partitions_iter_edge_cases_and_write_lock_error_precedence() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let missing_run_id = Uuid::new_v4();
+        let empty_entries_run_id = Uuid::new_v4();
+        let dangling_only_run_id = Uuid::new_v4();
+        let incomplete_run_id = Uuid::new_v4();
+
+        {
+            let mut guard = store.write().expect("write");
+
+            // Empty BTreeSet entry for an existing run.
+            guard
+                .partitions_by_run
+                .insert(empty_entries_run_id, BTreeSet::new());
+
+            // Only dangling part_row_id entries (absent from guard.partitions).
+            let mut dangling = BTreeSet::new();
+            dangling.insert(("dbo.orders:p00".to_owned(), Uuid::new_v4()));
+            guard
+                .partitions_by_run
+                .insert(dangling_only_run_id, dangling);
+
+            // Run with 1 completed + 1 pending partition + 1 dangling key.
+            let p_done_id = Uuid::new_v4();
+            let p_pend_id = Uuid::new_v4();
+            let now = Timestamp::now();
+            guard.partitions.insert(
+                p_done_id,
+                RunPartition {
+                    id: p_done_id,
+                    run_id: incomplete_run_id,
+                    partition_id: "dbo.orders:p00".to_owned(),
+                    table_schema: "dbo".to_owned(),
+                    table_name: "orders".to_owned(),
+                    spec: json!({}),
+                    status: PartitionStatus::Completed,
+                    lease_owner: None,
+                    lease_expires_at: None,
+                    next_attempt_at: None,
+                    attempts: 1,
+                    max_attempts: DEFAULT_MAX_ATTEMPTS,
+                    checkpoint: None,
+                    write_manifest: None,
+                    error_kind: None,
+                    error_detail: None,
+                    started_at: Some(now),
+                    finished_at: Some(now),
+                },
+            );
+            guard.partitions.insert(
+                p_pend_id,
+                RunPartition {
+                    id: p_pend_id,
+                    run_id: incomplete_run_id,
+                    partition_id: "dbo.orders:p01".to_owned(),
+                    table_schema: "dbo".to_owned(),
+                    table_name: "orders".to_owned(),
+                    spec: json!({}),
+                    status: PartitionStatus::Pending,
+                    lease_owner: None,
+                    lease_expires_at: None,
+                    next_attempt_at: None,
+                    attempts: 0,
+                    max_attempts: DEFAULT_MAX_ATTEMPTS,
+                    checkpoint: None,
+                    write_manifest: None,
+                    error_kind: None,
+                    error_detail: None,
+                    started_at: None,
+                    finished_at: None,
+                },
+            );
+            let mut by_run = BTreeSet::new();
+            by_run.insert(("dbo.orders:p01".to_owned(), p_pend_id));
+            by_run.insert(("dbo.orders:p00".to_owned(), p_done_id));
+            by_run.insert(("dbo.orders:p02".to_owned(), Uuid::new_v4()));
+            guard.partitions_by_run.insert(incomplete_run_id, by_run);
+
+            for rid in [
+                empty_entries_run_id,
+                dangling_only_run_id,
+                incomplete_run_id,
+            ] {
+                guard.insert_run(Run {
+                    id: rid,
+                    pipeline_id: Some(pipeline.id),
+                    pipeline_name: Some(pipeline.name.clone()),
+                    snapshot_id: None,
+                    policy_version_id: Uuid::new_v4(),
+                    status: RunStatus::Running,
+                    read_mode: crate::models::PlannedReadMode::Selective,
+                    stage_id: Some(format!("stage-{rid}")),
+                    commit_id: None,
+                    key_versions: BTreeMap::new(),
+                    rows_in: 0,
+                    rows_out: 0,
+                    bytes_written: 0,
+                    triggered_by: op.id(),
+                    started_at: now,
+                    finished_at: None,
+                    partitions_total: 2,
+                    partitions_completed: 1,
+                    data_committed: false,
+                    post_job_results: Vec::new(),
+                    partitions: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
+                });
+            }
+
+            // Iterator and owned Vec must agree on all edge cases and preserve BTreeSet order.
+            assert_eq!(guard.run_partitions_iter(missing_run_id).count(), 0);
+            assert!(guard.run_partitions_for(missing_run_id).is_empty());
+
+            assert_eq!(guard.run_partitions_iter(empty_entries_run_id).count(), 0);
+            assert!(guard.run_partitions_for(empty_entries_run_id).is_empty());
+
+            assert_eq!(guard.run_partitions_iter(dangling_only_run_id).count(), 0);
+            assert!(guard.run_partitions_for(dangling_only_run_id).is_empty());
+
+            let iter_ids: Vec<&str> = guard
+                .run_partitions_iter(incomplete_run_id)
+                .map(|p| p.partition_id.as_str())
+                .collect();
+            let owned_ids: Vec<String> = guard
+                .run_partitions_for(incomplete_run_id)
+                .into_iter()
+                .map(|p| p.partition_id)
+                .collect();
+            assert_eq!(iter_ids, vec!["dbo.orders:p00", "dbo.orders:p01"]);
+            assert_eq!(owned_ids, vec!["dbo.orders:p00", "dbo.orders:p01"]);
+        }
+
+        // Empty or dangling-only partitions return NotFound before Conflict in commit_run & start_run_post_job.
+        for rid in [missing_run_id, empty_entries_run_id, dangling_only_run_id] {
+            let err = store
+                .commit_run(
+                    &op,
+                    rid,
+                    CommitRunRequest {
+                        commit_id: "c1".to_owned(),
+                        leak_scan_passed: true,
+                        fuzzy_pages_measured: 0,
+                        post_job_results: Vec::new(),
+                    },
+                )
+                .await
+                .expect_err("commit_run must return NotFound when no live partitions exist");
+            assert!(
+                matches!(
+                    err,
+                    ServerError::NotFound {
+                        resource: "run",
+                        ..
+                    }
+                ),
+                "expected NotFound, got {err:?}"
+            );
+
+            let err = store
+                .start_run_post_job(
+                    &op,
+                    rid,
+                    StartPostJobRequest {
+                        commit_id: "c1".to_owned(),
+                    },
+                )
+                .await
+                .expect_err(
+                    "start_run_post_job must return NotFound when no live partitions exist",
+                );
+            assert!(
+                matches!(
+                    err,
+                    ServerError::NotFound {
+                        resource: "run",
+                        ..
+                    }
+                ),
+                "expected NotFound, got {err:?}"
+            );
+        }
+
+        // Incomplete live partitions return Conflict.
+        let err = store
+            .commit_run(
+                &op,
+                incomplete_run_id,
+                CommitRunRequest {
+                    commit_id: "c1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("commit_run must reject incomplete partitions");
+        assert!(
+            matches!(err, ServerError::Conflict(_)),
+            "expected Conflict, got {err:?}"
+        );
+
+        let err = store
+            .start_run_post_job(
+                &op,
+                incomplete_run_id,
+                StartPostJobRequest {
+                    commit_id: "c1".to_owned(),
+                },
+            )
+            .await
+            .expect_err("start_run_post_job must reject incomplete partitions");
+        assert!(
+            matches!(err, ServerError::Conflict(_)),
+            "expected Conflict, got {err:?}"
+        );
+
+        // record_run_post_job_result returns NotFound for unknown run without cloning partitions.
+        let err = store
+            .record_run_post_job_result(
+                &op,
+                missing_run_id,
+                RecordPostJobResultRequest {
+                    script_id: Uuid::new_v4(),
+                    script_name: "validate_counts".to_owned(),
+                    destination_kind: "clickhouse".to_owned(),
+                    status: PostJobScriptStatus::Succeeded,
+                    on_failure: PostJobFailurePolicy::FailRun,
+                    duration_ms: 12,
+                    output_summary: None,
+                    error_summary: None,
+                },
+            )
+            .await
+            .expect_err("record_run_post_job_result must return NotFound");
+        assert!(
+            matches!(
+                err,
+                ServerError::NotFound {
+                    resource: "run",
+                    ..
+                }
+            ),
+            "expected NotFound, got {err:?}"
         );
     }
 }
