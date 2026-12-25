@@ -313,9 +313,21 @@ export function SchemaChangesPanel({
   const { mutate: resolveChange } = resolveMutation;
   const bulkResolveMutation = useBulkResolveSchemaChanges();
 
+  const hasPoliciesError = Boolean(policiesQuery.isError || policiesQuery.error);
+  const isPoliciesInitialLoading =
+    canReadCatalog && canAuthorPolicies && policiesQuery.isLoading && !hasPoliciesError;
+  const policiesQueryState: 'loading' | 'error' | 'ready' = hasPoliciesError
+    ? 'error'
+    : isPoliciesInitialLoading
+      ? 'loading'
+      : 'ready';
+
   const activePolicies = useMemo(
-    () => (policiesQuery.data ?? []).filter((p) => !p.archived_at && p.latest_version > 0),
-    [policiesQuery.data],
+    () =>
+      hasPoliciesError
+        ? []
+        : (policiesQuery.data ?? []).filter((p) => !p.archived_at && p.latest_version > 0),
+    [policiesQuery.data, hasPoliciesError],
   );
 
   const resolveCandidatePolicies = (
@@ -1078,6 +1090,18 @@ export function SchemaChangesPanel({
           )}
         </div>
 
+        {canReadCatalog && canAuthorPolicies && hasPoliciesError && (
+          <QueryErrorBanner
+            tone="warning"
+            compact
+            testId="policies-load-error-banner"
+            error={policiesQuery.error}
+            title="Active policies could not be loaded. Apply to Draft actions are paused."
+            onRetry={() => void policiesQuery.refetch()}
+            isRetrying={policiesQuery.isFetching}
+          />
+        )}
+
         {prunedSelectionNotice && (
           <div
             data-testid="pruned-selection-notice"
@@ -1170,14 +1194,20 @@ export function SchemaChangesPanel({
           confirmBreakingBulk={confirmBreakingBulk}
           onConfirmBreakingChange={setConfirmBreakingBulk}
           applyToDraftDisabled={
-            bulkCandidateTarget.mixedConnections || bulkCandidateTarget.policies.length === 0
+            bulkCandidateTarget.mixedConnections ||
+            policiesQueryState !== 'ready' ||
+            bulkCandidateTarget.policies.length === 0
           }
           applyToDraftDisabledReason={
             bulkCandidateTarget.mixedConnections
               ? 'Cannot apply schema changes from multiple source connections into a single policy draft.'
-              : bulkCandidateTarget.policies.length === 0
-                ? 'No active policy with an existing version exists on this source connection.'
-                : undefined
+              : policiesQueryState === 'loading'
+                ? 'Loading active policies…'
+                : policiesQueryState === 'error'
+                  ? 'Active policies could not be loaded. Retry above to apply changes to a draft.'
+                  : bulkCandidateTarget.policies.length === 0
+                    ? 'No active policy with an existing version exists on this source connection.'
+                    : undefined
           }
           onApplyToDraft={() => handleOpenApplyDrawer(activeSelectedChanges, true)}
           onBulkTriage={handleBulkTriage}
@@ -1292,6 +1322,7 @@ export function SchemaChangesPanel({
                 isResolvePending={resolveMutation.isPending}
                 popoverResetKey={popoverResetKey}
                 activePolicies={activePolicies}
+                policiesQueryState={policiesQueryState}
                 onApplyRowToDraft={handleApplyRowToDraft}
                 onOpenPolicy={onOpenPolicy}
                 onToggleSelectAll={handleToggleSelectAll}
@@ -1611,11 +1642,13 @@ function InlineTriageForm({
   );
 }
 
+type RowApplyToDraftState = 'hidden' | 'loading' | 'error' | 'ready';
+
 interface SchemaChangeRowProps {
   change: SchemaChange;
   rowIndex: number;
   canAuthorPolicies: boolean;
-  canApplyToDraft: boolean;
+  applyToDraftState: RowApplyToDraftState;
   isSelected: boolean;
   isBulkPending: boolean;
   triagingTargetStatus: TriageTargetStatus | null;
@@ -1640,7 +1673,7 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
   change,
   rowIndex,
   canAuthorPolicies,
-  canApplyToDraft,
+  applyToDraftState,
   isSelected,
   isBulkPending,
   triagingTargetStatus,
@@ -1796,11 +1829,18 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
         ) : (
           <div className="inline-flex flex-col items-end gap-1.5">
             <div className="inline-flex items-center justify-end gap-1.5 whitespace-nowrap">
-              {canAuthorPolicies && isTriageable && canApplyToDraft && (
+              {canAuthorPolicies && isTriageable && applyToDraftState !== 'hidden' && (
                 <OutlinedButton
                   ref={(el) => onRegisterActionRef(`${change.id}:apply-draft`, el)}
                   tone="primary"
-                  disabled={isBulkPending}
+                  disabled={isBulkPending || applyToDraftState !== 'ready'}
+                  disabledReason={
+                    applyToDraftState === 'loading'
+                      ? 'Loading active policies…'
+                      : applyToDraftState === 'error'
+                        ? 'Active policies could not be loaded. Retry above to apply changes to a draft.'
+                        : undefined
+                  }
                   onClick={() => onApplyRowToDraft(change)}
                   className="inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold whitespace-nowrap"
                 >
@@ -1864,6 +1904,7 @@ interface SchemaChangesTableProps {
   isResolvePending: boolean;
   popoverResetKey: string;
   activePolicies: readonly Policy[];
+  policiesQueryState: 'loading' | 'error' | 'ready';
   onApplyRowToDraft: (change: SchemaChange) => void;
   onOpenPolicy?: (policyId: string, tableKey?: string) => void;
   onToggleSelectAll: () => void;
@@ -1891,6 +1932,7 @@ function SchemaChangesTable({
   isResolvePending,
   popoverResetKey,
   activePolicies,
+  policiesQueryState,
   onApplyRowToDraft,
   onOpenPolicy,
   onToggleSelectAll,
@@ -2004,13 +2046,22 @@ function SchemaChangesTable({
             const isTriageable = change.status !== 'resolved';
             const isSelected = isTriageable && selectedIds.has(change.id);
 
+            const applyToDraftState: RowApplyToDraftState =
+              policiesQueryState === 'loading'
+                ? 'loading'
+                : policiesQueryState === 'error'
+                  ? 'error'
+                  : activePolicyConnectionIds.has(change.connection_id)
+                    ? 'ready'
+                    : 'hidden';
+
             return (
               <SchemaChangeRow
                 key={change.id}
                 change={change}
                 rowIndex={virtualRow.index}
                 canAuthorPolicies={canAuthorPolicies}
-                canApplyToDraft={activePolicyConnectionIds.has(change.connection_id)}
+                applyToDraftState={applyToDraftState}
                 isSelected={isSelected}
                 isBulkPending={isBulkPending}
                 triagingTargetStatus={isTriaging ? triagingRow.targetStatus : null}
