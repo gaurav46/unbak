@@ -9090,13 +9090,14 @@ describe('PipelinesRunsScreen', () => {
     });
     expect(switchBtn).toBeEnabled();
 
-    // 1. Explicit "Switch to full-pipeline run" unlocks Start Run and submits without selected_tables.
+    // 1. Explicit "Switch to full-pipeline run" unlocks Start Run, restores focus to Start Run, and submits without selected_tables.
     await user.click(switchBtn);
     expect(
       within(dialog).getByText(/you can still start a full-pipeline run/i),
     ).toBeInTheDocument();
     const fullRunSubmit = within(dialog).getByRole('button', { name: /^start run$/i });
     expect(fullRunSubmit).toBeEnabled();
+    expect(fullRunSubmit).toHaveFocus();
     await user.click(fullRunSubmit);
 
     await waitFor(() => {
@@ -9104,7 +9105,36 @@ describe('PipelinesRunsScreen', () => {
     });
     expect(startRequests[0]).toEqual({});
 
-    // 2. Re-open Refresh table under error and click Retry after recovery: dbo.Patients remains selected.
+    // 2. When partition count is invalid, unlocking moves focus to Cancel so focus stays inside the modal.
+    const committedRowInvalid = within(await screen.findByRole('table', { name: /run history/i }))
+      .getAllByRole('row')
+      .find((row) => /committed/i.test(row.textContent ?? ''));
+    expect(committedRowInvalid).toBeDefined();
+    await user.click(within(committedRowInvalid!).getAllByRole('button')[0]!);
+
+    const refreshBtnInvalid = await screen.findByRole('button', {
+      name: /^refresh table dbo\.Patients$/i,
+    });
+    await user.click(refreshBtnInvalid);
+
+    const invalidDialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const switchBtnInvalid = await within(invalidDialog).findByRole('button', {
+      name: /switch to full-pipeline run/i,
+    });
+    const partitionInput = within(invalidDialog).getByLabelText(/partition count/i);
+    await user.clear(partitionInput);
+    await user.paste('0');
+    await user.click(switchBtnInvalid);
+
+    const disabledFullRunSubmit = within(invalidDialog).getByRole('button', {
+      name: /^start run$/i,
+    });
+    const cancelBtnInvalid = within(invalidDialog).getByRole('button', { name: /^cancel$/i });
+    expect(disabledFullRunSubmit).toBeDisabled();
+    expect(cancelBtnInvalid).toHaveFocus();
+    await user.click(cancelBtnInvalid);
+
+    // 3. Re-open Refresh table under error and click Retry after recovery: dbo.Patients remains selected.
     const committedRowAgain = within(await screen.findByRole('table', { name: /run history/i }))
       .getAllByRole('row')
       .find((row) => /committed/i.test(row.textContent ?? ''));
@@ -9281,6 +9311,10 @@ describe('PipelinesRunsScreen', () => {
     expect(within(checklist).getByRole('checkbox', { name: /^users/i })).toBeChecked();
     expect(within(checklist).getByRole('checkbox', { name: /dbo\.Patients/i })).not.toBeChecked();
     expect(within(dialog).queryByTestId('run-options-missing-tables-warning')).toBeNull();
+    const emptyStatusRegion = within(dialog).getByRole('status');
+    expect(emptyStatusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(emptyStatusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(emptyStatusRegion).toBeEmptyDOMElement();
 
     await user.click(within(dialog).getByRole('button', { name: /start selective run/i }));
     await waitFor(() => {
@@ -9297,6 +9331,10 @@ describe('PipelinesRunsScreen', () => {
 
     const removedDialog = await screen.findByRole('dialog', { name: /run with options/i });
     const warning = await within(removedDialog).findByTestId('run-options-missing-tables-warning');
+    const statusRegion = warning.closest('[role="status"]');
+    expect(statusRegion).not.toBeNull();
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
     expect(warning.textContent).toMatch(/dbo\.RemovedLegacy/);
     expect(warning.textContent).toMatch(/no longer in the active policy version/i);
     expect(within(removedDialog).getByRole('button', { name: /^start run$/i })).toBeDisabled();

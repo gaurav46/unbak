@@ -2284,6 +2284,8 @@ function RunOptionsModal({
         : null,
   );
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const initialRequestedTables = useMemo(
     () => (initialSelectedTables ? Array.from(new Set(initialSelectedTables)) : []),
@@ -2340,9 +2342,14 @@ function RunOptionsModal({
     return policyTableNames.filter((name) => name.toLowerCase().includes(normalizedSearch));
   }, [policyTableNames, normalizedSearch]);
 
+  const partitionValidation = validatePartitionCountInput(partitionCount);
+  const armUnlockFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(pipeline) && policyVersionQuery.isError && isLockedToRequestedTables,
+    returnFocusRef: partitionValidation.valid ? submitButtonRef : cancelButtonRef,
+  });
+
   if (!pipeline) return null;
 
-  const partitionValidation = validatePartitionCountInput(partitionCount);
   const hasSnapshots = snapshots.length > 0;
   const hasMissingInitialSnapshot =
     Boolean(snapshotId) && !snapshots.some((snap) => snap.id === snapshotId);
@@ -2610,6 +2617,7 @@ function RunOptionsModal({
                       type="button"
                       disabled={isSubmitting}
                       onClick={() => {
+                        armUnlockFocusRestore();
                         setUnlockedFullPipeline(true);
                         setSelectedTablesOverride(null);
                         setSubmitError(null);
@@ -2640,27 +2648,30 @@ function RunOptionsModal({
                 </div>
               ))}
 
+            <div role="status" aria-live="polite" aria-atomic="true" className="empty:m-0">
+              {hasLoadedTables && unmatchedPreselectedTables.length > 0 && (
+                <div
+                  data-testid="run-options-missing-tables-warning"
+                  className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
+                >
+                  <AlertTriangle
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    Requested {unmatchedPreselectedTables.length === 1 ? 'table' : 'tables'}{' '}
+                    <span className="font-mono font-semibold">
+                      {unmatchedPreselectedTables.join(', ')}
+                    </span>{' '}
+                    {unmatchedPreselectedTables.length === 1 ? 'is' : 'are'} no longer in the active
+                    policy version.
+                  </span>
+                </div>
+              )}
+            </div>
+
             {hasLoadedTables && (
               <>
-                {unmatchedPreselectedTables.length > 0 && (
-                  <div
-                    data-testid="run-options-missing-tables-warning"
-                    className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
-                  >
-                    <AlertTriangle
-                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-                      aria-hidden="true"
-                    />
-                    <span>
-                      Requested {unmatchedPreselectedTables.length === 1 ? 'table' : 'tables'}{' '}
-                      <span className="font-mono font-semibold">
-                        {unmatchedPreselectedTables.join(', ')}
-                      </span>{' '}
-                      {unmatchedPreselectedTables.length === 1 ? 'is' : 'are'} no longer in the
-                      active policy version.
-                    </span>
-                  </div>
-                )}
                 <div className="relative">
                   <Search
                     className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
@@ -2755,6 +2766,7 @@ function RunOptionsModal({
           </span>
           <div className="flex items-center gap-2">
             <OutlinedButton
+              ref={cancelButtonRef}
               type="button"
               disabled={isSubmitting}
               onClick={onClose}
@@ -2763,6 +2775,7 @@ function RunOptionsModal({
               Cancel
             </OutlinedButton>
             <ActionButton
+              ref={submitButtonRef}
               type="submit"
               disabled={submitDisabled}
               pending={isSubmitting}
