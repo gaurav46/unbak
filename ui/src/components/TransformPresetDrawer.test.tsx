@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -2558,5 +2558,91 @@ describe('TransformPresetDrawer', () => {
     // Entering an invalid lookahead pattern shows inline alert error.
     fireEvent.change(patternInput, { target: { value: '(?=foo)([0-9]+)' } });
     expect(within(dialog).getByRole('alert')).toHaveTextContent(/lookahead/i);
+  });
+
+  it('supports Escape dismissal when focus is inside docked aside, respects nested preset form Escape, ignores outside Escape, and restores returnFocusRef on explicit close', async () => {
+    const user = userEvent.setup();
+
+    function DockedHarness() {
+      const [open, setOpen] = useState(false);
+      const [columnRule, setColumnRule] = useState<PolicyColumnRule>(SAMPLE_COLUMN_RULE);
+      const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+      return (
+        <div>
+          <button ref={triggerRef} type="button" onClick={() => setOpen(true)}>
+            Open docked mrn panel
+          </button>
+          <input aria-label="Outside filter" type="text" />
+          {open && (
+            <TransformPresetDrawer
+              docked
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={{ ...SAMPLE_TABLE_RULE, columns: [columnRule] }}
+              columnRule={columnRule}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              returnFocusRef={triggerRef}
+              onUpdateColumn={(patch) => setColumnRule((prev) => ({ ...prev, ...patch }))}
+              onClose={() => setOpen(false)}
+            />
+          )}
+        </div>
+      );
+    }
+
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <DockedHarness />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const trigger = screen.getByRole('button', { name: /open docked mrn panel/i });
+    const outsideInput = screen.getByLabelText(/outside filter/i);
+
+    await user.click(trigger);
+    const aside = screen.getByTestId('transform-preset-drawer');
+    expect(aside.tagName).toBe('ASIDE');
+
+    // Escape while focus is outside the docked aside must not close it.
+    await user.click(outsideInput);
+    expect(outsideInput).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.getByTestId('transform-preset-drawer')).toBeInTheDocument();
+    expect(outsideInput).toHaveFocus();
+
+    // Nested Save as preset form intercepts Escape first without closing the docked drawer.
+    const savePresetBtn = within(aside).getByRole('button', { name: /save as preset/i });
+    await user.click(savePresetBtn);
+    const presetNameInput = within(aside).getByLabelText(/preset name/i);
+    await user.click(presetNameInput);
+    await user.keyboard('{Escape}');
+    expect(within(aside).queryByLabelText(/preset name/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId('transform-preset-drawer')).toBeInTheDocument();
+    expect(savePresetBtn).toHaveFocus();
+
+    // Pressing Escape again while focus is inside the docked aside closes it and restores trigger focus.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('transform-preset-drawer')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    // Closing via the explicit close button also restores focus to the trigger.
+    await user.click(trigger);
+    const reopenedAside = screen.getByTestId('transform-preset-drawer');
+    await user.click(
+      within(reopenedAside).getByRole('button', { name: /close column rule panel for mrn/i }),
+    );
+    expect(screen.queryByTestId('transform-preset-drawer')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
   });
 });

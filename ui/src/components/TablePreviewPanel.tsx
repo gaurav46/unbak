@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useMemo, useState, type SubmitEvent } from 'react';
+import { memo, useCallback, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   AlertTriangle,
   Eye,
@@ -17,6 +17,7 @@ import type {
   TransformPresetRecord,
 } from '../api/types';
 import { useSession } from '../context/SessionContext';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   ActionButton,
   ClearableTextInput,
@@ -133,8 +134,27 @@ export function TablePreviewPanel({
   const [showUnmaskForm, setShowUnmaskForm] = useState(false);
   const [unmaskedReason, setUnmaskedReason] = useState<string | null>(null);
 
+  const drawerReturnFocusRef = useRef<HTMLButtonElement | null>(null);
+  const unmaskButtonRef = useRef<HTMLButtonElement | null>(null);
+  const returnToMaskedButtonRef = useRef<HTMLButtonElement | null>(null);
+
   const effectiveUnmaskedReason = canUnmask ? unmaskedReason : null;
+  const isUnmasked = effectiveUnmaskedReason !== null;
+  const isUnmaskFormVisible = showUnmaskForm && !isUnmasked && canUnmask;
   const tableRef = `${tableRule.schema_name}.${tableRule.table_name}`;
+
+  const armUnmaskSubmitFocusRestore = useDismissFocusRestore({
+    isVisible: isUnmaskFormVisible,
+    returnFocusRef: returnToMaskedButtonRef,
+  });
+  const armUnmaskCancelFocusRestore = useDismissFocusRestore({
+    isVisible: isUnmaskFormVisible,
+    returnFocusRef: unmaskButtonRef,
+  });
+  const armReturnToMaskedFocusRestore = useDismissFocusRestore({
+    isVisible: isUnmasked,
+    returnFocusRef: unmaskButtonRef,
+  });
 
   const { preview, error, filterError, isLoading, retry } = useTablePreview({
     policyId,
@@ -190,22 +210,32 @@ export function TablePreviewPanel({
     return items;
   }, [preview]);
 
-  const handleSubmitUnmaskReason = useCallback((trimmedReason: string) => {
-    setUnmaskedReason(trimmedReason);
-    setShowUnmaskForm(false);
-  }, []);
+  const handleSubmitUnmaskReason = useCallback(
+    (trimmedReason: string) => {
+      armUnmaskSubmitFocusRestore();
+      setUnmaskedReason(trimmedReason);
+      setShowUnmaskForm(false);
+    },
+    [armUnmaskSubmitFocusRestore],
+  );
 
   const handleCancelUnmaskForm = useCallback(() => {
+    armUnmaskCancelFocusRestore();
     setShowUnmaskForm(false);
-  }, []);
+  }, [armUnmaskCancelFocusRestore]);
 
   const handleReturnToMasked = useCallback(() => {
+    armReturnToMaskedFocusRestore();
     setUnmaskedReason(null);
-  }, []);
+  }, [armReturnToMaskedFocusRestore]);
 
-  const handleSelectColumn = useCallback((columnName: string) => {
-    setSelectedColumn((prev) => (prev === columnName ? null : columnName));
-  }, []);
+  const handleSelectColumn = useCallback(
+    (columnName: string, triggerElement: HTMLButtonElement) => {
+      drawerReturnFocusRef.current = triggerElement;
+      setSelectedColumn((prev) => (prev === columnName ? null : columnName));
+    },
+    [],
+  );
 
   const activeColumnName = activeColumnRule?.column ?? null;
   const handleUpdateActiveColumn = useCallback(
@@ -319,6 +349,7 @@ export function TablePreviewPanel({
                   {preview?.audit_entry_id ? ` · Audit ${preview.audit_entry_id.slice(0, 8)}` : ''}
                 </span>
                 <button
+                  ref={returnToMaskedButtonRef}
                   type="button"
                   data-testid="table-preview-return-masked-btn"
                   onClick={handleReturnToMasked}
@@ -329,6 +360,7 @@ export function TablePreviewPanel({
               </div>
             ) : canUnmask ? (
               <OutlinedButton
+                ref={unmaskButtonRef}
                 type="button"
                 data-testid="table-preview-unmask-btn"
                 aria-expanded={showUnmaskForm}
@@ -353,7 +385,7 @@ export function TablePreviewPanel({
         </div>
 
         {/* Audited Unmask Reason Form */}
-        {showUnmaskForm && effectiveUnmaskedReason === null && canUnmask && (
+        {isUnmaskFormVisible && (
           <UnmaskReasonForm
             onSubmitReason={handleSubmitUnmaskReason}
             onCancel={handleCancelUnmaskForm}
@@ -542,6 +574,7 @@ export function TablePreviewPanel({
           canPreview={canPreview}
           onUpdateColumn={handleUpdateActiveColumn}
           onClose={handleCloseDrawer}
+          returnFocusRef={drawerReturnFocusRef}
         />
       )}
     </div>

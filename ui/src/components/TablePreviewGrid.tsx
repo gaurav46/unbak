@@ -14,7 +14,7 @@ export interface TablePreviewGridProps {
   showDiff: boolean;
   selectedColumn: string | null;
   highlightedColumnSet: ReadonlySet<string>;
-  onSelectColumn: (columnName: string) => void;
+  onSelectColumn: (columnName: string, triggerElement: HTMLButtonElement) => void;
 }
 
 interface TablePreviewRowProps {
@@ -195,7 +195,7 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                     type="button"
                     data-testid={`table-preview-col-header-${col.column}`}
                     aria-pressed={isSelected}
-                    onClick={() => onSelectColumn(col.column)}
+                    onClick={(event) => onSelectColumn(col.column, event.currentTarget)}
                     className={`flex w-full flex-col gap-1 px-3 py-2 text-left transition-colors hover:bg-indigo-50/60 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-indigo-600 ${
                       isSelected ? 'border-b-2 border-indigo-600' : ''
                     }`}

@@ -614,9 +614,14 @@ export function SchemaChangesPanel({
 
   const isBulkPending = bulkPendingStatus !== null;
   const isBulkBarVisible = canAuthorPolicies && activeSelectedIds.length > 0;
+  const filterInputRef = useRef<HTMLInputElement | null>(null);
   const armBulkFocusRestore = useDismissFocusRestore({
     isVisible: isBulkBarVisible,
     returnFocusRef: selectAllRef,
+  });
+  const armStagedDraftBannerFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(stagedDraftBanner),
+    returnFocusRef: filterInputRef,
   });
 
   useEffect(() => {
@@ -1031,6 +1036,7 @@ export function SchemaChangesPanel({
               aria-hidden="true"
             />
             <TextInput
+              ref={filterInputRef}
               type="search"
               aria-label="Filter schema changes"
               value={searchTerm}
@@ -1140,7 +1146,10 @@ export function SchemaChangesPanel({
               <button
                 type="button"
                 aria-label="Dismiss staged draft notice"
-                onClick={() => setStagedDraftBanner(null)}
+                onClick={() => {
+                  armStagedDraftBannerFocusRestore();
+                  setStagedDraftBanner(null);
+                }}
                 className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-xs font-medium text-emerald-800 hover:bg-emerald-100 transition-colors cursor-pointer"
               >
                 <X className="h-3.5 w-3.5" aria-hidden="true" />

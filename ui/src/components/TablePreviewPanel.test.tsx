@@ -424,4 +424,74 @@ describe('TablePreviewPanel', () => {
 
     stringifySpy.mockRestore();
   });
+
+  it('closes the docked drawer on Escape inside the aside, restores focus to the triggering column header, and preserves focus when switching columns', async () => {
+    const user = userEvent.setup();
+    renderTablePreview();
+
+    await screen.findByTestId('table-preview-grid');
+    const zipHeader = screen.getByTestId('table-preview-col-header-zip_code');
+    const firstNameHeader = screen.getByTestId('table-preview-col-header-first_name');
+    const filterInput = screen.getByTestId('table-preview-row-filter');
+
+    await user.click(zipHeader);
+    const drawer = await screen.findByTestId('transform-preset-drawer');
+
+    // Escape outside the docked drawer (in the row filter) must not close the drawer.
+    await user.click(filterInput);
+    expect(filterInput).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.getByTestId('transform-preset-drawer')).toBeInTheDocument();
+
+    // Moving focus inside the docked drawer and pressing Escape closes it and restores zip_code header focus.
+    const actionSelect = within(drawer).getByLabelText(/^Action$/i);
+    await user.click(actionSelect);
+    expect(actionSelect).toHaveFocus();
+    await user.keyboard('{Escape}');
+
+    expect(screen.queryByTestId('transform-preset-drawer')).not.toBeInTheDocument();
+    expect(zipHeader).toHaveFocus();
+
+    // Switching directly from zip_code to first_name remounts the drawer without stealing focus from first_name.
+    await user.click(zipHeader);
+    await screen.findByTestId('transform-preset-drawer');
+    await user.click(firstNameHeader);
+    expect(firstNameHeader).toHaveFocus();
+
+    // Closing via the docked drawer close button returns focus to first_name header.
+    const nextDrawer = await screen.findByTestId('transform-preset-drawer');
+    await user.click(
+      within(nextDrawer).getByRole('button', { name: /close column rule panel for first_name/i }),
+    );
+    expect(screen.queryByTestId('transform-preset-drawer')).not.toBeInTheDocument();
+    expect(firstNameHeader).toHaveFocus();
+  });
+
+  it('restores focus across unmask cancel, submit, and return-to-masked transitions', async () => {
+    const user = userEvent.setup();
+    renderTablePreview({ username: 'morgan.approver' });
+
+    await screen.findByTestId('table-preview-grid');
+
+    // Opening the unmask form and clicking Cancel returns focus to Unmask samples.
+    await user.click(screen.getByTestId('table-preview-unmask-btn'));
+    const unmaskForm = screen.getByTestId('table-preview-unmask-form');
+    await user.click(within(unmaskForm).getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByTestId('table-preview-unmask-form')).not.toBeInTheDocument();
+    expect(screen.getByTestId('table-preview-unmask-btn')).toHaveFocus();
+
+    // Submitting a business reason moves focus to Return to masked.
+    await user.click(screen.getByTestId('table-preview-unmask-btn'));
+    const reasonInput = screen.getByLabelText(/Business reason for audited unmasked preview/i);
+    await user.type(reasonInput, 'Verify clinical QA alignment');
+    await user.click(screen.getByTestId('table-preview-unmask-submit'));
+
+    const returnMaskedBtn = await screen.findByTestId('table-preview-return-masked-btn');
+    expect(returnMaskedBtn).toHaveFocus();
+
+    // Clicking Return to masked returns focus to Unmask samples.
+    await user.click(returnMaskedBtn);
+    const unmaskBtn = await screen.findByTestId('table-preview-unmask-btn');
+    expect(unmaskBtn).toHaveFocus();
+  });
 });
