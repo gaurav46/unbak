@@ -6502,59 +6502,6 @@ impl InMemoryStore {
         Ok(snapshot)
     }
 
-    /// Test helper: directly seed row-aligned masked and/or unmasked sample tuples for a
-    /// discovered table without running the discovery job lifecycle.
-    /// Zeroized row-aligned table sample buffer.
-    #[cfg(any(test, feature = "test-support"))]
-    #[allow(clippy::type_complexity)]
-    pub async fn register_table_samples(
-        &self,
-        snapshot_id: Uuid,
-        table_ref: String,
-        columns: Vec<String>,
-        masked_rows: Vec<Vec<Option<String>>>,
-        unmasked_rows: Option<Sensitive<Zeroizing<Vec<Vec<Option<String>>>>>>,
-    ) -> Result<()> {
-        let mut guard = self.write()?;
-        if !guard.snapshots.contains_key(&snapshot_id) {
-            return Err(ServerError::NotFound {
-                resource: "snapshot",
-                id: snapshot_id.to_string(),
-            });
-        }
-        let capped_masked: Vec<Vec<Option<String>>> = masked_rows
-            .into_iter()
-            .take(crate::models::MAX_PREVIEW_ROWS)
-            .collect();
-        if !capped_masked.is_empty() {
-            guard.table_masked_samples.insert(
-                (snapshot_id, table_ref.clone()),
-                StoredTableSampleRows {
-                    columns: columns.clone(),
-                    rows: Sensitive::new(Zeroizing::new(capped_masked)),
-                },
-            );
-        }
-        if let Some(unmasked) = unmasked_rows {
-            let capped_unmasked: Vec<Vec<Option<String>>> = unmasked
-                .expose_secret()
-                .iter()
-                .take(crate::models::MAX_PREVIEW_ROWS)
-                .cloned()
-                .collect();
-            if !capped_unmasked.is_empty() {
-                guard.table_unmasked_samples.insert(
-                    (snapshot_id, table_ref),
-                    StoredTableSampleRows {
-                        columns,
-                        rows: Sensitive::new(Zeroizing::new(capped_unmasked)),
-                    },
-                );
-            }
-        }
-        Ok(())
-    }
-
     /// Test helper: directly seed a classification suggestion with optional unmasked samples
     /// without running the discovery job lifecycle.
     #[cfg(any(test, feature = "test-support"))]
