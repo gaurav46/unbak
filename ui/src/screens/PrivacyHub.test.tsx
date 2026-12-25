@@ -501,4 +501,366 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     expect(csvBtn).toBeDisabled();
     expect(within(strip).getByTestId('privacy-hub-export-json')).toBeDisabled();
   });
+
+  it('disables exports with Updating coverage status during draft debounce and in-flight refetch without stealing focus', async () => {
+    const user = userEvent.setup();
+    const downloadSpy = vi
+      .spyOn(exportLib, 'triggerBlobDownload')
+      .mockImplementation(() => undefined);
+
+    let summaryRequests = 0;
+    const summaryGate: { release: (() => void) | null } = { release: null };
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/privacy-summary`, async ({ params }) => {
+        summaryRequests += 1;
+        const callIndex = summaryRequests;
+        if (callIndex > 1) {
+          await new Promise<void>((resolve) => {
+            summaryGate.release = resolve;
+          });
+        }
+        const atRisk = callIndex === 1 ? 2 : 1;
+        const protectedCols = callIndex === 1 ? 1 : 2;
+        const response: PolicyPrivacySummaryResponse = {
+          policy_id: String(params.id),
+          snapshot_id: 'snap-sync-test',
+          environment: 'lower-env',
+          total_columns: 4,
+          at_risk_columns: atRisk,
+          protected_columns: protectedCols,
+          not_sensitive_columns: 1,
+          at_risk_pct: (atRisk / 4) * 100,
+          protected_pct: (protectedCols / 4) * 100,
+          not_sensitive_pct: 25,
+          total_recommendations: atRisk,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              included: true,
+              total_columns: 4,
+              at_risk_columns: atRisk,
+              protected_columns: protectedCols,
+              not_sensitive_columns: 1,
+              at_risk_column_names: atRisk === 2 ? ['first_name', 'ssn'] : ['ssn'],
+            },
+          ],
+          columns: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'first_name',
+              logical_type: 'utf8',
+              table_included: true,
+              status: callIndex === 1 ? 'at_risk' : 'protected',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: callIndex === 1 ? null : 'fake',
+              recommended_action: callIndex === 1 ? 'fake' : null,
+              detector: 'hipaa-18.name',
+              confidence_score: 0.98,
+            },
+          ],
+          recommendation_groups: [],
+        };
+        return HttpResponse.json(response);
+      }),
+    );
+
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+      const strip = await screen.findByTestId('privacy-hub-strip');
+      const csvBtn = await within(strip).findByTestId('privacy-hub-export-csv');
+      const jsonBtn = within(strip).getByTestId('privacy-hub-export-json');
+      const syncStatus = within(strip).getByTestId('privacy-hub-sync-status');
+
+      await waitFor(() => {
+        expect(csvBtn).toBeEnabled();
+        expect(jsonBtn).toBeEnabled();
+        expect(strip).toHaveAttribute('aria-busy', 'false');
+      });
+      expect(syncStatus).toHaveAttribute('aria-live', 'polite');
+      expect(syncStatus).toHaveAttribute('aria-atomic', 'true');
+      expect(syncStatus).toHaveTextContent('');
+
+      // Edit a column rule in the draft: exports must disable immediately during the 300ms debounce window.
+      const tableEditor = screen.getByRole('table');
+      const allowFirstName = within(tableEditor).getByRole('checkbox', {
+        name: /allow column first_name/i,
+      });
+      await user.click(allowFirstName);
+
+      expect(allowFirstName).toHaveFocus();
+      expect(summaryRequests).toBe(1);
+      expect(strip).toHaveAttribute('aria-busy', 'true');
+      expect(syncStatus).toHaveTextContent('Updating coverage…');
+      expect(csvBtn).toBeDisabled();
+      expect(jsonBtn).toBeDisabled();
+      expect(csvBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
+      expect(jsonBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
+      // Previous coverage remains visible (keepPreviousData) instead of collapsing to a blank skeleton.
+      expect(within(strip).getByTestId('privacy-hub-at-risk-metric')).toHaveTextContent(
+        '2 At-Risk (50%)',
+      );
+
+      // Wait for the 300ms debounce to fire and enter the in-flight refetch; exports must remain disabled.
+      await waitFor(() => {
+        expect(summaryRequests).toBe(2);
+      });
+      expect(strip).toHaveAttribute('aria-busy', 'true');
+      expect(syncStatus).toHaveTextContent('Updating coverage…');
+      expect(csvBtn).toBeDisabled();
+      expect(jsonBtn).toBeDisabled();
+      expect(allowFirstName).toHaveFocus();
+
+      // Release the network response: strip settles, exports re-enable, and exported payload matches fresh counts.
+      summaryGate.release?.();
+      await waitFor(() => {
+        expect(csvBtn).toBeEnabled();
+        expect(jsonBtn).toBeEnabled();
+        expect(strip).toHaveAttribute('aria-busy', 'false');
+      });
+      expect(syncStatus).toHaveTextContent('');
+      expect(within(strip).getByTestId('privacy-hub-at-risk-metric')).toHaveTextContent(
+        '1 At-Risk (25%)',
+      );
+
+      await user.click(jsonBtn);
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+      const [jsonContent, jsonFilename] = downloadSpy.mock.calls[0]!;
+      expect(typeof jsonContent).toBe('string');
+      if (typeof jsonContent !== 'string') throw new Error('Expected string JSON payload');
+      expect(jsonFilename).toMatch(/^privacy-report-.*-v\d+-draft\.json$/);
+      const parsed = JSON.parse(jsonContent) as {
+        policy_version: string;
+        is_draft: boolean;
+        snapshot_id: string | null;
+        at_risk_columns: number;
+      };
+      expect(parsed.policy_version).toMatch(/^v\d+-draft$/);
+      expect(parsed.is_draft).toBe(true);
+      expect(parsed.snapshot_id).toBe('snap-sync-test');
+      expect(parsed.at_risk_columns).toBe(1);
+    } finally {
+      summaryGate.release?.();
+      downloadSpy.mockRestore();
+    }
+  });
+
+  it('disables exports while switching policy versions and stamps resolved version metadata after sync', async () => {
+    const user = userEvent.setup();
+    const downloadSpy = vi
+      .spyOn(exportLib, 'triggerBlobDownload')
+      .mockImplementation(() => undefined);
+
+    const v1Gate: { release: (() => void) | null } = { release: null };
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/privacy-summary`, async ({ params, request }) => {
+        const body = (await request.json()) as { version?: number | null };
+        const isV1 = body.version === 1;
+        if (isV1) {
+          await new Promise<void>((resolve) => {
+            v1Gate.release = resolve;
+          });
+        }
+        const atRisk = isV1 ? 3 : 1;
+        const response: PolicyPrivacySummaryResponse = {
+          policy_id: String(params.id),
+          snapshot_id: isV1 ? 'snap-v1' : 'snap-latest',
+          environment: 'lower-env',
+          total_columns: 4,
+          at_risk_columns: atRisk,
+          protected_columns: 4 - atRisk,
+          not_sensitive_columns: 0,
+          at_risk_pct: (atRisk / 4) * 100,
+          protected_pct: ((4 - atRisk) / 4) * 100,
+          not_sensitive_pct: 0,
+          total_recommendations: atRisk,
+          tables: [],
+          columns: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'ssn',
+              logical_type: 'utf8',
+              table_included: true,
+              status: 'at_risk',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'tokenize',
+              detector: 'hipaa-18.ssn',
+              confidence_score: 0.99,
+            },
+          ],
+          recommendation_groups: [],
+        };
+        return HttpResponse.json(response);
+      }),
+    );
+
+    try {
+      renderAppAs('pat.viewer', 'policies');
+      await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+      const strip = await screen.findByTestId('privacy-hub-strip');
+      const csvBtn = await within(strip).findByTestId('privacy-hub-export-csv');
+      const jsonBtn = within(strip).getByTestId('privacy-hub-export-json');
+      await waitFor(() => {
+        expect(csvBtn).toBeEnabled();
+      });
+
+      const versionSelect = await screen.findByLabelText('Policy version');
+      await user.selectOptions(versionSelect, '1');
+
+      // While v1 summary is in flight (keepPreviousData showing latest), exports stay disabled.
+      await waitFor(() => {
+        expect(csvBtn).toBeDisabled();
+        expect(jsonBtn).toBeDisabled();
+        expect(within(strip).getByTestId('privacy-hub-sync-status')).toHaveTextContent(
+          'Updating coverage…',
+        );
+      });
+
+      // Release v1 summary response and verify exported JSON matches v1 counts and metadata.
+      v1Gate.release?.();
+      await waitFor(() => {
+        expect(csvBtn).toBeEnabled();
+        expect(within(strip).getByTestId('privacy-hub-at-risk-metric')).toHaveTextContent(
+          '3 At-Risk (75%)',
+        );
+      });
+
+      await user.click(jsonBtn);
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+      const [jsonContent, jsonFilename] = downloadSpy.mock.calls[0]!;
+      expect(typeof jsonContent).toBe('string');
+      if (typeof jsonContent !== 'string') throw new Error('Expected string JSON payload');
+      expect(jsonFilename).toMatch(/^privacy-report-.*-v1\.json$/);
+      const parsed = JSON.parse(jsonContent) as {
+        policy_version: string;
+        is_draft: boolean;
+        snapshot_id: string | null;
+        at_risk_columns: number;
+      };
+      expect(parsed.policy_version).toBe('v1');
+      expect(parsed.is_draft).toBe(false);
+      expect(parsed.snapshot_id).toBe('snap-v1');
+      expect(parsed.at_risk_columns).toBe(3);
+    } finally {
+      v1Gate.release?.();
+      downloadSpy.mockRestore();
+    }
+  });
+
+  it('exports unversioned instead of v0 for a newly created policy with zero saved versions', async () => {
+    const user = userEvent.setup();
+    const downloadSpy = vi
+      .spyOn(exportLib, 'triggerBlobDownload')
+      .mockImplementation(() => undefined);
+
+    const newPolicyId = '00000000-0000-4000-8008-000000000999';
+    server.use(
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json([
+          {
+            id: newPolicyId,
+            name: 'Fresh Unversioned Policy',
+            description: 'Brand new policy with no saved versions',
+            connection_id: null,
+            environment: 'lower-env',
+            target_mode: 'de_identify',
+            status: 'active',
+            latest_version: 0,
+            latest_version_state: null,
+            created_by: 'user-steward',
+            created_at: '2026-12-20T00:00:00Z',
+            updated_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${newPolicyId}/versions`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/policies/${newPolicyId}/privacy-summary`, () => {
+        const response: PolicyPrivacySummaryResponse = {
+          policy_id: newPolicyId,
+          snapshot_id: 'snap-unversioned',
+          environment: 'lower-env',
+          total_columns: 2,
+          at_risk_columns: 1,
+          protected_columns: 1,
+          not_sensitive_columns: 0,
+          at_risk_pct: 50,
+          protected_pct: 50,
+          not_sensitive_pct: 0,
+          total_recommendations: 1,
+          tables: [],
+          columns: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              table_ref: 'dbo.Patients',
+              column_name: 'email',
+              logical_type: 'utf8',
+              table_included: true,
+              status: 'at_risk',
+              label: 'pii',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'tokenize',
+              detector: 'email',
+              confidence_score: 0.95,
+            },
+          ],
+          recommendation_groups: [],
+        };
+        return HttpResponse.json(response);
+      }),
+    );
+
+    try {
+      renderAppAs('alex.steward', 'policies');
+      await screen.findByRole('heading', { name: 'Fresh Unversioned Policy' });
+
+      const strip = await screen.findByTestId('privacy-hub-strip');
+      const csvBtn = await within(strip).findByTestId('privacy-hub-export-csv');
+      const jsonBtn = within(strip).getByTestId('privacy-hub-export-json');
+      await waitFor(() => {
+        expect(csvBtn).toBeEnabled();
+        expect(jsonBtn).toBeEnabled();
+      });
+
+      await user.click(csvBtn);
+      await user.click(jsonBtn);
+
+      expect(downloadSpy).toHaveBeenCalledTimes(2);
+      const [csvContent, csvFilename] = downloadSpy.mock.calls[0]!;
+      expect(typeof csvContent).toBe('string');
+      if (typeof csvContent !== 'string') throw new Error('Expected string CSV payload');
+      expect(csvFilename).toBe(`privacy-report-${newPolicyId.slice(0, 8)}-unversioned.csv`);
+      expect(csvContent).toContain(`${newPolicyId},Fresh Unversioned Policy,unversioned,false`);
+      expect(csvContent).not.toContain(',v0,');
+
+      const [jsonContent, jsonFilename] = downloadSpy.mock.calls[1]!;
+      expect(typeof jsonContent).toBe('string');
+      if (typeof jsonContent !== 'string') throw new Error('Expected string JSON payload');
+      expect(jsonFilename).toBe(`privacy-report-${newPolicyId.slice(0, 8)}-unversioned.json`);
+      const parsed = JSON.parse(jsonContent) as {
+        policy_version: string;
+        is_draft: boolean;
+        snapshot_id: string | null;
+      };
+      expect(parsed.policy_version).toBe('unversioned');
+      expect(parsed.is_draft).toBe(false);
+      expect(parsed.snapshot_id).toBe('snap-unversioned');
+    } finally {
+      downloadSpy.mockRestore();
+    }
+  });
 });

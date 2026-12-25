@@ -162,8 +162,10 @@ import {
 } from '../lib/policyJson';
 import { formatActorName, formatClassificationLabel } from '../lib/presentation';
 import {
+  formatPrivacySummaryVersionLabel,
   hashPolicyPrivacySummaryRequest,
   projectPolicyDefinitionForPrivacySummary,
+  type ResolvedPrivacySummary,
 } from '../lib/privacySummary';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute, PolicyPanel } from '../lib/router';
@@ -1361,6 +1363,7 @@ function PolicyVersionEditor({
   const [debouncedPrivacySummary, setDebouncedPrivacySummary] = useState(() => ({
     scope: privacySummaryImmediateScope,
     request: livePrivacySummaryRequest,
+    hash: livePrivacySummaryHash,
     ready: privacySummaryReady,
   }));
   const privacySummaryTimerRef = useRef<number | null>(null);
@@ -1401,6 +1404,7 @@ function PolicyVersionEditor({
         setDebouncedPrivacySummary({
           scope: privacySummaryImmediateScope,
           request: livePrivacySummaryRequest,
+          hash: livePrivacySummaryHash,
           ready: true,
         });
       }
@@ -1429,6 +1433,7 @@ function PolicyVersionEditor({
       setDebouncedPrivacySummary({
         scope: privacySummaryImmediateScope,
         request: livePrivacySummaryRequest,
+        hash: livePrivacySummaryHash,
         ready: true,
       });
     }, POLICY_DRAFT_SAVE_DEBOUNCE_MS);
@@ -1456,11 +1461,47 @@ function PolicyVersionEditor({
     !isDebouncedPrivacySummaryInSync || isViewingHistory || !dirty
       ? livePrivacySummaryRequest
       : debouncedPrivacySummary.request;
+  const effectivePrivacySummaryHash =
+    !isDebouncedPrivacySummaryInSync || isViewingHistory || !dirty
+      ? livePrivacySummaryHash
+      : debouncedPrivacySummary.hash;
+  const isPrivacySummaryDebouncePending =
+    privacySummaryReady && effectivePrivacySummaryHash !== livePrivacySummaryHash;
 
   const privacySummaryQuery = usePolicyPrivacySummary(policy.id, effectivePrivacySummaryRequest, {
     enabled: privacySummaryReady,
   });
   const privacySummary = privacySummaryQuery.data;
+  const isSyncingCoverage =
+    !privacySummaryReady ||
+    isPrivacySummaryDebouncePending ||
+    privacySummaryQuery.isLoading ||
+    privacySummaryQuery.isFetching ||
+    privacySummaryQuery.isPlaceholderData;
+  const isDraftPrivacySummary = !isViewingHistory && dirty;
+  const privacySummaryVersionLabel = formatPrivacySummaryVersionLabel(
+    viewedVersionNumber,
+    isDraftPrivacySummary,
+  );
+  const resolvedPrivacySummary = useMemo<ResolvedPrivacySummary | null>(() => {
+    if (isSyncingCoverage || !privacySummary) {
+      return null;
+    }
+    return {
+      summary: privacySummary,
+      versionLabel: privacySummaryVersionLabel,
+      isDraft: isDraftPrivacySummary,
+      snapshotId: privacySummary.snapshot_id ?? snapshotId,
+      requestHash: effectivePrivacySummaryHash,
+    };
+  }, [
+    isSyncingCoverage,
+    privacySummary,
+    privacySummaryVersionLabel,
+    isDraftPrivacySummary,
+    snapshotId,
+    effectivePrivacySummaryHash,
+  ]);
 
   const tablePrivacyByRef = useMemo(() => {
     const map = new Map<string, { atRisk: number; atRiskColumns: ReadonlySet<string> }>();
@@ -3123,42 +3164,33 @@ function PolicyVersionEditor({
         summary={privacySummary}
         isLoading={privacySummaryQuery.isLoading || !privacySummaryReady}
         isFetching={privacySummaryQuery.isFetching}
+        isSyncingCoverage={isSyncingCoverage}
         error={privacySummaryQuery.error}
         onRetry={() => void privacySummaryQuery.refetch()}
         atRiskOnly={atRiskOnly}
         onToggleAtRiskOnly={() => setAtRiskOnly((v) => !v)}
         onOpenRecommendations={openRecommendationsDrawer}
         onExportCsv={() => {
-          if (!privacySummary) return;
-          const isDraftSummary = !isViewingHistory && dirty;
-          const versionLabel = isDraftSummary
-            ? viewedVersionNumber > 0
-              ? `v${viewedVersionNumber}-draft`
-              : 'draft'
-            : `v${viewedVersionNumber}`;
+          if (!resolvedPrivacySummary) return;
+          const { summary, versionLabel, isDraft } = resolvedPrivacySummary;
           triggerBlobDownload(
-            formatPrivacyReportCsv(privacySummary, {
+            formatPrivacyReportCsv(summary, {
               policyName: policy.name,
               versionLabel,
-              isDraft: isDraftSummary,
+              isDraft,
             }),
             `privacy-report-${policy.id.slice(0, 8)}-${versionLabel}.csv`,
             'text/csv; charset=utf-8',
           );
         }}
         onExportJson={() => {
-          if (!privacySummary) return;
-          const isDraftSummary = !isViewingHistory && dirty;
-          const versionLabel = isDraftSummary
-            ? viewedVersionNumber > 0
-              ? `v${viewedVersionNumber}-draft`
-              : 'draft'
-            : `v${viewedVersionNumber}`;
+          if (!resolvedPrivacySummary) return;
+          const { summary, versionLabel, isDraft } = resolvedPrivacySummary;
           triggerBlobDownload(
-            formatPrivacyReportJson(privacySummary, {
+            formatPrivacyReportJson(summary, {
               policyName: policy.name,
               versionLabel,
-              isDraft: isDraftSummary,
+              isDraft,
             }),
             `privacy-report-${policy.id.slice(0, 8)}-${versionLabel}.json`,
             'application/json; charset=utf-8',
