@@ -352,7 +352,7 @@ function parseValue(
 ): number | string {
   if (!token) return `invalid ${field} field: empty value`;
   const upper = token.toUpperCase();
-  if (names && Object.prototype.hasOwnProperty.call(names, upper)) {
+  if (names && Object.hasOwn(names, upper)) {
     const mapped = names[upper];
     if (mapped !== undefined) return mapped;
   }

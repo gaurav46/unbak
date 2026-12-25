@@ -1593,7 +1593,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     if (
       samplePercentDrafts &&
       samplePercentDrafts.source === subsetting &&
-      Object.prototype.hasOwnProperty.call(samplePercentDrafts.values, idx)
+      Object.hasOwn(samplePercentDrafts.values, idx)
     ) {
       return samplePercentDrafts.values[idx]!;
     }
