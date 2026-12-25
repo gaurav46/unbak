@@ -46,6 +46,7 @@ import type {
   PolicyPrivacySummaryRequest,
   PolicySubsetEstimateRequest,
   PolicyVersionState,
+  PreviewSchemaChangesForDraftResponse,
   ResetPasswordRequest,
   ApplySchemaChangesToDraftRequest,
   ResolveSchemaChangeRequest,
@@ -617,6 +618,24 @@ export function useBulkResolveSchemaChanges() {
 
       return { succeededIds, failures };
     },
+  });
+}
+
+export function usePreviewSchemaChangesForDraft(
+  policyId: string | null,
+  schemaChangeIds: readonly string[],
+) {
+  return useQuery({
+    queryKey: ['schema-changes', 'preview-draft', policyId, schemaChangeIds] as const,
+    enabled: Boolean(policyId) && schemaChangeIds.length > 0,
+    queryFn: ({ signal }): Promise<PreviewSchemaChangesForDraftResponse> =>
+      apiCall('post', '/schema-changes/preview-draft', {
+        body: {
+          policy_id: policyId!,
+          schema_change_ids: [...schemaChangeIds],
+        },
+        signal,
+      }),
   });
 }
 

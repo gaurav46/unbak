@@ -70,12 +70,12 @@ use crate::models::{
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
     DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
-    DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType,
-    FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
-    GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse, LogoutResponse,
-    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+    DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DriftPreviewRow, DryRunResponse,
+    EntityType, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
+    FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
+    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse,
+    LogoutResponse, MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
     MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
     MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
     MAX_RETRY_MAX_DELAY_SECS, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
@@ -87,17 +87,19 @@ use crate::models::{
     PolicyExport, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
     PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
     PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, ProbeStepStatus, PushPartitionLogItem, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition,
-    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
-    TableSyncStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
+    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogItem,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
+    RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SecretUsageRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
+    StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus, TargetMode,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
@@ -130,8 +132,8 @@ use crate::store::{
     WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
     allowed_credential_secret_purposes_for_target, builtin_classification_rule_packs,
     builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
-    extract_secret_target_binding, extract_tls_client_secret_id, format_schema_drift_warning,
-    has_full_admin_permissions, hash_policy_definition,
+    extract_secret_target_binding, extract_tls_client_secret_id, forbidden_actions_for_column,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
     is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
     is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
     is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
@@ -10089,6 +10091,362 @@ impl MetadataStore for InMemoryStore {
             Ok((updated, Some(audit_event)))
         })
         .await
+    }
+
+    async fn preview_schema_changes_for_draft(
+        &self,
+        req: PreviewSchemaChangesForDraftRequest,
+    ) -> Result<PreviewSchemaChangesForDraftResponse> {
+        if req.schema_change_ids.is_empty() {
+            return Err(ServerError::Validation(
+                "schema_change_ids must contain at least one schema change ID".to_owned(),
+            ));
+        }
+
+        let mut deduped_ids = Vec::with_capacity(req.schema_change_ids.len());
+        let mut seen_ids = BTreeSet::new();
+        for change_id in req.schema_change_ids {
+            if seen_ids.insert(change_id) {
+                deduped_ids.push(change_id);
+            }
+        }
+
+        let guard = self.read()?;
+        let policy = guard
+            .policies
+            .get(&req.policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: req.policy_id.to_string(),
+            })?;
+        if policy.archived_at.is_some() {
+            return Err(ServerError::Conflict(format!(
+                "archived policy `{}` cannot be modified",
+                policy.name
+            )));
+        }
+
+        let policy_name = policy.name.clone();
+        let policy_connection_id = policy.connection_id;
+        let environment = policy.environment;
+        let base_version = policy
+            .latest_approved_version
+            .or_else(|| (policy.latest_version > 0).then_some(policy.latest_version));
+        let base_definition = base_version
+            .and_then(|v| guard.policy_versions.get(&(req.policy_id, v)))
+            .map(|pv| &pv.definition);
+
+        let mut changes: Vec<SchemaChange> = Vec::with_capacity(deduped_ids.len());
+        let mut first_connection_id: Option<Uuid> = None;
+        for &change_id in &deduped_ids {
+            let change =
+                guard
+                    .schema_changes
+                    .get(&change_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "schema_change",
+                        id: change_id.to_string(),
+                    })?;
+            if change.status == SchemaChangeStatus::Resolved {
+                return Err(ServerError::Validation(format!(
+                    "schema change `{change_id}` is already resolved"
+                )));
+            }
+            if let Some(prev_conn) = first_connection_id {
+                if change.connection_id != prev_conn {
+                    return Err(ServerError::Validation(
+                        "schema_change_ids cannot mix schema changes from different source connections"
+                            .to_owned(),
+                    ));
+                }
+            } else {
+                first_connection_id = Some(change.connection_id);
+            }
+            if change.connection_id != policy_connection_id {
+                return Err(ServerError::Validation(format!(
+                    "schema change `{change_id}` belongs to a different source connection than target policy `{policy_name}`"
+                )));
+            }
+            changes.push(change);
+        }
+
+        let existing_rule_for =
+            |schema_name: &str, table_name: &str, col_name: &str| -> Option<PolicyColumnRule> {
+                base_definition?
+                    .tables
+                    .iter()
+                    .find(|t| t.schema_name == schema_name && t.table_name == table_name)?
+                    .columns
+                    .iter()
+                    .find(|c| c.column == col_name)
+                    .cloned()
+            };
+
+        let suggest_label_for_column =
+            |snapshot_id: Uuid, table_ref: &str, col_name: &str| -> Option<ClassificationLabel> {
+                let entries = guard.suggestions_by_snapshot.get(&snapshot_id)?;
+                let start = (table_ref.to_owned(), col_name.to_owned(), Uuid::nil());
+                let end = (table_ref.to_owned(), col_name.to_owned(), Uuid::max());
+                entries
+                    .range(start..=end)
+                    .filter_map(|(_, _, sug_id)| guard.suggestions.get(sug_id))
+                    .max_by(|a, b| a.score.total_cmp(&b.score))
+                    .map(|sug| sug.suggested_label)
+            };
+
+        let resolve_column_label = |snapshot_id: Uuid,
+                                    schema_name: &str,
+                                    table_name: &str,
+                                    col_name: &str|
+         -> Option<ClassificationLabel> {
+            let catalog_label = guard.latest_classification_for_column_name(
+                policy_connection_id,
+                schema_name,
+                table_name,
+                col_name,
+            );
+            catalog_label.or_else(|| {
+                let table_ref = format!("{schema_name}.{table_name}");
+                suggest_label_for_column(snapshot_id, &table_ref, col_name)
+            })
+        };
+
+        let resolve_added_default = |label: Option<ClassificationLabel>,
+                                     logical_type: &str,
+                                     col_name: &str|
+         -> ColumnAction {
+            match label {
+                Some(label) if is_sensitive_label(label) => {
+                    resolve_recommended_action(label, logical_type, col_name, environment)
+                }
+                Some(_) => ColumnAction::Keep,
+                None => ColumnAction::Drop,
+            }
+        };
+
+        let mut rows = Vec::new();
+        for change in &changes {
+            match change.change_kind {
+                SchemaChangeKind::ColumnAdded => {
+                    let Some(col_name) = change.column_name.as_deref() else {
+                        return Err(ServerError::Validation(format!(
+                            "column_added schema change `{}` is missing column_name",
+                            change.id
+                        )));
+                    };
+                    let logical_type = change
+                        .new_logical_type
+                        .as_deref()
+                        .or(change.new_native_type.as_deref())
+                        .unwrap_or("utf8");
+                    let classification = resolve_column_label(
+                        change.snapshot_id,
+                        &change.schema_name,
+                        &change.table_name,
+                        col_name,
+                    );
+                    let default_action =
+                        resolve_added_default(classification, logical_type, col_name);
+                    let existing_rule =
+                        existing_rule_for(&change.schema_name, &change.table_name, col_name);
+                    rows.push(DriftPreviewRow {
+                        schema_change_id: change.id,
+                        schema_name: change.schema_name.clone(),
+                        table_name: change.table_name.clone(),
+                        column_name: Some(col_name.to_owned()),
+                        type_hint: change
+                            .new_native_type
+                            .clone()
+                            .or_else(|| change.new_logical_type.clone()),
+                        change_kind: change.change_kind,
+                        classification,
+                        default_action: Some(default_action),
+                        forbidden_actions: forbidden_actions_for_column(
+                            environment,
+                            classification,
+                        ),
+                        existing_rule,
+                        editable: true,
+                    });
+                }
+                SchemaChangeKind::TableAdded => {
+                    let catalog_table =
+                        guard
+                            .catalog_tables
+                            .get(&change.snapshot_id)
+                            .and_then(|tables| {
+                                tables.iter().find(|t| {
+                                    t.schema_name == change.schema_name
+                                        && t.table_name == change.table_name
+                                })
+                            });
+                    if let Some(cat_tbl) = catalog_table
+                        && !cat_tbl.columns.is_empty()
+                    {
+                        for col in &cat_tbl.columns {
+                            let existing_rule = existing_rule_for(
+                                &change.schema_name,
+                                &change.table_name,
+                                &col.name,
+                            );
+                            let detected_label = resolve_column_label(
+                                change.snapshot_id,
+                                &change.schema_name,
+                                &change.table_name,
+                                &col.name,
+                            );
+                            let (classification, default_action) =
+                                if let Some(ref existing) = existing_rule {
+                                    (existing.classification.or(detected_label), existing.action)
+                                } else {
+                                    (
+                                        detected_label,
+                                        resolve_added_default(
+                                            detected_label,
+                                            &col.logical_type,
+                                            &col.name,
+                                        ),
+                                    )
+                                };
+                            let type_hint = if col.native_type.is_empty() {
+                                Some(col.logical_type.clone())
+                            } else {
+                                Some(col.native_type.clone())
+                            };
+                            rows.push(DriftPreviewRow {
+                                schema_change_id: change.id,
+                                schema_name: change.schema_name.clone(),
+                                table_name: change.table_name.clone(),
+                                column_name: Some(col.name.clone()),
+                                type_hint,
+                                change_kind: change.change_kind,
+                                classification,
+                                default_action: Some(default_action),
+                                forbidden_actions: forbidden_actions_for_column(
+                                    environment,
+                                    classification,
+                                ),
+                                existing_rule,
+                                editable: true,
+                            });
+                        }
+                    } else {
+                        rows.push(DriftPreviewRow {
+                            schema_change_id: change.id,
+                            schema_name: change.schema_name.clone(),
+                            table_name: change.table_name.clone(),
+                            column_name: None,
+                            type_hint: None,
+                            change_kind: change.change_kind,
+                            classification: None,
+                            default_action: None,
+                            forbidden_actions: Vec::new(),
+                            existing_rule: None,
+                            editable: false,
+                        });
+                    }
+                }
+                SchemaChangeKind::ColumnRemoved => {
+                    if let Some(col_name) = change.column_name.as_deref() {
+                        let existing_rule =
+                            existing_rule_for(&change.schema_name, &change.table_name, col_name);
+                        let classification = existing_rule
+                            .as_ref()
+                            .and_then(|r| r.classification)
+                            .or_else(|| {
+                                resolve_column_label(
+                                    change.snapshot_id,
+                                    &change.schema_name,
+                                    &change.table_name,
+                                    col_name,
+                                )
+                            });
+                        rows.push(DriftPreviewRow {
+                            schema_change_id: change.id,
+                            schema_name: change.schema_name.clone(),
+                            table_name: change.table_name.clone(),
+                            column_name: Some(col_name.to_owned()),
+                            type_hint: change
+                                .previous_native_type
+                                .clone()
+                                .or_else(|| change.previous_logical_type.clone()),
+                            change_kind: change.change_kind,
+                            classification,
+                            default_action: None,
+                            forbidden_actions: Vec::new(),
+                            existing_rule,
+                            editable: false,
+                        });
+                    }
+                }
+                SchemaChangeKind::TableRemoved => {
+                    rows.push(DriftPreviewRow {
+                        schema_change_id: change.id,
+                        schema_name: change.schema_name.clone(),
+                        table_name: change.table_name.clone(),
+                        column_name: None,
+                        type_hint: None,
+                        change_kind: change.change_kind,
+                        classification: None,
+                        default_action: None,
+                        forbidden_actions: Vec::new(),
+                        existing_rule: None,
+                        editable: false,
+                    });
+                }
+                SchemaChangeKind::TypeChanged
+                | SchemaChangeKind::NullabilityChanged
+                | SchemaChangeKind::PrimaryKeyChanged => {
+                    if let Some(col_name) = change.column_name.as_deref() {
+                        let existing_rule =
+                            existing_rule_for(&change.schema_name, &change.table_name, col_name);
+                        let classification = existing_rule
+                            .as_ref()
+                            .and_then(|r| r.classification)
+                            .or_else(|| {
+                                resolve_column_label(
+                                    change.snapshot_id,
+                                    &change.schema_name,
+                                    &change.table_name,
+                                    col_name,
+                                )
+                            });
+                        let default_action = existing_rule.as_ref().map(|r| r.action);
+                        let editable = existing_rule.is_some();
+                        rows.push(DriftPreviewRow {
+                            schema_change_id: change.id,
+                            schema_name: change.schema_name.clone(),
+                            table_name: change.table_name.clone(),
+                            column_name: Some(col_name.to_owned()),
+                            type_hint: change
+                                .new_native_type
+                                .clone()
+                                .or_else(|| change.previous_native_type.clone())
+                                .or_else(|| change.new_logical_type.clone())
+                                .or_else(|| change.previous_logical_type.clone()),
+                            change_kind: change.change_kind,
+                            classification,
+                            default_action,
+                            forbidden_actions: forbidden_actions_for_column(
+                                environment,
+                                classification,
+                            ),
+                            existing_rule,
+                            editable,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(PreviewSchemaChangesForDraftResponse {
+            policy_id: req.policy_id,
+            policy_name,
+            environment,
+            base_version,
+            rows,
+        })
     }
 
     async fn apply_schema_changes_to_draft(

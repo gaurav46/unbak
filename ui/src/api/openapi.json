@@ -2622,6 +2622,88 @@
         ],
         "type": "string"
       },
+      "DriftPreviewRow": {
+        "properties": {
+          "change_kind": {
+            "$ref": "#/components/schemas/SchemaChangeKind"
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClassificationLabel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "column_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ColumnAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "editable": {
+            "type": "boolean"
+          },
+          "existing_rule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyColumnRule"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "forbidden_actions": {
+            "items": {
+              "$ref": "#/components/schemas/ColumnAction"
+            },
+            "type": "array"
+          },
+          "schema_change_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "type_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "schema_change_id",
+          "schema_name",
+          "table_name",
+          "column_name",
+          "type_hint",
+          "change_kind",
+          "classification",
+          "default_action",
+          "forbidden_actions",
+          "existing_rule",
+          "editable"
+        ],
+        "type": "object"
+      },
       "DryRunResponse": {
         "properties": {
           "caveats": {
@@ -5394,6 +5476,62 @@
           "synthetic"
         ],
         "type": "string"
+      },
+      "PreviewSchemaChangesForDraftRequest": {
+        "properties": {
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "schema_change_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "policy_id",
+          "schema_change_ids"
+        ],
+        "type": "object"
+      },
+      "PreviewSchemaChangesForDraftResponse": {
+        "properties": {
+          "base_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "environment": {
+            "$ref": "#/components/schemas/PolicyEnvironment"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_name": {
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/DriftPreviewRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "policy_id",
+          "policy_name",
+          "environment",
+          "base_version",
+          "rows"
+        ],
+        "type": "object"
       },
       "PrivacyStatus": {
         "enum": [
@@ -18603,6 +18741,105 @@
           }
         ],
         "summary": "Clone a policy's latest approved definition, apply selected schema drift changes with safe defaults or overrides into a new Draft PolicyVersion, and record a linked audit event (policies:author)",
+        "tags": [
+          "catalog"
+        ]
+      }
+    },
+    "/api/schema-changes/preview-draft": {
+      "post": {
+        "operationId": "previewSchemaChangesForDraft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewSchemaChangesForDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewSchemaChangesForDraftResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Empty schema_change_ids, resolved schema change, or mixed source connections"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Compute authoritative read-only drift preview rows (resolved classification, recommended default action, lower-env forbidden actions, and existing base policy rule) for a target policy without mutating state (policies:author)",
         "tags": [
           "catalog"
         ]

@@ -1,20 +1,14 @@
 import { useId, useMemo, useRef, useState } from 'react';
-import { Info, MinusCircle, PlusCircle, RefreshCw, X } from 'lucide-react';
+import { Info, MinusCircle, PlusCircle, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import {
-  useApplySchemaChangesToDraft,
-  useCatalog,
-  useClassifications,
-  usePolicyVersion,
-} from '../api/hooks';
+import { useApplySchemaChangesToDraft, usePreviewSchemaChangesForDraft } from '../api/hooks';
 import type {
   ApplyDriftColumnOverride,
   ApplySchemaChangesToDraftResponse,
   ClassificationLabel,
   ColumnAction,
+  DriftPreviewRow,
   Policy,
-  PolicyColumnRule,
-  PolicyEnvironment,
   SchemaChange,
 } from '../api/types';
 import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
@@ -28,60 +22,13 @@ const DRIFT_TRANSFORM_ACTIONS: readonly ColumnAction[] = [
   'fake',
   'date_shift',
   'generalize',
+  'cast',
   'null',
   'keep',
 ];
 
-function computeSafeDefaultAction(
-  label: ClassificationLabel | null,
-  logicalType: string,
-  columnName: string,
-  environment: PolicyEnvironment,
-): ColumnAction {
-  if (!label) return 'drop';
-  if (label === 'public') return 'keep';
-  if (label === 'secret' || label === 'free_text_possible_phi') return 'drop';
-  if (label === 'phi.direct') return 'tokenize';
-  if (label === 'pii') {
-    const lower = columnName.toLowerCase();
-    if (
-      environment === 'lower-env' &&
-      (lower.includes('email') ||
-        lower.includes('name') ||
-        lower.includes('address') ||
-        lower.includes('street') ||
-        lower.includes('city'))
-    ) {
-      return 'fake';
-    }
-    return 'tokenize';
-  }
-  if (label === 'phi.quasi') {
-    const lowerType = logicalType.toLowerCase();
-    return lowerType.includes('date') || lowerType.includes('timestamp')
-      ? 'date_shift'
-      : 'generalize';
-  }
-  return 'redact';
-}
-
 function isSensitiveLabel(label: ClassificationLabel | null): boolean {
   return label !== null && label !== 'public';
-}
-
-function isActionForbiddenInLowerEnv(
-  environment: PolicyEnvironment,
-  label: ClassificationLabel | null,
-  action: ColumnAction,
-): boolean {
-  if (environment !== 'lower-env') return false;
-  if (action !== 'keep') return false;
-  return (
-    label === 'phi.direct' ||
-    label === 'secret' ||
-    label === 'free_text_possible_phi' ||
-    label === 'pii'
-  );
 }
 
 function formatActionOptionLabel(action: ColumnAction): string {
@@ -90,17 +37,10 @@ function formatActionOptionLabel(action: ColumnAction): string {
   return formatColumnAction(action);
 }
 
-interface PreviewRow {
-  key: string;
-  schemaName: string;
-  tableName: string;
-  columnName: string | null;
-  typeHint: string | null;
-  kind: SchemaChange['change_kind'];
-  classification: ClassificationLabel | null;
-  defaultAction: ColumnAction | null;
-  existingRule: PolicyColumnRule | null;
-  editable: boolean;
+function previewRowKey(row: DriftPreviewRow): string {
+  return row.column_name
+    ? `${row.schema_name}.${row.table_name}.${row.column_name}`
+    : `${row.schema_name}.${row.table_name}`;
 }
 
 export interface ApplyDriftToDraftDrawerProps {
@@ -109,7 +49,6 @@ export interface ApplyDriftToDraftDrawerProps {
   changes: readonly SchemaChange[];
   candidatePolicies: readonly Policy[];
   defaultPolicyId: string | null;
-  snapshotId: string | null;
   onClose: () => void;
   onStaged: (result: ApplySchemaChangesToDraftResponse, firstTableKey: string | undefined) => void;
 }
@@ -120,7 +59,6 @@ export function ApplyDriftToDraftDrawer({
   changes,
   candidatePolicies,
   defaultPolicyId,
-  snapshotId,
   onClose,
   onStaged,
 }: ApplyDriftToDraftDrawerProps) {
@@ -132,7 +70,6 @@ export function ApplyDriftToDraftDrawer({
       changes={changes}
       candidatePolicies={candidatePolicies}
       defaultPolicyId={defaultPolicyId}
-      snapshotId={snapshotId}
       onClose={onClose}
       onStaged={onStaged}
     />
@@ -143,7 +80,6 @@ function ApplyDriftToDraftDrawerContent({
   changes,
   candidatePolicies,
   defaultPolicyId,
-  snapshotId,
   onClose,
   onStaged,
 }: Omit<ApplyDriftToDraftDrawerProps, 'open' | 'openKey'>) {
@@ -165,178 +101,32 @@ function ApplyDriftToDraftDrawerContent({
     [candidatePolicies, selectedPolicyId],
   );
 
-  const baseVersionNum =
-    targetPolicy.latest_approved_version ??
-    (targetPolicy.latest_version > 0 ? targetPolicy.latest_version : null);
-  const nextDraftVersion = targetPolicy.latest_version + 1;
-
-  const effectiveSnapshotId = snapshotId ?? changes[0]?.snapshot_id ?? null;
-  const catalogQuery = useCatalog(effectiveSnapshotId);
-  const classificationsQuery = useClassifications(effectiveSnapshotId);
-  const baseVersionQuery = usePolicyVersion(targetPolicy.id, baseVersionNum);
+  const schemaChangeIds = useMemo(() => changes.map((c) => c.id), [changes]);
+  const previewQuery = usePreviewSchemaChangesForDraft(targetPolicy.id, schemaChangeIds);
   const applyMutation = useApplySchemaChangesToDraft();
 
-  const existingRuleByKey = useMemo(() => {
-    const map = new Map<string, PolicyColumnRule>();
-    const def = baseVersionQuery.data?.version.definition;
-    if (!def) return map;
-    for (const tbl of def.tables) {
-      for (const col of tbl.columns) {
-        map.set(`${tbl.schema_name}.${tbl.table_name}.${col.column}`, col);
-      }
-    }
-    return map;
-  }, [baseVersionQuery.data]);
-
-  const classificationByKey = useMemo(() => {
-    const map = new Map<string, ClassificationLabel>();
-    for (const tbl of catalogQuery.data?.tables ?? []) {
-      for (const col of tbl.columns) {
-        if (col.classification_label) {
-          map.set(
-            `${tbl.schema_name}.${tbl.table_name}.${col.name}`,
-            col.classification_label as ClassificationLabel,
-          );
-        }
-      }
-    }
-    for (const sug of classificationsQuery.data ?? []) {
-      const key = `${sug.table_ref}.${sug.column_name}`;
-      if (!map.has(key)) {
-        map.set(key, sug.suggested_label);
-      }
-    }
-    return map;
-  }, [catalogQuery.data, classificationsQuery.data]);
-
-  const previewRows = useMemo<PreviewRow[]>(() => {
-    const rows: PreviewRow[] = [];
-    for (const ch of changes) {
-      if (ch.change_kind === 'table_added') {
-        const catTbl = (catalogQuery.data?.tables ?? []).find(
-          (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
-        );
-        if (catTbl && catTbl.columns.length > 0) {
-          for (const col of catTbl.columns) {
-            const key = `${ch.schema_name}.${ch.table_name}.${col.name}`;
-            const label = classificationByKey.get(key) ?? null;
-            rows.push({
-              key,
-              schemaName: ch.schema_name,
-              tableName: ch.table_name,
-              columnName: col.name,
-              typeHint: col.native_type || col.logical_type,
-              kind: 'table_added',
-              classification: label,
-              defaultAction: computeSafeDefaultAction(
-                label,
-                col.logical_type,
-                col.name,
-                targetPolicy.environment,
-              ),
-              existingRule: existingRuleByKey.get(key) ?? null,
-              editable: true,
-            });
-          }
-        } else {
-          rows.push({
-            key: `${ch.schema_name}.${ch.table_name}`,
-            schemaName: ch.schema_name,
-            tableName: ch.table_name,
-            columnName: null,
-            typeHint: null,
-            kind: 'table_added',
-            classification: null,
-            defaultAction: null,
-            existingRule: null,
-            editable: false,
-          });
-        }
-      } else if (ch.change_kind === 'column_added' && ch.column_name) {
-        const key = `${ch.schema_name}.${ch.table_name}.${ch.column_name}`;
-        const label = classificationByKey.get(key) ?? null;
-        rows.push({
-          key,
-          schemaName: ch.schema_name,
-          tableName: ch.table_name,
-          columnName: ch.column_name,
-          typeHint: ch.new_native_type ?? ch.new_logical_type ?? null,
-          kind: 'column_added',
-          classification: label,
-          defaultAction: computeSafeDefaultAction(
-            label,
-            ch.new_logical_type ?? ch.new_native_type ?? 'utf8',
-            ch.column_name,
-            targetPolicy.environment,
-          ),
-          existingRule: existingRuleByKey.get(key) ?? null,
-          editable: true,
-        });
-      } else if (ch.change_kind === 'column_removed' && ch.column_name) {
-        const key = `${ch.schema_name}.${ch.table_name}.${ch.column_name}`;
-        rows.push({
-          key,
-          schemaName: ch.schema_name,
-          tableName: ch.table_name,
-          columnName: ch.column_name,
-          typeHint: ch.previous_native_type ?? ch.previous_logical_type ?? null,
-          kind: 'column_removed',
-          classification: classificationByKey.get(key) ?? null,
-          defaultAction: null,
-          existingRule: existingRuleByKey.get(key) ?? null,
-          editable: false,
-        });
-      } else if (ch.change_kind === 'table_removed') {
-        rows.push({
-          key: `${ch.schema_name}.${ch.table_name}`,
-          schemaName: ch.schema_name,
-          tableName: ch.table_name,
-          columnName: null,
-          typeHint: null,
-          kind: 'table_removed',
-          classification: null,
-          defaultAction: null,
-          existingRule: null,
-          editable: false,
-        });
-      } else if (ch.column_name) {
-        const key = `${ch.schema_name}.${ch.table_name}.${ch.column_name}`;
-        const existing = existingRuleByKey.get(key) ?? null;
-        const label = existing?.classification ?? classificationByKey.get(key) ?? null;
-        rows.push({
-          key,
-          schemaName: ch.schema_name,
-          tableName: ch.table_name,
-          columnName: ch.column_name,
-          typeHint: ch.new_native_type ?? ch.previous_native_type ?? null,
-          kind: ch.change_kind,
-          classification: label,
-          defaultAction: existing?.action ?? null,
-          existingRule: existing,
-          editable: existing !== null,
-        });
-      }
-    }
-    return rows;
-  }, [
-    changes,
-    catalogQuery.data,
-    classificationByKey,
-    existingRuleByKey,
-    targetPolicy.environment,
-  ]);
+  const effectiveEnvironment = previewQuery.data?.environment ?? targetPolicy.environment;
+  const baseVersionNum =
+    previewQuery.data !== undefined
+      ? previewQuery.data.base_version
+      : (targetPolicy.latest_approved_version ??
+        (targetPolicy.latest_version > 0 ? targetPolicy.latest_version : null));
+  const nextDraftVersion = targetPolicy.latest_version + 1;
+  const previewRows = previewQuery.data?.rows ?? [];
 
   const handleStageDraft = () => {
+    if (!previewQuery.data) return;
     setSubmitError(null);
     const columnOverrides: ApplyDriftColumnOverride[] = [];
-    for (const row of previewRows) {
-      if (!row.editable || !row.columnName) continue;
-      const chosenAction = actionOverrides[row.key];
-      if (!chosenAction || chosenAction === row.defaultAction) continue;
+    for (const row of previewQuery.data.rows) {
+      if (!row.editable || !row.column_name) continue;
+      const key = previewRowKey(row);
+      const chosenAction = actionOverrides[key];
+      if (!chosenAction || chosenAction === row.default_action) continue;
       columnOverrides.push({
-        schema_name: row.schemaName,
-        table_name: row.tableName,
-        column_name: row.columnName,
+        schema_name: row.schema_name,
+        table_name: row.table_name,
+        column_name: row.column_name,
         action: chosenAction,
         classification: row.classification ?? undefined,
       });
@@ -349,7 +139,7 @@ function ApplyDriftToDraftDrawerContent({
     applyMutation.mutate(
       {
         policy_id: targetPolicy.id,
-        schema_change_ids: changes.map((c) => c.id),
+        schema_change_ids: schemaChangeIds,
         column_overrides: columnOverrides,
       },
       {
@@ -363,7 +153,11 @@ function ApplyDriftToDraftDrawerContent({
     );
   };
 
-  const canSubmit = baseVersionNum !== null && !applyMutation.isPending;
+  const canSubmit =
+    Boolean(previewQuery.data) &&
+    baseVersionNum !== null &&
+    !previewQuery.isFetching &&
+    !applyMutation.isPending;
 
   return (
     <SlideOverDrawer
@@ -400,35 +194,59 @@ function ApplyDriftToDraftDrawerContent({
 
       {/* Drawer Body */}
       <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-        {candidatePolicies.length > 1 && (
-          <div className="space-y-1">
-            <label htmlFor={policySelectId} className="block text-xs font-semibold text-slate-700">
-              Target policy
-            </label>
-            <Select
-              id={policySelectId}
-              value={targetPolicy.id}
-              disabled={applyMutation.isPending}
-              onChange={(e) => {
-                setSelectedPolicyId(e.target.value);
-                setActionOverrides({});
-                setSubmitError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs font-medium"
-            >
-              {candidatePolicies.map((pol) => (
-                <option key={pol.id} value={pol.id}>
-                  {pol.name} (v{pol.latest_approved_version ?? pol.latest_version} -&gt; Draft v
-                  {pol.latest_version + 1})
-                </option>
-              ))}
-            </Select>
+        <div className="space-y-2">
+          {candidatePolicies.length > 1 && (
+            <div className="space-y-1">
+              <label
+                htmlFor={policySelectId}
+                className="block text-xs font-semibold text-slate-700"
+              >
+                Target policy
+              </label>
+              <Select
+                id={policySelectId}
+                value={targetPolicy.id}
+                disabled={applyMutation.isPending}
+                onChange={(e) => {
+                  setSelectedPolicyId(e.target.value);
+                  setActionOverrides({});
+                  setSubmitError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs font-medium"
+              >
+                {candidatePolicies.map((pol) => (
+                  <option key={pol.id} value={pol.id}>
+                    {pol.name} (v{pol.latest_approved_version ?? pol.latest_version} -&gt; Draft v
+                    {pol.latest_version + 1})
+                  </option>
+                ))}
+              </Select>
+            </div>
+          )}
+
+          <div
+            data-testid="apply-drift-rules-sync-bar"
+            className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
+          >
+            <div className="flex items-center gap-2 min-w-0">
+              <ShieldCheck className="h-4 w-4 text-indigo-700 shrink-0" aria-hidden="true" />
+              <span className="truncate">
+                {effectiveEnvironment === 'lower-env'
+                  ? 'Lower-env rules synced from server'
+                  : 'Prod-analytics rules synced from server'}
+              </span>
+            </div>
+            <span className="shrink-0 rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] font-medium text-slate-800">
+              {effectiveEnvironment}
+            </span>
           </div>
-        )}
+        </div>
 
         <div className="space-y-2">
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-            <span>Selected Changes ({previewRows.length})</span>
+            <span>
+              Selected Changes ({previewQuery.data ? previewRows.length : changes.length})
+            </span>
             {baseVersionNum !== null && (
               <span className="font-mono normal-case font-normal text-slate-500">
                 Base: v{baseVersionNum}
@@ -436,117 +254,186 @@ function ApplyDriftToDraftDrawerContent({
             )}
           </div>
 
-          <div
-            data-testid="apply-drift-preview-list"
-            className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white overflow-hidden"
-          >
-            {previewRows.map((row) => {
-              const isRemoval = row.kind === 'column_removed' || row.kind === 'table_removed';
-              const isAddition = row.kind === 'column_added' || row.kind === 'table_added';
-              const identifier = row.columnName
-                ? `${row.schemaName}.${row.tableName}.${row.columnName}`
-                : `${row.schemaName}.${row.tableName}`;
-              const currentValue = actionOverrides[row.key] ?? row.defaultAction ?? 'drop';
-
-              return (
-                <div
-                  key={`${row.kind}:${row.key}`}
-                  data-testid={`apply-drift-row-${row.columnName ?? row.tableName}`}
-                  className="px-3.5 py-3 space-y-2 bg-white"
+          {previewQuery.isPending ? (
+            <div
+              role="status"
+              aria-label="Loading drift preview"
+              data-testid="apply-drift-preview-loading"
+              className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white overflow-hidden"
+            >
+              {Array.from({ length: Math.min(Math.max(changes.length, 2), 4) }).map((_, idx) => (
+                <div key={idx} className="px-3.5 py-3 space-y-2.5 animate-pulse">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="h-3.5 w-48 rounded bg-slate-200" />
+                    <div className="h-4 w-16 rounded bg-slate-200" />
+                  </div>
+                  <div className="flex items-center justify-between gap-3 pl-5">
+                    <div className="h-3 w-24 rounded bg-slate-100" />
+                    <div className="h-7 w-36 rounded bg-slate-200" />
+                  </div>
+                </div>
+              ))}
+            </div>
+          ) : previewQuery.isError ? (
+            <div
+              role="alert"
+              data-testid="apply-drift-preview-error"
+              className="rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-3 text-xs text-rose-900 space-y-2"
+            >
+              <p className="font-medium">Failed to load authoritative drift preview</p>
+              <p className="text-rose-800">{errorMessage(previewQuery.error)}</p>
+              <div>
+                <OutlinedButton
+                  tone="neutral"
+                  onClick={() => void previewQuery.refetch()}
+                  className="rounded-md px-2.5 py-1 text-xs font-semibold"
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 flex items-center gap-1.5">
+                  Retry preview
+                </OutlinedButton>
+              </div>
+            </div>
+          ) : (
+            <div
+              data-testid="apply-drift-preview-list"
+              className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white overflow-hidden"
+            >
+              {previewRows.map((row) => {
+                const rowKey = previewRowKey(row);
+                const isRemoval =
+                  row.change_kind === 'column_removed' || row.change_kind === 'table_removed';
+                const isAddition =
+                  row.change_kind === 'column_added' || row.change_kind === 'table_added';
+                const identifier = row.column_name
+                  ? `${row.schema_name}.${row.table_name}.${row.column_name}`
+                  : `${row.schema_name}.${row.table_name}`;
+                const currentValue = actionOverrides[rowKey] ?? row.default_action ?? 'drop';
+                const selectOptions =
+                  row.default_action && !DRIFT_TRANSFORM_ACTIONS.includes(row.default_action)
+                    ? [row.default_action, ...DRIFT_TRANSFORM_ACTIONS]
+                    : DRIFT_TRANSFORM_ACTIONS;
+                const forbiddenSet = new Set<ColumnAction>(row.forbidden_actions);
+
+                return (
+                  <div
+                    key={`${row.change_kind}:${rowKey}`}
+                    data-testid={`apply-drift-row-${row.column_name ?? row.table_name}`}
+                    className="px-3.5 py-3 space-y-2 bg-white"
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 flex items-center gap-1.5">
+                        {isRemoval ? (
+                          <MinusCircle
+                            className="h-3.5 w-3.5 text-rose-600 shrink-0"
+                            aria-hidden="true"
+                          />
+                        ) : isAddition ? (
+                          <PlusCircle
+                            className="h-3.5 w-3.5 text-emerald-700 shrink-0"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <RefreshCw
+                            className="h-3.5 w-3.5 text-amber-700 shrink-0"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="font-mono text-xs font-medium text-slate-900 truncate">
+                          {identifier}
+                        </span>
+                        {row.type_hint && (
+                          <span className="font-mono text-[11px] text-slate-500 shrink-0">
+                            ({row.type_hint})
+                          </span>
+                        )}
+                      </div>
+
                       {isRemoval ? (
-                        <MinusCircle
-                          className="h-3.5 w-3.5 text-rose-600 shrink-0"
-                          aria-hidden="true"
-                        />
-                      ) : isAddition ? (
-                        <PlusCircle
-                          className="h-3.5 w-3.5 text-emerald-700 shrink-0"
-                          aria-hidden="true"
-                        />
+                        <span className="inline-flex items-center rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800 shrink-0">
+                          {row.change_kind === 'table_removed' ? 'Remove table' : 'Remove rule'}
+                        </span>
+                      ) : isSensitiveLabel(row.classification) ? (
+                        <span className="inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 shrink-0">
+                          {formatClassificationLabel(row.classification)}
+                        </span>
                       ) : (
-                        <RefreshCw
-                          className="h-3.5 w-3.5 text-amber-700 shrink-0"
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span className="font-mono text-xs font-medium text-slate-900 truncate">
-                        {identifier}
-                      </span>
-                      {row.typeHint && (
-                        <span className="font-mono text-[11px] text-slate-500 shrink-0">
-                          ({row.typeHint})
+                        <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 shrink-0">
+                          {formatClassificationLabel(row.classification)}
                         </span>
                       )}
                     </div>
 
                     {isRemoval ? (
-                      <span className="inline-flex items-center rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800 shrink-0">
-                        {row.kind === 'table_removed' ? 'Remove table' : 'Remove rule'}
-                      </span>
-                    ) : isSensitiveLabel(row.classification) ? (
-                      <span className="inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 shrink-0">
-                        {formatClassificationLabel(row.classification)}
-                      </span>
+                      <p className="pl-5 text-xs text-slate-600">
+                        {row.change_kind === 'table_removed'
+                          ? 'Removes stale table rule from the staged draft policy.'
+                          : row.existing_rule
+                            ? `Removes stale column rule (currently ${formatColumnAction(row.existing_rule.action)}).`
+                            : 'Removes stale column rule from the staged draft policy.'}
+                      </p>
+                    ) : row.editable ? (
+                      <div className="space-y-1.5 pl-5">
+                        <div className="flex items-center justify-between gap-3">
+                          <label
+                            htmlFor={`drift-action-${rowKey}`}
+                            className="text-xs text-slate-600"
+                          >
+                            {isAddition ? 'Default transform' : 'Transform action'}
+                          </label>
+                          <Select
+                            id={`drift-action-${rowKey}`}
+                            aria-label={`Transform for ${identifier}`}
+                            value={currentValue}
+                            disabled={applyMutation.isPending}
+                            onChange={(e) =>
+                              setActionOverrides((prev) => ({
+                                ...prev,
+                                [rowKey]: e.target.value as ColumnAction,
+                              }))
+                            }
+                            className="rounded-md px-2 py-1 text-xs font-medium"
+                          >
+                            {selectOptions.map((action) => (
+                              <option
+                                key={action}
+                                value={action}
+                                disabled={forbiddenSet.has(action)}
+                              >
+                                {formatActionOptionLabel(action)}
+                              </option>
+                            ))}
+                          </Select>
+                        </div>
+
+                        {row.forbidden_actions.length > 0 ? (
+                          <p
+                            data-testid={`apply-drift-blocked-note-${row.column_name ?? row.table_name}`}
+                            className="text-[11px] text-slate-500"
+                          >
+                            Blocked in lower-env:{' '}
+                            {row.forbidden_actions.map(formatColumnAction).join(', ')}
+                          </p>
+                        ) : (
+                          effectiveEnvironment === 'lower-env' &&
+                          isSensitiveLabel(row.classification) && (
+                            <p
+                              data-testid={`apply-drift-blocked-note-${row.column_name ?? row.table_name}`}
+                              className="text-[11px] text-slate-500"
+                            >
+                              All transforms allowed in lower-env
+                            </p>
+                          )
+                        )}
+                      </div>
                     ) : (
-                      <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 shrink-0">
-                        {formatClassificationLabel(row.classification)}
-                      </span>
+                      <p className="pl-5 text-xs text-slate-600">
+                        Preserves existing policy rule in the staged draft.
+                      </p>
                     )}
                   </div>
-
-                  {isRemoval ? (
-                    <p className="text-xs text-slate-600">
-                      {row.kind === 'table_removed'
-                        ? 'Removes stale table rule from the staged draft policy.'
-                        : row.existingRule
-                          ? `Removes stale PolicyColumnRule (currently ${formatColumnAction(row.existingRule.action)}).`
-                          : 'Removes stale column rule from the staged draft policy.'}
-                    </p>
-                  ) : row.editable ? (
-                    <div className="flex items-center justify-between gap-3">
-                      <label htmlFor={`drift-action-${row.key}`} className="text-xs text-slate-600">
-                        {isAddition ? 'Default transform' : 'Transform action'}
-                      </label>
-                      <Select
-                        id={`drift-action-${row.key}`}
-                        aria-label={`Transform for ${identifier}`}
-                        value={currentValue}
-                        disabled={applyMutation.isPending}
-                        onChange={(e) =>
-                          setActionOverrides((prev) => ({
-                            ...prev,
-                            [row.key]: e.target.value as ColumnAction,
-                          }))
-                        }
-                        className="rounded-md px-2 py-1 text-xs font-medium"
-                      >
-                        {DRIFT_TRANSFORM_ACTIONS.map((action) => (
-                          <option
-                            key={action}
-                            value={action}
-                            disabled={isActionForbiddenInLowerEnv(
-                              targetPolicy.environment,
-                              row.classification,
-                              action,
-                            )}
-                          >
-                            {formatActionOptionLabel(action)}
-                          </option>
-                        ))}
-                      </Select>
-                    </div>
-                  ) : (
-                    <p className="text-xs text-slate-600">
-                      Preserves existing policy rule in the staged draft.
-                    </p>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {/* Four-eyes reminder banner */}
@@ -589,7 +476,11 @@ function ApplyDriftToDraftDrawerContent({
           disabledReason={
             baseVersionNum === null
               ? 'Target policy must have an existing version before staging drift changes.'
-              : undefined
+              : previewQuery.isError
+                ? 'Resolve the preview error before staging drift changes.'
+                : previewQuery.isPending
+                  ? 'Waiting for authoritative drift preview from server.'
+                  : undefined
           }
           onClick={handleStageDraft}
           className="rounded-md px-4 py-1.5 text-xs font-semibold"

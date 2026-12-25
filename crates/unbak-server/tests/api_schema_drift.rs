@@ -14,10 +14,11 @@ use tower::ServiceExt;
 use unbak_server::events::RealtimeEventKind;
 use unbak_server::models::{
     ApplySchemaChangesToDraftResponse, AuditListResponse, AuditVerifyResponse, CatalogColumnDto,
-    CatalogTableDto, ColumnAction, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    DiscoveryJob, DriftPolicy, DryRunResponse, LeaseDiscoveryJobResponse, LoginResponse, Pipeline,
-    Policy, PolicyVersion, PolicyVersionState, Role, Run, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    CatalogTableDto, ClassificationLabel, ColumnAction, CompleteDiscoveryJobRequest,
+    CompleteDiscoveryJobResponse, DiscoveryJob, DriftPolicy, DryRunResponse,
+    LeaseDiscoveryJobResponse, LoginResponse, Pipeline, Policy, PolicyEnvironment, PolicyVersion,
+    PolicyVersionState, PreviewSchemaChangesForDraftResponse, Role, Run, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
 };
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
@@ -1343,4 +1344,523 @@ async fn apply_schema_changes_to_draft_lifecycle_and_guardrails() {
             ch.change_kind
         );
     }
+}
+
+#[tokio::test]
+async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let viewer_tok = create_and_login(
+        &app,
+        &store,
+        "viewer.prev",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::Viewer],
+    )
+    .await;
+    let steward_tok = create_and_login(
+        &app,
+        &store,
+        "steward.prev",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::DataSteward],
+    )
+    .await;
+    let approver_tok = create_and_login(
+        &app,
+        &store,
+        "approver.prev",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::Approver],
+    )
+    .await;
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.prev",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::Operator],
+    )
+    .await;
+    let admin_tok = create_and_login(
+        &app,
+        &store,
+        "admin.prev",
+        &format!("pw-{}", Uuid::new_v4()),
+        vec![Role::Admin],
+    )
+    .await;
+
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "drift-preview-src",
+            "kind": "postgres",
+            "config": { "host": "db.preview.local", "port": 5432, "database": "clinical" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn_val["id"].clone()).expect("conn_id");
+
+    let (status, sink_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "drift-preview-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://127.0.0.1:8123", "database": "preview_deid" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink_val["id"].clone()).expect("sink_id");
+
+    let make_col = |name: &str, ordinal: u32, logical: &str, native: &str, cls: Option<&str>| {
+        CatalogColumnDto {
+            id: Uuid::new_v4(),
+            name: name.to_owned(),
+            ordinal,
+            native_type: native.to_owned(),
+            logical_type: logical.to_owned(),
+            nullable: name != "patient_id",
+            is_primary_key: name == "patient_id",
+            unsupported_reason: None,
+            description: None,
+            classification_label: cls.map(str::to_owned),
+        }
+    };
+
+    // Snapshot 1 baseline: patient_id (public) + legacy_notes (phi.direct)
+    let baseline_tables = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "public".to_owned(),
+        table_name: "patients".to_owned(),
+        primary_key: vec!["patient_id".to_owned()],
+        estimated_rows: Some(100),
+        estimated_bytes: Some(16_384),
+        description: None,
+        columns: vec![
+            make_col("patient_id", 0, "int64", "bigint", Some("public")),
+            make_col("legacy_notes", 1, "utf8", "text", Some("phi.direct")),
+        ],
+        foreign_keys: Vec::new(),
+    }];
+    run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn_id,
+        "worker-prev-1",
+        "prev-snap-1",
+        baseline_tables,
+    )
+    .await;
+
+    // Create both a lower-env policy and a prod-analytics policy on the same connection.
+    let create_and_approve = |name: &'static str, env: &'static str| {
+        let app = app.clone();
+        let steward_tok = steward_tok.clone();
+        let approver_tok = approver_tok.clone();
+        async move {
+            let (status, pol_val) = send_json(
+                &app,
+                Method::POST,
+                "/api/policies",
+                Some(&steward_tok),
+                Some(json!({
+                    "name": name,
+                    "connection_id": conn_id,
+                    "sink_id": sink_id,
+                    "environment": env,
+                    "target_mode": "raw",
+                    "description": "Synthetic policy for preview parity test"
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "policy create: {pol_val}");
+            let pol: Policy = serde_json::from_value(pol_val).expect("policy");
+
+            let (status, _) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/policies/{}/versions", pol.id),
+                Some(&steward_tok),
+                Some(json!({
+                    "definition": {
+                        "tables": [{
+                            "schema_name": "public",
+                            "table_name": "patients",
+                            "mode": "de_identify",
+                            "columns": [
+                                { "column": "patient_id", "classification": "public", "action": "keep" },
+                                { "column": "legacy_notes", "classification": "phi.direct", "action": "tokenize" }
+                            ],
+                            "rows": []
+                        }]
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED);
+
+            let (status, _) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/policies/{}/versions/1/submit", pol.id),
+                Some(&steward_tok),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+
+            let (status, _) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/policies/{}/versions/1/approve", pol.id),
+                Some(&approver_tok),
+                Some(json!({ "comment": "Approved v1" })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            pol
+        }
+    };
+
+    let lower_policy = create_and_approve("clinical-lower-env", "lower-env").await;
+    let prod_policy = create_and_approve("clinical-prod-analytics", "prod-analytics").await;
+
+    // Snapshot 2 introduces:
+    // - removed: legacy_notes (had existing Tokenize rule)
+    // - added: ssn (phi.direct), clinical_notes (free_text_possible_phi), signing_secret (secret),
+    //          username (pii), hostname (pii), first_name (pii)
+    let evolved_tables = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "public".to_owned(),
+        table_name: "patients".to_owned(),
+        primary_key: vec!["patient_id".to_owned()],
+        estimated_rows: Some(120),
+        estimated_bytes: Some(24_576),
+        description: None,
+        columns: vec![
+            make_col("patient_id", 0, "int64", "bigint", Some("public")),
+            make_col("ssn", 1, "utf8", "varchar(11)", Some("phi.direct")),
+            make_col(
+                "clinical_notes",
+                2,
+                "utf8",
+                "text",
+                Some("free_text_possible_phi"),
+            ),
+            make_col("signing_secret", 3, "utf8", "text", Some("secret")),
+            make_col("username", 4, "utf8", "varchar(64)", Some("pii")),
+            make_col("hostname", 5, "utf8", "varchar(128)", Some("pii")),
+            make_col("first_name", 6, "utf8", "varchar(64)", Some("pii")),
+        ],
+        foreign_keys: Vec::new(),
+    }];
+    let (_, _, snap2) = run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn_id,
+        "worker-prev-1",
+        "prev-snap-2",
+        evolved_tables,
+    )
+    .await;
+
+    let (status, changes_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/schema-changes?snapshot_id={}", snap2.snapshot.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let changes: Vec<SchemaChange> = serde_json::from_value(changes_val).expect("changes");
+    let find_change = |col: &str| {
+        changes
+            .iter()
+            .find(|c| c.column_name.as_deref() == Some(col))
+            .unwrap_or_else(|| panic!("missing change for {col}"))
+            .clone()
+    };
+
+    let ch_removed = find_change("legacy_notes");
+    let ch_ssn = find_change("ssn");
+    let ch_notes = find_change("clinical_notes");
+    let ch_secret = find_change("signing_secret");
+    let ch_username = find_change("username");
+    let ch_hostname = find_change("hostname");
+    let ch_first_name = find_change("first_name");
+    let all_ids = vec![
+        ch_removed.id,
+        ch_ssn.id,
+        ch_notes.id,
+        ch_secret.id,
+        ch_username.id,
+        ch_hostname.id,
+        ch_first_name.id,
+    ];
+
+    // 1. Viewer lacks policies:author -> 403.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/preview-draft",
+        Some(&viewer_tok),
+        Some(json!({
+            "policy_id": lower_policy.id,
+            "schema_change_ids": [ch_ssn.id],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 2. Empty schema_change_ids -> 422.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/preview-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": lower_policy.id,
+            "schema_change_ids": [],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Record audit log count before preview to prove read-only behavior.
+    let (status, audit_before_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?limit=100",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let audit_before: AuditListResponse =
+        serde_json::from_value(audit_before_val).expect("audit_before");
+
+    // 3. Preview against lower-env policy.
+    let (status, preview_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/preview-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": lower_policy.id,
+            "schema_change_ids": all_ids,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "unexpected preview: {preview_val}");
+    let preview: PreviewSchemaChangesForDraftResponse =
+        serde_json::from_value(preview_val).expect("preview");
+    assert_eq!(preview.policy_id, lower_policy.id);
+    assert_eq!(preview.environment, PolicyEnvironment::LowerEnv);
+    assert_eq!(preview.base_version, Some(1));
+    assert_eq!(preview.rows.len(), 7);
+
+    let row_by_col = |col: &str| {
+        preview
+            .rows
+            .iter()
+            .find(|r| r.column_name.as_deref() == Some(col))
+            .unwrap_or_else(|| panic!("missing preview row for {col}"))
+    };
+
+    // Direct PHI: default Tokenize, forbids Keep, Generalize, Cast.
+    let ssn_row = row_by_col("ssn");
+    assert_eq!(ssn_row.classification, Some(ClassificationLabel::PhiDirect));
+    assert_eq!(ssn_row.default_action, Some(ColumnAction::Tokenize));
+    assert_eq!(
+        ssn_row.forbidden_actions,
+        vec![
+            ColumnAction::Keep,
+            ColumnAction::Generalize,
+            ColumnAction::Cast
+        ]
+    );
+    assert!(ssn_row.editable);
+
+    // Possible PHI (Free Text): default Drop, forbids Keep, Generalize, Cast.
+    let notes_row = row_by_col("clinical_notes");
+    assert_eq!(
+        notes_row.classification,
+        Some(ClassificationLabel::FreeTextPossiblePhi)
+    );
+    assert_eq!(notes_row.default_action, Some(ColumnAction::Drop));
+    assert_eq!(
+        notes_row.forbidden_actions,
+        vec![
+            ColumnAction::Keep,
+            ColumnAction::Generalize,
+            ColumnAction::Cast
+        ]
+    );
+
+    // Secret: default Drop, forbids Keep, Redact, Generalize, Cast.
+    let secret_row = row_by_col("signing_secret");
+    assert_eq!(secret_row.classification, Some(ClassificationLabel::Secret));
+    assert_eq!(secret_row.default_action, Some(ColumnAction::Drop));
+    assert_eq!(
+        secret_row.forbidden_actions,
+        vec![
+            ColumnAction::Keep,
+            ColumnAction::Redact,
+            ColumnAction::Generalize,
+            ColumnAction::Cast
+        ]
+    );
+
+    // PII username & hostname: default Tokenize (NOT Fake), zero forbidden actions (Keep allowed).
+    for col in ["username", "hostname"] {
+        let r = row_by_col(col);
+        assert_eq!(r.classification, Some(ClassificationLabel::Pii));
+        assert_eq!(r.default_action, Some(ColumnAction::Tokenize));
+        assert!(
+            r.forbidden_actions.is_empty(),
+            "PII column {col} should allow all transforms including Keep in lower-env"
+        );
+    }
+
+    // PII first_name: default Fake in lower-env, zero forbidden actions.
+    let first_name_row = row_by_col("first_name");
+    assert_eq!(
+        first_name_row.classification,
+        Some(ClassificationLabel::Pii)
+    );
+    assert_eq!(first_name_row.default_action, Some(ColumnAction::Fake));
+    assert!(first_name_row.forbidden_actions.is_empty());
+
+    // Removed column legacy_notes carries existing_rule (Tokenize) and is non-editable.
+    let removed_row = row_by_col("legacy_notes");
+    assert_eq!(removed_row.change_kind, SchemaChangeKind::ColumnRemoved);
+    assert!(!removed_row.editable);
+    assert_eq!(removed_row.default_action, None);
+    assert_eq!(
+        removed_row.existing_rule.as_ref().map(|r| r.action),
+        Some(ColumnAction::Tokenize)
+    );
+
+    // 4. Verify read-only guarantee: no new audit entries, no new policy versions, changes stay Open.
+    let (status, audit_after_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?limit=100",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let audit_after: AuditListResponse =
+        serde_json::from_value(audit_after_val).expect("audit_after");
+    assert_eq!(
+        audit_before.total, audit_after.total,
+        "preview-draft must never append audit entries"
+    );
+
+    let (status, versions_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/policies/{}/versions", lower_policy.id),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        versions_val.as_array().expect("versions array").len(),
+        1,
+        "preview-draft must never create policy versions"
+    );
+
+    // 5. Preview against prod-analytics policy: zero forbidden actions and first_name defaults to Tokenize.
+    let (status, prod_preview_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/preview-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": prod_policy.id,
+            "schema_change_ids": all_ids,
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let prod_preview: PreviewSchemaChangesForDraftResponse =
+        serde_json::from_value(prod_preview_val).expect("prod_preview");
+    assert_eq!(prod_preview.environment, PolicyEnvironment::ProdAnalytics);
+    for r in &prod_preview.rows {
+        assert!(
+            r.forbidden_actions.is_empty(),
+            "prod-analytics should not report lower-env forbidden_actions"
+        );
+    }
+    let prod_first_name = prod_preview
+        .rows
+        .iter()
+        .find(|r| r.column_name.as_deref() == Some("first_name"))
+        .expect("prod first_name");
+    assert_eq!(prod_first_name.default_action, Some(ColumnAction::Tokenize));
+
+    // 6. Parity check: staging via apply-to-draft without overrides produces the exact action
+    //    previewed for every editable column, with zero 422 errors.
+    let (status, staged_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/schema-changes/apply-to-draft",
+        Some(&steward_tok),
+        Some(json!({
+            "policy_id": lower_policy.id,
+            "schema_change_ids": all_ids,
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "staging previewed defaults must succeed: {staged_val}"
+    );
+    let staged: ApplySchemaChangesToDraftResponse =
+        serde_json::from_value(staged_val).expect("staged");
+    let staged_tbl = staged
+        .draft_version
+        .definition
+        .tables
+        .iter()
+        .find(|t| t.schema_name == "public" && t.table_name == "patients")
+        .expect("staged patients table");
+
+    for row in preview.rows.iter().filter(|r| r.editable) {
+        let col_name = row.column_name.as_deref().expect("column_name");
+        let staged_col = staged_tbl
+            .columns
+            .iter()
+            .find(|c| c.column == col_name)
+            .unwrap_or_else(|| panic!("missing staged column {col_name}"));
+        assert_eq!(
+            Some(staged_col.action),
+            row.default_action,
+            "staged action for {col_name} must match preview default_action"
+        );
+    }
+    assert!(
+        !staged_tbl
+            .columns
+            .iter()
+            .any(|c| c.column == "legacy_notes"),
+        "removed column legacy_notes must be pruned from staged draft"
+    );
 }

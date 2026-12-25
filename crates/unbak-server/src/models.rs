@@ -1906,6 +1906,58 @@ pub struct ApplyDriftColumnOverride {
     pub transform_params: Option<TransformParams>,
 }
 
+/// Request body for `POST /api/schema-changes/preview-draft`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewSchemaChangesForDraftRequest {
+    /// Target policy UUID whose baseline definition and environment govern the preview.
+    pub policy_id: Uuid,
+    /// Non-empty list of schema change UUIDs from the same source connection to preview.
+    pub schema_change_ids: Vec<Uuid>,
+}
+
+/// Authoritative preview row for a single schema drift change (or expanded table column)
+/// returned by `POST /api/schema-changes/preview-draft`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DriftPreviewRow {
+    /// Origin schema change UUID.
+    pub schema_change_id: Uuid,
+    /// Source schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Source column name (`None` for table-level rows such as `table_removed` or empty `table_added`).
+    pub column_name: Option<String>,
+    /// Display type hint (native type preferred, falling back to logical type).
+    pub type_hint: Option<String>,
+    /// Schema drift kind (`column_added`, `column_removed`, `table_added`, `table_removed`, etc.).
+    pub change_kind: SchemaChangeKind,
+    /// Authoritative resolved classification label (`None` when unclassified).
+    pub classification: Option<ClassificationLabel>,
+    /// Server-computed default action for editable rows (`None` for removal or non-editable rows).
+    pub default_action: Option<ColumnAction>,
+    /// Actions forbidden by server governance rules (such as `lower-env` guardrails) for this row.
+    pub forbidden_actions: Vec<ColumnAction>,
+    /// Existing rule in the target policy's base version, if present.
+    pub existing_rule: Option<PolicyColumnRule>,
+    /// Whether the operator can choose or override a transform action for this row.
+    pub editable: bool,
+}
+
+/// Response returned by `POST /api/schema-changes/preview-draft`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviewSchemaChangesForDraftResponse {
+    /// Target policy UUID.
+    pub policy_id: Uuid,
+    /// Target policy display name.
+    pub policy_name: String,
+    /// Target policy environment (`lower-env` or `prod-analytics`).
+    pub environment: PolicyEnvironment,
+    /// Policy version number whose definition serves as the baseline, if any.
+    pub base_version: Option<u32>,
+    /// Ordered list of server-resolved preview rows.
+    pub rows: Vec<DriftPreviewRow>,
+}
+
 /// Request body for `POST /api/schema-changes/apply-to-draft`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplySchemaChangesToDraftRequest {

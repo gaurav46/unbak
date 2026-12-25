@@ -55,7 +55,8 @@ use crate::models::{
     Pipeline, PipelineScheduleStatus, PipelineSyncSummaryResponse, Policy, PolicyDecisionResponse,
     PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
     PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, PushPartitionLogsRequest,
+    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, PushPartitionLogsRequest,
     PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
     ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
     RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
@@ -2093,6 +2094,14 @@ pub trait MetadataStore: Send + Sync {
         req: ResolveSchemaChangeRequest,
     ) -> Result<SchemaChange>;
 
+    /// Compute authoritative read-only preview rows (resolved classification, recommended default
+    /// action, lower-env forbidden actions, and existing base policy rule) for applying selected
+    /// schema drift changes to a target policy draft without mutating any state or audit logs.
+    async fn preview_schema_changes_for_draft(
+        &self,
+        req: PreviewSchemaChangesForDraftRequest,
+    ) -> Result<PreviewSchemaChangesForDraftResponse>;
+
     /// Clone the latest approved policy definition for `req.policy_id`, apply the selected schema
     /// drift changes (with safe classification-recommended defaults or explicit exclusion and
     /// optional steward overrides), persist a new `Draft` policy version, and record a linked
@@ -3008,7 +3017,10 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
 /// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
 /// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, and `generalize`.
 /// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
-const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: ColumnAction) -> bool {
+pub(crate) const fn is_lower_env_action_forbidden(
+    label: ClassificationLabel,
+    action: ColumnAction,
+) -> bool {
     match label {
         ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => matches!(
             action,
@@ -3026,6 +3038,43 @@ const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: Colum
         | ClassificationLabel::Confidential
         | ClassificationLabel::Public => false,
     }
+}
+
+/// Canonical ordering of [`ColumnAction`] variants used when computing deterministic
+/// `forbidden_actions` lists for drift preview responses.
+const ALL_COLUMN_ACTIONS: [ColumnAction; 13] = [
+    ColumnAction::Keep,
+    ColumnAction::Drop,
+    ColumnAction::Null,
+    ColumnAction::Redact,
+    ColumnAction::Tokenize,
+    ColumnAction::Fake,
+    ColumnAction::DateShift,
+    ColumnAction::Generalize,
+    ColumnAction::Cast,
+    ColumnAction::JsonMask,
+    ColumnAction::XmlMask,
+    ColumnAction::CharacterScramble,
+    ColumnAction::RegexMask,
+];
+
+/// Return the authoritative list of [`ColumnAction`] values forbidden for a column with `label`
+/// in `environment`, derived directly from [`is_lower_env_action_forbidden`].
+#[must_use]
+pub(crate) fn forbidden_actions_for_column(
+    environment: PolicyEnvironment,
+    label: Option<ClassificationLabel>,
+) -> Vec<ColumnAction> {
+    if !matches!(environment, PolicyEnvironment::LowerEnv) {
+        return Vec::new();
+    }
+    let Some(label) = label else {
+        return Vec::new();
+    };
+    ALL_COLUMN_ACTIONS
+        .into_iter()
+        .filter(|&action| is_lower_env_action_forbidden(label, action))
+        .collect()
 }
 
 /// Validate a declarative [`PolicyDefinition`] against deny-by-default (ADR 0006) and lower-env

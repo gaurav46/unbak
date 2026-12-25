@@ -1311,7 +1311,6 @@ export function SchemaChangesPanel({
         changes={applyDrawerState?.changes ?? []}
         candidatePolicies={activeDrawerTarget.policies}
         defaultPolicyId={activeDrawerTarget.defaultPolicyId}
-        snapshotId={snapshotId}
         onClose={() => setApplyDrawerState(null)}
         onStaged={handleDraftStaged}
       />

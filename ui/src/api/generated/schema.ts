@@ -1450,6 +1450,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/schema-changes/preview-draft": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Compute authoritative read-only drift preview rows (resolved classification, recommended default action, lower-env forbidden actions, and existing base policy rule) for a target policy without mutating state (policies:author) */
+        post: operations["previewSchemaChangesForDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/schema-changes/{id}/resolve": {
         parameters: {
             query?: never;
@@ -2618,6 +2635,20 @@ export interface components {
         DocObjectKind: "table" | "column" | "glossary";
         /** @enum {string} */
         DriftPolicy: "warn" | "block_breaking" | "block_all";
+        DriftPreviewRow: {
+            change_kind: components["schemas"]["SchemaChangeKind"];
+            classification: components["schemas"]["ClassificationLabel"] | null;
+            column_name: string | null;
+            default_action: components["schemas"]["ColumnAction"] | null;
+            editable: boolean;
+            existing_rule: components["schemas"]["PolicyColumnRule"] | null;
+            forbidden_actions: components["schemas"]["ColumnAction"][];
+            /** Format: uuid */
+            schema_change_id: string;
+            schema_name: string;
+            table_name: string;
+            type_hint: string | null;
+        };
         DryRunResponse: {
             caveats: string[];
             estimated_bytes: number;
@@ -3267,6 +3298,19 @@ export interface components {
         };
         /** @enum {string} */
         PreviewSampleSource: "catalog_masked" | "catalog_unmasked" | "synthetic";
+        PreviewSchemaChangesForDraftRequest: {
+            /** Format: uuid */
+            policy_id: string;
+            schema_change_ids: string[];
+        };
+        PreviewSchemaChangesForDraftResponse: {
+            base_version: number | null;
+            environment: components["schemas"]["PolicyEnvironment"];
+            /** Format: uuid */
+            policy_id: string;
+            policy_name: string;
+            rows: components["schemas"]["DriftPreviewRow"][];
+        };
         /** @enum {string} */
         PrivacyStatus: "at_risk" | "protected" | "not_sensitive";
         ProbeJob: {
@@ -11927,6 +11971,91 @@ export interface operations {
                 };
             };
             /** @description Empty schema_change_ids, mixed source connections, invalid column override, or lower-env governance violation */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    previewSchemaChangesForDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["PreviewSchemaChangesForDraftRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PreviewSchemaChangesForDraftResponse"];
+                };
+            };
+            /** @description Empty schema_change_ids, resolved schema change, or mixed source connections */
             400: {
                 headers: {
                     [name: string]: unknown;

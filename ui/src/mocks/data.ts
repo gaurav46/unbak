@@ -1372,11 +1372,23 @@ function version(
 // Validation mirrored from the server (crates/unbak-server/src/store.rs validate_policy_definition)
 // ---------------------------------------------------------------------------------------------
 
-const LOWER_ENV_KEEP_FORBIDDEN: readonly ClassificationLabel[] = [
-  'phi.direct',
-  'secret',
-  'free_text_possible_phi',
-];
+/**
+ * Authoritative lower-env forbidden actions per classification label, mirroring
+ * `is_lower_env_action_forbidden` in `crates/unbak-server/src/store.rs`.
+ */
+export function getLowerEnvForbiddenActions(
+  environment: PolicyEnvironment,
+  label: ClassificationLabel | null | undefined,
+): ColumnAction[] {
+  if (environment !== 'lower-env' || !label) return [];
+  if (label === 'phi.direct' || label === 'free_text_possible_phi') {
+    return ['keep', 'generalize', 'cast'];
+  }
+  if (label === 'secret') {
+    return ['keep', 'redact', 'generalize', 'cast'];
+  }
+  return [];
+}
 
 export function validateTransformParams(
   action: ColumnAction,
@@ -1611,8 +1623,8 @@ export function validatePolicyDefinition(
         if (!col.classification) {
           return `lower-env policy requires every selected column to be classified (\`${key}.${col.column}\` is unclassified)`;
         }
-        if (LOWER_ENV_KEEP_FORBIDDEN.includes(col.classification) && col.action === 'keep') {
-          return `lower-env policy forbids \`keep\` on ${col.classification} column \`${key}.${col.column}\``;
+        if (getLowerEnvForbiddenActions(environment, col.classification).includes(col.action)) {
+          return `lower-env policy forbids \`${col.action}\` on ${col.classification} column \`${key}.${col.column}\``;
         }
       }
       const paramProblem = validateTransformParams(
@@ -1649,11 +1661,10 @@ export function validatePolicyDefinition(
         const label = labels.get(colName);
         if (
           environment === 'lower-env' &&
-          ov.action === 'keep' &&
           label &&
-          LOWER_ENV_KEEP_FORBIDDEN.includes(label)
+          getLowerEnvForbiddenActions(environment, label).includes(ov.action)
         ) {
-          return `lower-env row rule forbids \`keep\` override on ${label} column \`${key}.${colName}\``;
+          return `lower-env row rule forbids \`${ov.action}\` override on ${label} column \`${key}.${colName}\``;
         }
         const ovParamProblem = validateTransformParams(
           ov.action,
