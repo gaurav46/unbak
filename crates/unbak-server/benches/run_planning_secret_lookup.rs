@@ -47,7 +47,7 @@ async fn mk_user(store: &InMemoryStore, username: &str, roles: Vec<Role>) -> Aut
 
 async fn setup_large_masked_pipeline(
     store: &InMemoryStore,
-    secret_count: usize,
+    catalog_size: usize,
 ) -> (AuthUser, Pipeline) {
     let steward = mk_user(store, "bench-steward", vec![Role::DataSteward]).await;
     let approver = mk_user(store, "bench-approver", vec![Role::Approver]).await;
@@ -55,7 +55,7 @@ async fn setup_large_masked_pipeline(
 
     // Seed stored secrets, placing the referenced key names near the end so a linear scan
     // visits the full secret catalog.
-    let filler_count = secret_count.saturating_sub(DISTINCT_KEYS);
+    let filler_count = catalog_size.saturating_sub(DISTINCT_KEYS);
     for i in 0..filler_count {
         store
             .seed_prewrapped_secret(format!("filler-secret-{i:05}"), "hmac_key".to_owned(), 1)
@@ -217,9 +217,9 @@ fn percentile_us(sorted_ns: &[u64], pct: usize) -> f64 {
 
 async fn bench_plan_scaling() {
     let iters = 30usize;
-    for secret_count in [50usize, 500usize, 5_000usize] {
+    for catalog_size in [50usize, 500usize, 5_000usize] {
         let store = InMemoryStore::new();
-        let (_op, pipeline) = setup_large_masked_pipeline(&store, secret_count).await;
+        let (_op, pipeline) = setup_large_masked_pipeline(&store, catalog_size).await;
 
         // Warm up.
         let (parts, keys) = store
@@ -242,7 +242,7 @@ async fn bench_plan_scaling() {
         let mean_us =
             (samples_ns.iter().copied().sum::<u64>() as f64 / samples_ns.len() as f64) / 1_000.0;
         println!(
-            "plan_and_index_run_partitions secrets={secret_count:>5} tables={NUM_TABLES} keyed_cols={} distinct_keys={DISTINCT_KEYS} iters={iters} mean={mean_us:.1}us p50={:.1}us p95={:.1}us p99={:.1}us",
+            "plan_and_index_run_partitions secrets={catalog_size:>5} tables={NUM_TABLES} keyed_cols={} distinct_keys={DISTINCT_KEYS} iters={iters} mean={mean_us:.1}us p50={:.1}us p95={:.1}us p99={:.1}us",
             NUM_TABLES * KEYED_COLS_PER_TABLE,
             percentile_us(&samples_ns, 50),
             percentile_us(&samples_ns, 95),
@@ -252,9 +252,9 @@ async fn bench_plan_scaling() {
 }
 
 async fn bench_start_run_and_heartbeat_contention() {
-    let secret_count = 5_000usize;
+    let catalog_size = 5_000usize;
     let store = Arc::new(InMemoryStore::new());
-    let (op, pipeline) = setup_large_masked_pipeline(&store, secret_count).await;
+    let (op, pipeline) = setup_large_masked_pipeline(&store, catalog_size).await;
 
     // Seed an active run and lease one partition so a worker can continuously heartbeat it.
     let initial_run = store
@@ -312,7 +312,7 @@ async fn bench_start_run_and_heartbeat_contention() {
         / start_samples_ns.len() as f64)
         / 1_000.0;
     println!(
-        "start_run secrets={secret_count:>5} tables={NUM_TABLES} keyed_cols={} iters={start_iters} mean={start_mean_us:.1}us p50={:.1}us p95={:.1}us p99={:.1}us",
+        "start_run secrets={catalog_size:>5} tables={NUM_TABLES} keyed_cols={} iters={start_iters} mean={start_mean_us:.1}us p50={:.1}us p95={:.1}us p99={:.1}us",
         NUM_TABLES * KEYED_COLS_PER_TABLE,
         percentile_us(&start_samples_ns, 50),
         percentile_us(&start_samples_ns, 95),
@@ -370,7 +370,7 @@ async fn bench_start_run_and_heartbeat_contention() {
         (hb_samples_ns.iter().copied().sum::<u64>() as f64 / hb_samples_ns.len() as f64) / 1_000.0;
     let hb_max_us = *hb_samples_ns.last().unwrap_or(&0) as f64 / 1_000.0;
     println!(
-        "heartbeat_partition_under_plan_contention secrets={secret_count:>5} heartbeats={hb_iters} concurrent_plans={plans_completed} mean={hb_mean_us:.1}us p50={:.1}us p95={:.1}us p99={:.1}us max={hb_max_us:.1}us",
+        "heartbeat_partition_under_plan_contention secrets={catalog_size:>5} heartbeats={hb_iters} concurrent_plans={plans_completed} mean={hb_mean_us:.1}us p50={:.1}us p95={:.1}us p99={:.1}us max={hb_max_us:.1}us",
         percentile_us(&hb_samples_ns, 50),
         percentile_us(&hb_samples_ns, 95),
         percentile_us(&hb_samples_ns, 99),

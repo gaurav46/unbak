@@ -44304,8 +44304,7 @@ mod tests {
             assert_eq!(
                 guard.secrets_by_name.get(&stored.meta.name),
                 Some(id),
-                "secrets_by_name must map `{}` to {id}",
-                stored.meta.name
+                "secrets_by_name must map entry to its secret id"
             );
             let looked_up = guard
                 .secret_by_name(&stored.meta.name)
