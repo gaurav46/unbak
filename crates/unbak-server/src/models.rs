@@ -1796,6 +1796,29 @@ pub struct DeleteSinkResponse {
     pub deleted: bool,
 }
 
+/// Lightweight source table reference (`schema_name` and `table_name` only).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyTableRef {
+    /// Source schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+}
+
+/// Compact projection of a policy version's table list for pipelines targeting a sink,
+/// returned by `GET /api/sinks/{id}/policy-tables`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SinkPolicyTablesEntry {
+    /// Policy identifier.
+    pub policy_id: Uuid,
+    /// Bound policy version number.
+    pub policy_version: u32,
+    /// Lifecycle state of the bound policy version.
+    pub state: PolicyVersionState,
+    /// Source tables selected by this policy version (schema and table names only).
+    pub tables: Vec<PolicyTableRef>,
+}
+
 /// Request body for `POST /api/connections/test`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestConnectionRequest {

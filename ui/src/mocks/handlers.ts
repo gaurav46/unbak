@@ -89,6 +89,7 @@ import type {
   PolicyPrivacySummaryRequest,
   ColumnPrivacyStatus,
   SeedSampleDatasetResponse,
+  SinkPolicyTablesEntry,
   PolicyPrivacySummaryResponse,
   PolicySubsetEstimateRequest,
   PolicySubsetEstimateResponse,
@@ -5256,6 +5257,36 @@ export const handlers: HttpHandler[] = [
       caller.permissions.includes('keys:read'),
       body.ssh_tunnel_secret_id ?? null,
     );
+  }),
+  route('get', '/sinks/{id}/policy-tables', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const id = params.id ?? '';
+    if (!state.sinks.some((s) => s.id === id)) throw notFound('sink', id);
+    const seen = new Set<string>();
+    const entries: SinkPolicyTablesEntry[] = [];
+    for (const pipe of state.pipelines) {
+      if (pipe.sink_id !== id || pipe.policy_version <= 0) continue;
+      const key = `${pipe.policy_id}:${pipe.policy_version}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const pv = state.policyVersions.find(
+        (v) => v.policy_id === pipe.policy_id && v.version === pipe.policy_version,
+      );
+      if (!pv) continue;
+      entries.push({
+        policy_id: pipe.policy_id,
+        policy_version: pipe.policy_version,
+        state: pv.state,
+        tables: pv.definition.tables.map((t) => ({
+          schema_name: t.schema_name,
+          table_name: t.table_name,
+        })),
+      });
+    }
+    entries.sort(
+      (a, b) => a.policy_id.localeCompare(b.policy_id) || a.policy_version - b.policy_version,
+    );
+    return entries;
   }),
   route('post', '/sinks/{id}/test', ({ params, caller }) => {
     requirePermission(caller, 'connections:manage');

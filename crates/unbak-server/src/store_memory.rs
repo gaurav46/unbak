@@ -90,12 +90,13 @@ use crate::models::{
     PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PipelineTag,
     PipelineTimelineCategory, PipelineTimelineItem, PipelineTimelineResponse, PlannedReadMode,
     Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
-    PolicyExport, PolicyRowRule, PolicyTableRule, PolicyVersion, PolicyVersionState,
-    PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution,
-    PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
-    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogItem,
+    PolicyExport, PolicyRowRule, PolicyTableRef, PolicyTableRule, PolicyVersion,
+    PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
+    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse,
+    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogItem,
     PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
     ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
@@ -103,8 +104,8 @@ use crate::models::{
     RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
     RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
     SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SecretUsageRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
-    StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus, TargetMode,
+    SecretUsageRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus, TargetMode,
     TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
@@ -8914,6 +8915,44 @@ impl MetadataStore for InMemoryStore {
             ))
         })
         .await
+    }
+
+    async fn list_sink_policy_tables(&self, sink_id: Uuid) -> Result<Vec<SinkPolicyTablesEntry>> {
+        let guard = self.read()?;
+        if !guard.sinks.contains_key(&sink_id) {
+            return Err(ServerError::NotFound {
+                resource: "sink",
+                id: sink_id.to_string(),
+            });
+        }
+        let unique_pairs: BTreeSet<(Uuid, u32)> = guard
+            .pipelines
+            .values()
+            .filter(|pipe| pipe.sink_id == sink_id && pipe.policy_version > 0)
+            .map(|pipe| (pipe.policy_id, pipe.policy_version))
+            .collect();
+        let mut entries = Vec::with_capacity(unique_pairs.len());
+        for (policy_id, policy_version) in unique_pairs {
+            let Some(pv) = guard.policy_versions.get(&(policy_id, policy_version)) else {
+                continue;
+            };
+            let tables = pv
+                .definition
+                .tables
+                .iter()
+                .map(|table| PolicyTableRef {
+                    schema_name: table.schema_name.clone(),
+                    table_name: table.table_name.clone(),
+                })
+                .collect();
+            entries.push(SinkPolicyTablesEntry {
+                policy_id,
+                policy_version,
+                state: pv.state,
+                tables,
+            });
+        }
+        Ok(entries)
     }
 
     async fn seed_sample_dataset(

@@ -65,14 +65,15 @@ use crate::models::{
     RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
     RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
-    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
-    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation,
-    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    TransformParams, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
+    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
     WorkerFleetSummary, WorkerFleetTransition, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
@@ -2164,6 +2165,12 @@ pub trait MetadataStore: Send + Sync {
     ///
     /// Returns [`ServerError::Conflict`] if referenced by pipelines.
     async fn delete_sink(&self, actor: &AuthUser, sink_id: Uuid) -> Result<DeleteSinkResponse>;
+
+    /// List deduplicated `(policy_id, policy_version)` table-name projections for all pipelines
+    /// targeting `sink_id`.
+    ///
+    /// Returns [`ServerError::NotFound`] if `sink_id` does not exist.
+    async fn list_sink_policy_tables(&self, sink_id: Uuid) -> Result<Vec<SinkPolicyTablesEntry>>;
 
     /// Idempotently seed the built-in synthetic healthcare sample dataset (source connection,
     /// target sink, snapshot, 4 catalog tables, and 5 masked classification suggestions) and

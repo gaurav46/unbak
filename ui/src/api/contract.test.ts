@@ -57,6 +57,9 @@ describe('API contract', () => {
     expect(buildApiUrl('/policies/{id}/export', { id: 'p1' }, { version: 3 })).toBe(
       `${API_BASE}/policies/p1/export?version=3`,
     );
+    expect(buildApiUrl('/sinks/{id}/policy-tables', { id: 's1' })).toBe(
+      `${API_BASE}/sinks/s1/policy-tables`,
+    );
     expect(
       buildApiUrl('/approvals/queue', undefined, {
         show_all: true,

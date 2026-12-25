@@ -3551,10 +3551,11 @@ function usePipelineNamingPolicyTables({
   );
   const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map(siblingPolicyTables.policyTablesByKey);
-    if (policyId && policyVersion !== null && activePolicyTablesLoaded) {
-      map.set(`${policyId}:${policyVersion}`, policyTables);
+    if (!policyId || policyVersion === null || !activePolicyTablesLoaded) {
+      return siblingPolicyTables.policyTablesByKey;
     }
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    map.set(`${policyId}:${policyVersion}`, policyTables);
     return map;
   }, [
     siblingPolicyTables.policyTablesByKey,
@@ -3659,6 +3660,8 @@ function validatePipelineFormSubmission({
   return true;
 }
 
+const EMPTY_PIPELINES: readonly Pipeline[] = [];
+
 function ClonePipelineModal({
   source,
   workspaceTags,
@@ -3678,7 +3681,7 @@ function ClonePipelineModal({
   const sinksQuery = useSinks();
   const sinks = sinksQuery.data ?? [];
   const pipelinesQuery = usePipelines();
-  const allPipelines = pipelinesQuery.data ?? [];
+  const allPipelines = pipelinesQuery.data ?? EMPTY_PIPELINES;
 
   const [name, setName] = useState(() => (source ? `${source.name} (Copy)` : ''));
   const [policyId, setPolicyId] = useState(() => source?.policy_id ?? '');
@@ -4119,7 +4122,7 @@ function EditPipelineForm({
   const sinksQuery = useSinks();
   const sinks = sinksQuery.data ?? [];
   const pipelinesQuery = usePipelines();
-  const allPipelines = pipelinesQuery.data ?? [];
+  const allPipelines = pipelinesQuery.data ?? EMPTY_PIPELINES;
 
   const [name, setName] = useState(pipeline.name);
   const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
@@ -4880,7 +4883,7 @@ function CreatePipelineForm({
   const sinksQuery = useSinks();
   const sinks = sinksQuery.data ?? [];
   const pipelinesQuery = usePipelines();
-  const allPipelines = pipelinesQuery.data ?? [];
+  const allPipelines = pipelinesQuery.data ?? EMPTY_PIPELINES;
   const create = useCreatePipeline();
   const [name, setName] = useState('');
   const [policyId, setPolicyId] = useState(() => initialPolicyId ?? '');
