@@ -40,6 +40,7 @@ import {
   type SubsetPreviewStep,
   type SubsetTableSummary,
 } from '../lib/subsetGraph';
+import { filterDagNodes, layoutSubsetGraph } from '../lib/subsetGraphLayout';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { Checkbox, ClearableTextInput, FieldError, Select, TextInput } from './FormControls';
@@ -332,6 +333,7 @@ interface SubsetVolumeTableProps {
   sortField: TableSortField;
   sortDir: SortDirection;
   onSort: (field: TableSortField) => void;
+  onClearFilters: () => void;
 }
 
 function SubsetVolumeTable({
@@ -340,6 +342,7 @@ function SubsetVolumeTable({
   sortField,
   sortDir,
   onSort,
+  onClearFilters,
 }: SubsetVolumeTableProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -491,7 +494,16 @@ function SubsetVolumeTable({
           {rows.length === 0 ? (
             <tr>
               <td colSpan={8} className="px-3 py-6 text-center text-xs text-slate-600">
-                No tables match the active filter.
+                <div className="space-y-2">
+                  <p>No tables match the active filter.</p>
+                  <button
+                    type="button"
+                    onClick={onClearFilters}
+                    className="min-h-6 px-2 py-1 font-medium text-indigo-700 hover:underline"
+                  >
+                    Clear filters
+                  </button>
+                </div>
               </td>
             </tr>
           ) : (
@@ -617,7 +629,7 @@ function CascadePreviewBody({
     return map;
   }, [estimate]);
 
-  const { roleCounts, totalTableCount, allTableRefs } = useMemo(() => {
+  const { roleCounts, totalTableCount } = useMemo(() => {
     const counts: Record<SubsetPreviewRole, number> = {
       root: 0,
       downstream: 0,
@@ -626,15 +638,20 @@ function CascadePreviewBody({
       truncate: 0,
       preserve_destination: 0,
     };
-    const refs: string[] = [];
+    let count = 0;
     for (const wave of preview.waves) {
       for (const step of wave.steps) {
         counts[step.role] += 1;
-        refs.push(step.table);
+        count += 1;
       }
     }
-    return { roleCounts: counts, totalTableCount: refs.length, allTableRefs: refs };
+    return { roleCounts: counts, totalTableCount: count };
   }, [preview.waves]);
+
+  const dagLayout = useMemo(
+    () => (preview.valid && viewMode === 'graph' ? layoutSubsetGraph(preview) : null),
+    [preview, viewMode],
+  );
 
   const debouncedSearchQuery = useDebouncedValue(searchQuery, {
     delayMs: SEARCH_FILTER_DEBOUNCE_MS,
@@ -642,6 +659,10 @@ function CascadePreviewBody({
   });
   const normalizedLiveSearch = searchQuery.trim().toLowerCase();
   const normalizedSearch = debouncedSearchQuery.trim().toLowerCase();
+  const hasActiveFilter = activeRoleFilter !== null || normalizedSearch.length > 0;
+  const activeRoleFilterLabel = activeRoleFilter
+    ? ROLE_FILTER_OPTIONS.find((opt) => opt.role === activeRoleFilter)?.label
+    : undefined;
 
   const handleZoomIn = () => {
     setZoom((z) => Math.min(ZOOM_MAX, Number((z + ZOOM_STEP).toFixed(2))));
@@ -675,11 +696,11 @@ function CascadePreviewBody({
   );
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' && normalizedLiveSearch.length > 0 && viewMode === 'graph') {
-      const match = allTableRefs.find((ref) => ref.toLowerCase().includes(normalizedLiveSearch));
+    if (e.key === 'Enter' && normalizedLiveSearch.length > 0 && viewMode === 'graph' && dagLayout) {
+      const match = filterDagNodes(dagLayout.nodes, activeRoleFilter, normalizedLiveSearch)[0];
       if (match) {
         e.preventDefault();
-        setSelectedTable(match);
+        setSelectedTable(match.id);
       }
     }
   };
@@ -803,10 +824,16 @@ function CascadePreviewBody({
       .filter((wave) => wave.steps.length > 0);
   }, [viewMode, preview.waves, activeRoleFilter, normalizedSearch]);
 
-  const armWavesEmptyClearFocus = useDismissFocusRestore({
-    isVisible: viewMode === 'waves' && filteredWaves.length === 0,
+  const armEmptyClearFocus = useDismissFocusRestore({
+    isVisible: hasActiveFilter,
     returnFocusRef: searchInputRef,
   });
+
+  const handleClearFilters = useCallback(() => {
+    armEmptyClearFocus();
+    setActiveRoleFilter(null);
+    setSearchQuery('');
+  }, [armEmptyClearFocus]);
 
   const flattenedWaveItems = useMemo<FlattenedWaveItem[]>(() => {
     if (viewMode !== 'waves') {
@@ -1198,16 +1225,20 @@ function CascadePreviewBody({
                 {ROLE_FILTER_OPTIONS.map(({ role, label }) => {
                   const count = roleCounts[role];
                   const isActive = activeRoleFilter === role;
+                  const isDisabled = !isActive && count === 0;
                   return (
                     <button
                       key={role}
                       type="button"
                       aria-pressed={isActive}
+                      disabled={isDisabled}
                       onClick={() => setActiveRoleFilter((prev) => (prev === role ? null : role))}
                       className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                         isActive
                           ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-semibold'
-                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                          : isDisabled
+                            ? 'border-slate-200 bg-slate-50 text-slate-400 opacity-60 cursor-not-allowed'
+                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
                       }`}
                     >
                       {`${label} (${count})`}
@@ -1272,11 +1303,14 @@ function CascadePreviewBody({
           {viewMode === 'graph' ? (
             <SubsetCascadeGraph
               preview={preview}
+              dagLayout={dagLayout}
               estimateByTable={estimateByTable}
               activeRoleFilter={activeRoleFilter}
+              roleFilterLabel={activeRoleFilterLabel}
               searchQuery={debouncedSearchQuery}
               selectedTable={selectedTable}
               onSelectTable={setSelectedTable}
+              onClearFilters={handleClearFilters}
               zoom={zoom}
               viewportRef={graphViewportRef}
               onLayoutSizeChange={handleLayoutSizeChange}
@@ -1294,11 +1328,7 @@ function CascadePreviewBody({
                 <p>No tables match the active filter.</p>
                 <button
                   type="button"
-                  onClick={() => {
-                    armWavesEmptyClearFocus();
-                    setActiveRoleFilter(null);
-                    setSearchQuery('');
-                  }}
+                  onClick={handleClearFilters}
                   className="min-h-6 px-2 py-1 font-medium text-indigo-700 hover:underline"
                 >
                   Clear filters
@@ -1325,6 +1355,7 @@ function CascadePreviewBody({
               sortField={sortField}
               sortDir={sortDir}
               onSort={handleSort}
+              onClearFilters={handleClearFilters}
             />
           )}
         </>

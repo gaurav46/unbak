@@ -2636,7 +2636,8 @@ describe('SubsettingPanel', () => {
     expect(searchInput).toHaveFocus();
 
     // Keyboard Space activation
-    await user.click(within(filterGroup).getByRole('button', { name: 'Lookup (0)' }));
+    await user.click(within(filterGroup).getByRole('button', { name: 'Truncate (1)' }));
+    await user.type(searchInput, 'missing-space');
     const clearFiltersSpace = await within(preview).findByRole('button', {
       name: 'Clear filters',
     });
@@ -2901,5 +2902,280 @@ describe('SubsettingPanel', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('disables inactive zero-count role filter chips while keeping an active zero-count chip clickable', async () => {
+    const user = userEvent.setup();
+    const subsetting: PolicySubsettingConfig = {
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
+      seed_ref: 'seed-disabled-chips',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    };
+
+    const { rerender } = render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={subsetting}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    const filterGroup = within(preview).getByRole('group', { name: 'Filter tables by role' });
+
+    // Inactive zero-count chips are disabled.
+    expect(within(filterGroup).getByRole('button', { name: 'Lookup (0)' })).toBeDisabled();
+    expect(within(filterGroup).getByRole('button', { name: 'Full copy (0)' })).toBeDisabled();
+    expect(within(filterGroup).getByRole('button', { name: 'Preserved (0)' })).toBeDisabled();
+
+    // Non-zero chips are enabled.
+    const truncateChip = within(filterGroup).getByRole('button', { name: 'Truncate (1)' });
+    expect(truncateChip).toBeEnabled();
+    await user.click(truncateChip);
+    expect(truncateChip).toHaveAttribute('aria-pressed', 'true');
+
+    // If the active role's count drops to 0, the active chip stays enabled so the user can toggle it off.
+    const noTruncateTables: PolicyTableRule[] = TABLES.map((t) =>
+      t.table_name === 'AuditLogs' ? { ...t, mode: 'de_identify' } : t,
+    );
+    rerender(
+      <SubsettingPanel
+        tables={noTruncateTables}
+        catalogTables={CATALOG}
+        subsetting={subsetting}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const activeZeroChip = within(filterGroup).getByRole('button', { name: 'Truncate (0)' });
+    expect(activeZeroChip).toHaveAttribute('aria-pressed', 'true');
+    expect(activeZeroChip).toBeEnabled();
+
+    await user.click(activeZeroChip);
+    expect(activeZeroChip).toHaveAttribute('aria-pressed', 'false');
+    expect(activeZeroChip).toBeDisabled();
+  });
+
+  it('selects the first matching table in filtered barycenter dagLayout.nodes order on Enter and preserves zoom scroll position', async () => {
+    const user = userEvent.setup();
+    const baryCatalog: CatalogTable[] = [
+      {
+        id: 'b1',
+        schema_name: 'dbo',
+        table_name: 'Alpha',
+        description: null,
+        estimated_rows: 100,
+        estimated_bytes: 1000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [],
+      },
+      {
+        id: 'b2',
+        schema_name: 'dbo',
+        table_name: 'Zeta',
+        description: null,
+        estimated_rows: 100,
+        estimated_bytes: 1000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [],
+      },
+      {
+        id: 'b3',
+        schema_name: 'dbo',
+        table_name: 'ItemFirst',
+        description: null,
+        estimated_rows: 200,
+        estimated_bytes: 2000,
+        primary_key: ['id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_ItemFirst_Zeta',
+            columns: ['zeta_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Zeta',
+            referenced_columns: ['id'],
+          },
+        ],
+        columns: [],
+      },
+      {
+        id: 'b4',
+        schema_name: 'dbo',
+        table_name: 'ItemSecond',
+        description: null,
+        estimated_rows: 200,
+        estimated_bytes: 2000,
+        primary_key: ['id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_ItemSecond_Alpha',
+            columns: ['alpha_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Alpha',
+            referenced_columns: ['id'],
+          },
+        ],
+        columns: [],
+      },
+    ];
+    const baryTables: PolicyTableRule[] = baryCatalog.map((t) => ({
+      schema_name: t.schema_name,
+      table_name: t.table_name,
+      mode: 'de_identify',
+      columns: [{ column: 'id', action: 'keep', classification: 'public' }],
+      rows: [],
+    }));
+
+    render(
+      <SubsettingPanel
+        tables={baryTables}
+        catalogTables={baryCatalog}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Alpha',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+            {
+              target_schema: 'dbo',
+              target_table: 'Zeta',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'seed-barycenter',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    await user.click(within(preview).getByRole('button', { name: 'Graph' }));
+
+    const filterGroup = within(preview).getByRole('group', { name: 'Filter tables by role' });
+    const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+    const inspector = within(preview).getByTestId('subset-table-inspector');
+
+    // Filter to Downstream FK: pressing Enter for "Alpha" (a Root table) must NOT select it.
+    await user.click(within(filterGroup).getByRole('button', { name: 'Downstream FK (2)' }));
+    await user.type(searchInput, 'Alpha{Enter}');
+    expect(inspector).not.toHaveTextContent('dbo.Alpha');
+
+    // In preview.waves order, ItemFirst precedes ItemSecond; in barycenter dagLayout.nodes order,
+    // ItemSecond (parent Alpha at xOrder 0) precedes ItemFirst (parent Zeta at xOrder 1).
+    await user.clear(searchInput);
+    await user.type(searchInput, 'Item{Enter}');
+    expect(inspector).toHaveTextContent('dbo.ItemSecond');
+
+    // Wait for debounced search auto-scroll to finish, then verify zoom controls do not re-scroll.
+    const canvas = within(preview).getByRole('region', {
+      name: 'Foreign-key cascade diagram canvas',
+    });
+    const scrollToSpy = vi.fn();
+    canvas.scrollTo = scrollToSpy;
+    Object.defineProperty(canvas, 'clientWidth', { configurable: true, value: 400 });
+    Object.defineProperty(canvas, 'clientHeight', { configurable: true, value: 300 });
+
+    await waitFor(() => {
+      expect(within(preview).getByTestId('subset-graph-node-dbo.ItemFirst')).toHaveClass(
+        'border-indigo-400',
+      );
+    });
+    scrollToSpy.mockClear();
+
+    await user.click(within(preview).getByRole('button', { name: 'Zoom in' }));
+    await user.click(within(preview).getByRole('button', { name: 'Zoom out' }));
+    expect(scrollToSpy).not.toHaveBeenCalled();
+
+    await user.click(within(preview).getByRole('button', { name: 'Fit to view' }));
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({ left: 0, top: 0 });
+  });
+
+  it('shows Clear filters in Graph empty overlay and Table empty row and restores focus to Find table', async () => {
+    const user = userEvent.setup();
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'seed-empty-states',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    const filterGroup = within(preview).getByRole('group', { name: 'Filter tables by role' });
+    const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+
+    // Graph view empty-state overlay and Table Inspector matching count.
+    await user.click(within(preview).getByRole('button', { name: 'Graph' }));
+    await user.click(within(filterGroup).getByRole('button', { name: 'Downstream FK (1)' }));
+    await user.type(searchInput, 'invoices_v2');
+
+    const overlay = await within(preview).findByTestId('subset-graph-empty-overlay');
+    expect(overlay).toHaveTextContent('No tables match the active filter.');
+    expect(within(preview).getByTestId('subset-inspector-matching-count')).toHaveTextContent(
+      '0 of 3',
+    );
+
+    await user.click(within(overlay).getByRole('button', { name: 'Clear filters' }));
+    expect(searchInput).toHaveValue('');
+    expect(within(filterGroup).getByRole('button', { name: 'All (3)' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(searchInput).toHaveFocus();
+    expect(within(preview).queryByTestId('subset-graph-empty-overlay')).not.toBeInTheDocument();
+
+    // Table view empty row with Clear filters and focus restoration.
+    await user.click(within(preview).getByRole('button', { name: 'Table' }));
+    await user.click(within(filterGroup).getByRole('button', { name: 'Downstream FK (1)' }));
+    await user.type(searchInput, 'invoices_v2');
+
+    const table = within(preview).getByRole('table');
+    const tableClearBtn = await within(table).findByRole('button', { name: 'Clear filters' });
+    expect(table).toHaveTextContent('No tables match the active filter.');
+
+    tableClearBtn.focus();
+    expect(tableClearBtn).toHaveFocus();
+    await user.keyboard('{Enter}');
+
+    expect(searchInput).toHaveValue('');
+    expect(within(filterGroup).getByRole('button', { name: 'All (3)' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(searchInput).toHaveFocus();
   });
 });
