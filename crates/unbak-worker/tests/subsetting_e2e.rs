@@ -8,7 +8,7 @@
 //! - Verifies `KeptKeyStore` disk spilling under a tiny memory budget produces identical output and
 //!   cleans up temporary spill files.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicUsize, Ordering};

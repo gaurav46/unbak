@@ -236,7 +236,7 @@ impl PolicyCompiler {
         )
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn compile_table_with_helpers(
         policy: &PolicySpec,
         table_policy: &TablePolicy,
@@ -848,7 +848,7 @@ fn require_key_ref(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn validate_date_shift(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -956,7 +956,7 @@ fn plain_rule(ty: LogicalType, nullable: bool) -> ValidatedColumnRule {
     (ty, nullable, None, None, None)
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn validate_column_rule(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -1252,7 +1252,7 @@ fn validate_column_rule(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn validate_optional_consistent_key(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -1304,7 +1304,7 @@ fn validate_optional_consistent_key(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn validate_fake(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -1348,7 +1348,7 @@ fn validate_fake(
     ))
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 fn validate_composite_leaf_rule(
     table_name: &str,
     col_name: &str,
@@ -1553,7 +1553,7 @@ fn validate_composite_leaf_rule(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn validate_semi_structured_mask(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -1607,7 +1607,7 @@ fn validate_semi_structured_mask(
     ))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn validate_regex_mask(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -1691,7 +1691,7 @@ const fn is_numeric_logical_type(ty: &LogicalType) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn validate_noise_params(
     table_name: &str,
     col_name: &str,
@@ -2141,7 +2141,7 @@ mod semi_structured_tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn noise_and_constant_rules_validate_types_bounds_keys_and_lower_env() {
         use crate::constant_literal::parse_constant_literal;
         use crate::model::{FiniteF64, NoiseMode};

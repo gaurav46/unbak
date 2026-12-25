@@ -7,7 +7,7 @@
 //! `cargo bench -p source-mssql-bak --bench selective_uncompressed_cache`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used, clippy::cast_precision_loss)]
 
 #[path = "../tests/common/mod.rs"]
 mod common;

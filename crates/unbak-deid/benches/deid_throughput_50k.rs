@@ -6,7 +6,7 @@
 //! `cargo bench -p unbak-deid --bench deid_throughput_50k`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::unwrap_used)]
 
 use std::hint::black_box;
 use std::time::Instant;

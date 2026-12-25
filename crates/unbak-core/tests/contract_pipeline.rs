@@ -6,7 +6,7 @@
 //! 4. Duplicate partition rejection in `Sink::commit`.
 //! 5. Zero ByteBudget leak after completion.
 
-#![allow(clippy::expect_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};

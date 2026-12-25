@@ -2,7 +2,7 @@
 //! guardrails (self-lockout, last-admin, instant session revocation, four-eyes preservation),
 //! and end-to-end NIST Post-Quantum Cryptography (`ML-KEM-768` + `ML-DSA-65`).
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

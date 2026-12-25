@@ -29,7 +29,7 @@ use crate::error::{DeidError, Result};
 /// # Errors
 /// - [`DeidError::Policy`] if `value` does not parse cleanly into `logical_type`.
 /// - [`DeidError::Arrow`] if Arrow builder construction fails (e.g. fixed-size binary mismatch).
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub fn constant_array(
     column: &str,
     array: &dyn Array,

@@ -7,7 +7,7 @@
 //! `cargo bench -p unbak-server --bench active_runs_latency`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used)]
 
 mod common;
 

@@ -7,7 +7,7 @@
 //! `UNBAK_TESTDATA_CACHE=<path> cargo bench -p source-mssql-bak --bench decode_throughput`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::disallowed_methods)]
+#![expect(clippy::expect_used, clippy::disallowed_methods)]
 
 use std::env;
 use std::fs;
@@ -78,7 +78,7 @@ fn build_utf16le_input(byte_len: usize, mixed: bool) -> Vec<u8> {
     out
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[expect(clippy::cast_precision_loss)]
 fn bench_string_case<F>(label: &str, bytes_per_iter: usize, mut f: F)
 where
     F: FnMut() -> usize,
@@ -337,7 +337,7 @@ fn build_wide_page_prefix_cd(num_cols: usize) -> (Vec<u8>, Vec<u8>, Vec<bool>) {
     (ci_bytes, data_cd, bit_cols)
 }
 
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[expect(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn run_wide_cd_benchmarks() {
     println!("\n=== Wide-CD column lookup benchmark (ROW & PAGE prefix-compressed) ===");
     let mut row_scratch = CdRecordScratch::new();
@@ -494,7 +494,7 @@ fn resolve_xpress_bak() -> Option<PathBuf> {
     None
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[expect(clippy::cast_precision_loss)]
 fn main() {
     run_string_decode_benchmarks();
     run_wide_cd_benchmarks();

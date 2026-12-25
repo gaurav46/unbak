@@ -90,7 +90,7 @@ fn error_responses() -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn op(
     operation_id: &str,
     tag: &str,

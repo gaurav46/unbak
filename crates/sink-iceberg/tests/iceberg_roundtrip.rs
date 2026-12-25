@@ -8,7 +8,7 @@
 //! - `ByteBudget` zero-leak verification on completion, error, cancellation, and `abort` cleanup.
 //! - `proptest` coverage of `IcebergTypeMapper` across all 19 `LogicalType` variants.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::expect_used)]
 
 use std::fs::File;
 use std::path::{Path, PathBuf};

@@ -5,7 +5,7 @@
 //! [`CanaryScanner`], and validates every built-in rule pack, value profiler, free-text heuristic,
 //! and [`SampleMasker`] behavior.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, LazyLock};

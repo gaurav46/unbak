@@ -310,7 +310,7 @@ pub fn generate_fake_opt(
 ///
 /// When `linked` is `true`, [`FakeKind::LastName`] reads word `b` to match [`FakeKind::FullName`]
 /// and [`FakeKind::Email`]; when `linked` is `false`, existing unlinked indexing is preserved.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub(crate) fn format_fake_into(
     kind: FakeKind,
     seed: &[u8; 32],
@@ -616,7 +616,7 @@ impl FakeSeedLookup<'_> {
 }
 
 /// Apply entity-consistent fake generation with an optional per-batch [`LinkedFakeSeedCache`].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn fake_array_with_cache(
     column: &str,
     array: &dyn Array,

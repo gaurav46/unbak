@@ -601,7 +601,7 @@ mod b64_opt_vec {
 
     use super::{Deserializer, STANDARD, Serializer};
 
-    #[allow(clippy::ref_option)]
+    #[expect(clippy::ref_option)]
     pub fn serialize<S: Serializer>(
         bytes: &Option<Vec<u8>>,
         serializer: S,

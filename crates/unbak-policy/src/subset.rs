@@ -123,7 +123,7 @@ struct ActiveFkEdge<'a> {
     fk: &'a ForeignKeyMeta,
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub(crate) fn compile_policy_inner(
     policy: &PolicySpec,
     catalog: &Catalog,
@@ -855,7 +855,6 @@ fn schedule_waves(
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use super::*;
 

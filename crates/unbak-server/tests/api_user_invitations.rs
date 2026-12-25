@@ -2,7 +2,7 @@
 //! fallback), self-service account activation, privilege-escalation prevention,
 //! and self-service password reset.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

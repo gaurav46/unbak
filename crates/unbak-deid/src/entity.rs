@@ -202,7 +202,7 @@ impl EntityLinkMap {
 #[must_use]
 pub fn hmac_sha256_framed(key: &SecretBytes, domain: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     // HMAC-SHA256 accepts keys of any length (RFC 2104); `new_from_slice` is infallible for HMAC.
-    #[allow(clippy::expect_used)]
+    #[expect(clippy::expect_used)]
     let mut mac =
         HmacSha256::new_from_slice(key.expose_secret()).expect("HMAC-SHA256 accepts any key size");
     update_len_prefixed(&mut mac, domain);
@@ -224,7 +224,7 @@ pub fn hmac_sha256_framed(key: &SecretBytes, domain: &[u8], parts: &[&[u8]]) -> 
 /// Never panics: RFC 2104 HMAC-SHA256 accepts keys of any length.
 #[must_use]
 pub fn hmac_sha256_delimited(key: &SecretBytes, parts: &[&[u8]]) -> [u8; 32] {
-    #[allow(clippy::expect_used)]
+    #[expect(clippy::expect_used)]
     let mut mac =
         HmacSha256::new_from_slice(key.expose_secret()).expect("HMAC-SHA256 accepts any key size");
     for part in parts {
@@ -259,7 +259,7 @@ impl FramedHmacPrefix {
     #[must_use]
     pub(crate) fn new(key: &SecretBytes, domain: &[u8]) -> Self {
         // HMAC-SHA256 accepts keys of any length (RFC 2104); `new_from_slice` is infallible for HMAC.
-        #[allow(clippy::expect_used)]
+        #[expect(clippy::expect_used)]
         let mut mac = HmacSha256::new_from_slice(key.expose_secret())
             .expect("HMAC-SHA256 accepts any key size");
         update_len_prefixed(&mut mac, domain);

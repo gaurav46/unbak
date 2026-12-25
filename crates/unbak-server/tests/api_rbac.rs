@@ -1,7 +1,7 @@
 //! Per-endpoint RBAC matrix, four-eyes approval, audited sample unmasking, hash-chained audit
 //! verification, worker lease API, and OpenAPI 3.1 contract integration tests.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

@@ -2,7 +2,7 @@
 //! JSON, path, and query extractor rejections into value-free structured JSON `ErrorEnvelope`
 //! responses.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

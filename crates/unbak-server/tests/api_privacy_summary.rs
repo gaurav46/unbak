@@ -8,7 +8,7 @@
 //!   receiving any raw or masked sample values
 //! - Unauthenticated callers are rejected with HTTP 401 and unknown policies with HTTP 404
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 use std::time::Instant;

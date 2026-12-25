@@ -253,7 +253,7 @@ impl CatalogAccumulator {
     /// # Errors
     /// Returns [`BakError`] if system catalog metadata is inconsistent or a discovered column type
     /// is unsupported by [`MssqlTypeMapper`].
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub fn finish(self) -> BakResult<DiscoveredBackup> {
         let Self {
             database_name,

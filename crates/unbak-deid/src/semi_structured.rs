@@ -211,7 +211,7 @@ pub(crate) enum CompiledLeafRule {
 }
 
 impl CompiledLeafRule {
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn compile(
         column: &str,
         rule: &ColumnRule,
@@ -461,7 +461,7 @@ impl CompiledSemiStructuredPlan {
 /// Returns [`DeidError`] if the array type is not `Utf8`/`LargeUtf8`, if a referenced key is
 /// missing, if a path expression is invalid, if `entity_keys` length mismatches, or if a row
 /// fails to parse with `on_parse_error == ParseErrorFallback::FailRun`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn mask_semi_structured_array(
     column: &str,
     array: &dyn Array,
@@ -559,7 +559,7 @@ pub(crate) enum LeafActionResult<'a> {
     ReplaceStr(&'a str),
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub(crate) fn apply_leaf_rule<'a>(
     raw_value: &str,
     rule: &'a CompiledLeafRule,
@@ -682,7 +682,7 @@ pub(crate) fn apply_leaf_rule<'a>(
                     && !trimmed.contains('E')
                     && trimmed.parse::<i64>().is_ok()
                 {
-                    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
                     let rounded = if perturbed >= (i64::MAX as f64) {
                         i64::MAX
                     } else if perturbed <= (i64::MIN as f64) {
@@ -904,7 +904,7 @@ fn generalize_leaf_into(raw: &str, mode: GeneralizeMode, out: &mut String) {
                 let _ = write!(out, "{}", v.div_euclid(width).saturating_mul(width));
             } else if let Ok(f) = trimmed.parse::<f64>() {
                 if f.is_finite() {
-                    #[allow(clippy::cast_precision_loss)]
+                    #[expect(clippy::cast_precision_loss)]
                     let w = width as f64;
                     out.clear();
                     let _ = write!(out, "{}", (f / w).floor() * w);
@@ -1229,7 +1229,7 @@ fn apply_json_recursive_wildcard_array<'a>(
 }
 
 /// Mutate a JSON leaf value in place. Returns `true` if the entry should be removed (`Drop`).
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub(crate) fn mutate_json_leaf<'a>(
     val: &mut Value,
     rule: &'a CompiledLeafRule,
@@ -2870,7 +2870,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn cached_semi_structured_matches_scalar_helpers_bit_for_bit() {
         use crate::date_shift::{compute_entity_day_offset_opt, safe_harbor_over_89_bucket_day};
         use crate::fake::generate_fake_opt;

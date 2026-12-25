@@ -470,7 +470,7 @@ impl MtfStreamParser {
     /// # Errors
     /// Returns [`BakError`] if the MTF structure is corrupt, uses unsupported stream encryption
     /// or compression, overflows offsets, or exceeds loop caps.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub fn push<F>(&mut self, chunk: &[u8], on_page: &mut F) -> BakResult<ControlFlow<()>>
     where
         F: FnMut(u64, &[u8]) -> BakResult<ControlFlow<()>>,

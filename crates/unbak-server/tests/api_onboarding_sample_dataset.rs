@@ -2,7 +2,7 @@
 //! `DELETE /api/onboarding/sample-dataset`: idempotency, RBAC, masked sample suggestions,
 //! realtime events, audit logging, probe/discovery guards, and user-resource isolation.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

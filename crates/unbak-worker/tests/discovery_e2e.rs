@@ -2,7 +2,7 @@
 //! `unbak-classify` under `ByteBudget`) against a live in-process `unbak-server` HTTP listener.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

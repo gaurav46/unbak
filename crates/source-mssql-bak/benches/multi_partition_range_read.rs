@@ -7,7 +7,7 @@
 //! `cargo bench -p source-mssql-bak --bench multi_partition_range_read`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used)]
 
 #[path = "../tests/common/mod.rs"]
 mod common;

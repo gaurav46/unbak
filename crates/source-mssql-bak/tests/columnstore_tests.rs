@@ -6,7 +6,6 @@
 //! schema/rowcount errors), and `RowgroupPartitionSpec` / `plan_rowgroup_partitions`.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

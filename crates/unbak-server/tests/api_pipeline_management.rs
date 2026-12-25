@@ -9,7 +9,7 @@
 //!   `active`/`paused`/`manual`, and combined filters.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

@@ -420,7 +420,6 @@ fn run_parquet_worker(state: &WorkerState, mut cmd_rx: mpsc::Receiver<WorkerComm
                 break;
             }
             #[cfg(test)]
-            #[allow(clippy::panic)]
             WorkerCommand::PanicForTest => {
                 panic!("simulated parquet worker panic");
             }

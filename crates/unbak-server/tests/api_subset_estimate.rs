@@ -7,7 +7,7 @@
 //!   `provenance`, and `caveats` matching `POST /api/policies/{id}/subset-estimate` for policies
 //!   with and without subsetting enabled.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

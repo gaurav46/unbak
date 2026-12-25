@@ -413,7 +413,7 @@ fn compile_json_epoch(paths: &[JsonPath], start: usize, end: usize) -> CompiledJ
                 }
             }
         }
-        #[allow(clippy::cast_possible_truncation)]
+        #[expect(clippy::cast_possible_truncation)]
         states[cur as usize].terminals.push(JsonTerminal {
             rule_idx: rule_idx as u32,
             leaf_only: last_was_rec_wildcard,
@@ -427,7 +427,7 @@ fn get_or_add_json_rec_hub(states: &mut Vec<JsonTrieState>, cur: u32) -> u32 {
     if let Some(hub) = states[cur as usize].recursive_hub {
         return hub;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let hub = states.len() as u32;
     states.push(JsonTrieState::new(true));
     states[cur as usize].recursive_hub = Some(hub);
@@ -438,7 +438,7 @@ fn get_or_add_json_field(states: &mut Vec<JsonTrieState>, cur: u32, name: &str) 
     if let Some(&next) = states[cur as usize].fields.get(name) {
         return next;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let next = states.len() as u32;
     states.push(JsonTrieState::new(false));
     *states[cur as usize]
@@ -450,7 +450,7 @@ fn get_or_add_json_index(states: &mut Vec<JsonTrieState>, cur: u32, idx: usize) 
     if let Some(next) = states[cur as usize].get_index_target(idx) {
         return next;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let next = states.len() as u32;
     states.push(JsonTrieState::new(false));
     let indices = &mut states[cur as usize].indices;
@@ -465,7 +465,7 @@ fn get_or_add_json_wildcard(states: &mut Vec<JsonTrieState>, cur: u32) -> u32 {
     if let Some(next) = states[cur as usize].wildcard {
         return next;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let next = states.len() as u32;
     states.push(JsonTrieState::new(false));
     states[cur as usize].wildcard = Some(next);
@@ -1226,7 +1226,7 @@ impl XmlEpochBuilder {
         let mut cur = match first.axis {
             XPathAxis::Child => 0_u32,
             XPathAxis::Descendant => *self.root_desc_hub.get_or_insert_with(|| {
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(clippy::cast_possible_truncation)]
                 let id = self.states.len() as u32;
                 self.states.push(XmlTrieState::new(true));
                 id
@@ -1338,9 +1338,9 @@ fn push_xml_terminal(
     rule_idx: usize,
     target: XmlTerminalTarget,
 ) {
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let term_idx = terminal_pool.len() as u32;
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     terminal_pool.push(XmlTerminal {
         rule_idx: rule_idx as u32,
         target,
@@ -1352,7 +1352,7 @@ fn get_or_add_xml_desc_elem_hub(states: &mut Vec<XmlTrieState>, cur: u32) -> u32
     if let Some(hub) = states[cur as usize].descendant_elem_hub {
         return hub;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let hub = states.len() as u32;
     states.push(XmlTrieState::new(true));
     states[cur as usize].descendant_elem_hub = Some(hub);
@@ -1363,7 +1363,7 @@ fn get_or_add_xml_desc_leaf_hub(states: &mut Vec<XmlTrieState>, cur: u32) -> u32
     if let Some(hub) = states[cur as usize].descendant_leaf_hub {
         return hub;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let hub = states.len() as u32;
     states.push(XmlTrieState::new(true));
     states[cur as usize].descendant_leaf_hub = Some(hub);
@@ -1381,7 +1381,7 @@ fn get_or_add_xml_named_edge(
     {
         return edge.target;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let next = states.len() as u32;
     states.push(XmlTrieState::new(false));
     let edges = states[cur as usize]
@@ -1406,7 +1406,7 @@ fn get_or_add_xml_any_edge(
     {
         return edge.target;
     }
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     let next = states.len() as u32;
     states.push(XmlTrieState::new(false));
     states[cur as usize].any_elem.push(XmlElemEdge {

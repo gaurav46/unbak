@@ -5,7 +5,7 @@
 //! `cargo bench -p sink-clickhouse --bench coalescing_throughput`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used, clippy::unwrap_used, clippy::cast_precision_loss)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

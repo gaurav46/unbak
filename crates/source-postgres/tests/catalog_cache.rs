@@ -6,7 +6,7 @@
 //! - Transient `backend.discover` error propagation without poisoning or clobbering valid cache.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

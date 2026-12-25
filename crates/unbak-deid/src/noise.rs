@@ -31,7 +31,7 @@ use crate::entity::{DOMAIN_NOISE, FramedHmacPrefix};
 use crate::error::{DeidError, Result};
 
 /// Map an arbitrary `u64` uniformly onto `[-1.0, 1.0]` using the top 53 bits of IEEE 754 precision.
-#[allow(clippy::cast_precision_loss)]
+#[expect(clippy::cast_precision_loss)]
 fn u64_to_unit_signed(bits: u64) -> f64 {
     // 53-bit mantissa in [0, 2^53 - 1] mapped to [0.0, 1.0] then scaled to [-1.0, 1.0].
     let top53 = bits >> 11;
@@ -106,7 +106,7 @@ pub(crate) fn noise_scalar_f64(
     Ok(apply_perturbation(canonical, mode, scale, min, max, u))
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+#[expect(clippy::cast_possible_truncation)]
 fn clamp_to_i8(v: f64) -> i8 {
     let r = v.round();
     if r >= f64::from(i8::MAX) {
@@ -118,7 +118,7 @@ fn clamp_to_i8(v: f64) -> i8 {
     }
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+#[expect(clippy::cast_possible_truncation)]
 fn clamp_to_i16(v: f64) -> i16 {
     let r = v.round();
     if r >= f64::from(i16::MAX) {
@@ -130,7 +130,7 @@ fn clamp_to_i16(v: f64) -> i16 {
     }
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+#[expect(clippy::cast_possible_truncation)]
 fn clamp_to_i32(v: f64) -> i32 {
     let r = v.round();
     if r >= f64::from(i32::MAX) {
@@ -142,7 +142,7 @@ fn clamp_to_i32(v: f64) -> i32 {
     }
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn clamp_to_i64(v: f64) -> i64 {
     let r = v.round();
     if r >= (i64::MAX as f64) {
@@ -154,11 +154,7 @@ fn clamp_to_i64(v: f64) -> i64 {
     }
 }
 
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_precision_loss,
-    clippy::cast_sign_loss
-)]
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn clamp_to_u8(v: f64) -> u8 {
     let r = v.round();
     if r >= f64::from(u8::MAX) {
@@ -170,7 +166,7 @@ fn clamp_to_u8(v: f64) -> u8 {
     }
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
 fn clamp_to_decimal128(v: f64, precision: u8, scale: i8) -> i128 {
     let factor = 10_f64.powi(i32::from(scale));
     let max_abs = 10_i128
@@ -194,7 +190,7 @@ fn clamp_to_decimal128(v: f64, precision: u8, scale: i8) -> i128 {
 /// # Errors
 /// - [`DeidError::UnsupportedType`] if `array` is not a supported numeric Arrow type.
 /// - [`DeidError::RngFailed`] if OS CSPRNG fails in unkeyed mode.
-#[allow(
+#[expect(
     clippy::too_many_arguments,
     clippy::too_many_lines,
     clippy::cast_precision_loss,
@@ -423,7 +419,7 @@ mod tests {
     };
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn noise_array_supports_all_numeric_types_bounds_keyed_determinism_and_nulls() {
         let key = SecretBytes::new(vec![0xAB; 32]);
         let scale = FiniteF64::new(0.05).unwrap();

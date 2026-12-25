@@ -1,7 +1,7 @@
 //! Integration tests for synchronous connection/sink CRUD, bounded test probes,
 //! ADR 0008 enforcement, 409 Conflict reference guards, audit entries, and realtime events.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 use std::time::Instant;

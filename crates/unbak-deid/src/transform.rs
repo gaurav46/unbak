@@ -388,7 +388,6 @@ impl DeidTransform {
         Ok((out, stats))
     }
 
-    #[allow(clippy::too_many_lines)]
     fn apply_inner_impl(
         &self,
         batch: &RecordBatch,
@@ -562,7 +561,7 @@ impl DeidTransform {
     /// Because shadowed rows overwritten by a later rule are skipped, errors that would have been
     /// raised by an earlier rule on those shadowed rows (for example `FailRun` parse or no-match
     /// errors) are not triggered, matching existing full-match and zero-match skip behavior.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn apply_column_with_overrides<'a>(
         &'a self,
         col_idx: usize,
@@ -677,7 +676,7 @@ impl DeidTransform {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn interleave_winning_slots<'a>(
         &'a self,
         col_idx: usize,
@@ -917,8 +916,8 @@ impl DeidTransform {
             .map_err(|err| DeidError::arrow("exclude_when_filter", &err))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_lines)]
     fn apply_column_rule<'a>(
         &'a self,
         col_plan: &CompiledColumnPlan,
@@ -1452,7 +1451,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn multi_date_column_batch_reuses_cached_offsets_including_nulls_and_over_89() {
         let table_id = TableId::new("dbo", "visits");
         let meta = TableMeta {
@@ -1599,7 +1598,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn conditional_column_skips_zero_match_full_match_base_and_unmatched_sparse_rows() {
         let table_id = TableId::new("dbo", "cond_test");
         let meta = TableMeta {
@@ -1826,7 +1825,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn semi_structured_compiles_once_reuses_date_offsets_and_supports_conditional_overrides()
     {
         use unbak_policy::{ParseErrorFallback, PathMaskRule};
@@ -2029,7 +2028,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn semi_structured_with_entity_links_inherits_patient_offset_for_cached_member_rules() {
         use unbak_policy::{ParseErrorFallback, PathMaskRule};
 
@@ -2317,7 +2316,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn linked_fake_seed_cache_shares_seeds_across_columnar_json_xml_and_sparse_conditional() {
         use unbak_policy::{ParseErrorFallback, PathMaskRule};
 
@@ -2689,7 +2688,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn linked_fake_seed_cache_isolates_groups_keys_entities_and_unlinked_rules() {
         use std::collections::BTreeSet;
 
@@ -2958,7 +2957,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn reordered_wide_schema_with_extra_columns_preserves_output_order() {
         let keys = test_keys().await;
         let table_id = TableId::new("dbo", "wide_reordered");
@@ -3082,7 +3081,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn multiple_conditional_rules_per_column_preserve_order_and_stats() {
         let keys = test_keys().await;
         let table_id = TableId::new("dbo", "multi_cond");

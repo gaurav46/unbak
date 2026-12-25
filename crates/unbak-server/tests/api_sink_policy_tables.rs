@@ -7,7 +7,7 @@
 //!   for a shared sink with multi-column policies.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

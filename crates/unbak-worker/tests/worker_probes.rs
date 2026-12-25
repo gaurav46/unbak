@@ -1,6 +1,6 @@
 //! Integration tests for worker-side authenticated connection and sink probes (ADR 0007, ADR 0008).
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::HashMap;
 use std::sync::Arc;

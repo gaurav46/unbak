@@ -315,7 +315,7 @@ impl BakContainer {
         )
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn parse_mssqlbak_v2_from_reader_with_window<R: BakReadAt + ?Sized>(
         reader: &R,
         format: ContainerFormat,
@@ -588,7 +588,7 @@ impl BakContainer {
     /// # Errors
     /// Returns [`BakError`] if the range is invalid, reading fails, cancellation triggers, any
     /// chunk fails decompression, or `max_output_bytes` is exceeded.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn decompress_chunk_range_from_reader<R: BakReadAt + ?Sized>(
         &self,
         reader: &R,
@@ -626,7 +626,7 @@ impl BakContainer {
 
     /// Internal range-read and decompress helper with an explicit `ByteBudget`-planned
     /// `max_span_bytes` cap for coalesced chunk payload reads.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn decompress_chunk_range_from_reader_with_cap<R: BakReadAt + ?Sized>(
         &self,
         reader: &R,
@@ -742,7 +742,7 @@ impl BakContainer {
     /// Range-read and decompress a single `MSSQLBAK` v2 chunk `chunk_idx` directly into `out`,
     /// reusing caller-provided `ByteBudget`-accounted `comp_scratch` (used only for compressed
     /// chunks) and `out` buffers while observing `cancel`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn decompress_single_chunk_from_reader<R: BakReadAt + ?Sized>(
         &self,
         reader: &R,

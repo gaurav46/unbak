@@ -3,7 +3,7 @@
 //! Runs with:
 //! `cargo test -p sink-clickhouse --all-features --locked -- --ignored smoke_`
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::process::Command;
 use std::sync::Arc;

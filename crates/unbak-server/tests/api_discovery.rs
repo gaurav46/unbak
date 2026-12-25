@@ -3,7 +3,7 @@
 //! lifecycle, snapshot + masked classification registration, and audit log integrity.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

@@ -57,7 +57,7 @@ impl CsprngStream {
             operation: "character_scramble",
         })?;
         // HMAC-SHA256 accepts keys of any length (RFC 2104); `new_from_slice` is infallible for HMAC.
-        #[allow(clippy::expect_used)]
+        #[expect(clippy::expect_used)]
         Ok(Hmac::<Sha256>::new_from_slice(&seed[..]).expect("HMAC-SHA256 accepts any key size"))
     }
 

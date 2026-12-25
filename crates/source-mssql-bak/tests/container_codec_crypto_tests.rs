@@ -6,7 +6,7 @@
 //! `SFMB` and stream errors, and AES-256-CBC/CTR & TDE error paths.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used)]
+#![expect(clippy::expect_used)]
 
 use source_mssql_bak::container::BakContainer;
 use source_mssql_bak::crypto::{

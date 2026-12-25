@@ -2,7 +2,7 @@
 //! `sink-clickhouse` using an in-process `russh::server` bastion.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr};

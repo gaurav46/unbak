@@ -1,7 +1,7 @@
 //! Integration tests for bounded Argon2id concurrency, per-instance isolation,
 //! `POST /api/auth/login` load shedding (`429` + `Retry-After`), and admin mutation non-starvation.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 use std::time::Duration;
