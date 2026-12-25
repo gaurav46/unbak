@@ -9,11 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
 
-use arrow_array::builder::GenericStringBuilder;
-use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
-use arrow_schema::DataType;
+use arrow_array::{Array, ArrayRef};
 use regex::{CaptureLocations, Regex};
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{
@@ -22,18 +19,17 @@ use unbak_policy::{
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(test)]
-use crate::date_shift::DateShiftLookupStats;
-use crate::date_shift::{DateOffsetCacheKey, DateShiftRef};
-use crate::downcast;
-use crate::entity::{EntityKeyColumn, EntityLinkMap};
-use crate::error::{DeidError, Result};
-#[cfg(test)]
-use crate::fake::FakeSeedLookupStats;
-use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey};
-use crate::redact::redact_str_into;
-use crate::semi_structured::{
-    CompiledLeafRule, LeafActionResult, RowTransformCtx, SemiStructuredScratch, apply_leaf_rule,
+use crate::composite_string::SemiStructuredScratch;
+use crate::composite_string::{
+    CompositeStringExecCtx, RowTransformCtx, run_composite_string_array,
+    run_standalone_composite_string,
 };
+#[cfg(test)]
+use crate::date_shift::DateShiftRef;
+use crate::entity::EntityLinkMap;
+use crate::error::{DeidError, Result};
+use crate::redact::redact_str_into;
+use crate::semi_structured::{CompiledLeafRule, LeafActionResult, apply_leaf_rule};
 
 struct CompiledRegexRule {
     regex: Regex,
@@ -113,151 +109,27 @@ pub fn regex_mask_array(
     date_ref: i32,
     entity_links: Option<&EntityLinkMap>,
 ) -> Result<ArrayRef> {
-    let n = array.len();
-    let key_col = entity_keys.map(EntityKeyColumn::from_slice);
-    if let Some(ref ek) = key_col
-        && ek.len() != n
-    {
-        return Err(DeidError::LengthMismatch {
-            column: column.to_owned(),
-            expected: n,
-            actual: ek.len(),
-        });
-    }
-
-    let compiled = CompiledRegexMaskPlan::compile(column, regex_rules, entity_type, keys)?;
-    let date_shift_ref = DateShiftRef::from_reference_date_days(date_ref);
-    let mut local_date_offsets = BTreeMap::new();
-    let mut local_linked_fake_seeds = BTreeMap::new();
-    let (ek_col_name, date_offsets_opt, linked_fake_seeds_opt) = if key_col.is_some() {
-        (
-            Some(""),
-            Some(&mut local_date_offsets),
-            Some(&mut local_linked_fake_seeds),
-        )
-    } else {
-        (None, None, None)
-    };
-    regex_mask_array_compiled(
+    run_standalone_composite_string(
         column,
         array,
-        &compiled,
-        replace_all,
-        on_no_match,
-        ek_col_name,
-        key_col.as_ref(),
-        None,
-        n,
-        date_shift_ref,
+        entity_keys,
+        date_ref,
         entity_links,
-        date_offsets_opt,
-        linked_fake_seeds_opt,
-        #[cfg(test)]
-        None,
-        #[cfg(test)]
-        None,
+        || CompiledRegexMaskPlan::compile(column, regex_rules, entity_type, keys),
+        |compiled, exec_ctx| {
+            regex_mask_array_compiled(column, array, compiled, replace_all, on_no_match, exec_ctx)
+        },
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn regex_mask_array_compiled<'a>(
     column: &str,
     array: &dyn Array,
     compiled: &'a CompiledRegexMaskPlan,
     replace_all: bool,
     on_no_match: NoMatchFallback,
-    entity_key_column: Option<&'a str>,
-    entity_keys: Option<&EntityKeyColumn<'_>>,
-    row_indices: Option<&[usize]>,
-    batch_rows: usize,
-    date_ref: DateShiftRef,
-    entity_links: Option<&EntityLinkMap>,
-    date_offsets: Option<&mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
-    linked_fake_seeds: Option<&mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
-    #[cfg(test)] date_shift_stats: Option<&mut DateShiftLookupStats>,
-    #[cfg(test)] fake_seed_stats: Option<&mut FakeSeedLookupStats>,
+    exec_ctx: CompositeStringExecCtx<'a, '_>,
 ) -> Result<ArrayRef> {
-    let n = array.len();
-    if let Some(ek) = entity_keys {
-        let actual = row_indices.map_or_else(|| ek.len(), <[usize]>::len);
-        if actual != n {
-            return Err(DeidError::LengthMismatch {
-                column: column.to_owned(),
-                expected: n,
-                actual,
-            });
-        }
-    }
-
-    match array.data_type() {
-        DataType::Utf8 => regex_mask_string_array::<i32>(
-            column,
-            array,
-            compiled,
-            replace_all,
-            on_no_match,
-            entity_key_column,
-            entity_keys,
-            row_indices,
-            batch_rows,
-            date_ref,
-            entity_links,
-            date_offsets,
-            linked_fake_seeds,
-            #[cfg(test)]
-            date_shift_stats,
-            #[cfg(test)]
-            fake_seed_stats,
-        ),
-        DataType::LargeUtf8 => regex_mask_string_array::<i64>(
-            column,
-            array,
-            compiled,
-            replace_all,
-            on_no_match,
-            entity_key_column,
-            entity_keys,
-            row_indices,
-            batch_rows,
-            date_ref,
-            entity_links,
-            date_offsets,
-            linked_fake_seeds,
-            #[cfg(test)]
-            date_shift_stats,
-            #[cfg(test)]
-            fake_seed_stats,
-        ),
-        other => Err(DeidError::UnsupportedType {
-            column: column.to_owned(),
-            operation: "regex_mask",
-            data_type: format!("{other:?}"),
-        }),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn regex_mask_string_array<'a, O: OffsetSizeTrait>(
-    column: &str,
-    array: &dyn Array,
-    compiled: &'a CompiledRegexMaskPlan,
-    replace_all: bool,
-    on_no_match: NoMatchFallback,
-    entity_key_column: Option<&'a str>,
-    entity_keys: Option<&EntityKeyColumn<'_>>,
-    row_indices: Option<&[usize]>,
-    batch_rows: usize,
-    date_ref: DateShiftRef,
-    entity_links: Option<&EntityLinkMap>,
-    mut date_offsets: Option<&mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
-    mut linked_fake_seeds: Option<&mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
-    #[cfg(test)] mut date_shift_stats: Option<&mut DateShiftLookupStats>,
-    #[cfg(test)] mut fake_seed_stats: Option<&mut FakeSeedLookupStats>,
-) -> Result<ArrayRef> {
-    let n = array.len();
-    let typed = downcast::<GenericStringArray<O>>(array, column, "regex_mask")?;
-    let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(24));
-    let mut scratch = SemiStructuredScratch::default();
     let mut row_out = Zeroizing::new(String::with_capacity(64));
     let mut capture_locs: Vec<CaptureLocations> = compiled
         .rules
@@ -265,68 +137,45 @@ fn regex_mask_string_array<'a, O: OffsetSizeTrait>(
         .map(|rule| rule.regex.capture_locations())
         .collect();
 
-    for i in 0..n {
-        if typed.is_null(i) {
-            builder.append_null();
-            continue;
-        }
-
-        let key_row = row_indices
-            .and_then(|rows| rows.get(i).copied())
-            .unwrap_or(i);
-        let entity_key = entity_keys.and_then(|ek| ek.get(key_row));
-        let val = Sensitive::new(typed.value(i));
-        let raw = val.expose_secret();
-
-        let mut ctx = RowTransformCtx {
-            column,
-            entity_key_column,
-            key_row,
-            batch_rows,
-            entity_key,
-            date_ref,
-            entity_links,
-            date_offsets: date_offsets.as_deref_mut(),
-            linked_fake_seeds: linked_fake_seeds.as_deref_mut(),
-            scratch: &mut scratch,
-            #[cfg(test)]
-            date_shift_stats: date_shift_stats.as_deref_mut(),
-            #[cfg(test)]
-            fake_seed_stats: fake_seed_stats.as_deref_mut(),
-        };
-
-        row_out.clear();
-        let matched = apply_ordered_regex_rules(
-            raw,
-            compiled,
-            replace_all,
-            &mut capture_locs,
-            &mut ctx,
-            &mut row_out,
-        )?;
-        if matched {
-            builder.append_value(row_out.as_str());
-        } else {
-            match on_no_match {
-                NoMatchFallback::Null => builder.append_null(),
-                NoMatchFallback::Keep => builder.append_value(raw),
-                NoMatchFallback::Redact => {
-                    redact_str_into(raw, '*', 0, &mut row_out);
-                    builder.append_value(row_out.as_str());
-                }
-                NoMatchFallback::FailRun => {
-                    row_out.zeroize();
-                    return Err(DeidError::RegexNoMatch {
-                        column: column.to_owned(),
-                        row_index: key_row,
-                    });
+    run_composite_string_array(
+        column,
+        array,
+        "regex_mask",
+        24,
+        exec_ctx,
+        |_row_idx, raw, ctx, sink| {
+            row_out.clear();
+            let matched = apply_ordered_regex_rules(
+                raw,
+                compiled,
+                replace_all,
+                &mut capture_locs,
+                ctx,
+                &mut row_out,
+            )?;
+            if matched {
+                sink.append_value(row_out.as_str());
+            } else {
+                match on_no_match {
+                    NoMatchFallback::Null => sink.append_null(),
+                    NoMatchFallback::Keep => sink.append_value(raw),
+                    NoMatchFallback::Redact => {
+                        redact_str_into(raw, '*', 0, &mut row_out);
+                        sink.append_value(row_out.as_str());
+                    }
+                    NoMatchFallback::FailRun => {
+                        row_out.zeroize();
+                        return Err(DeidError::RegexNoMatch {
+                            column: column.to_owned(),
+                            row_index: ctx.key_row,
+                        });
+                    }
                 }
             }
-        }
-        row_out.zeroize();
-    }
-
-    Ok(Arc::new(builder.finish()))
+            row_out.zeroize();
+            Ok(())
+        },
+    )
 }
 
 fn apply_ordered_regex_rules<'a>(

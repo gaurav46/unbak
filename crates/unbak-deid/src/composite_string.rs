@@ -1,0 +1,254 @@
+//! Shared execution plumbing for composite string-masking rules (`regex_mask`, `json_mask`,
+//! `xml_mask`).
+//!
+//! Centralizes borrowed per-batch execution context, standalone cache/length setup, Arrow
+//! `Utf8`/`LargeUtf8` type dispatch, null pass-through, `key_row` lookup, and [`RowTransformCtx`]
+//! assembly so composite string masks share one implementation without duplicating driver layers.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use arrow_array::builder::GenericStringBuilder;
+use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
+use arrow_schema::DataType;
+use unbak_core::Sensitive;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+
+use crate::character_scramble::ScrambleScratch;
+#[cfg(test)]
+use crate::date_shift::DateShiftLookupStats;
+use crate::date_shift::{DateOffsetCacheKey, DateShiftRef};
+use crate::downcast;
+use crate::entity::{EntityKeyColumn, EntityLinkMap};
+use crate::error::{DeidError, Result};
+#[cfg(test)]
+use crate::fake::FakeSeedLookupStats;
+use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey};
+use crate::tokenize::FpeScratch;
+
+/// Ephemeral per-batch scratch buffers reused across all rows and leaves of a composite string
+/// column transformation. Automatically zeroized on drop.
+#[derive(Default, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct SemiStructuredScratch {
+    pub(crate) fpe: FpeScratch,
+    pub(crate) scramble: ScrambleScratch,
+    pub(crate) out_buf: String,
+    pub(crate) serialize_buf: String,
+}
+
+/// Borrowed per-row transformation context passed to leaf scalar masking helpers inside composite
+/// string rules (`regex_mask`, `json_mask`, `xml_mask`).
+pub(crate) struct RowTransformCtx<'a, 'b> {
+    pub(crate) column: &'b str,
+    pub(crate) entity_key_column: Option<&'a str>,
+    pub(crate) key_row: usize,
+    pub(crate) batch_rows: usize,
+    pub(crate) entity_key: Option<&'b str>,
+    pub(crate) date_ref: DateShiftRef,
+    pub(crate) entity_links: Option<&'b EntityLinkMap>,
+    pub(crate) date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
+    pub(crate) linked_fake_seeds:
+        Option<&'b mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
+    pub(crate) scratch: &'b mut SemiStructuredScratch,
+    #[cfg(test)]
+    pub(crate) date_shift_stats: Option<&'b mut DateShiftLookupStats>,
+    #[cfg(test)]
+    pub(crate) fake_seed_stats: Option<&'b mut FakeSeedLookupStats>,
+}
+
+/// Borrowed per-batch execution context shared across composite string-masking drivers.
+pub(crate) struct CompositeStringExecCtx<'a, 'b> {
+    pub(crate) entity_key_column: Option<&'a str>,
+    pub(crate) entity_keys: Option<&'b EntityKeyColumn<'b>>,
+    pub(crate) row_indices: Option<&'b [usize]>,
+    pub(crate) batch_rows: usize,
+    pub(crate) date_ref: DateShiftRef,
+    pub(crate) entity_links: Option<&'b EntityLinkMap>,
+    pub(crate) date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
+    pub(crate) linked_fake_seeds:
+        Option<&'b mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
+    #[cfg(test)]
+    pub(crate) date_shift_stats: Option<&'b mut DateShiftLookupStats>,
+    #[cfg(test)]
+    pub(crate) fake_seed_stats: Option<&'b mut FakeSeedLookupStats>,
+}
+
+/// Type-erased row output sink backed by an Arrow [`GenericStringBuilder`].
+pub(crate) trait StringRowSink {
+    fn append_null(&mut self);
+    fn append_value(&mut self, value: &str);
+}
+
+impl<O: OffsetSizeTrait> StringRowSink for GenericStringBuilder<O> {
+    fn append_null(&mut self) {
+        Self::append_null(self);
+    }
+
+    fn append_value(&mut self, value: &str) {
+        Self::append_value(self, value);
+    }
+}
+
+/// Validate standalone `entity_keys` length, compile the rule plan, initialize local per-batch
+/// caches, and execute a compiled composite string-masking driver.
+pub(crate) fn run_standalone_composite_string<P, C, E>(
+    column: &str,
+    array: &dyn Array,
+    entity_keys: Option<&[Option<Sensitive<String>>]>,
+    date_ref: i32,
+    entity_links: Option<&EntityLinkMap>,
+    compile: C,
+    execute: E,
+) -> Result<ArrayRef>
+where
+    C: FnOnce() -> Result<P>,
+    E: for<'a> FnOnce(&'a P, CompositeStringExecCtx<'a, '_>) -> Result<ArrayRef>,
+{
+    let n = array.len();
+    let key_col = entity_keys.map(EntityKeyColumn::from_slice);
+    if let Some(ref ek) = key_col
+        && ek.len() != n
+    {
+        return Err(DeidError::LengthMismatch {
+            column: column.to_owned(),
+            expected: n,
+            actual: ek.len(),
+        });
+    }
+
+    let compiled = compile()?;
+    let date_shift_ref = DateShiftRef::from_reference_date_days(date_ref);
+    let mut local_date_offsets = BTreeMap::new();
+    let mut local_linked_fake_seeds = BTreeMap::new();
+    let (ek_col_name, date_offsets_opt, linked_fake_seeds_opt) = if key_col.is_some() {
+        (
+            Some(""),
+            Some(&mut local_date_offsets),
+            Some(&mut local_linked_fake_seeds),
+        )
+    } else {
+        (None, None, None)
+    };
+    let exec_ctx = CompositeStringExecCtx {
+        entity_key_column: ek_col_name,
+        entity_keys: key_col.as_ref(),
+        row_indices: None,
+        batch_rows: n,
+        date_ref: date_shift_ref,
+        entity_links,
+        date_offsets: date_offsets_opt,
+        linked_fake_seeds: linked_fake_seeds_opt,
+        #[cfg(test)]
+        date_shift_stats: None,
+        #[cfg(test)]
+        fake_seed_stats: None,
+    };
+    execute(&compiled, exec_ctx)
+}
+
+/// Validate `entity_keys`/`row_indices` lengths, dispatch Arrow `Utf8` and `LargeUtf8` arrays,
+/// pass through nulls, assemble [`RowTransformCtx`], and invoke `mask_row` for each non-null cell.
+pub(crate) fn run_composite_string_array<'a, F>(
+    column: &str,
+    array: &dyn Array,
+    operation: &'static str,
+    bytes_per_row_hint: usize,
+    exec_ctx: CompositeStringExecCtx<'a, '_>,
+    mask_row: F,
+) -> Result<ArrayRef>
+where
+    F: FnMut(usize, &str, &mut RowTransformCtx<'a, '_>, &mut dyn StringRowSink) -> Result<()>,
+{
+    let n = array.len();
+    if let Some(ek) = exec_ctx.entity_keys {
+        let actual = exec_ctx
+            .row_indices
+            .map_or_else(|| ek.len(), <[usize]>::len);
+        if actual != n {
+            return Err(DeidError::LengthMismatch {
+                column: column.to_owned(),
+                expected: n,
+                actual,
+            });
+        }
+    }
+
+    match array.data_type() {
+        DataType::Utf8 => run_composite_string_array_typed::<i32, _>(
+            column,
+            array,
+            operation,
+            bytes_per_row_hint,
+            exec_ctx,
+            mask_row,
+        ),
+        DataType::LargeUtf8 => run_composite_string_array_typed::<i64, _>(
+            column,
+            array,
+            operation,
+            bytes_per_row_hint,
+            exec_ctx,
+            mask_row,
+        ),
+        other => Err(DeidError::UnsupportedType {
+            column: column.to_owned(),
+            operation,
+            data_type: format!("{other:?}"),
+        }),
+    }
+}
+
+fn run_composite_string_array_typed<'a, O, F>(
+    column: &str,
+    array: &dyn Array,
+    operation: &'static str,
+    bytes_per_row_hint: usize,
+    mut exec_ctx: CompositeStringExecCtx<'a, '_>,
+    mut mask_row: F,
+) -> Result<ArrayRef>
+where
+    O: OffsetSizeTrait,
+    F: FnMut(usize, &str, &mut RowTransformCtx<'a, '_>, &mut dyn StringRowSink) -> Result<()>,
+{
+    let typed = downcast::<GenericStringArray<O>>(array, column, operation)?;
+    let n = typed.len();
+    let mut builder =
+        GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(bytes_per_row_hint));
+    let mut scratch = SemiStructuredScratch::default();
+
+    for i in 0..n {
+        if typed.is_null(i) {
+            builder.append_null();
+            continue;
+        }
+
+        let key_row = exec_ctx
+            .row_indices
+            .and_then(|rows| rows.get(i).copied())
+            .unwrap_or(i);
+        let entity_key = exec_ctx.entity_keys.and_then(|ek| ek.get(key_row));
+        let val = Sensitive::new(typed.value(i));
+        let raw = val.expose_secret();
+
+        let mut row_ctx = RowTransformCtx {
+            column,
+            entity_key_column: exec_ctx.entity_key_column,
+            key_row,
+            batch_rows: exec_ctx.batch_rows,
+            entity_key,
+            date_ref: exec_ctx.date_ref,
+            entity_links: exec_ctx.entity_links,
+            date_offsets: exec_ctx.date_offsets.as_deref_mut(),
+            linked_fake_seeds: exec_ctx.linked_fake_seeds.as_deref_mut(),
+            scratch: &mut scratch,
+            #[cfg(test)]
+            date_shift_stats: exec_ctx.date_shift_stats.as_deref_mut(),
+            #[cfg(test)]
+            fake_seed_stats: exec_ctx.fake_seed_stats.as_deref_mut(),
+        };
+
+        mask_row(i, raw, &mut row_ctx, &mut builder)?;
+    }
+
+    Ok(Arc::new(builder.finish()))
+}
