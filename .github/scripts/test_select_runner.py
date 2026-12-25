@@ -364,21 +364,30 @@ class CiWorkflowRoutingTest(unittest.TestCase):
             "${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}",
         )
 
-        container_steps = jobs["containers"]["steps"]
+        containers_job = jobs["containers"]
+        self.assertEqual(containers_job["name"], "Containers · build")
+        self.assertNotIn("strategy", containers_job)
+        container_steps = containers_job["steps"]
         build_push_steps = [
             step
             for step in container_steps
             if str(step.get("uses", "")).startswith("docker/build-push-action@")
         ]
-        self.assertEqual(len(build_push_steps), 1)
-        self.assertEqual(
-            build_push_steps[0]["with"]["cache-from"],
-            "type=gha,scope=ci-containers",
-        )
-        self.assertEqual(
-            build_push_steps[0]["with"]["cache-to"],
-            "${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=ci-containers' || '' }}",
-        )
+        self.assertEqual(len(build_push_steps), 2)
+        expected_targets = [
+            ("unbak-server", "ci-unbak-server"),
+            ("unbak-worker", "ci-unbak-worker"),
+        ]
+        for step, (target, scope) in zip(build_push_steps, expected_targets):
+            self.assertEqual(step["with"]["target"], target)
+            self.assertEqual(
+                step["with"]["cache-from"],
+                f"type=gha,scope={scope}",
+            )
+            self.assertEqual(
+                step["with"]["cache-to"],
+                f"${{{{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope={scope}' || '' }}}}",
+            )
 
         for job_name in ("helm", "workflows"):
             for step in jobs[job_name]["steps"]:
