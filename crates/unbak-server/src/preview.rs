@@ -50,6 +50,70 @@ pub const DEFAULT_PREVIEW_REDACT_KEEP_LAST: usize = 4;
 /// Default numeric bucket width for `generalize` previews on numeric columns.
 pub const DEFAULT_PREVIEW_BUCKET_WIDTH: i64 = 10;
 
+fn is_redacted_placeholder(value: &str) -> bool {
+    if matches!(
+        value,
+        "<redacted:date>" | "<redacted:timestamp>" | "<redacted:scalar>"
+    ) {
+        return true;
+    }
+    let Some(inner) = value.strip_prefix("<redacted:") else {
+        return false;
+    };
+    let Some(digits) = inner
+        .strip_suffix(" chars>")
+        .or_else(|| inner.strip_suffix(" bytes>"))
+    else {
+        return false;
+    };
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Mask a cached preview cell fail-closed using [`unbak_classify::SampleMasker::mask_value`]
+/// unless it is already an exact `<redacted:...>` placeholder.
+pub(crate) fn mask_cached_cell_if_needed(
+    masker: &unbak_classify::SampleMasker,
+    value: &str,
+    label: ClassificationLabel,
+) -> String {
+    if is_redacted_placeholder(value) {
+        return value.to_owned();
+    }
+    masker.mask_value(&Sensitive::new(value), label)
+}
+
+/// Mask every non-null cell in `rows` (bounded by [`MAX_PREVIEW_ROWS`]) for any column whose
+/// effective classification in `classifications` is missing or non-`Public`.
+pub(crate) fn mask_table_rows_for_classifications(
+    columns: &[String],
+    rows: &mut [Vec<Option<String>>],
+    classifications: &BTreeMap<String, ClassificationLabel>,
+) {
+    let masker = unbak_classify::SampleMasker::new();
+    let col_mask_labels: Vec<Option<ClassificationLabel>> = columns
+        .iter()
+        .map(|col_name| match classifications.get(col_name).copied() {
+            Some(ClassificationLabel::Public) => None,
+            Some(label) => Some(label),
+            None => Some(ClassificationLabel::Confidential),
+        })
+        .collect();
+
+    if col_mask_labels.iter().all(Option::is_none) {
+        return;
+    }
+
+    for row in rows.iter_mut().take(MAX_PREVIEW_ROWS) {
+        for (ci, mask_label) in col_mask_labels.iter().enumerate() {
+            if let Some(label) = mask_label
+                && let Some(Some(cell)) = row.get_mut(ci)
+            {
+                *cell = mask_cached_cell_if_needed(&masker, cell, *label);
+            }
+        }
+    }
+}
+
 /// Catalog metadata and cached samples loaded from [`crate::store::MetadataStore`] for a preview.
 #[derive(Debug)]
 pub struct PolicyPreviewContext {
@@ -437,7 +501,8 @@ fn execute_row_aligned_preview(
     target_columns: &[&PolicyColumnRule],
     row_filter_trimmed: Option<&str>,
 ) -> Result<PolicyPreviewResponse> {
-    let (sample_source, source_col_names, source_rows) = resolve_source_table_rows(ctx, table_rule);
+    let (sample_source, source_col_names, source_rows) =
+        resolve_source_table_rows(ctx, table_rule, req.use_unmasked);
     let total_cached_rows = source_rows.len();
 
     let source_col_index: BTreeMap<&str, usize> = source_col_names
@@ -877,12 +942,20 @@ fn execute_row_aligned_preview(
 fn resolve_source_table_rows(
     ctx: &PolicyPreviewContext,
     table_rule: &PolicyTableRule,
+    use_unmasked: bool,
 ) -> (PreviewSampleSource, Vec<String>, Vec<Vec<Option<String>>>) {
     if let Some(ref cached) = ctx.table_rows {
         let rows_ref = cached.rows.expose_secret();
         if !rows_ref.is_empty() && !cached.columns.is_empty() {
-            let capped: Vec<Vec<Option<String>>> =
+            let mut capped: Vec<Vec<Option<String>>> =
                 rows_ref.iter().take(MAX_PREVIEW_ROWS).cloned().collect();
+            if !use_unmasked || cached.source != PreviewSampleSource::CatalogUnmasked {
+                mask_table_rows_for_classifications(
+                    &cached.columns,
+                    &mut capped,
+                    &ctx.catalog_classifications,
+                );
+            }
             return (cached.source, cached.columns.clone(), capped);
         }
     }
@@ -3764,10 +3837,12 @@ mod tests {
                 is_primary_key: false,
                 ordinal: 5,
                 unsupported_reason: None,
-                classification_label: None,
+                classification_label: Some("public".to_owned()),
                 description: None,
             },
         );
+        ctx.catalog_classifications
+            .insert("state".to_owned(), ClassificationLabel::Public);
         ctx.catalog_columns.insert(
             "first_name".to_owned(),
             CatalogColumnDto {
@@ -4601,6 +4676,136 @@ mod tests {
                 "expected EmptyOutput warning on all-drop column {}",
                 col.column
             );
+        }
+    }
+
+    #[test]
+    fn row_aligned_preview_masks_unclassified_and_sensitive_cached_rows_when_not_unmasked() {
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        ctx.catalog_classifications.clear();
+        ctx.catalog_classifications
+            .insert("patient_id".to_owned(), ClassificationLabel::Public);
+        ctx.catalog_classifications
+            .insert("custom_note".to_owned(), ClassificationLabel::PhiDirect);
+        ctx.catalog_classifications
+            .insert("api_credential".to_owned(), ClassificationLabel::Secret);
+        ctx.catalog_classifications.insert(
+            "clinical_note".to_owned(),
+            ClassificationLabel::FreeTextPossiblePhi,
+        );
+
+        let raw_rows = vec![vec![
+            Some("1001".to_owned()),
+            Some("SYNTH-PHI-001".to_owned()),
+            Some("SYNTH-UNCLASSIFIED-002".to_owned()),
+            Some("SYNTH-CRED-003".to_owned()),
+            Some("SYNTH-FREE-TEXT-004".to_owned()),
+        ]];
+        ctx.table_rows = Some(TableCachedRows {
+            source: PreviewSampleSource::CatalogMasked,
+            columns: vec![
+                "patient_id".to_owned(),
+                "custom_note".to_owned(),
+                "unflagged_note".to_owned(),
+                "api_credential".to_owned(),
+                "clinical_note".to_owned(),
+            ],
+            rows: Sensitive::new(Zeroizing::new(raw_rows)),
+        });
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "custom_note".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Redact,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "unflagged_note".to_owned(),
+                        classification: None,
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "api_credential".to_owned(),
+                        classification: Some(ClassificationLabel::Secret),
+                        action: ColumnAction::Redact,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "clinical_note".to_owned(),
+                        classification: Some(ClassificationLabel::FreeTextPossiblePhi),
+                        action: ColumnAction::Redact,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("preview succeeds");
+        let row0 = &resp.rows[0].cells;
+        assert_eq!(row0["patient_id"].input.as_deref(), Some("1001"));
+        assert_eq!(
+            row0["custom_note"].input.as_deref(),
+            Some("<redacted:13 chars>")
+        );
+        assert_eq!(
+            row0["unflagged_note"].input.as_deref(),
+            Some("<redacted:22 chars>")
+        );
+        assert_eq!(
+            row0["api_credential"].input.as_deref(),
+            Some("<redacted:14 chars>")
+        );
+        assert_eq!(
+            row0["clinical_note"].input.as_deref(),
+            Some("<redacted:19 chars>")
+        );
+
+        for col in &resp.columns {
+            if col.column != "patient_id" {
+                assert!(
+                    col.samples.iter().all(|s| !s.input.starts_with("SYNTH-")),
+                    "column `{}` leaked raw value: {:?}",
+                    col.column,
+                    col.samples
+                );
+            }
         }
     }
 }
