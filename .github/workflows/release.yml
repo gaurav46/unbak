@@ -96,24 +96,28 @@ jobs:
             bin_ext: ""
             include_server_worker: true
             use_zigbuild: true
+            glibc_version: "2.36"
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
             archive_ext: tar.gz
             bin_ext: ""
             include_server_worker: true
             use_zigbuild: true
+            glibc_version: "2.36"
           - target: aarch64-apple-darwin
             os: macos-latest
             archive_ext: tar.gz
             bin_ext: ""
             include_server_worker: true
             use_zigbuild: false
+            glibc_version: ""
           - target: x86_64-pc-windows-gnu
             os: ubuntu-latest
             archive_ext: zip
             bin_ext: ".exe"
             include_server_worker: false
             use_zigbuild: true
+            glibc_version: ""
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -141,6 +145,7 @@ jobs:
           BIN_EXT: ${{ matrix.bin_ext }}
           INCLUDE_SERVER_WORKER: ${{ matrix.include_server_worker }}
           USE_ZIGBUILD: ${{ matrix.use_zigbuild }}
+          GLIBC_VERSION: ${{ matrix.glibc_version }}
         run: |
           set -euo pipefail
           bins=(unbak)
@@ -148,9 +153,14 @@ jobs:
             bins+=(unbak-server unbak-worker)
           fi
 
+          zigbuild_target="$TARGET"
+          if [ -n "$GLIBC_VERSION" ]; then
+            zigbuild_target="${TARGET}.${GLIBC_VERSION}"
+          fi
+
           for bin in "${bins[@]}"; do
             if [ "$USE_ZIGBUILD" = "true" ]; then
-              cargo zigbuild --release --locked --target "$TARGET" --bin "$bin"
+              cargo zigbuild --release --locked --target "$zigbuild_target" --bin "$bin"
             else
               cargo build --release --locked --target "$TARGET" --bin "$bin"
             fi
@@ -227,9 +237,9 @@ jobs:
 
   build-containers:
     name: Build container (${{ matrix.image }})
-    needs: prepare
+    needs: [prepare, build-binaries]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 15
     permissions:
       contents: read
     strategy:
@@ -242,22 +252,65 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Prepare OCI and SBOM output directories
-        run: mkdir -p oci-out sbom-out
+      - name: Download Linux amd64 binary archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary-x86_64-unknown-linux-gnu-${{ matrix.image }}
+          path: release-archives/amd64
+      - name: Download Linux arm64 binary archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: binary-aarch64-unknown-linux-gnu-${{ matrix.image }}
+          path: release-archives/arm64
+      - name: Extract, strip, and stage release binaries
+        env:
+          IMAGE: ${{ matrix.image }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          if command -v llvm-strip >/dev/null 2>&1; then
+            strip_amd64="llvm-strip"
+            strip_arm64="llvm-strip"
+          else
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends binutils-aarch64-linux-gnu
+            strip_amd64="strip"
+            strip_arm64="aarch64-linux-gnu-strip"
+          fi
+
+          mkdir -p oci-out sbom-out release-context/linux/amd64 release-context/linux/arm64
+
+          for arch in amd64 arm64; do
+            archives=(release-archives/"${arch}"/*.tar.gz)
+            if [ "${#archives[@]}" -ne 1 ]; then
+              echo "::error::Expected 1 release archive for ${IMAGE} (${arch}), found ${#archives[@]}"
+              exit 1
+            fi
+            dest="release-context/linux/${arch}"
+            tar -xzf "${archives[0]}" -C "$dest" "$IMAGE"
+            if [ ! -f "${dest}/${IMAGE}" ]; then
+              echo "::error::Expected extracted binary at ${dest}/${IMAGE}"
+              exit 1
+            fi
+            if [ "$arch" = "amd64" ]; then
+              "$strip_amd64" "${dest}/${IMAGE}"
+            else
+              "$strip_arm64" "${dest}/${IMAGE}"
+            fi
+            chmod 0755 "${dest}/${IMAGE}"
+          done
       - name: Build multi-arch OCI archive
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          context: .
+          context: release-context
+          file: Dockerfile.release
           target: ${{ matrix.image }}
           platforms: linux/amd64,linux/arm64
           push: false
           provenance: false
           sbom: false
           outputs: type=oci,dest=oci-out/${{ matrix.image }}.tar
-          cache-from: type=gha,scope=release-${{ matrix.image }}
-          cache-to: type=gha,mode=max,scope=release-${{ matrix.image }}
       - name: Generate container SBOM from OCI archive
         uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
