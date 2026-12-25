@@ -40751,7 +40751,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[tokio::test]
     async fn pipeline_sync_summary_handles_multi_partition_tables_error_precedence_and_ordering() {
         let store = InMemoryStore::new();
         let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;

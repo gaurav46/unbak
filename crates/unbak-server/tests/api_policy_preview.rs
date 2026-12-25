@@ -1502,7 +1502,6 @@ async fn preview_xml_mask_drop_enforces_text_and_root_paths() {
 }
 
 #[tokio::test]
-#[tokio::test]
 async fn unmasked_preview_audits_and_projects_all_accessed_columns() {
     let h = setup_harness().await;
     let uri = format!("/api/policies/{}/preview", h.policy_id);
