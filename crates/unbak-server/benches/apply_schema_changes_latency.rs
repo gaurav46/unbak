@@ -41,7 +41,7 @@ const MERGE_TABLES: usize = 50;
 const ITERATIONS: usize = 5;
 
 async fn mk_user(store: &InMemoryStore, username: &str, roles: Vec<Role>) -> AuthUser {
-    let pw = secret_string("synthetic-pw-123");
+    let pw = secret_string(format!("pw-{}", Uuid::new_v4()));
     let hash = hash_password_async(pw).await.expect("hash");
     let profile = store
         .create_user(NewUser {

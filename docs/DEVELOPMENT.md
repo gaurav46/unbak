@@ -488,6 +488,7 @@ cargo bench -p unbak-deid --bench deid_batch_throughput
 cargo bench -p unbak-deid --bench deid_throughput_50k
 cargo bench -p unbak-policy --bench predicate_throughput
 cargo bench -p unbak-server --bench active_runs_latency
+cargo bench -p unbak-server --bench apply_schema_changes_latency
 cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
 cargo bench -p unbak-server --bench notification_routing_contention

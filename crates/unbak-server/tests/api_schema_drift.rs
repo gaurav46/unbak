@@ -1355,7 +1355,7 @@ async fn apply_schema_changes_preserves_order_hash_row_overrides_and_remove_read
         &app,
         &store,
         "admin.order",
-        "SyntheticPass!1234",
+        &format!("pw-{}", Uuid::new_v4()),
         vec![Role::Admin],
     )
     .await;
@@ -1363,7 +1363,7 @@ async fn apply_schema_changes_preserves_order_hash_row_overrides_and_remove_read
         &app,
         &store,
         "steward.order",
-        "SyntheticPass!1234",
+        &format!("pw-{}", Uuid::new_v4()),
         vec![Role::DataSteward],
     )
     .await;
@@ -1371,7 +1371,7 @@ async fn apply_schema_changes_preserves_order_hash_row_overrides_and_remove_read
         &app,
         &store,
         "approver.order",
-        "SyntheticPass!1234",
+        &format!("pw-{}", Uuid::new_v4()),
         vec![Role::Approver],
     )
     .await;
@@ -1379,7 +1379,7 @@ async fn apply_schema_changes_preserves_order_hash_row_overrides_and_remove_read
         &app,
         &store,
         "operator.order",
-        "SyntheticPass!1234",
+        &format!("pw-{}", Uuid::new_v4()),
         vec![Role::Operator],
     )
     .await;
