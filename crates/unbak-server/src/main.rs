@@ -1787,6 +1787,34 @@ mod tests {
             Some("https://console.example.com")
         );
 
+        // 1b. Valid host:port and IPv6 origins are accepted and normalized.
+        for (raw, expected) in [
+            (
+                "https://console.example.com:8443/",
+                "https://console.example.com:8443",
+            ),
+            ("http://[::1]:5173/", "http://[::1]:5173"),
+            ("https://[2001:db8::1]", "https://[2001:db8::1]"),
+        ] {
+            let valid_args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--public-url",
+                raw,
+            ])
+            .expect("parse valid --public-url");
+            let valid_built = build_app_components_with_store_init_and_env(
+                &valid_args,
+                CancellationToken::new(),
+                || Ok(InMemoryStore::new()),
+                StorageEnvPresence::default(),
+            )
+            .await
+            .unwrap_or_else(|err| panic!("valid --public-url `{raw}` should succeed: {err}"));
+            assert_eq!(valid_built.public_url.as_deref(), Some(expected));
+        }
+
         // 2. UNBAK_PUBLIC_URL fallback works when --public-url is omitted.
         let bare_args =
             ServerArgs::try_parse_from(["unbak-server", "--bind", "127.0.0.1:0"]).expect("parse");
@@ -1846,6 +1874,15 @@ mod tests {
             "ftp://console.example.com",
             "javascript:alert(1)",
             "https://",
+            "https://:8080",
+            "https://console.example.com:",
+            "https://console.example.com:notaport",
+            "https://console.example.com:0",
+            "https://console.example.com:99999",
+            "https://console.example.com\\evil",
+            "https://console\"example.com",
+            "https://[::1",
+            "https://[::1]:notaport",
             "https://console.example.com/app",
             "https://console.example.com?foo=bar",
             "https://console.example.com#section",

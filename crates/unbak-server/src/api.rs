@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
 use axum::http::request::Parts;
+use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post, put};
@@ -1354,7 +1355,8 @@ async fn create_user(
 /// Validate and normalize a console origin (`http://` or `https://` scheme + `host[:port]`).
 ///
 /// Strips trailing slashes and rejects empty values, values longer than 256 bytes, whitespace,
-/// control characters, embedded paths, queries, fragments, and userinfo (`@`).
+/// control characters, embedded paths, backslashes (`\`), queries, fragments, userinfo (`@`),
+/// empty hosts, trailing colons, and invalid or out-of-range ports (`1..=65535`).
 #[must_use]
 pub fn normalize_console_origin(raw: &str) -> Option<String> {
     if raw.is_empty() || raw.len() > 256 || raw.chars().any(|c| c.is_control() || c.is_whitespace())
@@ -1367,11 +1369,31 @@ pub fn normalize_console_origin(raw: &str) -> Option<String> {
         .or_else(|| normalized.strip_prefix("http://"))?;
     if rest.is_empty()
         || rest.contains('/')
+        || rest.contains('\\')
         || rest.contains('?')
         || rest.contains('#')
         || rest.contains('@')
+        || rest.ends_with(':')
     {
         return None;
+    }
+    let authority = Authority::try_from(rest).ok()?;
+    let host = authority.host();
+    if host.is_empty() {
+        return None;
+    }
+    if host.starts_with('[') {
+        if !host.ends_with(']') {
+            return None;
+        }
+    } else if host.contains(':') || host.contains('[') || host.contains(']') {
+        return None;
+    }
+    if rest.len() != host.len() {
+        let port = authority.port_u16()?;
+        if port == 0 {
+            return None;
+        }
     }
     Some(normalized.to_owned())
 }

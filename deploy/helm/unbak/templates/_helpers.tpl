@@ -169,6 +169,55 @@ Enforce server runtime guards while InMemoryStore is the active backend:
 {{- if and .Values.server.bootstrap.worker.existingSecretName (not .Values.server.bootstrap.worker.user) -}}
 {{- fail "server.bootstrap.worker.user must not be empty when server.bootstrap.worker.existingSecretName is set" -}}
 {{- end -}}
+{{- $rawPublicUrl := .Values.server.publicUrl -}}
+{{- if not (kindIs "invalid" $rawPublicUrl) -}}
+  {{- if not (kindIs "string" $rawPublicUrl) -}}
+    {{- fail "Invalid server.publicUrl: must be a string containing an http:// or https:// origin (host[:port])" -}}
+  {{- end -}}
+  {{- if ne $rawPublicUrl "" -}}
+    {{- if or (gt (len $rawPublicUrl) 256) (regexMatch "[\\s\\x00-\\x1f\\x7f]" $rawPublicUrl) -}}
+      {{- fail "Invalid server.publicUrl: must be at most 256 bytes and must not contain whitespace or control characters" -}}
+    {{- end -}}
+    {{- $normalizedPublicUrl := regexReplaceAll "/+$" $rawPublicUrl "" -}}
+    {{- $publicUrlRest := "" -}}
+    {{- if hasPrefix "https://" $normalizedPublicUrl -}}
+      {{- $publicUrlRest = trimPrefix "https://" $normalizedPublicUrl -}}
+    {{- else if hasPrefix "http://" $normalizedPublicUrl -}}
+      {{- $publicUrlRest = trimPrefix "http://" $normalizedPublicUrl -}}
+    {{- else -}}
+      {{- fail "Invalid server.publicUrl: must start with http:// or https://" -}}
+    {{- end -}}
+    {{- if or (eq $publicUrlRest "") (contains "/" $publicUrlRest) (contains "\\" $publicUrlRest) (contains "?" $publicUrlRest) (contains "#" $publicUrlRest) (contains "@" $publicUrlRest) (hasSuffix ":" $publicUrlRest) -}}
+      {{- fail "Invalid server.publicUrl: must contain only scheme + host[:port] without path, query, fragment, userinfo, backslash, or trailing colon" -}}
+    {{- end -}}
+    {{- $publicUrlPort := "" -}}
+    {{- if hasPrefix "[" $publicUrlRest -}}
+      {{- if not (regexMatch "^\\[[0-9A-Fa-f:.]+\\](:[0-9]+)?$" $publicUrlRest) -}}
+        {{- fail "Invalid server.publicUrl: malformed IPv6 authority" -}}
+      {{- end -}}
+      {{- if contains "]:" $publicUrlRest -}}
+        {{- $publicUrlPort = index (splitList "]:" $publicUrlRest) 1 -}}
+      {{- end -}}
+    {{- else -}}
+      {{- $authorityParts := splitList ":" $publicUrlRest -}}
+      {{- if gt (len $authorityParts) 2 -}}
+        {{- fail "Invalid server.publicUrl: invalid host[:port] authority" -}}
+      {{- end -}}
+      {{- $publicUrlHost := index $authorityParts 0 -}}
+      {{- if or (eq $publicUrlHost "") (not (regexMatch "^[A-Za-z0-9._-]+$" $publicUrlHost)) -}}
+        {{- fail "Invalid server.publicUrl: invalid host" -}}
+      {{- end -}}
+      {{- if eq (len $authorityParts) 2 -}}
+        {{- $publicUrlPort = index $authorityParts 1 -}}
+      {{- end -}}
+    {{- end -}}
+    {{- if ne $publicUrlPort "" -}}
+      {{- if or (not (regexMatch "^[1-9][0-9]{0,4}$" $publicUrlPort)) (gt (int64 $publicUrlPort) (int64 65535)) -}}
+        {{- fail "Invalid server.publicUrl: port must be an integer between 1 and 65535" -}}
+      {{- end -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
 {{- end }}
 
 {{/*

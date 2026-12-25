@@ -461,6 +461,20 @@ def verify_custom_overrides(server_flags: set[str], worker_flags: set[str]) -> N
     worker_volumes = {v["name"]: v for v in worker["spec"]["template"]["spec"]["volumes"]}
     assert worker_volumes["worker-auth"]["secret"]["items"] == [{"key": "token", "path": "token"}]
 
+    # Positive server.publicUrl variants (trailing slash, explicit port, IPv6)
+    for public_url in (
+        "https://console.example.com/",
+        "https://console.example.com:8443",
+        "http://[::1]:5173/",
+        "https://[2001:db8::1]",
+    ):
+        public_url_docs = render_chart([f"server.publicUrl={public_url}"])
+        public_url_server = find_deployment(public_url_docs, "-server")
+        public_url_args = public_url_server["spec"]["template"]["spec"]["containers"][0]["args"]
+        assert f"--public-url={public_url}" in public_url_args, (
+            f"expected --public-url={public_url} in server args: {public_url_args}"
+        )
+
     # tokenFile mode without a dedicated worker account renders no bootstrap-worker flags
     token_only_docs = render_chart(
         [
@@ -648,6 +662,31 @@ def verify_fail_closed_guards() -> None:
         ["worker.auth.mode=static"],
         "Invalid worker.auth.mode",
     )
+    # server.publicUrl validation (whitespace-only, non-string, malformed origins/ports)
+    for bad_public_url in (
+        "   ",
+        "true",
+        "12345",
+        "ftp://console.example.com",
+        "https://",
+        "https://:8080",
+        "https://console.example.com:",
+        "https://console.example.com:notaport",
+        "https://console.example.com:0",
+        "https://console.example.com:65536",
+        "https://console.example.com:99999",
+        r"https://console.example.com\\evil",
+        'https://console"example.com',
+        "https://[::1",
+        "https://console.example.com/app",
+        "https://console.example.com?foo=bar",
+        "https://console.example.com#section",
+        "https://user:pass@console.example.com",
+    ):
+        render_chart_expect_failure(
+            [f"server.publicUrl={bad_public_url}"],
+            "Invalid server.publicUrl",
+        )
 
 
 def verify_network_policy_render() -> None:
