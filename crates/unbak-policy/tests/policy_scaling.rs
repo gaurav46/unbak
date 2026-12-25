@@ -52,11 +52,13 @@ fn build_synthetic_catalog(
                 name: "id".to_owned(),
                 rule: ColumnRule::Keep,
                 entity_override: None,
+                comment: None,
             },
             ColumnPolicy {
                 name: "label".to_owned(),
                 rule: ColumnRule::Keep,
                 entity_override: None,
+                comment: None,
             },
         ];
         let mut cls = BTreeMap::from([
@@ -76,6 +78,7 @@ fn build_synthetic_catalog(
                 name: "parent_id".to_owned(),
                 rule: ColumnRule::Keep,
                 entity_override: None,
+                comment: None,
             });
             cls.insert("parent_id".to_owned(), ClassificationLabel::Public);
         }

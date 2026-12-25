@@ -166,16 +166,22 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
   for (const wave of preview.waves) {
     const steps = [...wave.steps];
     if (wave.index > 0) {
+      const barycenterByTable = new Map<string, number>();
+      for (const step of steps) {
+        let sum = 0;
+        let count = 0;
+        for (const edge of step.incomingEdges) {
+          const pos = xOrderByTable.get(edge.fromTable);
+          if (pos !== undefined) {
+            sum += pos;
+            count += 1;
+          }
+        }
+        barycenterByTable.set(step.table, count === 0 ? Number.POSITIVE_INFINITY : sum / count);
+      }
       steps.sort((a, b) => {
-        const scoreFor = (step: SubsetPreviewStep): number => {
-          const parentPositions = step.incomingEdges
-            .map((e) => xOrderByTable.get(e.fromTable))
-            .filter((pos): pos is number => pos !== undefined);
-          if (parentPositions.length === 0) return Number.POSITIVE_INFINITY;
-          return parentPositions.reduce((acc, p) => acc + p, 0) / parentPositions.length;
-        };
-        const sa = scoreFor(a);
-        const sb = scoreFor(b);
+        const sa = barycenterByTable.get(a.table) ?? Number.POSITIVE_INFINITY;
+        const sb = barycenterByTable.get(b.table) ?? Number.POSITIVE_INFINITY;
         if (sa !== sb) return sa - sb;
         return a.table.localeCompare(b.table);
       });
@@ -229,41 +235,72 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
 
   // Sort outgoing/incoming edges per node by the opposite endpoint's X coordinate so
   // port offsets never cross unnecessarily at the node boundary.
-  const sortedOutIds = new Map<string, string[]>();
-  const sortedInIds = new Map<string, string[]>();
-
   interface RawEdge {
     id: string;
     edge: SubsetPreviewEdge;
     from: DagLayoutNode;
     to: DagLayoutNode;
+    outPortIndex: number;
+    outPortTotal: number;
+    inPortIndex: number;
+    inPortTotal: number;
   }
 
   const rawEdges: RawEdge[] = [];
+  const outEdgesByNode = new Map<string, RawEdge[]>();
+  const inEdgesByNode = new Map<string, RawEdge[]>();
+
   for (const node of nodes) {
     node.step.incomingEdges.forEach((edge, idx) => {
       const from = nodesById.get(edge.fromTable);
       if (!from) return;
       const id = `${edge.origin}:${edge.fromTable}->${edge.toTable}:${edge.constraintName}:${idx}`;
-      rawEdges.push({ id, edge, from, to: node });
+      const rawEdge: RawEdge = {
+        id,
+        edge,
+        from,
+        to: node,
+        outPortIndex: 0,
+        outPortTotal: 1,
+        inPortIndex: 0,
+        inPortTotal: 1,
+      };
+      rawEdges.push(rawEdge);
+
+      const outBucket = outEdgesByNode.get(from.id);
+      if (outBucket) {
+        outBucket.push(rawEdge);
+      } else {
+        outEdgesByNode.set(from.id, [rawEdge]);
+      }
+
+      const inBucket = inEdgesByNode.get(node.id);
+      if (inBucket) {
+        inBucket.push(rawEdge);
+      } else {
+        inEdgesByNode.set(node.id, [rawEdge]);
+      }
     });
   }
 
-  for (const node of nodes) {
-    const outs = rawEdges
-      .filter((r) => r.from.id === node.id)
-      .sort((a, b) => a.to.x - b.to.x || a.id.localeCompare(b.id));
-    sortedOutIds.set(
-      node.id,
-      outs.map((r) => r.id),
-    );
-    const ins = rawEdges
-      .filter((r) => r.to.id === node.id)
-      .sort((a, b) => a.from.x - b.from.x || a.id.localeCompare(b.id));
-    sortedInIds.set(
-      node.id,
-      ins.map((r) => r.id),
-    );
+  for (const outs of outEdgesByNode.values()) {
+    outs.sort((a, b) => a.to.x - b.to.x || a.id.localeCompare(b.id));
+    const total = outs.length;
+    for (let i = 0; i < total; i += 1) {
+      const rawEdge = outs[i]!;
+      rawEdge.outPortIndex = i;
+      rawEdge.outPortTotal = total;
+    }
+  }
+
+  for (const ins of inEdgesByNode.values()) {
+    ins.sort((a, b) => a.from.x - b.from.x || a.id.localeCompare(b.id));
+    const total = ins.length;
+    for (let i = 0; i < total; i += 1) {
+      const rawEdge = ins[i]!;
+      rawEdge.inPortIndex = i;
+      rawEdge.inPortTotal = total;
+    }
   }
 
   // Count parallel edges between the same (from, to) pair so their labels stagger vertically.
@@ -274,44 +311,42 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
     pairTotals.set(key, (pairTotals.get(key) ?? 0) + 1);
   }
 
-  const edges: DagLayoutEdge[] = rawEdges.map(({ id, edge, from, to }) => {
-    const outList = sortedOutIds.get(from.id) ?? [id];
-    const inList = sortedInIds.get(to.id) ?? [id];
-    const outIdx = Math.max(0, outList.indexOf(id));
-    const inIdx = Math.max(0, inList.indexOf(id));
+  const edges: DagLayoutEdge[] = rawEdges.map(
+    ({ id, edge, from, to, outPortIndex, outPortTotal, inPortIndex, inPortTotal }) => {
+      const startX =
+        from.x + from.width / 2 + spreadPortOffset(outPortIndex, outPortTotal, from.width * 0.55);
+      const startY = from.y + from.height;
+      const endX =
+        to.x + to.width / 2 + spreadPortOffset(inPortIndex, inPortTotal, to.width * 0.55);
+      const endY = to.y;
 
-    const startX =
-      from.x + from.width / 2 + spreadPortOffset(outIdx, outList.length, from.width * 0.55);
-    const startY = from.y + from.height;
-    const endX = to.x + to.width / 2 + spreadPortOffset(inIdx, inList.length, to.width * 0.55);
-    const endY = to.y;
+      const dy = Math.max(32, Math.abs(endY - startY) * 0.5);
+      const cx1 = startX;
+      const cy1 = startY + dy;
+      const cx2 = endX;
+      const cy2 = endY - dy;
 
-    const dy = Math.max(32, Math.abs(endY - startY) * 0.5);
-    const cx1 = startX;
-    const cy1 = startY + dy;
-    const cx2 = endX;
-    const cy2 = endY - dy;
+      const path = `M ${startX.toFixed(1)} ${startY.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`;
+      const mid = cubicBezierMidpoint(startX, startY, cx1, cy1, cx2, cy2, endX, endY);
 
-    const path = `M ${startX.toFixed(1)} ${startY.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`;
-    const mid = cubicBezierMidpoint(startX, startY, cx1, cy1, cx2, cy2, endX, endY);
+      const pairKey = `${from.id}->${to.id}`;
+      const pairTotal = pairTotals.get(pairKey) ?? 1;
+      const pairIdx = pairIndexes.get(pairKey) ?? 0;
+      pairIndexes.set(pairKey, pairIdx + 1);
+      const staggerY = pairTotal > 1 ? Math.round((pairIdx - (pairTotal - 1) / 2) * 24) : 0;
 
-    const pairKey = `${from.id}->${to.id}`;
-    const pairTotal = pairTotals.get(pairKey) ?? 1;
-    const pairIdx = pairIndexes.get(pairKey) ?? 0;
-    pairIndexes.set(pairKey, pairIdx + 1);
-    const staggerY = pairTotal > 1 ? Math.round((pairIdx - (pairTotal - 1) / 2) * 24) : 0;
-
-    return {
-      id,
-      edge,
-      fromId: from.id,
-      toId: to.id,
-      path,
-      labelX: Math.round(mid.x),
-      labelY: Math.round(mid.y) + staggerY,
-      columnLabel: formatEdgeColumnLabel(edge),
-    };
-  });
+      return {
+        id,
+        edge,
+        fromId: from.id,
+        toId: to.id,
+        path,
+        labelX: Math.round(mid.x),
+        labelY: Math.round(mid.y) + staggerY,
+        columnLabel: formatEdgeColumnLabel(edge),
+      };
+    },
+  );
 
   return {
     width,

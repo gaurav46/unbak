@@ -1,443 +1,780 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { API_BASE, apiCall, setBearerToken } from '../api/client';
 import type {
   ApplySchemaChangesToDraftRequest,
-  CatalogResponse,
-  CatalogTable,
-  ClassificationSuggestion,
+  ApplySchemaChangesToDraftResponse,
+  DriftPreviewRow,
   Policy,
-  PolicyExport,
+  PreviewSchemaChangesForDraftRequest,
+  PreviewSchemaChangesForDraftResponse,
   SchemaChange,
-  SourceSnapshot,
 } from '../api/types';
 import * as presentation from '../lib/presentation';
+import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE, SNAP_CLINICAL_FULL } from '../mocks/data';
+import { issueMockSession } from '../mocks/handlers';
+import { server } from '../mocks/server';
 import { ApplyDriftToDraftDrawer } from './ApplyDriftToDraftDrawer';
 
-const mockMutate =
-  vi.fn<
-    (
-      req: ApplySchemaChangesToDraftRequest,
-      opts?: { onSuccess?: (res: unknown) => void; onError?: (err: unknown) => void },
-    ) => void
-  >();
+const POLICY_LOWER_ID = '00000000-0000-4000-8000-000000000901';
+const POLICY_PROD_ID = '00000000-0000-4000-8000-000000000902';
 
-const BASE_SNAPSHOT: SourceSnapshot = {
-  id: 'snap-1',
-  connection_id: 'conn-1',
-  snapshot_key: 'snap-key-1',
-  discovered_at: '2026-01-01T00:00:00Z',
-};
-
-const EMPTY_CLASSIFICATIONS: readonly ClassificationSuggestion[] = [];
-
-let currentCatalog: CatalogResponse = { snapshot: BASE_SNAPSHOT, tables: [] };
-let currentPolicyVersion: PolicyExport | undefined;
-
-vi.mock('../api/hooks', () => ({
-  useCatalog: () => ({
-    data: currentCatalog,
-    isLoading: false,
-    isError: false,
-    error: null,
-    isFetching: false,
-    refetch: vi.fn(),
-  }),
-  useClassifications: () => ({
-    data: EMPTY_CLASSIFICATIONS,
-    isLoading: false,
-    isError: false,
-    error: null,
-    isFetching: false,
-    refetch: vi.fn(),
-  }),
-  usePolicyVersion: () => ({
-    data: currentPolicyVersion,
-    isLoading: false,
-    isError: false,
-    error: null,
-    isFetching: false,
-    refetch: vi.fn(),
-  }),
-  useApplySchemaChangesToDraft: () => ({ isPending: false, mutate: mockMutate }),
-}));
-
-const BASE_POLICY: Policy = {
-  id: 'pol-lower',
-  name: 'Lower-Env Clinical De-ID',
-  description: 'Lower-env clinical de-identification policy',
-  connection_id: 'conn-1',
-  sink_id: 'sink-1',
-  target_mode: 'lake',
+const LOWER_POLICY: Policy = {
+  id: POLICY_LOWER_ID,
+  name: 'clinical-lower-env',
+  description: 'Lower-env clinical de-id policy',
+  connection_id: CONN_CLINICAL,
+  sink_id: SINK_CLICKHOUSE,
   environment: 'lower-env',
+  target_mode: 'raw',
+  created_by: '00000000-0000-4000-8000-000000000002',
+  created_at: '2026-04-01T00:00:00Z',
   latest_version: 3,
-  latest_approved_version: 3,
   latest_version_state: 'approved',
-  created_by: 'steward-1',
-  created_at: '2026-01-01T00:00:00Z',
+  latest_approved_version: 3,
+  archived_at: null,
+  archived_by: null,
 };
 
-function makeTable(
-  index: number,
-  columnsPerTable: number,
-  overrides?: Partial<CatalogTable>,
-): CatalogTable {
-  return {
-    id: `tbl-id-${index}`,
-    schema_name: 'dbo',
-    table_name: `tbl_${String(index).padStart(4, '0')}`,
-    estimated_rows: 100,
-    estimated_bytes: 4096,
-    primary_key: [`col_${index}_0`],
-    foreign_keys: [],
-    columns: Array.from({ length: columnsPerTable }, (_, colIdx) => ({
-      id: `col-id-${index}-${colIdx}`,
-      name: `col_${index}_${colIdx}`,
-      ordinal: colIdx + 1,
-      native_type: 'nvarchar(100)',
-      logical_type: 'utf8',
-      nullable: true,
-      is_primary_key: colIdx === 0,
-      classification_label: colIdx === 1 ? 'pii' : 'public',
-    })),
-    ...overrides,
-  };
-}
+const PROD_POLICY: Policy = {
+  id: POLICY_PROD_ID,
+  name: 'clinical-prod-analytics',
+  description: 'Prod analytics policy',
+  connection_id: CONN_CLINICAL,
+  sink_id: SINK_CLICKHOUSE,
+  environment: 'prod-analytics',
+  target_mode: 'lake',
+  created_by: '00000000-0000-4000-8000-000000000002',
+  created_at: '2026-04-01T00:00:00Z',
+  latest_version: 2,
+  latest_version_state: 'approved',
+  latest_approved_version: 2,
+  archived_at: null,
+  archived_by: null,
+};
 
-function makeTableAddedChange(index: number, tableName?: string): SchemaChange {
+function makeChange(
+  id: string,
+  tableName: string,
+  columnName: string,
+  kind: SchemaChange['change_kind'],
+  nativeType = 'varchar(64)',
+): SchemaChange {
   return {
-    id: `chg-${index}`,
-    connection_id: 'conn-1',
-    snapshot_id: 'snap-1',
-    previous_snapshot_id: 'snap-0',
-    change_kind: 'table_added',
-    severity: 'non_breaking',
-    schema_name: 'dbo',
-    table_name: tableName ?? `tbl_${String(index).padStart(4, '0')}`,
-    column_name: null,
-    details: 'Table added in snapshot',
-    affected_policies: [],
-    affected_policy_ids: [],
-    previous_logical_type: null,
-    new_logical_type: null,
-    previous_native_type: null,
-    new_native_type: null,
+    id,
+    connection_id: CONN_CLINICAL,
+    snapshot_id: SNAP_CLINICAL_FULL,
+    previous_snapshot_id: 'snap-clinical-prev',
+    schema_name: 'public',
+    table_name: tableName,
+    column_name: columnName,
+    change_kind: kind,
+    severity: kind === 'column_removed' ? 'breaking' : 'non_breaking',
+    previous_native_type: kind === 'column_removed' ? nativeType : null,
+    new_native_type: kind === 'column_added' ? nativeType : null,
+    previous_logical_type: kind === 'column_removed' ? 'utf8' : null,
+    new_logical_type: kind === 'column_added' ? 'utf8' : null,
     status: 'unresolved',
-    resolution_note: null,
+    details: `${kind} on public.${tableName}.${columnName}`,
+    affected_policy_ids: [POLICY_CLINICAL],
+    affected_policies: [
+      {
+        policy_id: POLICY_CLINICAL,
+        policy_name: 'Clinical Lower-Env Policy',
+        policy_version: 3,
+      },
+    ],
+    detected_at: '2026-04-10T10:00:00Z',
     resolved_by: null,
     resolved_at: null,
-    detected_at: '2026-01-01T00:00:00Z',
+    resolution_note: null,
   };
 }
 
-function renderDrawer(changes: readonly SchemaChange[], policy: Policy = BASE_POLICY) {
-  const queryClient = new QueryClient();
-  return render(
+const SAMPLE_CHANGES: readonly SchemaChange[] = [
+  makeChange('ch-ssn', 'patients', 'ssn', 'column_added', 'varchar(11)'),
+  makeChange('ch-notes', 'patients', 'clinical_notes', 'column_added', 'text'),
+  makeChange('ch-secret', 'api_keys', 'signing_secret', 'column_added', 'text'),
+  makeChange('ch-username', 'users', 'username', 'column_added', 'varchar(64)'),
+  makeChange('ch-hostname', 'hosts', 'hostname', 'column_added', 'varchar(128)'),
+  makeChange('ch-first-name', 'users', 'first_name', 'column_added', 'varchar(64)'),
+  makeChange('ch-removed', 'patients', 'legacy_notes', 'column_removed', 'text'),
+];
+
+function buildServerPreview(
+  policy: Policy,
+  ids: readonly string[],
+): PreviewSchemaChangesForDraftResponse {
+  const isLower = policy.environment === 'lower-env';
+  const allRows: Record<string, DriftPreviewRow> = {
+    'ch-ssn': {
+      schema_change_id: 'ch-ssn',
+      schema_name: 'public',
+      table_name: 'patients',
+      column_name: 'ssn',
+      type_hint: 'varchar(11)',
+      change_kind: 'column_added',
+      classification: 'phi.direct',
+      default_action: 'tokenize',
+      forbidden_actions: isLower ? ['keep', 'generalize', 'cast'] : [],
+      existing_rule: null,
+      editable: true,
+    },
+    'ch-notes': {
+      schema_change_id: 'ch-notes',
+      schema_name: 'public',
+      table_name: 'patients',
+      column_name: 'clinical_notes',
+      type_hint: 'text',
+      change_kind: 'column_added',
+      classification: 'free_text_possible_phi',
+      default_action: 'drop',
+      forbidden_actions: isLower ? ['keep', 'generalize', 'cast'] : [],
+      existing_rule: null,
+      editable: true,
+    },
+    'ch-secret': {
+      schema_change_id: 'ch-secret',
+      schema_name: 'public',
+      table_name: 'api_keys',
+      column_name: 'signing_secret',
+      type_hint: 'text',
+      change_kind: 'column_added',
+      classification: 'secret',
+      default_action: 'drop',
+      forbidden_actions: isLower ? ['keep', 'redact', 'generalize', 'cast'] : [],
+      existing_rule: null,
+      editable: true,
+    },
+    'ch-username': {
+      schema_change_id: 'ch-username',
+      schema_name: 'public',
+      table_name: 'users',
+      column_name: 'username',
+      type_hint: 'varchar(64)',
+      change_kind: 'column_added',
+      classification: 'pii',
+      default_action: 'tokenize',
+      forbidden_actions: [],
+      existing_rule: null,
+      editable: true,
+    },
+    'ch-hostname': {
+      schema_change_id: 'ch-hostname',
+      schema_name: 'public',
+      table_name: 'hosts',
+      column_name: 'hostname',
+      type_hint: 'varchar(128)',
+      change_kind: 'column_added',
+      classification: 'pii',
+      default_action: 'tokenize',
+      forbidden_actions: [],
+      existing_rule: null,
+      editable: true,
+    },
+    'ch-first-name': {
+      schema_change_id: 'ch-first-name',
+      schema_name: 'public',
+      table_name: 'users',
+      column_name: 'first_name',
+      type_hint: 'varchar(64)',
+      change_kind: 'column_added',
+      classification: 'pii',
+      default_action: isLower ? 'fake' : 'tokenize',
+      forbidden_actions: [],
+      existing_rule: null,
+      editable: true,
+    },
+    'ch-removed': {
+      schema_change_id: 'ch-removed',
+      schema_name: 'public',
+      table_name: 'patients',
+      column_name: 'legacy_notes',
+      type_hint: 'text',
+      change_kind: 'column_removed',
+      classification: 'phi.direct',
+      default_action: null,
+      forbidden_actions: [],
+      existing_rule: {
+        column: 'legacy_notes',
+        classification: 'phi.direct',
+        action: 'tokenize',
+        entity_type: null,
+        key_name: null,
+      },
+      editable: false,
+    },
+  };
+  return {
+    policy_id: policy.id,
+    policy_name: policy.name,
+    environment: policy.environment,
+    base_version: policy.latest_approved_version ?? policy.latest_version,
+    rows: ids.map((id) => allRows[id]).filter((r): r is DriftPreviewRow => Boolean(r)),
+  };
+}
+
+function buildLargePreview(count: number): {
+  changes: SchemaChange[];
+  response: PreviewSchemaChangesForDraftResponse;
+} {
+  const changes: SchemaChange[] = [];
+  const rows: DriftPreviewRow[] = [];
+  for (let i = 0; i < count; i += 1) {
+    const tableIdx = Math.floor(i / 4);
+    const colIdx = i % 4;
+    const tableName = `tbl_${String(tableIdx).padStart(4, '0')}`;
+    const colName = `col_${tableIdx}_${colIdx}`;
+    const id = `chg-${i}`;
+    if (colIdx === 0) {
+      changes.push(makeChange(id, tableName, colName, 'table_added'));
+    }
+    const isPii = colIdx === 1;
+    rows.push({
+      schema_change_id: id,
+      schema_name: 'dbo',
+      table_name: tableName,
+      column_name: colName,
+      type_hint: 'nvarchar(100)',
+      change_kind: 'table_added',
+      classification: isPii ? 'pii' : 'public',
+      default_action: isPii ? 'tokenize' : 'keep',
+      forbidden_actions: isPii ? ['keep'] : [],
+      existing_rule: null,
+      editable: true,
+    });
+  }
+  return {
+    changes,
+    response: {
+      policy_id: LOWER_POLICY.id,
+      policy_name: LOWER_POLICY.name,
+      environment: 'lower-env',
+      base_version: 3,
+      rows,
+    },
+  };
+}
+
+function makeDraftResponse(
+  body: ApplySchemaChangesToDraftRequest,
+): ApplySchemaChangesToDraftResponse {
+  return {
+    policy_id: body.policy_id,
+    policy_name: LOWER_POLICY.name,
+    base_version: 3,
+    draft_version: {
+      id: '00000000-0000-4000-8000-000000000999',
+      policy_id: body.policy_id,
+      version: 4,
+      definition: { tables: [] },
+      definition_hash: 'hash-v4',
+      state: 'draft',
+      author_id: '00000000-0000-4000-8000-000000000002',
+      created_at: '2026-04-10T10:05:00Z',
+      submitted_at: null,
+      finalized_at: null,
+    },
+    applied_schema_change_ids: body.schema_change_ids,
+  };
+}
+
+function renderDrawer(options?: {
+  changes?: readonly SchemaChange[];
+  policies?: readonly Policy[];
+  defaultPolicyId?: string | null;
+  onStaged?: (result: ApplySchemaChangesToDraftResponse, firstTableKey: string | undefined) => void;
+}) {
+  const { accessToken } = issueMockSession('alex.steward');
+  setBearerToken(accessToken);
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: { retry: false },
+      mutations: { retry: false },
+    },
+  });
+  const onClose = vi.fn();
+  const onStaged = options?.onStaged ?? vi.fn();
+  const utils = render(
     <QueryClientProvider client={queryClient}>
       <ApplyDriftToDraftDrawer
         open
         openKey={1}
-        changes={changes}
-        candidatePolicies={[policy]}
-        defaultPolicyId={policy.id}
-        snapshotId="snap-1"
-        onClose={() => {}}
-        onStaged={() => {}}
+        changes={options?.changes ?? SAMPLE_CHANGES}
+        candidatePolicies={options?.policies ?? [LOWER_POLICY, PROD_POLICY]}
+        defaultPolicyId={options?.defaultPolicyId ?? LOWER_POLICY.id}
+        onClose={onClose}
+        onStaged={onStaged}
       />
     </QueryClientProvider>,
   );
+  return { ...utils, onClose, onStaged };
 }
 
-describe('ApplyDriftToDraftDrawer', () => {
-  beforeEach(() => {
-    mockMutate.mockReset();
-    currentPolicyVersion = {
-      export_version: '1',
-      policy: BASE_POLICY,
-      approvals: [],
-      version: {
-        id: 'pol-ver-3',
-        policy_id: BASE_POLICY.id,
-        version: 3,
-        state: 'approved',
-        author_id: 'steward-1',
-        definition_hash: 'hash-v3',
-        created_at: '2026-01-01T00:00:00Z',
-        definition: {
-          tables: [],
-        },
+function disabledOptionValues(select: HTMLSelectElement): string[] {
+  return Array.from(select.options)
+    .filter((opt) => opt.disabled)
+    .map((opt) => opt.value);
+}
+
+afterEach(() => {
+  setBearerToken(null);
+});
+
+describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
+  it('renders server-reported forbidden actions, defaults, inline notes, and plain-language removal copy in lower-env', async () => {
+    const user = userEvent.setup();
+    let capturedApplyBody: ApplySchemaChangesToDraftRequest | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        const policy = body.policy_id === PROD_POLICY.id ? PROD_POLICY : LOWER_POLICY;
+        return HttpResponse.json(buildServerPreview(policy, body.schema_change_ids));
+      }),
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, async ({ request }) => {
+        capturedApplyBody = (await request.json()) as ApplySchemaChangesToDraftRequest;
+        return HttpResponse.json(makeDraftResponse(capturedApplyBody), { status: 201 });
+      }),
+    );
+
+    const onStaged = vi.fn();
+    renderDrawer({ onStaged });
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    expect(within(dialog).getByTestId('apply-drift-rules-sync-bar')).toHaveTextContent(
+      /lower-env rules synced from server/i,
+    );
+
+    // Wait for server preview rows to render (WCAG 2.5.3 prefixed visible label).
+    const ssnSelect = await within(dialog).findByLabelText<HTMLSelectElement>(
+      /^default transform for public\.patients\.ssn$/i,
+    );
+    const notesSelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      /^default transform for public\.patients\.clinical_notes$/i,
+    );
+    const secretSelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      /^default transform for public\.api_keys\.signing_secret$/i,
+    );
+    const usernameSelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      /^default transform for public\.users\.username$/i,
+    );
+    const hostnameSelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      /^default transform for public\.hosts\.hostname$/i,
+    );
+    const firstNameSelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      /^default transform for public\.users\.first_name$/i,
+    );
+
+    // Direct PHI & Possible PHI (Free Text): disable Keep, Generalize, Cast.
+    expect(ssnSelect).toHaveValue('tokenize');
+    expect(disabledOptionValues(ssnSelect)).toEqual(['generalize', 'cast', 'keep']);
+    expect(within(dialog).getByTestId('apply-drift-blocked-note-ssn')).toHaveTextContent(
+      'Blocked in lower-env: Keep, Generalize, Cast',
+    );
+
+    expect(notesSelect).toHaveValue('drop');
+    expect(disabledOptionValues(notesSelect)).toEqual(['generalize', 'cast', 'keep']);
+    expect(within(dialog).getByTestId('apply-drift-blocked-note-clinical_notes')).toHaveTextContent(
+      'Blocked in lower-env: Keep, Generalize, Cast',
+    );
+
+    // Secret: disable Keep, Redact, Generalize, Cast.
+    expect(secretSelect).toHaveValue('drop');
+    expect(disabledOptionValues(secretSelect)).toEqual(['redact', 'generalize', 'cast', 'keep']);
+    expect(within(dialog).getByTestId('apply-drift-blocked-note-signing_secret')).toHaveTextContent(
+      'Blocked in lower-env: Keep, Redact, Generalize, Cast',
+    );
+
+    // PII: Keep (pass-through) stays enabled; username & hostname default to Tokenize; first_name defaults to Fake.
+    expect(usernameSelect).toHaveValue('tokenize');
+    expect(disabledOptionValues(usernameSelect)).toEqual([]);
+    expect(within(dialog).getByTestId('apply-drift-blocked-note-username')).toHaveTextContent(
+      'All transforms allowed in lower-env',
+    );
+    expect(hostnameSelect).toHaveValue('tokenize');
+    expect(disabledOptionValues(hostnameSelect)).toEqual([]);
+    expect(firstNameSelect).toHaveValue('fake');
+    expect(disabledOptionValues(firstNameSelect)).toEqual([]);
+
+    // Plain-language removal copy with zero internal PolicyColumnRule identifier.
+    const removedRow = within(dialog).getByTestId('apply-drift-row-legacy_notes');
+    expect(removedRow).toHaveTextContent('Removes stale column rule (currently Tokenize).');
+    expect(removedRow.textContent).not.toContain('PolicyColumnRule');
+
+    // Selecting Keep on PII username is allowed and sent as an explicit override; unchanged defaults are omitted.
+    await user.selectOptions(usernameSelect, 'keep');
+    expect(usernameSelect).toHaveValue('keep');
+
+    await user.click(within(dialog).getByRole('button', { name: /^stage draft v4$/i }));
+    await waitFor(() => {
+      expect(onStaged).toHaveBeenCalledTimes(1);
+    });
+    expect(capturedApplyBody).not.toBeNull();
+    expect(capturedApplyBody!.column_overrides).toEqual([
+      {
+        schema_name: 'public',
+        table_name: 'users',
+        column_name: 'username',
+        action: 'keep',
+        classification: 'pii',
       },
-    };
+    ]);
   });
 
-  it('virtualizes 1,000+ preview rows across 500+ catalog tables with accessible list semantics', () => {
-    const catalogTables = Array.from({ length: 520 }, (_, i) => makeTable(i, 4));
-    currentCatalog = { snapshot: BASE_SNAPSHOT, tables: catalogTables };
+  it('refetches preview and resets overrides when switching between lower-env and prod-analytics policies', async () => {
+    const user = userEvent.setup();
+    const requestedPolicyIds: string[] = [];
 
-    // 260 table_added changes * 4 columns = 1,040 preview rows
-    const changes = Array.from({ length: 260 }, (_, idx) => makeTableAddedChange(260 + idx));
-    renderDrawer(changes);
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        requestedPolicyIds.push(body.policy_id);
+        const policy = body.policy_id === PROD_POLICY.id ? PROD_POLICY : LOWER_POLICY;
+        return HttpResponse.json(buildServerPreview(policy, body.schema_change_ids));
+      }),
+    );
 
-    const previewRegion = screen.getByRole('region', { name: 'Selected Changes (1040)' });
-    expect(previewRegion).toHaveAttribute('data-testid', 'apply-drift-preview-list');
+    renderDrawer();
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
 
-    const mountedRows = previewRegion.querySelectorAll('[data-testid^="apply-drift-row-"]');
-    expect(mountedRows.length).toBeGreaterThan(0);
-    expect(mountedRows.length).toBeLessThan(1040);
-    expect(mountedRows.length).toBeLessThan(50);
+    const firstNameSelect = await within(dialog).findByLabelText<HTMLSelectElement>(
+      /^default transform for public\.users\.first_name$/i,
+    );
+    expect(firstNameSelect).toHaveValue('fake');
 
-    const list = within(previewRegion).getByRole('list');
-    const listItems = within(list).getAllByRole('listitem');
-    expect(listItems).toHaveLength(mountedRows.length);
+    // Override username in lower-env before switching policy.
+    const usernameSelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      /^default transform for public\.users\.username$/i,
+    );
+    await user.selectOptions(usernameSelect, 'redact');
+    expect(usernameSelect).toHaveValue('redact');
 
-    for (const item of listItems) {
-      const idx = Number(item.getAttribute('data-index'));
-      expect(item).toHaveAttribute('aria-setsize', '1040');
-      expect(item).toHaveAttribute('aria-posinset', String(idx + 1));
-      if (idx === 0) {
-        expect(item).not.toHaveClass('border-t');
-      } else {
-        expect(item).toHaveClass('border-t', 'border-slate-200');
-      }
+    // Switch to prod-analytics.
+    await user.selectOptions(within(dialog).getByLabelText(/target policy/i), PROD_POLICY.id);
+
+    await waitFor(() => {
+      expect(within(dialog).getByTestId('apply-drift-rules-sync-bar')).toHaveTextContent(
+        /prod-analytics rules synced from server/i,
+      );
+    });
+
+    // Stale override cleared, first_name defaults to tokenize in prod-analytics, and ssn has no disabled options.
+    await waitFor(() => {
+      expect(
+        within(dialog).getByLabelText(/^default transform for public\.users\.first_name$/i),
+      ).toHaveValue('tokenize');
+    });
+    expect(
+      within(dialog).getByLabelText(/^default transform for public\.users\.username$/i),
+    ).toHaveValue('tokenize');
+    const ssnSelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      /^default transform for public\.patients\.ssn$/i,
+    );
+    expect(disabledOptionValues(ssnSelect)).toEqual([]);
+    expect(requestedPolicyIds).toEqual([LOWER_POLICY.id, PROD_POLICY.id]);
+  });
+
+  it('shows a loading status while previewing and retryable error feedback when preview fails', async () => {
+    const user = userEvent.setup();
+    let attempt = 0;
+    let releaseFirstRequest: (() => void) | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        attempt += 1;
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        if (attempt === 1) {
+          await new Promise<void>((resolve) => {
+            releaseFirstRequest = resolve;
+          });
+          return HttpResponse.json(
+            {
+              error: { code: 'internal_error', message: 'preview backend temporarily unavailable' },
+            },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json(buildServerPreview(LOWER_POLICY, body.schema_change_ids));
+      }),
+    );
+
+    renderDrawer({ changes: [SAMPLE_CHANGES[0]!] });
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+
+    // Loading status shown and submit disabled while request is pending.
+    expect(within(dialog).getByTestId('apply-drift-preview-loading')).toHaveAttribute(
+      'role',
+      'status',
+    );
+    expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toBeDisabled();
+
+    // Release first request to fail with 500.
+    releaseFirstRequest!();
+
+    const errorBanner = await within(dialog).findByTestId('apply-drift-preview-error');
+    expect(errorBanner).toHaveTextContent(/preview backend temporarily unavailable/i);
+    expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toBeDisabled();
+
+    // Click Retry preview and verify recovery.
+    await user.click(within(errorBanner).getByRole('button', { name: /retry preview/i }));
+    expect(
+      await within(dialog).findByLabelText(/^default transform for public\.patients\.ssn$/i),
+    ).toHaveValue('tokenize');
+    expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toBeEnabled();
+  });
+
+  it('maintains read-only preview parity with apply-to-draft in default MSW handlers', async () => {
+    setBearerToken(issueMockSession('alex.steward').accessToken);
+    const changes = await apiCall('get', '/schema-changes', {
+      query: { connection_id: CONN_CLINICAL },
+    });
+    const openChanges = changes.filter((c) => c.status !== 'resolved');
+    expect(openChanges.length).toBeGreaterThan(0);
+
+    const preview = await apiCall('post', '/schema-changes/preview-draft', {
+      body: {
+        policy_id: POLICY_CLINICAL,
+        schema_change_ids: openChanges.map((c) => c.id),
+      },
+    });
+    expect(preview.policy_id).toBe(POLICY_CLINICAL);
+    expect(preview.environment).toBe('lower-env');
+    expect(preview.rows.length).toBe(openChanges.length);
+
+    const staged = await apiCall('post', '/schema-changes/apply-to-draft', {
+      body: {
+        policy_id: POLICY_CLINICAL,
+        schema_change_ids: openChanges.map((c) => c.id),
+        column_overrides: [],
+      },
+    });
+
+    for (const row of preview.rows) {
+      if (!row.editable || !row.column_name) continue;
+      const tbl = staged.draft_version.definition.tables.find(
+        (t) => t.schema_name === row.schema_name && t.table_name === row.table_name,
+      );
+      const col = tbl?.columns.find((c) => c.column === row.column_name);
+      expect(col?.action).toBe(row.default_action);
     }
-
-    // Lower-env forbidden keep rule remains enforced on PII columns.
-    const piiSelect = within(previewRegion).getByLabelText<HTMLSelectElement>(
-      'Default transform for dbo.tbl_0260.col_260_1',
-    );
-    const keepOption = Array.from(piiSelect.options).find((o) => o.value === 'keep');
-    expect(keepOption).toBeDefined();
-    expect(keepOption?.disabled).toBe(true);
   });
 
-  it('preserves first-match semantics when duplicate catalog table keys exist', () => {
-    currentCatalog = {
-      snapshot: BASE_SNAPSHOT,
-      tables: [
-        makeTable(0, 1, {
-          table_name: 'dup_table',
-          columns: [
-            {
-              id: 'dup-col-1',
-              name: 'first_match_col',
-              ordinal: 1,
-              native_type: 'nvarchar(50)',
-              logical_type: 'utf8',
-              nullable: true,
-              is_primary_key: false,
-              classification_label: 'public',
-            },
-          ],
-        }),
-        makeTable(1, 1, {
-          table_name: 'dup_table',
-          columns: [
-            {
-              id: 'dup-col-2',
-              name: 'second_duplicate_col',
-              ordinal: 1,
-              native_type: 'nvarchar(50)',
-              logical_type: 'utf8',
-              nullable: true,
-              is_primary_key: false,
-              classification_label: 'public',
-            },
-          ],
-        }),
-      ],
-    };
+  it('virtualizes 1,000+ preview rows, preserves off-screen overrides, and memoizes sibling rows', async () => {
+    const { changes, response } = buildLargePreview(1040);
+    let capturedApplyBody: ApplySchemaChangesToDraftRequest | null = null;
 
-    renderDrawer([makeTableAddedChange(0, 'dup_table')]);
-
-    expect(screen.getByTestId('apply-drift-row-first_match_col')).toBeInTheDocument();
-    expect(screen.queryByTestId('apply-drift-row-second_duplicate_col')).not.toBeInTheDocument();
-  });
-
-  it('submits off-screen action overrides in column_overrides after scrolling edited rows out of view', () => {
-    const catalogTables = Array.from({ length: 500 }, (_, i) => makeTable(i, 4));
-    currentCatalog = { snapshot: BASE_SNAPSHOT, tables: catalogTables };
-
-    // 250 table_added changes * 4 columns = 1,000 preview rows
-    const changes = Array.from({ length: 250 }, (_, idx) => makeTableAddedChange(idx));
-    renderDrawer(changes);
-
-    const previewRegion = screen.getByTestId('apply-drift-preview-list');
-
-    // Override the first row while it is mounted.
-    const firstSelect = within(previewRegion).getByLabelText<HTMLSelectElement>(
-      'Default transform for dbo.tbl_0000.col_0_0',
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, () => HttpResponse.json(response)),
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, async ({ request }) => {
+        capturedApplyBody = (await request.json()) as ApplySchemaChangesToDraftRequest;
+        return HttpResponse.json(makeDraftResponse(capturedApplyBody), { status: 201 });
+      }),
     );
-    expect(firstSelect.value).toBe('keep');
-    fireEvent.change(firstSelect, { target: { value: 'redact' } });
-    expect(firstSelect.value).toBe('redact');
 
-    // Scroll far down so row 0 unmounts from the virtualized viewport.
-    Object.defineProperties(previewRegion, {
-      clientHeight: { configurable: true, value: 360 },
-      scrollHeight: { configurable: true, value: 80000 },
-    });
-    Object.defineProperty(previewRegion, 'scrollTop', {
-      configurable: true,
-      writable: true,
-      value: 4000,
-    });
-    fireEvent.scroll(previewRegion);
+    const labelSpy = vi.spyOn(presentation, 'formatClassificationLabel');
+    const onStaged = vi.fn();
+    try {
+      renderDrawer({ changes, policies: [LOWER_POLICY], onStaged });
 
-    expect(within(previewRegion).queryByTestId('apply-drift-row-col_0_0')).not.toBeInTheDocument();
+      const previewRegion = await screen.findByRole('region', {
+        name: 'Selected Changes (1040)',
+      });
+      expect(previewRegion).toHaveAttribute('data-testid', 'apply-drift-preview-list');
 
-    // Edit a currently mounted scrolled row as well.
-    const visibleSelects = previewRegion.querySelectorAll('select');
-    expect(visibleSelects.length).toBeGreaterThan(0);
-    const scrolledSelect = visibleSelects[0] as HTMLSelectElement;
-    const scrolledAriaLabel = scrolledSelect.getAttribute('aria-label') ?? '';
-    const scrolledMatch = /^Default transform for ([^.]+)\.([^.]+)\.(.+)$/.exec(scrolledAriaLabel);
-    expect(scrolledMatch).not.toBeNull();
-    fireEvent.change(scrolledSelect, { target: { value: 'null' } });
+      const mountedRows = previewRegion.querySelectorAll('[data-testid^="apply-drift-row-"]');
+      expect(mountedRows.length).toBeGreaterThan(1);
+      expect(mountedRows.length).toBeLessThan(50);
 
-    // Submit and verify both the off-screen and visible overrides are sent.
-    fireEvent.click(screen.getByRole('button', { name: /^stage draft v4$/i }));
+      const list = within(previewRegion).getByRole('list');
+      const listItems = within(list).getAllByRole('listitem');
+      expect(listItems).toHaveLength(mountedRows.length);
+      for (const item of listItems) {
+        const idx = Number(item.getAttribute('data-index'));
+        expect(item).toHaveAttribute('aria-setsize', '1040');
+        expect(item).toHaveAttribute('aria-posinset', String(idx + 1));
+      }
 
-    expect(mockMutate).toHaveBeenCalledTimes(1);
-    const submitted = mockMutate.mock.calls[0]![0];
-    expect(submitted.column_overrides).toEqual(
-      expect.arrayContaining([
+      // Edit first row and verify sibling memoization.
+      labelSpy.mockClear();
+      const firstSelect = within(previewRegion).getByLabelText<HTMLSelectElement>(
+        'Default transform for dbo.tbl_0000.col_0_0',
+      );
+      expect(firstSelect.value).toBe('keep');
+      fireEvent.change(firstSelect, { target: { value: 'redact' } });
+      expect(firstSelect.value).toBe('redact');
+      expect(labelSpy).toHaveBeenCalledTimes(1);
+
+      // Scroll far down so row 0 unmounts and submit off-screen override.
+      Object.defineProperties(previewRegion, {
+        clientHeight: { configurable: true, value: 360 },
+        scrollHeight: { configurable: true, value: 80000 },
+      });
+      Object.defineProperty(previewRegion, 'scrollTop', {
+        configurable: true,
+        writable: true,
+        value: 4000,
+      });
+      fireEvent.scroll(previewRegion);
+      expect(
+        within(previewRegion).queryByTestId('apply-drift-row-col_0_0'),
+      ).not.toBeInTheDocument();
+
+      fireEvent.click(screen.getByRole('button', { name: /^stage draft v4$/i }));
+      await waitFor(() => {
+        expect(onStaged).toHaveBeenCalledTimes(1);
+      });
+      expect(capturedApplyBody!.column_overrides).toEqual([
         expect.objectContaining({
           schema_name: 'dbo',
           table_name: 'tbl_0000',
           column_name: 'col_0_0',
           action: 'redact',
         }),
-        expect.objectContaining({
-          schema_name: scrolledMatch![1],
-          table_name: scrolledMatch![2],
-          column_name: scrolledMatch![3],
-          action: 'null',
-        }),
-      ]),
-    );
-  });
-
-  it('only re-renders the edited row when a single dropdown value changes', () => {
-    const catalogTables = Array.from({ length: 500 }, (_, i) => makeTable(i, 4));
-    currentCatalog = { snapshot: BASE_SNAPSHOT, tables: catalogTables };
-    const changes = Array.from({ length: 250 }, (_, idx) => makeTableAddedChange(idx));
-
-    const labelSpy = vi.spyOn(presentation, 'formatClassificationLabel');
-    try {
-      renderDrawer(changes);
-
-      const previewRegion = screen.getByTestId('apply-drift-preview-list');
-      const mountedRows = previewRegion.querySelectorAll('[data-testid^="apply-drift-row-"]');
-      expect(mountedRows.length).toBeGreaterThan(1);
-
-      // Clear initial render calls, then update a single row's transform dropdown.
-      labelSpy.mockClear();
-
-      const firstSelect = within(previewRegion).getByLabelText(
-        'Default transform for dbo.tbl_0000.col_0_0',
-      );
-      fireEvent.change(firstSelect, { target: { value: 'redact' } });
-
-      // Memoized sibling rows must not re-render; only the edited row invokes formatClassificationLabel.
-      expect(labelSpy).toHaveBeenCalledTimes(1);
+      ]);
     } finally {
       labelSpy.mockRestore();
     }
   });
 
-  it('consolidates multi-change columns into one row with combined badges, unique DOM IDs, and deduplicated overrides', () => {
-    currentCatalog = { snapshot: BASE_SNAPSHOT, tables: [] };
-    currentPolicyVersion = {
-      export_version: '1',
-      policy: BASE_POLICY,
-      approvals: [],
-      version: {
-        id: 'pol-ver-3',
-        policy_id: BASE_POLICY.id,
-        version: 3,
-        state: 'approved',
-        author_id: 'steward-1',
-        definition_hash: 'hash-v3',
-        created_at: '2026-01-01T00:00:00Z',
-        definition: {
-          tables: [
-            {
-              schema_name: 'dbo',
-              table_name: 'patients',
-              mode: 'de_identify',
-              columns: [
-                {
-                  column: 'mrn',
-                  action: 'tokenize',
-                  classification: 'phi.direct',
-                },
-                {
-                  column: 'email',
-                  action: 'fake',
-                  classification: 'pii',
-                },
-              ],
-            },
-          ],
-        },
-      },
-    };
-
-    const makeColumnChange = (
-      id: string,
-      columnName: string,
-      changeKind: SchemaChange['change_kind'],
-      overrides?: Partial<SchemaChange>,
-    ): SchemaChange => ({
-      id,
-      connection_id: 'conn-1',
-      snapshot_id: 'snap-1',
-      previous_snapshot_id: 'snap-0',
-      change_kind: changeKind,
-      severity: changeKind === 'type_changed' ? 'breaking' : 'non_breaking',
-      schema_name: 'dbo',
-      table_name: 'patients',
-      column_name: columnName,
-      details: `${changeKind} on ${columnName}`,
-      affected_policies: [
-        { policy_id: BASE_POLICY.id, policy_name: BASE_POLICY.name, policy_version: 3 },
-      ],
-      affected_policy_ids: [BASE_POLICY.id],
-      previous_logical_type: null,
-      new_logical_type: null,
-      previous_native_type: null,
-      new_native_type: null,
-      status: 'unresolved',
-      resolution_note: null,
-      resolved_by: null,
-      resolved_at: null,
-      detected_at: '2026-01-01T00:00:00Z',
-      ...overrides,
-    });
-
+  it('consolidates multi-change columns into one row with combined badges, unique DOM IDs, and deduplicated overrides', async () => {
     const changes: SchemaChange[] = [
-      // Deliberately put nullability_changed before type_changed to verify typeHint fallback.
-      makeColumnChange('chg-mrn-null', 'mrn', 'nullability_changed'),
-      makeColumnChange('chg-mrn-type', 'mrn', 'type_changed', {
-        previous_native_type: 'varchar(32)',
-        new_native_type: 'varchar(64)',
-      }),
-      makeColumnChange('chg-mrn-pk', 'mrn', 'primary_key_changed'),
-      makeColumnChange('chg-email-null', 'email', 'nullability_changed', {
-        new_native_type: 'nvarchar(255)',
-      }),
-      makeColumnChange('chg-email-pk', 'email', 'primary_key_changed'),
+      // Deliberately put nullability_changed before type_changed to verify type_hint fallback.
+      makeChange('chg-mrn-null', 'patients', 'mrn', 'nullability_changed'),
+      makeChange('chg-mrn-type', 'patients', 'mrn', 'type_changed', 'varchar(64)'),
+      makeChange('chg-mrn-pk', 'patients', 'mrn', 'primary_key_changed'),
+      makeChange('chg-email-null', 'patients', 'email', 'nullability_changed', 'nvarchar(255)'),
+      makeChange('chg-email-pk', 'patients', 'email', 'primary_key_changed'),
     ];
 
-    renderDrawer(changes);
+    const previewResponse: PreviewSchemaChangesForDraftResponse = {
+      policy_id: LOWER_POLICY.id,
+      policy_name: LOWER_POLICY.name,
+      environment: 'lower-env',
+      base_version: 3,
+      rows: [
+        {
+          schema_change_id: 'chg-mrn-null',
+          schema_name: 'public',
+          table_name: 'patients',
+          column_name: 'mrn',
+          type_hint: null,
+          change_kind: 'nullability_changed',
+          classification: 'phi.direct',
+          default_action: 'tokenize',
+          forbidden_actions: ['keep', 'generalize', 'cast'],
+          existing_rule: {
+            column: 'mrn',
+            classification: 'phi.direct',
+            action: 'tokenize',
+            entity_type: null,
+            key_name: null,
+          },
+          editable: true,
+        },
+        {
+          schema_change_id: 'chg-mrn-type',
+          schema_name: 'public',
+          table_name: 'patients',
+          column_name: 'mrn',
+          type_hint: 'varchar(64)',
+          change_kind: 'type_changed',
+          classification: 'phi.direct',
+          default_action: 'tokenize',
+          forbidden_actions: ['keep', 'generalize', 'cast'],
+          existing_rule: {
+            column: 'mrn',
+            classification: 'phi.direct',
+            action: 'tokenize',
+            entity_type: null,
+            key_name: null,
+          },
+          editable: true,
+        },
+        {
+          schema_change_id: 'chg-mrn-pk',
+          schema_name: 'public',
+          table_name: 'patients',
+          column_name: 'mrn',
+          type_hint: null,
+          change_kind: 'primary_key_changed',
+          classification: 'phi.direct',
+          default_action: 'tokenize',
+          forbidden_actions: ['keep', 'generalize', 'cast'],
+          existing_rule: {
+            column: 'mrn',
+            classification: 'phi.direct',
+            action: 'tokenize',
+            entity_type: null,
+            key_name: null,
+          },
+          editable: true,
+        },
+        {
+          schema_change_id: 'chg-email-null',
+          schema_name: 'public',
+          table_name: 'patients',
+          column_name: 'email',
+          type_hint: 'nvarchar(255)',
+          change_kind: 'nullability_changed',
+          classification: 'pii',
+          default_action: 'fake',
+          forbidden_actions: [],
+          existing_rule: {
+            column: 'email',
+            classification: 'pii',
+            action: 'fake',
+            entity_type: null,
+            key_name: null,
+          },
+          editable: true,
+        },
+        {
+          schema_change_id: 'chg-email-pk',
+          schema_name: 'public',
+          table_name: 'patients',
+          column_name: 'email',
+          type_hint: null,
+          change_kind: 'primary_key_changed',
+          classification: 'pii',
+          default_action: 'fake',
+          forbidden_actions: [],
+          existing_rule: {
+            column: 'email',
+            classification: 'pii',
+            action: 'fake',
+            entity_type: null,
+            key_name: null,
+          },
+          editable: true,
+        },
+      ],
+    };
 
-    const previewRegion = screen.getByRole('region', { name: 'Selected Changes (2)' });
+    let capturedApplyBody: ApplySchemaChangesToDraftRequest | null = null;
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, () =>
+        HttpResponse.json(previewResponse),
+      ),
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, async ({ request }) => {
+        capturedApplyBody = (await request.json()) as ApplySchemaChangesToDraftRequest;
+        return HttpResponse.json(makeDraftResponse(capturedApplyBody), { status: 201 });
+      }),
+    );
+
+    const onStaged = vi.fn();
+    renderDrawer({ changes, policies: [LOWER_POLICY], onStaged });
+
+    const previewRegion = await screen.findByRole('region', { name: 'Selected Changes (2)' });
     const mrnRows = within(previewRegion).getAllByTestId('apply-drift-row-mrn');
     const emailRows = within(previewRegion).getAllByTestId('apply-drift-row-email');
     expect(mrnRows).toHaveLength(1);
     expect(emailRows).toHaveLength(1);
 
-    // Resolved typeHint from type_changed is preserved even when nullability_changed came first.
+    // Resolved type_hint from type_changed is preserved even when nullability_changed came first.
     expect(within(mrnRows[0]!).getByText('(varchar(64))')).toBeInTheDocument();
 
     // Combined change badges match canonical formatChangeKindLabel display text.
@@ -465,25 +802,27 @@ describe('ApplyDriftToDraftDrawer', () => {
 
     // Override mrn action and submit; expect one column_overrides entry and all 5 schema_change_ids.
     const mrnSelect = within(mrnRows[0]!).getByLabelText<HTMLSelectElement>(
-      'Transform action for dbo.patients.mrn',
+      'Transform action for public.patients.mrn',
     );
     expect(mrnSelect.value).toBe('tokenize');
     fireEvent.change(mrnSelect, { target: { value: 'redact' } });
 
     fireEvent.click(screen.getByRole('button', { name: /^stage draft v4$/i }));
 
-    expect(mockMutate).toHaveBeenCalledTimes(1);
-    const submitted = mockMutate.mock.calls[0]![0];
-    expect(submitted.schema_change_ids).toEqual([
+    await waitFor(() => {
+      expect(onStaged).toHaveBeenCalledTimes(1);
+    });
+    expect(capturedApplyBody).not.toBeNull();
+    expect(capturedApplyBody!.schema_change_ids).toEqual([
       'chg-mrn-null',
       'chg-mrn-type',
       'chg-mrn-pk',
       'chg-email-null',
       'chg-email-pk',
     ]);
-    expect(submitted.column_overrides).toEqual([
+    expect(capturedApplyBody!.column_overrides).toEqual([
       {
-        schema_name: 'dbo',
+        schema_name: 'public',
         table_name: 'patients',
         column_name: 'mrn',
         action: 'redact',
@@ -492,157 +831,186 @@ describe('ApplyDriftToDraftDrawer', () => {
     ]);
   });
 
-  it('treats column_removed combined with another change on the same column as a non-editable removal', () => {
-    currentCatalog = { snapshot: BASE_SNAPSHOT, tables: [] };
-    currentPolicyVersion = {
-      export_version: '1',
-      policy: BASE_POLICY,
-      approvals: [],
-      version: {
-        id: 'pol-ver-3',
-        policy_id: BASE_POLICY.id,
-        version: 3,
-        state: 'approved',
-        author_id: 'steward-1',
-        definition_hash: 'hash-v3',
-        created_at: '2026-01-01T00:00:00Z',
-        definition: {
-          tables: [
-            {
-              schema_name: 'dbo',
-              table_name: 'encounters',
-              mode: 'de_identify',
-              columns: [
-                {
-                  column: 'legacy_code',
-                  action: 'redact',
-                  classification: 'pii',
-                },
-              ],
-            },
-          ],
-        },
-      },
+  it('treats column_removed combined with another change on the same column as a non-editable removal', async () => {
+    const typeChange = makeChange('chg-legacy-type', 'encounters', 'legacy_code', 'type_changed');
+    const removeChange = makeChange(
+      'chg-legacy-removed',
+      'encounters',
+      'legacy_code',
+      'column_removed',
+    );
+
+    const existingRule = {
+      column: 'legacy_code',
+      action: 'redact' as const,
+      classification: 'pii' as const,
+      entity_type: null,
+      key_name: null,
     };
 
-    const typeChange: SchemaChange = {
-      id: 'chg-legacy-type',
-      connection_id: 'conn-1',
-      snapshot_id: 'snap-1',
-      previous_snapshot_id: 'snap-0',
-      change_kind: 'type_changed',
-      severity: 'breaking',
-      schema_name: 'dbo',
+    const typeRow: DriftPreviewRow = {
+      schema_change_id: 'chg-legacy-type',
+      schema_name: 'public',
       table_name: 'encounters',
       column_name: 'legacy_code',
-      details: 'Type changed',
-      affected_policies: [
-        { policy_id: BASE_POLICY.id, policy_name: BASE_POLICY.name, policy_version: 3 },
-      ],
-      affected_policy_ids: [BASE_POLICY.id],
-      previous_logical_type: 'utf8',
-      new_logical_type: 'utf8',
-      previous_native_type: 'varchar(16)',
-      new_native_type: 'varchar(32)',
-      status: 'unresolved',
-      resolution_note: null,
-      resolved_by: null,
-      resolved_at: null,
-      detected_at: '2026-01-01T00:00:00Z',
+      type_hint: 'varchar(32)',
+      change_kind: 'type_changed',
+      classification: 'pii',
+      default_action: 'redact',
+      forbidden_actions: [],
+      existing_rule: existingRule,
+      editable: true,
     };
-    const removeChange: SchemaChange = {
-      ...typeChange,
-      id: 'chg-legacy-removed',
+    const removeRow: DriftPreviewRow = {
+      schema_change_id: 'chg-legacy-removed',
+      schema_name: 'public',
+      table_name: 'encounters',
+      column_name: 'legacy_code',
+      type_hint: 'varchar(16)',
       change_kind: 'column_removed',
-      details: 'Column removed',
-      new_logical_type: null,
-      new_native_type: null,
+      classification: 'pii',
+      default_action: null,
+      forbidden_actions: [],
+      existing_rule: existingRule,
+      editable: false,
     };
 
-    const { unmount } = renderDrawer([typeChange, removeChange]);
-    const previewRegion = screen.getByRole('region', { name: 'Selected Changes (1)' });
+    let capturedApplyBody: ApplySchemaChangesToDraftRequest | null = null;
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        const rows = body.schema_change_ids.map((id) =>
+          id === 'chg-legacy-removed' ? removeRow : typeRow,
+        );
+        return HttpResponse.json<PreviewSchemaChangesForDraftResponse>({
+          policy_id: LOWER_POLICY.id,
+          policy_name: LOWER_POLICY.name,
+          environment: 'lower-env',
+          base_version: 3,
+          rows,
+        });
+      }),
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, async ({ request }) => {
+        capturedApplyBody = (await request.json()) as ApplySchemaChangesToDraftRequest;
+        return HttpResponse.json(makeDraftResponse(capturedApplyBody), { status: 201 });
+      }),
+    );
+
+    const onStaged = vi.fn();
+    const { unmount } = renderDrawer({
+      changes: [typeChange, removeChange],
+      policies: [LOWER_POLICY],
+      onStaged,
+    });
+    const previewRegion = await screen.findByRole('region', { name: 'Selected Changes (1)' });
     const row = within(previewRegion).getByTestId('apply-drift-row-legacy_code');
     expect(within(row).getByText('Remove rule')).toBeInTheDocument();
     expect(within(row).queryByRole('combobox')).not.toBeInTheDocument();
     expect(
-      within(row).getByText('Removes stale PolicyColumnRule (currently Redact).'),
+      within(row).getByText('Removes stale column rule (currently Redact).'),
     ).toBeInTheDocument();
     const kinds = within(row).getByTestId('apply-drift-row-kinds-legacy_code');
     expect(within(kinds).getByText('Type Changed')).toBeInTheDocument();
     expect(within(kinds).getByText('Column Removed')).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /^stage draft v4$/i }));
-    expect(mockMutate).toHaveBeenCalledTimes(1);
-    expect(mockMutate.mock.calls[0]![0]).toEqual({
-      policy_id: BASE_POLICY.id,
+    await waitFor(() => {
+      expect(onStaged).toHaveBeenCalledTimes(1);
+    });
+    expect(capturedApplyBody).toEqual({
+      policy_id: LOWER_POLICY.id,
       schema_change_ids: ['chg-legacy-type', 'chg-legacy-removed'],
       column_overrides: [],
     });
 
     // Also verify reverse order (column_removed before type_changed).
     unmount();
-    mockMutate.mockReset();
-    renderDrawer([removeChange, typeChange]);
-    const reversedRegion = screen.getByRole('region', { name: 'Selected Changes (1)' });
+    renderDrawer({ changes: [removeChange, typeChange], policies: [LOWER_POLICY] });
+    const reversedRegion = await screen.findByRole('region', { name: 'Selected Changes (1)' });
     const reversedRow = within(reversedRegion).getByTestId('apply-drift-row-legacy_code');
     expect(within(reversedRow).getByText('Remove rule')).toBeInTheDocument();
     expect(within(reversedRow).queryByRole('combobox')).not.toBeInTheDocument();
   });
 
-  it('consolidates table_added and column_added for the same column into one editable row with the safe default action', () => {
-    currentCatalog = {
-      snapshot: BASE_SNAPSHOT,
-      tables: [
-        makeTable(0, 1, {
+  it('consolidates table_added and column_added for the same column into one editable row with the safe default action', async () => {
+    const tableAdded = makeChange('chg-tbl-added', 'new_patients', 'email', 'table_added');
+    const columnAdded = makeChange(
+      'chg-col-added',
+      'new_patients',
+      'email',
+      'column_added',
+      'nvarchar(255)',
+    );
+
+    const previewResponse: PreviewSchemaChangesForDraftResponse = {
+      policy_id: LOWER_POLICY.id,
+      policy_name: LOWER_POLICY.name,
+      environment: 'lower-env',
+      base_version: 3,
+      rows: [
+        {
+          schema_change_id: 'chg-tbl-added',
+          schema_name: 'public',
           table_name: 'new_patients',
-          columns: [
-            {
-              id: 'col-new-email',
-              name: 'email',
-              ordinal: 1,
-              native_type: 'nvarchar(255)',
-              logical_type: 'utf8',
-              nullable: true,
-              is_primary_key: false,
-              classification_label: 'pii',
-            },
-          ],
-        }),
+          column_name: 'email',
+          type_hint: 'nvarchar(255)',
+          change_kind: 'table_added',
+          classification: 'pii',
+          default_action: 'fake',
+          forbidden_actions: [],
+          existing_rule: null,
+          editable: true,
+        },
+        {
+          schema_change_id: 'chg-col-added',
+          schema_name: 'public',
+          table_name: 'new_patients',
+          column_name: 'email',
+          type_hint: 'nvarchar(255)',
+          change_kind: 'column_added',
+          classification: 'pii',
+          default_action: 'fake',
+          forbidden_actions: [],
+          existing_rule: null,
+          editable: true,
+        },
       ],
     };
 
-    const tableAdded = makeTableAddedChange(0, 'new_patients');
-    const columnAdded: SchemaChange = {
-      ...tableAdded,
-      id: 'chg-col-added',
-      change_kind: 'column_added',
-      column_name: 'email',
-      details: 'Column added',
-      new_logical_type: 'utf8',
-      new_native_type: 'nvarchar(255)',
-    };
+    let capturedApplyBody: ApplySchemaChangesToDraftRequest | null = null;
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, () =>
+        HttpResponse.json(previewResponse),
+      ),
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, async ({ request }) => {
+        capturedApplyBody = (await request.json()) as ApplySchemaChangesToDraftRequest;
+        return HttpResponse.json(makeDraftResponse(capturedApplyBody), { status: 201 });
+      }),
+    );
 
-    renderDrawer([tableAdded, columnAdded]);
+    const onStaged = vi.fn();
+    renderDrawer({ changes: [tableAdded, columnAdded], policies: [LOWER_POLICY], onStaged });
 
-    const previewRegion = screen.getByRole('region', { name: 'Selected Changes (1)' });
+    const previewRegion = await screen.findByRole('region', { name: 'Selected Changes (1)' });
     const rows = within(previewRegion).getAllByTestId('apply-drift-row-email');
     expect(rows).toHaveLength(1);
 
     const select = within(rows[0]!).getByLabelText<HTMLSelectElement>(
-      'Default transform for dbo.new_patients.email',
+      'Default transform for public.new_patients.email',
     );
-    // Lower-env PII email safe default is 'fake'.
     expect(select.value).toBe('fake');
     fireEvent.change(select, { target: { value: 'tokenize' } });
 
     fireEvent.click(screen.getByRole('button', { name: /^stage draft v4$/i }));
-    expect(mockMutate).toHaveBeenCalledTimes(1);
-    expect(mockMutate.mock.calls[0]![0]).toEqual({
-      policy_id: BASE_POLICY.id,
-      schema_change_ids: ['chg-0', 'chg-col-added'],
+    await waitFor(() => {
+      expect(onStaged).toHaveBeenCalledTimes(1);
+    });
+    expect(capturedApplyBody).toEqual({
+      policy_id: LOWER_POLICY.id,
+      schema_change_ids: ['chg-tbl-added', 'chg-col-added'],
       column_overrides: [
         {
-          schema_name: 'dbo',
+          schema_name: 'public',
           table_name: 'new_patients',
           column_name: 'email',
           action: 'tokenize',
