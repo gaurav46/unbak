@@ -2663,6 +2663,7 @@ struct StoreInner {
     personal_tokens: HashMap<Uuid, StoredPersonalToken>,
     user_personal_tokens: HashMap<Uuid, Vec<Uuid>>,
     secrets: BTreeMap<Uuid, StoredSecret>,
+    secrets_by_name: HashMap<String, Uuid>,
     connections: BTreeMap<Uuid, Connection>,
     sinks: BTreeMap<Uuid, SinkRecord>,
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
@@ -2980,6 +2981,7 @@ impl StoreInner {
             personal_tokens: HashMap::new(),
             user_personal_tokens: HashMap::new(),
             secrets: BTreeMap::new(),
+            secrets_by_name: HashMap::new(),
             connections: BTreeMap::new(),
             sinks: BTreeMap::new(),
             snapshots: BTreeMap::new(),
@@ -3778,6 +3780,44 @@ impl StoreInner {
         }
     }
 
+    fn insert_secret(&mut self, secret: StoredSecret) {
+        let id = secret.meta.id;
+        let name = secret.meta.name.clone();
+        if let Some(prev) = self.secrets.insert(id, secret)
+            && prev.meta.name != name
+            && self.secrets_by_name.get(&prev.meta.name) == Some(&id)
+        {
+            self.secrets_by_name.remove(&prev.meta.name);
+        }
+        self.secrets_by_name.insert(name, id);
+    }
+
+    fn rename_secret(&mut self, secret_id: Uuid, new_name: String) -> Option<String> {
+        let stored = self.secrets.get_mut(&secret_id)?;
+        let previous_name = stored.meta.name.clone();
+        if previous_name != new_name {
+            stored.meta.name = new_name.clone();
+            if self.secrets_by_name.get(&previous_name) == Some(&secret_id) {
+                self.secrets_by_name.remove(&previous_name);
+            }
+            self.secrets_by_name.insert(new_name, secret_id);
+        }
+        Some(previous_name)
+    }
+
+    fn remove_secret(&mut self, secret_id: Uuid) -> Option<StoredSecret> {
+        let prev = self.secrets.remove(&secret_id)?;
+        if self.secrets_by_name.get(&prev.meta.name) == Some(&secret_id) {
+            self.secrets_by_name.remove(&prev.meta.name);
+        }
+        Some(prev)
+    }
+
+    fn secret_by_name(&self, name: &str) -> Option<&StoredSecret> {
+        let id = self.secrets_by_name.get(name)?;
+        self.secrets.get(id)
+    }
+
     fn insert_policy_version(&mut self, pv: PolicyVersion) {
         let key = (pv.policy_id, pv.version);
         let pv_id = pv.id;
@@ -4418,13 +4458,10 @@ impl StoreInner {
                 continue;
             }
             for col in &table.columns {
-                if let Some(key_name) = &col.key_name {
-                    let version = self
-                        .secrets
-                        .values()
-                        .find(|s| s.meta.name == *key_name)
-                        .map(|s| s.meta.version)
-                        .unwrap_or(1);
+                if let Some(key_name) = &col.key_name
+                    && !key_versions.contains_key(key_name.as_str())
+                {
+                    let version = self.secret_by_name(key_name).map_or(1, |s| s.meta.version);
                     key_versions.insert(key_name.clone(), version);
                 }
             }
@@ -6607,14 +6644,11 @@ impl InMemoryStore {
                 rotated_at: None,
                 used_by: Vec::new(),
             };
-            guard.secrets.insert(
-                id,
-                StoredSecret {
-                    meta,
-                    material: StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped))),
-                    bound_target: None,
-                },
-            );
+            guard.insert_secret(StoredSecret {
+                meta,
+                material: StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped))),
+                bound_target: None,
+            });
             Some(id)
         } else {
             None
@@ -6942,6 +6976,77 @@ impl InMemoryStore {
         };
         guard.insert_suggestion(record.clone(), suggestion.unmasked_samples);
         Ok(record)
+    }
+
+    /// Test and benchmark helper: directly seed a pre-wrapped secret without paying per-secret
+    /// KEK wrapping or ML-DSA-65 audit-signing overhead.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_prewrapped_secret(
+        &self,
+        name: String,
+        purpose: String,
+        version: u32,
+    ) -> Result<SecretRef> {
+        let mut guard = self.write()?;
+        let id = Uuid::new_v4();
+        let meta = SecretRef {
+            id,
+            name,
+            purpose,
+            kek_id: "local-dev-kek".to_owned(),
+            algorithm: "AES-256-GCM".to_owned(),
+            version,
+            created_by: None,
+            created_at: Timestamp::now(),
+            rotated_at: None,
+            used_by: Vec::new(),
+        };
+        guard.insert_secret(StoredSecret {
+            meta: meta.clone(),
+            material: StoredSecretMaterial::PreWrapped,
+            bound_target: None,
+        });
+        Ok(meta)
+    }
+
+    /// Test and benchmark helper: execute `StoreInner::plan_and_index_run_partitions` under the
+    /// exclusive write lock and clean up the synthetic partitions afterwards so repeated
+    /// iterations measure planning time without unbounded memory growth.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn bench_plan_run_partitions(
+        &self,
+        pipeline_id: Uuid,
+        partition_count: u32,
+    ) -> Result<(usize, BTreeMap<String, u32>)> {
+        let mut guard = self.write()?;
+        let (conn_kind, pv, max_attempts) = {
+            let ctx = guard.resolve_pipeline_execution_context(pipeline_id)?;
+            (
+                ctx.connection.kind.clone(),
+                ctx.policy_version.clone(),
+                ctx.pipeline.retry_max_attempts,
+            )
+        };
+        let run_id = Uuid::new_v4();
+        let planned = guard.plan_and_index_run_partitions(
+            run_id,
+            &conn_kind,
+            &pv,
+            partition_count,
+            max_attempts,
+            None,
+        )?;
+        let count = planned.partitions.len();
+        for part in &planned.partitions {
+            guard.partitions.remove(&part.id);
+            guard
+                .pending_partitions
+                .remove(&(part.partition_id.clone(), part.id));
+        }
+        guard.partitions_by_run.remove(&run_id);
+        guard.partition_counts_by_run.remove(&run_id);
+        guard.pending_by_run.remove(&run_id);
+        Ok((count, planned.key_versions))
     }
 
     /// Test helper: directly seed a large dataset of policies, policy versions, pipelines
@@ -9369,7 +9474,7 @@ impl MetadataStore for InMemoryStore {
         };
 
         self.audited_write(|guard| {
-                if guard.secrets.values().any(|s| s.meta.name == name) {
+                if guard.secret_by_name(&name).is_some() {
                     return Err(ServerError::Conflict(format!(
                         "secret `{name}` already exists",
                     )));
@@ -9387,14 +9492,11 @@ impl MetadataStore for InMemoryStore {
                     rotated_at: None,
                     used_by: Vec::new(),
                 };
-                guard.secrets.insert(
-                    meta.id,
-                    StoredSecret {
-                        meta: meta.clone(),
-                        material,
-                        bound_target: None,
-                    },
-                );
+                guard.insert_secret(StoredSecret {
+                    meta: meta.clone(),
+                    material,
+                    bound_target: None,
+                });
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -9469,9 +9571,8 @@ impl MetadataStore for InMemoryStore {
                 })?;
                 if let Some(ref candidate_name) = next_name {
                     if guard
-                        .secrets
-                        .values()
-                        .any(|s| s.meta.id != secret_id && s.meta.name == *candidate_name)
+                        .secret_by_name(candidate_name)
+                        .is_some_and(|s| s.meta.id != secret_id)
                     {
                         return Err(ServerError::Conflict(format!(
                             "secret `{candidate_name}` already exists",
@@ -9595,9 +9696,8 @@ impl MetadataStore for InMemoryStore {
 
             if let Some(ref candidate_name) = next_name {
                 if guard
-                    .secrets
-                    .values()
-                    .any(|s| s.meta.id != secret_id && s.meta.name == *candidate_name)
+                    .secret_by_name(candidate_name)
+                    .is_some_and(|s| s.meta.id != secret_id)
                 {
                     return Err(ServerError::Conflict(format!(
                         "secret `{candidate_name}` already exists",
@@ -9620,7 +9720,7 @@ impl MetadataStore for InMemoryStore {
 
             let value_updated = prepared_crypto.as_ref().is_some_and(|p| p.value_updated);
 
-            let (updated_meta, previous_name) = {
+            let previous_name = {
                 let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
                     resource: "secret",
                     id: secret_id.to_string(),
@@ -9643,12 +9743,21 @@ impl MetadataStore for InMemoryStore {
                         stored.material = new_mat;
                     }
                 }
-                let previous_name = stored.meta.name.clone();
-                if let Some(ref new_name) = next_name {
-                    stored.meta.name = new_name.clone();
-                }
-                (stored.meta.clone(), previous_name)
+                stored.meta.name.clone()
             };
+
+            if let Some(new_name) = next_name {
+                guard.rename_secret(secret_id, new_name);
+            }
+
+            let updated_meta = guard
+                .secrets
+                .get(&secret_id)
+                .map(|s| s.meta.clone())
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
 
             let mut updated = updated_meta;
             updated.used_by = compute_secret_used_by(guard, secret_id);
@@ -9722,7 +9831,7 @@ impl MetadataStore for InMemoryStore {
                 )));
             }
 
-            guard.secrets.remove(&secret_id);
+            guard.remove_secret(secret_id);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -44182,5 +44291,589 @@ mod tests {
                 "unexpected error: {err:?}"
             );
         }
+    }
+
+    fn assert_secrets_name_index_consistent(store: &InMemoryStore) {
+        let guard = store.read().expect("read store");
+        assert_eq!(
+            guard.secrets_by_name.len(),
+            guard.secrets.len(),
+            "secrets_by_name cardinality must match secrets"
+        );
+        for (id, stored) in &guard.secrets {
+            assert_eq!(
+                guard.secrets_by_name.get(&stored.meta.name),
+                Some(id),
+                "secrets_by_name must map `{}` to {id}",
+                stored.meta.name
+            );
+            let looked_up = guard
+                .secret_by_name(&stored.meta.name)
+                .expect("secret_by_name hit");
+            assert_eq!(looked_up.meta.id, *id);
+            assert_eq!(looked_up.meta.version, stored.meta.version);
+        }
+    }
+
+    #[tokio::test]
+    async fn secrets_by_name_stays_consistent_across_lifecycle_and_startup_smtp() {
+        let store = InMemoryStore::new();
+        let admin = mk_user(&store, "sec-idx-admin", vec![Role::Admin]).await;
+
+        // 1. create_secret + duplicate name conflict.
+        let created = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "mask-alpha".to_owned(),
+                    purpose: "hmac_key".to_owned(),
+                    kek_id: Some("local-dev-kek".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create first secret");
+        assert_secrets_name_index_consistent(&store);
+
+        let dup_err = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "mask-alpha".to_owned(),
+                    purpose: "hmac_key".to_owned(),
+                    kek_id: Some("local-dev-kek".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect_err("duplicate secret name must conflict");
+        assert!(
+            matches!(dup_err, ServerError::Conflict(ref msg) if msg == "secret `mask-alpha` already exists"),
+            "unexpected duplicate error: {dup_err:?}"
+        );
+        assert_secrets_name_index_consistent(&store);
+
+        let second = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "mask-beta".to_owned(),
+                    purpose: "hmac_key".to_owned(),
+                    kek_id: Some("local-dev-kek".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create second secret");
+        assert_secrets_name_index_consistent(&store);
+
+        // 2. update_secret rename conflict + valid rename + non-rename update.
+        let rename_conflict = store
+            .update_secret(
+                &admin,
+                created.id,
+                UpdateSecretRequest {
+                    name: Some("mask-beta".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "attempt duplicate rename".to_owned(),
+                },
+            )
+            .await
+            .expect_err("rename to existing name must conflict");
+        assert!(
+            matches!(rename_conflict, ServerError::Conflict(ref msg) if msg == "secret `mask-beta` already exists"),
+            "unexpected rename conflict error: {rename_conflict:?}"
+        );
+        assert_secrets_name_index_consistent(&store);
+
+        let renamed = store
+            .update_secret(
+                &admin,
+                created.id,
+                UpdateSecretRequest {
+                    name: Some("mask-alpha-v2".to_owned()),
+                    kek_id: None,
+                    pqc_encrypted_secret: None,
+                    reason: "rename secret".to_owned(),
+                },
+            )
+            .await
+            .expect("rename secret");
+        assert_eq!(renamed.name, "mask-alpha-v2");
+        assert_secrets_name_index_consistent(&store);
+        {
+            let guard = store.read().expect("read store");
+            assert!(guard.secret_by_name("mask-alpha").is_none());
+            assert_eq!(
+                guard.secret_by_name("mask-alpha-v2").map(|s| s.meta.id),
+                Some(created.id)
+            );
+        }
+
+        // Non-rename update (KEK change with same name) keeps index intact and bumps version.
+        let non_rename = store
+            .update_secret(
+                &admin,
+                created.id,
+                UpdateSecretRequest {
+                    name: Some("mask-alpha-v2".to_owned()),
+                    kek_id: Some("local-dev-kek-2".to_owned()),
+                    pqc_encrypted_secret: None,
+                    reason: "rewrap without rename".to_owned(),
+                },
+            )
+            .await
+            .expect("non-rename update");
+        assert_eq!(non_rename.version, 2);
+        assert_secrets_name_index_consistent(&store);
+
+        // 3. rotate_secret increments version and secret_by_name reflects it.
+        let rotated = store
+            .rotate_secret(
+                &admin,
+                created.id,
+                RotateSecretRequest {
+                    kek_id: "local-dev-kek-3".to_owned(),
+                    reason: "scheduled rotation".to_owned(),
+                },
+            )
+            .await
+            .expect("rotate secret");
+        assert_eq!(rotated.version, 3);
+        assert_secrets_name_index_consistent(&store);
+        {
+            let guard = store.read().expect("read store");
+            assert_eq!(
+                guard
+                    .secret_by_name("mask-alpha-v2")
+                    .map(|s| s.meta.version),
+                Some(3)
+            );
+        }
+
+        // 4. delete_secret removes from both maps and frees the name.
+        store
+            .delete_secret(&admin, second.id)
+            .await
+            .expect("delete second secret");
+        assert_secrets_name_index_consistent(&store);
+        {
+            let guard = store.read().expect("read store");
+            assert!(guard.secret_by_name("mask-beta").is_none());
+        }
+
+        // 5. configure_startup_smtp_relay inserts and indexes the startup SMTP credential.
+        let synthetic_cred = SecretBytes::new(Uuid::new_v4().to_string().into_bytes());
+        let smtp_settings = store
+            .configure_startup_smtp_relay(
+                "smtp.example.test",
+                587,
+                crate::models::SmtpTlsMode::StartTls,
+                "noreply@example.test",
+                Some("relay-user"),
+                Some(synthetic_cred),
+            )
+            .await
+            .expect("configure startup smtp relay");
+        let smtp_secret_id = smtp_settings.secret_id.expect("smtp secret id");
+        assert_secrets_name_index_consistent(&store);
+        {
+            let guard = store.read().expect("read store");
+            assert_eq!(
+                guard
+                    .secret_by_name("startup-smtp-relay-credential")
+                    .map(|s| s.meta.id),
+                Some(smtp_secret_id)
+            );
+        }
+
+        // 6. Repeated insert_secret for the same UUID removes the superseded name entry.
+        {
+            let mut guard = store.write().expect("write store");
+            let id = Uuid::new_v4();
+            let now = Timestamp::now();
+            guard.insert_secret(StoredSecret {
+                meta: SecretRef {
+                    id,
+                    name: "superseded-old-name".to_owned(),
+                    purpose: "hmac_key".to_owned(),
+                    kek_id: "local-dev-kek".to_owned(),
+                    algorithm: "AES-256-GCM".to_owned(),
+                    version: 1,
+                    created_by: None,
+                    created_at: now,
+                    rotated_at: None,
+                    used_by: Vec::new(),
+                },
+                material: StoredSecretMaterial::PreWrapped,
+                bound_target: None,
+            });
+            guard.insert_secret(StoredSecret {
+                meta: SecretRef {
+                    id,
+                    name: "superseded-new-name".to_owned(),
+                    purpose: "hmac_key".to_owned(),
+                    kek_id: "local-dev-kek".to_owned(),
+                    algorithm: "AES-256-GCM".to_owned(),
+                    version: 2,
+                    created_by: None,
+                    created_at: now,
+                    rotated_at: None,
+                    used_by: Vec::new(),
+                },
+                material: StoredSecretMaterial::PreWrapped,
+                bound_target: None,
+            });
+            assert!(guard.secret_by_name("superseded-old-name").is_none());
+            assert_eq!(
+                guard
+                    .secret_by_name("superseded-new-name")
+                    .map(|s| (s.meta.id, s.meta.version)),
+                Some((id, 2))
+            );
+        }
+        assert_secrets_name_index_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn plan_and_index_run_partitions_resolves_present_rotated_repeated_and_missing_keys() {
+        let store = InMemoryStore::new();
+        let admin = mk_user(&store, "plan-key-admin", vec![Role::Admin]).await;
+
+        let _k_v1 = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "key-v1".to_owned(),
+                    purpose: "hmac_key".to_owned(),
+                    kek_id: Some("local-dev-kek".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create key-v1");
+        let k_rot = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "key-rotated".to_owned(),
+                    purpose: "hmac_key".to_owned(),
+                    kek_id: Some("local-dev-kek".to_owned()),
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create key-rotated");
+        store
+            .rotate_secret(
+                &admin,
+                k_rot.id,
+                RotateSecretRequest {
+                    kek_id: "local-dev-kek-2".to_owned(),
+                    reason: "rotate to v2".to_owned(),
+                },
+            )
+            .await
+            .expect("rotate key-rotated");
+
+        let pv = PolicyVersion {
+            id: Uuid::new_v4(),
+            policy_id: Uuid::new_v4(),
+            version: 1,
+            state: PolicyVersionState::Approved,
+            definition: PolicyDefinition {
+                tables: vec![
+                    PolicyTableRule {
+                        schema_name: "dbo".to_owned(),
+                        table_name: "patients".to_owned(),
+                        mode: TableMode::DeIdentify,
+                        entity_type: None,
+                        entity_key_column: None,
+                        columns: vec![
+                            PolicyColumnRule {
+                                column: "mrn".to_owned(),
+                                classification: Some(ClassificationLabel::Pii),
+                                action: ColumnAction::Tokenize,
+                                entity_type: None,
+                                key_name: Some("key-v1".to_owned()),
+                                transform_params: None,
+                                preset_id: None,
+                            },
+                            PolicyColumnRule {
+                                column: "ssn".to_owned(),
+                                classification: Some(ClassificationLabel::Pii),
+                                action: ColumnAction::Tokenize,
+                                entity_type: None,
+                                key_name: Some("key-rotated".to_owned()),
+                                transform_params: None,
+                                preset_id: None,
+                            },
+                            PolicyColumnRule {
+                                column: "ssn_alt".to_owned(),
+                                classification: Some(ClassificationLabel::Pii),
+                                action: ColumnAction::Tokenize,
+                                entity_type: None,
+                                key_name: Some("key-rotated".to_owned()),
+                                transform_params: None,
+                                preset_id: None,
+                            },
+                            PolicyColumnRule {
+                                column: "ext_id".to_owned(),
+                                classification: Some(ClassificationLabel::Pii),
+                                action: ColumnAction::Tokenize,
+                                entity_type: None,
+                                key_name: Some("key-missing".to_owned()),
+                                transform_params: None,
+                                preset_id: None,
+                            },
+                        ],
+                        rows: vec![],
+                    },
+                    PolicyTableRule {
+                        schema_name: "dbo".to_owned(),
+                        table_name: "unselected_tbl".to_owned(),
+                        mode: TableMode::DeIdentify,
+                        entity_type: None,
+                        entity_key_column: None,
+                        columns: vec![PolicyColumnRule {
+                            column: "other".to_owned(),
+                            classification: Some(ClassificationLabel::Pii),
+                            action: ColumnAction::Tokenize,
+                            entity_type: None,
+                            key_name: Some("key-only-unselected".to_owned()),
+                            transform_params: None,
+                            preset_id: None,
+                        }],
+                        rows: vec![],
+                    },
+                ],
+                subsetting: None,
+            },
+            definition_hash: "synthetic-hash".to_owned(),
+            author_id: admin.id(),
+            author_display_name: None,
+            author_username: None,
+            created_at: Timestamp::now(),
+            submitted_at: Some(Timestamp::now()),
+            finalized_at: Some(Timestamp::now()),
+        };
+
+        let mut selected = HashSet::new();
+        selected.insert("dbo.patients".to_owned());
+
+        let mut guard = store.write().expect("write store");
+        let planned = guard
+            .plan_and_index_run_partitions(Uuid::new_v4(), "mssql-bak", &pv, 2, 3, Some(&selected))
+            .expect("plan partitions");
+
+        let expected = BTreeMap::from([
+            ("key-missing".to_owned(), 1u32),
+            ("key-rotated".to_owned(), 2u32),
+            ("key-v1".to_owned(), 1u32),
+        ]);
+        assert_eq!(planned.key_versions, expected);
+    }
+
+    #[tokio::test]
+    async fn plan_and_index_run_partitions_large_schema_and_secret_catalog_regression() {
+        const TABLES: usize = 200;
+        const COLS_PER_TABLE: usize = 5;
+        const DISTINCT_KEYS: usize = 20;
+        const TOTAL_SECRETS: usize = 5_000;
+
+        let store = InMemoryStore::new();
+        let steward = mk_user(&store, "reg-steward", vec![Role::DataSteward]).await;
+        let approver = mk_user(&store, "reg-approver", vec![Role::Approver]).await;
+        let op = mk_user(&store, "reg-op", vec![Role::Operator]).await;
+
+        for i in 0..(TOTAL_SECRETS - DISTINCT_KEYS) {
+            store
+                .seed_prewrapped_secret(format!("reg-filler-{i:05}"), "hmac_key".to_owned(), 1)
+                .expect("seed filler");
+        }
+        for k in 0..DISTINCT_KEYS {
+            let ver = u32::try_from((k % 5) + 1).expect("ver");
+            store
+                .seed_prewrapped_secret(format!("reg-key-{k:02}"), "hmac_key".to_owned(), ver)
+                .expect("seed active key");
+        }
+        assert_secrets_name_index_consistent(&store);
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "reg-src".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("conn");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "reg-dst".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/reg-secret-index".to_owned()),
+                },
+            )
+            .await
+            .expect("sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "reg-large-policy".to_owned(),
+                    description: "regression test for secret name index".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("policy");
+
+        let mut tables = Vec::with_capacity(TABLES);
+        for t in 0..TABLES {
+            let mut columns = Vec::with_capacity(COLS_PER_TABLE + 1);
+            columns.push(PolicyColumnRule {
+                column: "id".to_owned(),
+                classification: Some(ClassificationLabel::Public),
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+            });
+            for c in 0..COLS_PER_TABLE {
+                let key_name = if t == 0 && c == 0 {
+                    "reg-missing-key".to_owned()
+                } else {
+                    format!("reg-key-{:02}", (t * COLS_PER_TABLE + c) % DISTINCT_KEYS)
+                };
+                columns.push(PolicyColumnRule {
+                    column: format!("col_{c}"),
+                    classification: Some(ClassificationLabel::Pii),
+                    action: ColumnAction::Tokenize,
+                    entity_type: None,
+                    key_name: Some(key_name),
+                    transform_params: None,
+                    preset_id: None,
+                });
+            }
+            tables.push(PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: format!("tbl_{t:03}"),
+                mode: TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns,
+                rows: vec![],
+            });
+        }
+
+        let pv = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables,
+                        subsetting: None,
+                    },
+                },
+            )
+            .await
+            .expect("pv");
+        store
+            .submit_policy_version(&steward, policy.id, pv.version)
+            .await
+            .expect("submit");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve");
+        let pipeline = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "reg-large-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                },
+            )
+            .await
+            .expect("pipeline");
+
+        let (planned_parts, planned_keys) = store
+            .bench_plan_run_partitions(pipeline.id, 1)
+            .expect("bench_plan_run_partitions");
+        assert_eq!(planned_parts, TABLES);
+
+        let run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start_run");
+
+        let mut expected = BTreeMap::new();
+        expected.insert("reg-missing-key".to_owned(), 1u32);
+        for k in 0..DISTINCT_KEYS {
+            expected.insert(
+                format!("reg-key-{k:02}"),
+                u32::try_from((k % 5) + 1).expect("ver"),
+            );
+        }
+        assert_eq!(planned_keys, expected);
+        assert_eq!(run.key_versions, expected);
     }
 }

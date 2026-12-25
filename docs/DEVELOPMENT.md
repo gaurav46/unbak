@@ -495,6 +495,7 @@ cargo bench -p unbak-server --bench notification_routing_contention
 cargo bench -p unbak-server --bench openapi_latency
 cargo bench -p unbak-server --bench retry_failed_partitions_latency
 cargo bench -p unbak-server --bench run_logs_contention
+cargo bench -p unbak-server --bench run_planning_secret_lookup
 cargo bench -p unbak-server --bench complete_partition_contention
 cargo bench -p unbak-worker --bench deid_pipeline_overlap
 cargo bench -p unbak-worker --bench discovery_table_concurrency
