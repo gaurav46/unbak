@@ -465,14 +465,14 @@ export function InlinePipelineTagPicker({
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
         aria-haspopup="dialog"
-        aria-label={`Manage tags for ${pipelineName}`}
+        aria-label={`Tag ${pipelineName}`}
         data-testid={`pipeline-add-tag-${pipelineId}`}
         onClick={() => {
           setPickerError(null);
           setSearch('');
           setOpen((prev) => !prev);
         }}
-        className="inline-flex items-center gap-1 rounded-full border border-dashed border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 transition-colors hover:border-indigo-400 hover:text-indigo-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+        className="inline-flex items-center gap-1 rounded-full border border-dashed border-outline bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 transition-colors hover:border-indigo-400 hover:text-indigo-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
       >
         <Plus className="h-3 w-3" aria-hidden="true" />
         Tag
@@ -1004,7 +1004,7 @@ export function PipelineTagSelector({
                 className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-45 ${
                   isSelected
                     ? `${style.pill} font-semibold`
-                    : 'border-slate-200 bg-slate-50 text-slate-700 hover:border-slate-300 hover:bg-slate-100'
+                    : 'border-outline bg-slate-50 text-slate-700 hover:border-indigo-400 hover:bg-slate-100'
                 }`}
               >
                 <span className={`h-1.5 w-1.5 rounded-full ${style.dot}`} aria-hidden="true" />

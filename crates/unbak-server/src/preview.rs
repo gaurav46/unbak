@@ -5049,6 +5049,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -5092,6 +5093,7 @@ mod tests {
             key_name: None,
             transform_params: None,
             preset_id: None,
+            comment: None,
         };
 
         // Row rule 0: override with no key_name emits conditional override fallback warning
@@ -5421,6 +5423,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "unused_rule_col".to_owned(),
@@ -5430,6 +5433,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: vec![
@@ -5529,6 +5533,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "custom_note".to_owned(),
@@ -5538,6 +5543,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "unflagged_note".to_owned(),
@@ -5547,6 +5553,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "api_credential".to_owned(),
@@ -5556,6 +5563,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "clinical_note".to_owned(),
@@ -5565,6 +5573,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: Vec::new(),
