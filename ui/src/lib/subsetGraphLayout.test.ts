@@ -148,6 +148,275 @@ describe('layoutSubsetGraph', () => {
     expect(layout.width).toBeGreaterThan(0);
     expect(layout.height).toBeGreaterThan(0);
   });
+
+  it('uses 256x96 node dimensions across DAG and cycle layouts', () => {
+    const preview = buildSubsetGraphPreview(tables, catalog, subsetting);
+    const dagLayout = layoutSubsetGraph(preview);
+    for (const node of dagLayout.nodes) {
+      expect(node.width).toBe(256);
+      expect(node.height).toBe(96);
+    }
+
+    const cyclicCatalog: CatalogTable[] = [
+      makeCatalogTable('dbo', 'Orders', [
+        {
+          constraint_name: 'FK_Orders_Invoices',
+          columns: ['invoice_id'],
+          referenced_schema: 'dbo',
+          referenced_table: 'Invoices',
+          referenced_columns: ['invoice_id'],
+        },
+      ]),
+      makeCatalogTable('dbo', 'Invoices', [
+        {
+          constraint_name: 'FK_Invoices_Orders',
+          columns: ['order_id'],
+          referenced_schema: 'dbo',
+          referenced_table: 'Orders',
+          referenced_columns: ['order_id'],
+        },
+      ]),
+    ];
+    const cyclePreview = buildSubsetGraphPreview(
+      [makeTableRule('dbo', 'Orders'), makeTableRule('dbo', 'Invoices')],
+      cyclicCatalog,
+      {
+        targets: [{ target_schema: 'dbo', target_table: 'Orders', sample_percent: 10 }],
+        seed_ref: 'seed-cycle',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+      },
+    );
+    const cycleLayout = layoutCyclicSubgraph(cyclePreview);
+    for (const node of cycleLayout.nodes) {
+      expect(node.width).toBe(256);
+      expect(node.height).toBe(96);
+    }
+  });
+
+  function sampleSvgPath(pathData: string): Array<{ x: number; y: number }> {
+    const tokens = pathData.match(/[MLCQ]|-?\d+(?:\.\d+)?/g) ?? [];
+    const points: Array<{ x: number; y: number }> = [];
+    let i = 0;
+    let cx = 0;
+    let cy = 0;
+    while (i < tokens.length) {
+      const cmd = tokens[i++];
+      if (cmd === 'M') {
+        cx = Number(tokens[i++]);
+        cy = Number(tokens[i++]);
+        points.push({ x: cx, y: cy });
+      } else if (cmd === 'L') {
+        const nx = Number(tokens[i++]);
+        const ny = Number(tokens[i++]);
+        for (let s = 1; s <= 16; s++) {
+          const t = s / 16;
+          points.push({ x: cx + (nx - cx) * t, y: cy + (ny - cy) * t });
+        }
+        cx = nx;
+        cy = ny;
+      } else if (cmd === 'Q') {
+        const qx = Number(tokens[i++]);
+        const qy = Number(tokens[i++]);
+        const nx = Number(tokens[i++]);
+        const ny = Number(tokens[i++]);
+        for (let s = 1; s <= 16; s++) {
+          const t = s / 16;
+          const mt = 1 - t;
+          points.push({
+            x: mt * mt * cx + 2 * mt * t * qx + t * t * nx,
+            y: mt * mt * cy + 2 * mt * t * qy + t * t * ny,
+          });
+        }
+        cx = nx;
+        cy = ny;
+      } else if (cmd === 'C') {
+        const c1x = Number(tokens[i++]);
+        const c1y = Number(tokens[i++]);
+        const c2x = Number(tokens[i++]);
+        const c2y = Number(tokens[i++]);
+        const nx = Number(tokens[i++]);
+        const ny = Number(tokens[i++]);
+        for (let s = 1; s <= 20; s++) {
+          const t = s / 20;
+          const mt = 1 - t;
+          points.push({
+            x: mt * mt * mt * cx + 3 * mt * mt * t * c1x + 3 * mt * t * t * c2x + t * t * t * nx,
+            y: mt * mt * mt * cy + 3 * mt * mt * t * c1y + 3 * mt * t * t * c2y + t * t * t * ny,
+          });
+        }
+        cx = nx;
+        cy = ny;
+      }
+    }
+    return points;
+  }
+
+  function pointInsideNode(
+    pt: { x: number; y: number },
+    node: { x: number; y: number; width: number; height: number },
+  ): boolean {
+    return (
+      pt.x > node.x + 1 &&
+      pt.x < node.x + node.width - 1 &&
+      pt.y > node.y + 1 &&
+      pt.y < node.y + node.height - 1
+    );
+  }
+
+  it('routes skip-wave edges around intermediate wave cards, expands width when needed, and places labels on the clear bypass lane', () => {
+    const skipCatalog: CatalogTable[] = [
+      makeCatalogTable('billing', 'customer_accounts'),
+      makeCatalogTable('billing', 'invoice_headers', [
+        {
+          constraint_name: 'fk_invoices_customer',
+          columns: ['customer_account_id'],
+          referenced_schema: 'billing',
+          referenced_table: 'customer_accounts',
+          referenced_columns: ['id'],
+        },
+      ]),
+      makeCatalogTable('billing', 'payment_ledger_entries', [
+        {
+          constraint_name: 'fk_ledger_invoice',
+          columns: ['invoice_id'],
+          referenced_schema: 'billing',
+          referenced_table: 'invoice_headers',
+          referenced_columns: ['id'],
+        },
+      ]),
+    ];
+    const skipTables: PolicyTableRule[] = [
+      makeTableRule('billing', 'customer_accounts'),
+      makeTableRule('billing', 'invoice_headers'),
+      makeTableRule('billing', 'payment_ledger_entries'),
+    ];
+    const basePreview = buildSubsetGraphPreview(skipTables, skipCatalog, {
+      targets: [
+        { target_schema: 'billing', target_table: 'customer_accounts', sample_percent: 10 },
+      ],
+      seed_ref: 'seed-v1',
+      lookup_mode: 'referenced_only',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [],
+    });
+    const skipPreview = buildSubsetGraphPreview(skipTables, skipCatalog, {
+      targets: [
+        { target_schema: 'billing', target_table: 'customer_accounts', sample_percent: 10 },
+      ],
+      seed_ref: 'seed-v1',
+      lookup_mode: 'referenced_only',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_ledger_account',
+          child_schema: 'billing',
+          child_table: 'payment_ledger_entries',
+          child_columns: ['account_id'],
+          parent_schema: 'billing',
+          parent_table: 'customer_accounts',
+          parent_columns: ['id'],
+        },
+      ],
+    });
+
+    const baseLayout = layoutSubsetGraph(basePreview);
+    const skipLayout = layoutSubsetGraph(skipPreview);
+
+    const middleNode = skipLayout.nodesById.get('billing.invoice_headers')!;
+    const skipEdge = skipLayout.edges.find(
+      (e) =>
+        e.fromId === 'billing.customer_accounts' && e.toId === 'billing.payment_ledger_entries',
+    );
+    expect(skipEdge).toBeDefined();
+
+    // Sampled path points must stay strictly outside the intermediate wave node box.
+    const samples = sampleSvgPath(skipEdge!.path);
+    expect(samples.length).toBeGreaterThan(10);
+    for (const pt of samples) {
+      expect(pointInsideNode(pt, middleNode)).toBe(false);
+    }
+
+    // Label sits along the clear bypass lane outside the intermediate card bounds.
+    expect(
+      skipEdge!.labelX < middleNode.x || skipEdge!.labelX > middleNode.x + middleNode.width,
+    ).toBe(true);
+    // Canvas width expands to accommodate the outer bypass lane cleanly.
+    expect(skipLayout.width).toBeGreaterThan(baseLayout.width);
+  });
+
+  it('staggers multiple parallel skip-wave edges on the same side into distinct lane offsets and label positions', () => {
+    const skipCatalog: CatalogTable[] = [
+      makeCatalogTable('billing', 'customer_accounts'),
+      makeCatalogTable('billing', 'invoice_headers', [
+        {
+          constraint_name: 'fk_invoices_customer',
+          columns: ['customer_account_id'],
+          referenced_schema: 'billing',
+          referenced_table: 'customer_accounts',
+          referenced_columns: ['id'],
+        },
+      ]),
+      makeCatalogTable('billing', 'payment_ledger_entries', [
+        {
+          constraint_name: 'fk_ledger_invoice',
+          columns: ['invoice_id'],
+          referenced_schema: 'billing',
+          referenced_table: 'invoice_headers',
+          referenced_columns: ['id'],
+        },
+        {
+          constraint_name: 'fk_ledger_customer_direct',
+          columns: ['customer_account_id'],
+          referenced_schema: 'billing',
+          referenced_table: 'customer_accounts',
+          referenced_columns: ['id'],
+        },
+      ]),
+    ];
+    const skipTables: PolicyTableRule[] = [
+      makeTableRule('billing', 'customer_accounts'),
+      makeTableRule('billing', 'invoice_headers'),
+      makeTableRule('billing', 'payment_ledger_entries'),
+    ];
+    const preview = buildSubsetGraphPreview(skipTables, skipCatalog, {
+      targets: [
+        { target_schema: 'billing', target_table: 'customer_accounts', sample_percent: 10 },
+      ],
+      seed_ref: 'seed-v1',
+      lookup_mode: 'referenced_only',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_ledger_account',
+          child_schema: 'billing',
+          child_table: 'payment_ledger_entries',
+          child_columns: ['account_id'],
+          parent_schema: 'billing',
+          parent_table: 'customer_accounts',
+          parent_columns: ['id'],
+        },
+      ],
+    });
+
+    const layout = layoutSubsetGraph(preview);
+    const middleNode = layout.nodesById.get('billing.invoice_headers')!;
+    const skipEdges = layout.edges.filter(
+      (e) =>
+        e.fromId === 'billing.customer_accounts' && e.toId === 'billing.payment_ledger_entries',
+    );
+    expect(skipEdges).toHaveLength(2);
+
+    for (const edge of skipEdges) {
+      for (const pt of sampleSvgPath(edge.path)) {
+        expect(pointInsideNode(pt, middleNode)).toBe(false);
+      }
+    }
+
+    // Parallel skip-wave edges on the same side must stagger into distinct lane X and label Y positions.
+    expect(Math.abs(skipEdges[0]!.labelX - skipEdges[1]!.labelX)).toBeGreaterThanOrEqual(24);
+    expect(Math.abs(skipEdges[0]!.labelY - skipEdges[1]!.labelY)).toBeGreaterThanOrEqual(20);
+  });
 });
 
 describe('layoutCyclicSubgraph', () => {

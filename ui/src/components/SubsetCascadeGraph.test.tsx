@@ -519,4 +519,208 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
     });
     expect(firstBtnRef.current).toBe(virtualActionBtn);
   });
+
+  it('stacks DAG card headers with full-width table names above wide role badges and exposes title tooltips in cycle mode', () => {
+    const longCyclePreview: SubsetGraphPreview = {
+      ...CYCLE_PREVIEW,
+      cycle: [
+        'billing.customer_accounts',
+        'billing.payment_ledger_entries',
+        'billing.customer_accounts',
+      ],
+      cycleEdgeCandidates: [
+        {
+          fromSchema: 'billing',
+          fromTable: 'payment_ledger_entries',
+          toTable: 'billing.customer_accounts',
+          constraintName: 'fk_ledger_customer',
+          origin: 'physical',
+        },
+        {
+          fromSchema: 'billing',
+          fromTable: 'customer_accounts',
+          toTable: 'billing.payment_ledger_entries',
+          constraintName: 'vfk_customer_ledger',
+          origin: 'virtual',
+        },
+      ],
+    };
+
+    const unionPreview: SubsetGraphPreview = {
+      ...DAG_PREVIEW,
+      waves: [
+        {
+          index: 0,
+          steps: [
+            {
+              table: 'billing.customer_accounts',
+              mode: 'de_identify',
+              role: 'root',
+              waveIndex: 0,
+              samplePercent: 10,
+              isUnionTarget: true,
+              incomingEdges: [],
+            },
+          ],
+        },
+      ],
+    };
+
+    const wideRoleLabel = (
+      role: SubsetPreviewRole,
+      _samplePercent?: number,
+      isUnionTarget?: boolean,
+    ) => (role === 'root' && isUnionTarget ? 'Root + Downstream (Union)' : role);
+
+    const { unmount } = render(
+      <SubsetCascadeGraph
+        preview={unionPreview}
+        estimateByTable={ESTIMATES}
+        activeRoleFilter={null}
+        searchQuery=""
+        selectedTable={null}
+        onSelectTable={vi.fn()}
+        zoom={1}
+        viewportRef={{ current: null }}
+        editable={true}
+        onAddCycleBreak={vi.fn()}
+        onRemoveVirtualFkByName={vi.fn()}
+        roleBadgeClass={roleBadgeClass}
+        roleLabel={wideRoleLabel}
+        formatTableRowFlow={formatFlow}
+        formatTableByteFlow={formatFlow}
+      />,
+    );
+
+    const dagNode = screen.getByTestId('subset-graph-node-billing.customer_accounts');
+    const dagNameSpan = within(dagNode).getByText('billing.customer_accounts');
+    const dagRoleBadge = within(dagNode).getByText('Root + Downstream (Union)');
+    expect(dagNameSpan).toHaveAttribute('title', 'billing.customer_accounts');
+    expect(dagNameSpan.parentElement).toBe(dagNode);
+    expect(dagRoleBadge.parentElement).not.toBe(dagNameSpan.parentElement);
+
+    unmount();
+
+    render(<GraphHarness initialPreview={longCyclePreview} />);
+    const cycleNode = screen.getByTestId('subset-graph-node-billing.payment_ledger_entries');
+    const cycleNameSpan = within(cycleNode).getByText('billing.payment_ledger_entries');
+    const cycleBadge = within(cycleNode).getByText('Cycle');
+    expect(cycleNameSpan).toHaveAttribute('title', 'billing.payment_ledger_entries');
+    expect(cycleNameSpan.parentElement).toBe(cycleNode);
+    expect(cycleBadge.parentElement).not.toBe(cycleNameSpan.parentElement);
+  });
+
+  it('renders active edge-label pills in a foreground pointer-events-none overlay above node cards with clamped x and centered text', () => {
+    const skipWavePreview: SubsetGraphPreview = {
+      valid: true,
+      error: null,
+      cycle: null,
+      cycleEdgeCandidates: [],
+      orphanedVirtualFks: [],
+      waves: [
+        {
+          index: 0,
+          steps: [
+            {
+              table: 'billing.customer_accounts',
+              mode: 'de_identify',
+              role: 'root',
+              waveIndex: 0,
+              samplePercent: 10,
+              incomingEdges: [],
+            },
+          ],
+        },
+        {
+          index: 1,
+          steps: [
+            {
+              table: 'billing.invoice_headers',
+              mode: 'de_identify',
+              role: 'downstream',
+              waveIndex: 1,
+              incomingEdges: [
+                {
+                  fromTable: 'billing.customer_accounts',
+                  toTable: 'billing.invoice_headers',
+                  constraintName: 'fk_invoices_customer',
+                  columns: ['customer_account_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'physical',
+                },
+              ],
+            },
+          ],
+        },
+        {
+          index: 2,
+          steps: [
+            {
+              table: 'billing.payment_ledger_entries',
+              mode: 'de_identify',
+              role: 'downstream',
+              waveIndex: 2,
+              incomingEdges: [
+                {
+                  fromTable: 'billing.invoice_headers',
+                  toTable: 'billing.payment_ledger_entries',
+                  constraintName: 'fk_ledger_invoice',
+                  columns: ['invoice_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'physical',
+                },
+                {
+                  fromTable: 'billing.customer_accounts',
+                  toTable: 'billing.payment_ledger_entries',
+                  constraintName: 'vfk_ledger_customer_account',
+                  columns: ['customer_account_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'virtual',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const layout = layoutSubsetGraph(skipWavePreview);
+    render(
+      <GraphHarness
+        initialPreview={skipWavePreview}
+        initialSelectedTable="billing.customer_accounts"
+      />,
+    );
+
+    const baseSvg = screen.getByRole('img', { name: 'Foreign-key cascade DAG diagram' });
+    expect(baseSvg.querySelectorAll('rect')).toHaveLength(0);
+    expect(baseSvg.querySelectorAll('text')).toHaveLength(0);
+
+    const foregroundOverlay = screen.getByTestId('subset-dag-edge-labels');
+    expect(foregroundOverlay).toHaveClass('pointer-events-none', 'z-30');
+
+    // Foreground overlay must follow node cards in DOM order so pills render above opaque cards.
+    const middleCard = screen.getByTestId('subset-graph-node-billing.invoice_headers');
+    expect(
+      middleCard.compareDocumentPosition(foregroundOverlay) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    const pills = within(foregroundOverlay).getAllByTestId('subset-dag-edge-label');
+    expect(pills).toHaveLength(2);
+
+    for (const pill of pills) {
+      const rect = pill.querySelector('rect')!;
+      const text = pill.querySelector('text')!;
+      const rectX = Number(rect.getAttribute('x'));
+      const rectW = Number(rect.getAttribute('width'));
+      const textX = Number(text.getAttribute('x'));
+
+      expect(rectX).toBeGreaterThanOrEqual(8);
+      expect(rectX + rectW).toBeLessThanOrEqual(layout.width - 8);
+      expect(textX).toBeCloseTo(rectX + rectW / 2, 3);
+    }
+  });
 });
