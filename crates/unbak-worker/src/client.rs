@@ -108,23 +108,26 @@ pub trait PartitionLeaseClient: Send + Sync {
         checkpoint: Option<serde_json::Value>,
     ) -> impl Future<Output = Result<RunPartition>> + Send;
 
-    /// Idempotently report partition completion with its write manifest and lineage edges.
-    fn complete(
+    /// Idempotently report partition completion with its write manifest, lineage edges, and
+    /// optional inline execution logs.
+    fn complete_with_logs(
         &self,
         partition_row_id: Uuid,
         worker_id: &str,
         write_manifest: PartitionWriteManifest,
         lineage_edges: Vec<ReportedLineageEdge>,
+        log_entries: Vec<PushPartitionLogItem>,
     ) -> impl Future<Output = Result<RunPartition>> + Send;
 
-    /// Report a partition failure (retryable or terminal).
-    fn fail(
+    /// Report a partition failure (retryable or terminal) with optional inline execution logs.
+    fn fail_with_logs(
         &self,
         partition_row_id: Uuid,
         worker_id: &str,
         error_kind: &str,
         error_detail: &str,
         retryable: bool,
+        log_entries: Vec<PushPartitionLogItem>,
     ) -> impl Future<Output = Result<RunPartition>> + Send;
 
     /// Push a bounded batch of structured, redacted execution logs for an actively leased partition.
@@ -148,60 +151,6 @@ pub trait PartitionLeaseClient: Send + Sync {
         _lease_ttl_secs: i64,
     ) -> impl Future<Output = Result<Option<LeasedWork>>> + Send {
         async move { Ok(None) }
-    }
-
-    /// Idempotently report partition completion with its write manifest, lineage edges, and
-    /// optional inline execution logs.
-    ///
-    /// Default implementation pushes non-empty logs via [`Self::push_partition_logs`] before
-    /// calling [`Self::complete`] so existing mock clients remain compatible.
-    fn complete_with_logs(
-        &self,
-        partition_row_id: Uuid,
-        worker_id: &str,
-        write_manifest: PartitionWriteManifest,
-        lineage_edges: Vec<ReportedLineageEdge>,
-        log_entries: Vec<PushPartitionLogItem>,
-    ) -> impl Future<Output = Result<RunPartition>> + Send {
-        async move {
-            if !log_entries.is_empty() {
-                let _ = self
-                    .push_partition_logs(partition_row_id, worker_id, log_entries)
-                    .await;
-            }
-            self.complete(partition_row_id, worker_id, write_manifest, lineage_edges)
-                .await
-        }
-    }
-
-    /// Report a partition failure (retryable or terminal) with optional inline execution logs.
-    ///
-    /// Default implementation pushes non-empty logs via [`Self::push_partition_logs`] before
-    /// calling [`Self::fail`] so existing mock clients remain compatible.
-    fn fail_with_logs(
-        &self,
-        partition_row_id: Uuid,
-        worker_id: &str,
-        error_kind: &str,
-        error_detail: &str,
-        retryable: bool,
-        log_entries: Vec<PushPartitionLogItem>,
-    ) -> impl Future<Output = Result<RunPartition>> + Send {
-        async move {
-            if !log_entries.is_empty() {
-                let _ = self
-                    .push_partition_logs(partition_row_id, worker_id, log_entries)
-                    .await;
-            }
-            self.fail(
-                partition_row_id,
-                worker_id,
-                error_kind,
-                error_detail,
-                retryable,
-            )
-            .await
-        }
     }
 }
 
@@ -774,23 +723,6 @@ impl PartitionLeaseClient for HttpLeaseClient {
         .await
     }
 
-    async fn complete(
-        &self,
-        partition_row_id: Uuid,
-        worker_id: &str,
-        write_manifest: PartitionWriteManifest,
-        lineage_edges: Vec<ReportedLineageEdge>,
-    ) -> Result<RunPartition> {
-        self.complete_with_logs(
-            partition_row_id,
-            worker_id,
-            write_manifest,
-            lineage_edges,
-            Vec::new(),
-        )
-        .await
-    }
-
     async fn complete_with_logs(
         &self,
         partition_row_id: Uuid,
@@ -809,25 +741,6 @@ impl PartitionLeaseClient for HttpLeaseClient {
             "complete",
             &format!("/api/worker/partitions/{partition_row_id}/complete"),
             &req,
-        )
-        .await
-    }
-
-    async fn fail(
-        &self,
-        partition_row_id: Uuid,
-        worker_id: &str,
-        error_kind: &str,
-        error_detail: &str,
-        retryable: bool,
-    ) -> Result<RunPartition> {
-        self.fail_with_logs(
-            partition_row_id,
-            worker_id,
-            error_kind,
-            error_detail,
-            retryable,
-            Vec::new(),
         )
         .await
     }
@@ -1196,7 +1109,7 @@ mod tests {
             artifact_ids: vec!["art-1".to_owned()],
         };
         let done = client
-            .complete(
+            .complete_with_logs(
                 row_id,
                 "worker-1",
                 manifest,
@@ -1207,15 +1120,23 @@ mod tests {
                     dest_table: "dbo.patients".to_owned(),
                     dest_column: "patient_id".to_owned(),
                 }],
+                Vec::new(),
             )
             .await
-            .expect("complete");
+            .expect("complete_with_logs");
         assert_eq!(done.status, PartitionStatus::Completed);
 
         let failed = client
-            .fail(row_id, "worker-1", "transient", "disk hiccup", true)
+            .fail_with_logs(
+                row_id,
+                "worker-1",
+                "transient",
+                "disk hiccup",
+                true,
+                Vec::new(),
+            )
             .await
-            .expect("fail");
+            .expect("fail_with_logs");
         assert_eq!(failed.status, PartitionStatus::Pending);
 
         server_handle.await.expect("server join");
