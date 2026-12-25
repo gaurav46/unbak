@@ -3876,8 +3876,8 @@ function PolicyVersionEditor({
                           onClick={() => setTableModeFilter(option.value)}
                           className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer ${
                             active
-                              ? 'border-indigo-200 bg-indigo-100 font-semibold text-indigo-900'
-                              : 'border-transparent bg-slate-100 font-medium text-slate-700 hover:bg-slate-200/70'
+                              ? 'border-indigo-600 bg-indigo-100 font-semibold text-indigo-900'
+                              : 'border-outline bg-slate-100 font-medium text-slate-700 hover:bg-slate-200/70'
                           }`}
                         >
                           {option.label}
