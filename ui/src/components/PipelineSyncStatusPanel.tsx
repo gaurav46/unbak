@@ -15,8 +15,10 @@ import { isRunActive, usePipelineSyncSummary } from '../api/hooks';
 import type { PipelineSyncRunPoint, PipelineTableFreshness, TableSyncStatus } from '../api/types';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import type { RealtimeConnectionState } from '../lib/realtime/types';
+import { useHoverFocusTooltip } from '../lib/useHoverFocusTooltip';
 import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
 import { LoadingStatus } from './LiveStatusRegion';
+import { OutlinedButton } from './FormControls';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 
@@ -25,6 +27,9 @@ export interface PipelineSyncStatusPanelProps {
   pipelineName: string;
   selectedRunId: string | null;
   onSelectRun: (runId: string) => void;
+  canClear?: boolean;
+  clearDisabledReason?: string;
+  onClearTable?: (qualifiedTableName: string) => void;
 }
 
 const SHORT_MONTHS = [
@@ -330,14 +335,16 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
   onSelectRun,
 }: StreamsStatusChartProps) {
   const onSectionRender = useContext(SyncPanelProfilerContext);
-  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const tooltip = useHoverFocusTooltip({ itemCount: runs.length });
+  const tooltipId = useId();
 
   const slotWidth = SVG_WIDTH / Math.max(runs.length, 1);
   const barWidth = Math.min(30, Math.max(14, slotWidth * 0.52));
 
-  const activeRun = hoveredIndex !== null && hoveredIndex < runs.length ? runs[hoveredIndex] : null;
+  const activeIndex = tooltip.activeIndex;
+  const activeRun = activeIndex !== null && activeIndex < runs.length ? runs[activeIndex] : null;
   const tooltipAnchorPct =
-    hoveredIndex !== null ? tooltipAnchorPercent(hoveredIndex, runs.length) : 50;
+    activeIndex !== null ? tooltipAnchorPercent(activeIndex, runs.length) : 50;
 
   return wrapWithSectionProfiler(
     'streams-status-chart',
@@ -362,13 +369,16 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
       <div className="relative pt-9">
         {activeRun && (
           <div
+            id={tooltipId}
             role="tooltip"
             data-testid={`streams-chart-tooltip-${pipelineId}`}
+            onMouseEnter={tooltip.onTooltipMouseEnter}
+            onMouseLeave={tooltip.onTooltipMouseLeave}
             style={{
               left: `${tooltipAnchorPct}%`,
               transform: `translateX(-${tooltipAnchorPct}%)`,
             }}
-            className="pointer-events-none absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
+            className="absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
           >
             <span>{formatShortRunId(activeRun.run_id)}</span>
             <span aria-hidden="true">·</span>
@@ -407,7 +417,8 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
             const x = cx - barWidth / 2;
             const total = run.tables_total;
             const isSelected = selectedRunId === run.run_id;
-            const isHovered = hoveredIndex === idx;
+            const isHovered = activeIndex === idx;
+            const hasTooltip = activeRun !== null && isHovered;
 
             const barTotalHeight = PLOT_HEIGHT;
             const syncedHeight = total > 0 ? (run.tables_synced / total) * barTotalHeight : 0;
@@ -418,7 +429,7 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
             const failedY = syncedY - failedHeight;
             const otherY = PLOT_TOP;
 
-            const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.tables_synced} of ${total} tables synced, ${run.tables_failed} failed, status ${run.status}. Click to open run details.`;
+            const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.tables_synced} of ${total} tables synced, ${run.tables_failed} failed, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`;
 
             return (
               <g
@@ -427,14 +438,15 @@ const StreamsStatusChart = memo(function StreamsStatusChart({
                 tabIndex={0}
                 aria-pressed={isSelected}
                 aria-label={ariaLabel}
+                aria-describedby={hasTooltip ? tooltipId : undefined}
                 data-testid={`streams-bar-${run.run_id}`}
                 className="cursor-pointer focus-ring-visible"
                 onClick={() => onSelectRun(run.run_id)}
                 onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
-                onMouseEnter={() => setHoveredIndex(idx)}
-                onMouseLeave={() => setHoveredIndex((cur) => (cur === idx ? null : cur))}
-                onFocus={() => setHoveredIndex(idx)}
-                onBlur={() => setHoveredIndex((cur) => (cur === idx ? null : cur))}
+                onMouseEnter={() => tooltip.onTriggerMouseEnter(idx)}
+                onMouseLeave={() => tooltip.onTriggerMouseLeave(idx)}
+                onFocus={() => tooltip.onTriggerFocus(idx)}
+                onBlur={() => tooltip.onTriggerBlur(idx)}
               >
                 {(isHovered || isSelected) && (
                   <rect
@@ -528,7 +540,8 @@ const RowsLoadedChart = memo(function RowsLoadedChart({
   onSelectRun,
 }: RowsLoadedChartProps) {
   const onSectionRender = useContext(SyncPanelProfilerContext);
-  const [hoveredIndex, setHoveredIndex] = useState<number | null>(null);
+  const tooltip = useHoverFocusTooltip({ itemCount: runs.length });
+  const tooltipId = useId();
   const patternBaseId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const failedHatchPatternId = `rows-failed-hatch-${patternBaseId}`;
 
@@ -546,9 +559,10 @@ const RowsLoadedChart = memo(function RowsLoadedChart({
   const slotWidth = SVG_WIDTH / Math.max(runs.length, 1);
   const barWidth = Math.min(30, Math.max(14, slotWidth * 0.52));
 
-  const activeRun = hoveredIndex !== null && hoveredIndex < runs.length ? runs[hoveredIndex] : null;
+  const activeIndex = tooltip.activeIndex;
+  const activeRun = activeIndex !== null && activeIndex < runs.length ? runs[activeIndex] : null;
   const tooltipAnchorPct =
-    hoveredIndex !== null ? tooltipAnchorPercent(hoveredIndex, runs.length) : 50;
+    activeIndex !== null ? tooltipAnchorPercent(activeIndex, runs.length) : 50;
 
   return wrapWithSectionProfiler(
     'rows-loaded-chart',
@@ -587,13 +601,16 @@ const RowsLoadedChart = memo(function RowsLoadedChart({
       <div className="relative pt-9">
         {activeRun && (
           <div
+            id={tooltipId}
             role="tooltip"
             data-testid={`rows-chart-tooltip-${pipelineId}`}
+            onMouseEnter={tooltip.onTooltipMouseEnter}
+            onMouseLeave={tooltip.onTooltipMouseLeave}
             style={{
               left: `${tooltipAnchorPct}%`,
               transform: `translateX(-${tooltipAnchorPct}%)`,
             }}
-            className="pointer-events-none absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
+            className="absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
           >
             <span>{formatShortRunId(activeRun.run_id)}</span>
             <span aria-hidden="true">·</span>
@@ -640,7 +657,8 @@ const RowsLoadedChart = memo(function RowsLoadedChart({
             const cx = slotWidth * idx + slotWidth / 2;
             const x = cx - barWidth / 2;
             const isSelected = selectedRunId === run.run_id;
-            const isHovered = hoveredIndex === idx;
+            const isHovered = activeIndex === idx;
+            const hasTooltip = activeRun !== null && isHovered;
             const isFailed = run.status === 'failed';
             const ratio = maxRows > 0 ? run.rows_out / maxRows : 0;
             const barHeight = Math.max(6, Math.round(ratio * PLOT_HEIGHT));
@@ -655,14 +673,15 @@ const RowsLoadedChart = memo(function RowsLoadedChart({
                 tabIndex={0}
                 aria-pressed={isSelected}
                 aria-label={ariaLabel}
+                aria-describedby={hasTooltip ? tooltipId : undefined}
                 data-testid={`rows-bar-${run.run_id}`}
                 className="cursor-pointer focus-ring-visible"
                 onClick={() => onSelectRun(run.run_id)}
                 onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
-                onMouseEnter={() => setHoveredIndex(idx)}
-                onMouseLeave={() => setHoveredIndex((cur) => (cur === idx ? null : cur))}
-                onFocus={() => setHoveredIndex(idx)}
-                onBlur={() => setHoveredIndex((cur) => (cur === idx ? null : cur))}
+                onMouseEnter={() => tooltip.onTriggerMouseEnter(idx)}
+                onMouseLeave={() => tooltip.onTriggerMouseLeave(idx)}
+                onFocus={() => tooltip.onTriggerFocus(idx)}
+                onBlur={() => tooltip.onTriggerBlur(idx)}
               >
                 {(isHovered || isSelected) && (
                   <rect
@@ -738,12 +757,18 @@ interface TableFreshnessSectionProps {
   pipelineName: string;
   tables: PipelineTableFreshness[];
   onSelectRun: (runId: string) => void;
+  canClear: boolean;
+  clearDisabledReason: string;
+  onClearTable?: (qualifiedTableName: string) => void;
 }
 
 const TableFreshnessSection = memo(function TableFreshnessSection({
   pipelineName,
   tables,
   onSelectRun,
+  canClear,
+  clearDisabledReason,
+  onClearTable,
 }: TableFreshnessSectionProps) {
   const onSectionRender = useContext(SyncPanelProfilerContext);
 
@@ -780,6 +805,11 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
                   <th scope="col" className="px-4 py-2.5 text-right">
                     Run
                   </th>
+                  {onClearTable && (
+                    <th scope="col" className="px-4 py-2.5 text-right">
+                      Action
+                    </th>
+                  )}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200/80">
@@ -829,6 +859,21 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
                           {formatShortRunId(table.latest_run_id)}
                         </button>
                       </td>
+                      {onClearTable && (
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          <OutlinedButton
+                            tone="danger"
+                            disabled={!canClear}
+                            disabledReason={clearDisabledReason}
+                            onClick={() => onClearTable(fullTableName)}
+                            aria-label={`Clear ${fullTableName}`}
+                            data-testid={`clear-table-btn-${fullTableName}`}
+                            className="inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                          >
+                            Clear
+                          </OutlinedButton>
+                        </td>
+                      )}
                     </tr>
                   );
                 })}
@@ -846,6 +891,9 @@ export function PipelineSyncStatusPanel({
   pipelineName,
   selectedRunId,
   onSelectRun,
+  canClear = false,
+  clearDisabledReason = 'Clearing destination tables requires the Operator or Admin role.',
+  onClearTable,
 }: PipelineSyncStatusPanelProps) {
   const summaryQuery = usePipelineSyncSummary(pipelineId, { enabled: true, limit: 8 });
   const connectionState = useRealtimeConnectionState();
@@ -868,7 +916,7 @@ export function PipelineSyncStatusPanel({
     );
   }
 
-  if (summaryQuery.isError) {
+  if (summaryQuery.isError && !summaryQuery.data) {
     return (
       <div className="border-t border-slate-200 pt-4">
         <QueryErrorBanner
@@ -927,6 +975,19 @@ export function PipelineSyncStatusPanel({
     </div>
   );
 
+  const refreshErrorBanner =
+    summaryQuery.isError && summary ? (
+      <QueryErrorBanner
+        tone="warning"
+        compact
+        title="Unable to refresh sync summary. Showing last known data."
+        error={summaryQuery.error}
+        onRetry={handleManualRefresh}
+        isRetrying={summaryQuery.isFetching}
+        testId={`pipeline-sync-summary-refresh-error-${pipelineId}`}
+      />
+    ) : null;
+
   if (!summary || summary.runs.length === 0) {
     return (
       <div
@@ -934,6 +995,7 @@ export function PipelineSyncStatusPanel({
         className="border-t border-slate-200 pt-4 space-y-4"
       >
         {statusStrip}
+        {refreshErrorBanner}
         <div className="rounded-lg border border-dashed border-outline bg-slate-50/60 px-4 py-6 text-center space-y-1.5">
           <div className="mx-auto flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-slate-500">
             <Activity className="h-4 w-4" aria-hidden="true" />
@@ -954,6 +1016,7 @@ export function PipelineSyncStatusPanel({
       className="border-t border-slate-200 pt-4 space-y-5"
     >
       {statusStrip}
+      {refreshErrorBanner}
 
       {/* Side-by-side inline SVG bar charts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
@@ -980,6 +1043,9 @@ export function PipelineSyncStatusPanel({
         pipelineName={pipelineName}
         tables={summary.tables}
         onSelectRun={onSelectRun}
+        canClear={canClear}
+        clearDisabledReason={clearDisabledReason}
+        onClearTable={onClearTable}
       />
     </div>
   );

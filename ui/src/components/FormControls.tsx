@@ -371,7 +371,7 @@ export function OutlinedButton({
         aria-describedby={describedBy}
         className={cx(
           OUTLINED_BUTTON_TONES[tone],
-          'disabled:cursor-not-allowed disabled:opacity-50',
+          'disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50',
           className,
         )}
       />

@@ -55,16 +55,19 @@ import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/polic
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   actionSupportsKeyName,
+  allowedLowerEnvLeafActions,
   allowedRegexGroupActions,
   applyRuleActionChange,
   compactRowOverride,
   compileRustRegexForJs,
+  defaultPathRuleForAction,
   defaultPathRulesForAction,
   defaultRegexCaptureGroup,
   defaultRegexRules,
   formatNoMatchFallback,
   formatParseErrorFallback,
   inspectRegexPattern,
+  isLowerEnvLeafActionBlocked,
   LEAF_COLUMN_ACTIONS,
   NO_MATCH_FALLBACKS,
   PARSE_ERROR_FALLBACKS,
@@ -88,8 +91,10 @@ import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
+import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 import { TransformPresetOptions } from './TransformPresetOptions';
 import { useColumnPreview } from './useColumnPreview';
+import type { TablePreviewStatus } from './useTablePreview';
 
 export interface ConditionalOverrideDrawerConfig {
   /** 0-based index into `tableRule.rows` being edited. */
@@ -111,6 +116,7 @@ export interface TransformPresetDrawerProps {
   tableRule: PolicyTableRule;
   columnRule: PolicyColumnRule;
   presets: readonly TransformPresetRecord[];
+  presetsQueryStatus?: PickerQueryStatus;
   editable: boolean;
   canAuthor: boolean;
   canPreview: boolean;
@@ -125,6 +131,8 @@ export interface TransformPresetDrawerProps {
    * instead of a modal SlideOverDrawer backdrop.
    */
   docked?: boolean;
+  /** Live health status of the adjacent table preview when `docked` is true. */
+  previewStatus?: TablePreviewStatus;
 }
 
 const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
@@ -261,6 +269,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   tableRule,
   columnRule,
   presets,
+  presetsQueryStatus,
   editable: editableProp,
   canAuthor,
   canPreview,
@@ -269,6 +278,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   returnFocusRef,
   conditionalOverride,
   docked = false,
+  previewStatus = 'live',
 }: TransformPresetDrawerProps) {
   const isTablePreserved = tableRule.mode === 'preserve_destination';
   const editable = editableProp && !isTablePreserved;
@@ -285,11 +295,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const addRegexRuleButtonRef = useRef<HTMLButtonElement | null>(null);
   const predicateInputId = useId();
   const presetSelectId = useId();
+  const presetNameInputId = useId();
   const actionSelectId = useId();
   const keyInputId = useId();
   const linkGroupInputId = useId();
   const linkGroupDatalistId = useId();
   const pathRuleIdPrefix = useId();
+  const regexRuleIdPrefix = useId();
 
   const [draftPredicate, setDraftPredicate] = useState(conditionalOverride?.predicate ?? '');
   const [draftOverride, setDraftOverride] = useState<RowColumnOverrideSpec>(
@@ -344,6 +356,24 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const lastAnnouncedPreviewRef = useRef('');
   const canReadKeys = hasPermission('keys:read');
   const keysQuery = useKeys(canReadKeys);
+  const {
+    isLoading: keysLoading,
+    error: keysError,
+    isFetching: keysFetching,
+    refetch: refetchKeys,
+  } = keysQuery;
+  const keysQueryStatus = useMemo<PickerQueryStatus | undefined>(
+    () =>
+      canReadKeys
+        ? {
+            isLoading: keysLoading,
+            error: keysError,
+            isFetching: keysFetching,
+            onRetry: () => void refetchKeys(),
+          }
+        : undefined,
+    [canReadKeys, keysLoading, keysError, keysFetching, refetchKeys],
+  );
   const tokenizationKeys = useMemo(
     () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
     [keysQuery.data],
@@ -356,6 +386,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const [presetFormMode, setPresetFormMode] = useState<'create' | 'edit' | null>(null);
   const [presetName, setPresetName] = useState('');
   const [presetDescription, setPresetDescription] = useState('');
+  const [presetNameError, setPresetNameError] = useState<string | null>(null);
   const [presetError, setPresetError] = useState<string | null>(null);
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
   const [isConfirmingDiscard, setIsConfirmingDiscard] = useState(false);
@@ -388,6 +419,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           ? (editPresetButtonRef.current ?? closeButtonRef.current)
           : (savePresetButtonRef.current ?? closeButtonRef.current);
       setPresetFormMode(null);
+      setPresetNameError(null);
       setPresetError(null);
       target?.focus();
     };
@@ -757,6 +789,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     setIsConfirmingDelete(false);
     setPresetName('');
     setPresetDescription('');
+    setPresetNameError(null);
     setPresetError(null);
     setPresetFormMode('create');
   };
@@ -766,6 +799,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     setIsConfirmingDelete(false);
     setPresetName(activePreset.name);
     setPresetDescription(activePreset.description);
+    setPresetNameError(null);
     setPresetError(null);
     setPresetFormMode('edit');
   };
@@ -773,6 +807,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const handlePresetFormSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (hasActiveLinkGroupError) {
+      setPresetNameError(null);
       setPresetError(INVALID_LINK_GROUP_PRESET_ERROR);
       return;
     }
@@ -784,9 +819,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     }
     const trimmedName = presetName.trim();
     if (!trimmedName) {
-      setPresetError('Enter a preset name.');
+      setPresetNameError('Enter a preset name.');
+      setPresetError(null);
+      focusFieldById(presetNameInputId);
       return;
     }
+    setPresetNameError(null);
     setPresetError(null);
     const keyName = actionSupportsKeyName(effectiveRule.action, cleanedParams)
       ? effectiveRule.key_name?.trim() || null
@@ -835,6 +873,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       await deletePreset.mutateAsync(activePreset.id);
       applyRulePatch({ preset_id: null });
       setPresetFormMode(null);
+      setPresetNameError(null);
       setIsConfirmingDelete(false);
     } catch (err: unknown) {
       setPresetError(errorMessage(err));
@@ -852,15 +891,31 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       effectiveRule.classification === 'secret');
   const isLowerEnvSecret = environment === 'lower-env' && effectiveRule.classification === 'secret';
 
+  const columnClassification = effectiveRule.classification;
+  const columnContext = useMemo(
+    () => ({
+      environment,
+      classification: columnClassification,
+    }),
+    [environment, columnClassification],
+  );
+  const allowedLowerEnvLeafActionSet = useMemo(
+    () => new Set(allowedLowerEnvLeafActions(columnContext)),
+    [columnContext],
+  );
+
   const pathRulesParam = params?.path_rules;
   const currentPathRules: PathRuleParam[] = useMemo(
     () =>
       isSemiStructured && pathRulesParam && pathRulesParam.length > 0
         ? pathRulesParam
         : isSemiStructured
-          ? defaultPathRulesForAction(effectiveRule.action as 'json_mask' | 'xml_mask')
+          ? defaultPathRulesForAction(
+              effectiveRule.action as 'json_mask' | 'xml_mask',
+              columnContext,
+            )
           : [],
-    [isSemiStructured, pathRulesParam, effectiveRule.action],
+    [isSemiStructured, pathRulesParam, effectiveRule.action, columnContext],
   );
   const [initialPathRulesState] = useState<{
     key: string;
@@ -903,11 +958,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       effectiveRule.action === 'json_mask' ? '$.patient.name' : '/record/patient/name';
     updateSemiStructuredParams([
       ...currentPathRules,
-      {
-        path: defaultPath,
-        action: 'redact',
-        transform_params: { mask_char: '*', keep_last: 4 },
-      },
+      defaultPathRuleForAction(
+        effectiveRule.action as 'json_mask' | 'xml_mask',
+        defaultPath,
+        columnContext,
+      ),
     ]);
   };
 
@@ -947,14 +1002,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     updateSemiStructuredParams(next);
   };
 
-  const regexColumnClassification = effectiveRule.classification;
-  const regexColumnContext = useMemo(
-    () => ({
-      environment,
-      classification: regexColumnClassification,
-    }),
-    [environment, regexColumnClassification],
-  );
+  const regexColumnContext = columnContext;
   const allowedRegexGroupActionSet = useMemo(
     () => new Set(allowedRegexGroupActions(regexColumnContext)),
     [regexColumnContext],
@@ -1154,11 +1202,33 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             {content}
           </ScrollableRegion>
           <div className="flex items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3 text-xs text-slate-600 rounded-b-xl">
-            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
-              <span className="h-2 w-2 rounded-full bg-emerald-500" aria-hidden="true" />
-              Preview updates live
+            <span
+              data-testid="drawer-preview-status"
+              className={`inline-flex items-center gap-1.5 font-medium ${
+                previewStatus === 'error'
+                  ? 'text-amber-900'
+                  : previewStatus === 'updating'
+                    ? 'text-indigo-700'
+                    : 'text-emerald-700'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  previewStatus === 'error'
+                    ? 'bg-amber-600'
+                    : previewStatus === 'updating'
+                      ? 'bg-indigo-500 animate-pulse'
+                      : 'bg-emerald-500'
+                }`}
+                aria-hidden="true"
+              />
+              {previewStatus === 'error'
+                ? 'Preview paused on error'
+                : previewStatus === 'updating'
+                  ? 'Updating preview'
+                  : 'Preview updates live'}
             </span>
-            <span className="font-mono text-[11px] text-slate-500">{effectiveRule.action}</span>
+            <span className="font-mono text-[11px] text-slate-600">{effectiveRule.action}</span>
           </div>
         </aside>
       );
@@ -1736,10 +1806,25 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         <label htmlFor={presetSelectId} className="block text-xs font-medium text-slate-700">
           Workspace preset
         </label>
-        <div className="flex items-center gap-2">
-          <Select
+        <div className="flex items-start gap-2">
+          <QueryBackedSelect
             ref={presetSelectRef}
             id={presetSelectId}
+            isLoading={presetsQueryStatus?.isLoading}
+            error={presetsQueryStatus?.error}
+            isFetching={presetsQueryStatus?.isFetching}
+            onRetry={presetsQueryStatus?.onRetry}
+            loadingLabel="Loading presets…"
+            errorTitle="Could not load transform presets"
+            stateClassName="flex-1 min-w-0"
+            fallbackContent={
+              effectiveRule.preset_id ? (
+                <p className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700">
+                  Selected preset preserved:{' '}
+                  <code className="font-mono">{effectiveRule.preset_id}</code>
+                </p>
+              ) : undefined
+            }
             disabled={!editable}
             value={effectiveRule.preset_id ?? ''}
             onChange={(e) => handlePresetChange(e.target.value)}
@@ -1747,7 +1832,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           >
             <option value="">Custom / no preset</option>
             <TransformPresetOptions presets={availablePresets} />
-          </Select>
+          </QueryBackedSelect>
           {canAuthor && editable && (
             <OutlinedButton
               ref={savePresetButtonRef}
@@ -1830,17 +1915,26 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             <p className="text-xs font-semibold text-indigo-950">
               {presetFormMode === 'edit' ? 'Update custom preset' : 'Save as workspace preset'}
             </p>
-            <div className="space-y-1">
-              <label className="block text-[11px] font-medium text-slate-700">
-                Preset name
+            <FormField
+              id={presetNameInputId}
+              label="Preset name"
+              labelClassName="text-[11px]"
+              error={presetNameError}
+              className="space-y-1"
+            >
+              {(controlProps) => (
                 <TextInput
+                  {...controlProps}
                   value={presetName}
-                  onChange={(e) => setPresetName(e.target.value)}
+                  onChange={(e) => {
+                    setPresetName(e.target.value);
+                    if (presetNameError) setPresetNameError(null);
+                  }}
                   placeholder="e.g., Clinical DOB ±60d"
-                  className="mt-0.5 w-full rounded-md px-2 py-1 text-xs"
+                  className="w-full rounded-md px-2 py-1 text-xs"
                 />
-              </label>
-            </div>
+              )}
+            </FormField>
             <div className="space-y-1">
               <label className="block text-[11px] font-medium text-slate-700">
                 Description (optional)
@@ -1866,6 +1960,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       ? (editPresetButtonRef.current ?? closeButtonRef.current)
                       : (savePresetButtonRef.current ?? closeButtonRef.current);
                   setPresetFormMode(null);
+                  setPresetNameError(null);
                   setPresetError(null);
                   target?.focus();
                 }}
@@ -1917,6 +2012,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           value={effectiveRule.key_name}
           tokenizationKeys={tokenizationKeys}
           canReadKeys={canReadKeys}
+          keysQueryStatus={keysQueryStatus}
           editable={editable}
           onChange={(nextKey) => applyRulePatch({ key_name: nextKey, preset_id: null })}
         />
@@ -2064,6 +2160,18 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 : 'XPath (e.g. /record/patient/ssn)'}
               . Nested semi-structured rules are not allowed.
             </p>
+            {isLowerEnvSensitive && (
+              <p
+                data-testid="semi-structured-lower-env-guardrail"
+                className="text-[11px] text-slate-500"
+              >
+                In <span className="font-mono">lower-env</span>,{' '}
+                <span className="font-mono">{effectiveRule.classification}</span> columns block{' '}
+                {isLowerEnvSecret
+                  ? 'keep, cast, redact, and generalize leaf actions.'
+                  : 'keep, cast, and generalize leaf actions (redact keep_last is capped at 4).'}
+              </p>
+            )}
           </div>
 
           {/* Ordered Path Rule Cards */}
@@ -2165,11 +2273,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         }
                         className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
                       >
-                        {LEAF_COLUMN_ACTIONS.map((leaf) => (
-                          <option key={leaf} value={leaf}>
-                            {leaf}
-                          </option>
-                        ))}
+                        {LEAF_COLUMN_ACTIONS.map((leaf) => {
+                          const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
+                          return (
+                            <option key={leaf} value={leaf} disabled={disabledOption}>
+                              {leaf}
+                              {disabledOption ? ' (blocked in lower-env)' : ''}
+                            </option>
+                          );
+                        })}
                       </Select>
                     </label>
 
@@ -2181,6 +2293,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         value={sub.key_name}
                         tokenizationKeys={tokenizationKeys}
                         canReadKeys={canReadKeys}
+                        keysQueryStatus={keysQueryStatus}
                         editable={editable}
                         compact
                         showUnregisteredBadge
@@ -2192,6 +2305,25 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       />
                     )}
                   </div>
+
+                  {isLowerEnvLeafActionBlocked(sub.action, columnContext) && (
+                    <p
+                      role="alert"
+                      data-testid={`path-rule-${idx}-blocked-action-warning`}
+                      className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
+                    >
+                      <AlertTriangle
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        Leaf action <span className="font-mono">{sub.action}</span> is blocked in{' '}
+                        <span className="font-mono">lower-env</span> for{' '}
+                        <span className="font-mono">{effectiveRule.classification}</span> columns.
+                        Choose an allowed action before saving.
+                      </span>
+                    </p>
+                  )}
 
                   {/* Leaf-specific parameters via shared LeafTransformParamsEditor */}
                   <LeafTransformParamsEditor
@@ -2282,8 +2414,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             </label>
             {isLowerEnvSensitive && (
               <p className="text-[11px] text-slate-500">
-                In <span className="font-mono">lower-env</span>, raw passthrough on parse errors is
-                blocked for sensitive columns.
+                In <span className="font-mono">lower-env</span>,{' '}
+                {isLowerEnvSecret
+                  ? 'raw passthrough and redaction on parse errors are blocked for secret columns.'
+                  : 'raw passthrough on parse errors is blocked for sensitive columns.'}
               </p>
             )}
           </div>
@@ -2329,6 +2463,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 inspection.valid && inspection.captureGroupCount !== rule.groups.length
                   ? `Pattern has ${inspection.captureGroupCount} capture group(s) but ${rule.groups.length} group rule(s) are configured.`
                   : null;
+              const patternError = !inspection.valid ? inspection.error : arityError;
 
               return (
                 <div
@@ -2376,27 +2511,26 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
                   {/* Pattern Input */}
                   <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-slate-700">
-                      Pattern
-                      <TextInput
-                        data-testid={`regex-pattern-input-${idx}`}
-                        disabled={!editable}
-                        value={rule.pattern}
-                        placeholder="^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$"
-                        onChange={(e) => handleUpdateRegexPattern(idx, e.target.value)}
-                        className="mt-1 w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
-                      />
-                    </label>
-                    {!inspection.valid && (
-                      <p role="alert" className="text-[11px] text-rose-700">
-                        {inspection.error}
-                      </p>
-                    )}
-                    {arityError && (
-                      <p role="alert" className="text-[11px] text-rose-700">
-                        {arityError}
-                      </p>
-                    )}
+                    <FormField
+                      id={`${regexRuleIdPrefix}-${idx}`}
+                      label="Pattern"
+                      labelClassName="text-[11px]"
+                      error={patternError}
+                      errorLive="polite"
+                      className="space-y-1"
+                    >
+                      {(controlProps) => (
+                        <TextInput
+                          {...controlProps}
+                          data-testid={`regex-pattern-input-${idx}`}
+                          disabled={!editable}
+                          value={rule.pattern}
+                          placeholder="^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$"
+                          onChange={(e) => handleUpdateRegexPattern(idx, e.target.value)}
+                          className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+                        />
+                      )}
+                    </FormField>
                     {inspection.valid && !arityError && (
                       <p
                         data-testid={`regex-pattern-capture-summary-${idx}`}
@@ -2465,6 +2599,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                                   value={grp.key_name}
                                   tokenizationKeys={tokenizationKeys}
                                   canReadKeys={canReadKeys}
+                                  keysQueryStatus={keysQueryStatus}
                                   editable={editable}
                                   compact
                                   showUnregisteredBadge
