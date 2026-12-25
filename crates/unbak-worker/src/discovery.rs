@@ -1598,7 +1598,6 @@ mod tests {
         assert_eq!(row1[3], None);
     }
 
-<<<<<<< HEAD
     #[test]
     fn format_batch_cell_bounds_large_and_multibyte_utf8_cells() {
         let huge_ascii = "A".repeat(2 * 1024 * 1024);
