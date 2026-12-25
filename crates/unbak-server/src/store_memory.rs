@@ -7405,12 +7405,24 @@ impl InMemoryStore {
             }
 
             let mut suggestions_registered = 0u32;
+            let mut best_suggested_label: HashMap<(String, String), (f64, ClassificationLabel)> =
+                HashMap::new();
             for reported in req.suggestions {
                 let Some(&column_id) =
                     column_ids.get(&(reported.table_ref.clone(), reported.column_name.clone()))
                 else {
                     continue;
                 };
+                let score = reported.score.clamp(0.0, 1.0);
+                let sug_key = (reported.table_ref.clone(), reported.column_name.clone());
+                best_suggested_label
+                    .entry(sug_key)
+                    .and_modify(|entry| {
+                        if score > entry.0 {
+                            *entry = (score, reported.suggested_label);
+                        }
+                    })
+                    .or_insert((score, reported.suggested_label));
                 let suggestion_id = Uuid::new_v4();
                 let mut hasher = Sha256::new();
                 hasher.update(snapshot.id.as_bytes());
@@ -7431,7 +7443,7 @@ impl InMemoryStore {
                     )
                     .to_owned(),
                     detector: reported.detector,
-                    score: reported.score.clamp(0.0, 1.0),
+                    score,
                     match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
                     evidence_hash,
                     masked_samples: reported.masked_samples,
@@ -7446,11 +7458,32 @@ impl InMemoryStore {
                 if reported_rows.columns.is_empty() || reported_rows.masked_rows.is_empty() {
                     continue;
                 }
-                let capped: Vec<Vec<Option<String>>> = reported_rows
+                let mut capped: Vec<Vec<Option<String>>> = reported_rows
                     .masked_rows
                     .into_iter()
                     .take(crate::models::MAX_PREVIEW_ROWS)
                     .collect();
+                let mut col_classifications: BTreeMap<String, ClassificationLabel> =
+                    BTreeMap::new();
+                for col_name in &reported_rows.columns {
+                    let col_key = (reported_rows.table_ref.clone(), col_name.clone());
+                    let approved_label = column_ids
+                        .get(&col_key)
+                        .and_then(|col_id| guard.latest_classification_for_column(*col_id))
+                        .map(|rec| rec.label);
+                    if let Some(label) = approved_label {
+                        col_classifications.insert(col_name.clone(), label);
+                    } else if let Some((_, suggested)) = best_suggested_label.get(&col_key)
+                        && *suggested != ClassificationLabel::Public
+                    {
+                        col_classifications.insert(col_name.clone(), *suggested);
+                    }
+                }
+                crate::preview::mask_table_rows_for_classifications(
+                    &reported_rows.columns,
+                    &mut capped,
+                    &col_classifications,
+                );
                 guard.table_masked_samples.insert(
                     (snapshot.id, reported_rows.table_ref),
                     StoredTableSampleRows {
@@ -10609,7 +10642,7 @@ impl MetadataStore for InMemoryStore {
         req: ReviewClassificationRequest,
     ) -> Result<ClassificationRecord> {
         self.audited_write(|guard| {
-            let (column_id, resolved_label, new_status) = {
+            let (column_id, snapshot_id, table_ref, column_name, resolved_label, new_status) = {
                 let suggestion =
                     guard
                         .suggestions
@@ -10618,14 +10651,11 @@ impl MetadataStore for InMemoryStore {
                             resource: "classification_suggestion",
                             id: suggestion_id.to_string(),
                         })?;
-                match req.decision {
-                    ReviewDecision::Accept => (
-                        suggestion.column_id,
-                        suggestion.suggested_label,
-                        SuggestionStatus::Accepted,
-                    ),
+                let (resolved_label, new_status) = match req.decision {
+                    ReviewDecision::Accept => {
+                        (suggestion.suggested_label, SuggestionStatus::Accepted)
+                    }
                     ReviewDecision::Reject => (
-                        suggestion.column_id,
                         req.label
                             .unwrap_or(crate::models::ClassificationLabel::Public),
                         SuggestionStatus::Rejected,
@@ -10636,9 +10666,17 @@ impl MetadataStore for InMemoryStore {
                                 "override decision requires an explicit label".to_owned(),
                             )
                         })?;
-                        (suggestion.column_id, label, SuggestionStatus::Overridden)
+                        (label, SuggestionStatus::Overridden)
                     }
-                }
+                };
+                (
+                    suggestion.column_id,
+                    suggestion.snapshot_id,
+                    suggestion.table_ref.clone(),
+                    suggestion.column_name.clone(),
+                    resolved_label,
+                    new_status,
+                )
             };
 
             if let Some(s) = guard.suggestions.get_mut(&suggestion_id) {
@@ -10671,6 +10709,33 @@ impl MetadataStore for InMemoryStore {
                 .or_default()
                 .push(record.clone());
             guard.index_reviewed_classification(column_id, resolved_label);
+            if resolved_label != ClassificationLabel::Public
+                && let Some(stored) = guard
+                    .table_masked_samples
+                    .get_mut(&(snapshot_id, table_ref))
+            {
+                let masker = unbak_classify::SampleMasker::new();
+                let target_indices: Vec<usize> = stored
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(ci, col)| (col == &column_name).then_some(ci))
+                    .collect();
+                if !target_indices.is_empty() {
+                    let rows = stored.rows.expose_secret_mut();
+                    for row in rows.iter_mut().take(crate::models::MAX_PREVIEW_ROWS) {
+                        for &ci in &target_indices {
+                            if let Some(Some(cell)) = row.get_mut(ci) {
+                                *cell = crate::preview::mask_cached_cell_if_needed(
+                                    &masker,
+                                    cell,
+                                    resolved_label,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -12416,13 +12481,18 @@ impl MetadataStore for InMemoryStore {
                 } else if let Some(masked_tbl) = guard.table_masked_samples.get(&table_key)
                     && !masked_tbl.rows.expose_secret().is_empty()
                 {
-                    let capped: Vec<Vec<Option<String>>> = masked_tbl
+                    let mut capped: Vec<Vec<Option<String>>> = masked_tbl
                         .rows
                         .expose_secret()
                         .iter()
                         .take(MAX_PREVIEW_ROWS)
                         .cloned()
                         .collect();
+                    crate::preview::mask_table_rows_for_classifications(
+                        &masked_tbl.columns,
+                        &mut capped,
+                        &catalog_classifications,
+                    );
                     table_rows = Some(TableCachedRows {
                         source: PreviewSampleSource::CatalogMasked,
                         columns: masked_tbl.columns.clone(),
@@ -40628,6 +40698,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[tokio::test]
     async fn pipeline_sync_summary_handles_multi_partition_tables_error_precedence_and_ordering() {
         let store = InMemoryStore::new();
         let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
@@ -41434,5 +41505,104 @@ mod tests {
             ),
             "expected NotFound, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn review_classification_remasks_table_masked_samples_in_place() {
+        let store = InMemoryStore::new();
+        let reviewer = mk_fast_user(
+            &store,
+            "remask_reviewer",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+
+        let conn = store
+            .create_connection(
+                &reviewer,
+                CreateConnectionRequest {
+                    name: "remask-conn".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({ "bucket": "synthetic-bucket" }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+
+        let custom_col_id = Uuid::new_v4();
+        let public_col_id = Uuid::new_v4();
+        let snap = store
+            .register_snapshot(
+                conn.id,
+                "snap-remask.bak".to_owned(),
+                Some("SyntheticDB".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![
+                        (public_col_id, "id", Some("public")),
+                        (custom_col_id, "custom_note", None),
+                    ],
+                )],
+            )
+            .await
+            .expect("register snapshot");
+
+        let suggestion = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snap.id,
+                column_id: custom_col_id,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "custom_note".to_owned(),
+                suggested_label: ClassificationLabel::Public,
+                detector: "synthetic".to_owned(),
+                score: 0.9,
+                match_rate: Some(1.0),
+                masked_samples: Vec::new(),
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register suggestion");
+
+        // Seed raw values directly into table_masked_samples to prove review_classification
+        // re-masks the affected column in place inside the same atomic write transaction.
+        {
+            let mut guard = store.write().expect("write store");
+            guard.table_masked_samples.insert(
+                (snap.id, "dbo.patients".to_owned()),
+                StoredTableSampleRows {
+                    columns: vec!["id".to_owned(), "custom_note".to_owned()],
+                    rows: Sensitive::new(Zeroizing::new(vec![vec![
+                        Some("1001".to_owned()),
+                        Some("SYNTH-PHI-001".to_owned()),
+                    ]])),
+                },
+            );
+        }
+
+        store
+            .review_classification(
+                &reviewer,
+                suggestion.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::PhiDirect),
+                    rationale: Some("Contains clinical notes".to_owned()),
+                },
+            )
+            .await
+            .expect("override classification");
+
+        let guard = store.read().expect("read store");
+        let stored = guard
+            .table_masked_samples
+            .get(&(snap.id, "dbo.patients".to_owned()))
+            .expect("table_masked_samples entry");
+        let row0 = &stored.rows.expose_secret()[0];
+        assert_eq!(row0[0].as_deref(), Some("1001"));
+        assert_eq!(row0[1].as_deref(), Some("<redacted:13 chars>"));
     }
 }

@@ -1502,6 +1502,7 @@ async fn preview_xml_mask_drop_enforces_text_and_root_paths() {
 }
 
 #[tokio::test]
+#[tokio::test]
 async fn unmasked_preview_audits_and_projects_all_accessed_columns() {
     let h = setup_harness().await;
     let uri = format!("/api/policies/{}/preview", h.policy_id);
@@ -1807,4 +1808,342 @@ async fn unmasked_preview_audits_and_projects_all_accessed_columns() {
         count_before, count_after,
         "invalid row_filter must not append sample.preview_unmasked audit entry"
     );
+}
+
+#[tokio::test]
+async fn preview_enforces_fail_closed_masking_across_discovery_review_and_preview() {
+    let h = setup_harness().await;
+
+    // Fetch connection_id from the harness policy.
+    let (pol_status, pol_list) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/policies",
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(pol_status, StatusCode::OK, "list policies: {pol_list}");
+    let pol_body = pol_list
+        .as_array()
+        .expect("policies array")
+        .iter()
+        .find(|p| p["id"] == json!(h.policy_id))
+        .expect("policy in list");
+    let conn_id: Uuid = serde_json::from_value(pol_body["connection_id"].clone()).expect("conn_id");
+
+    // 1. Enqueue and lease a discovery job.
+    let (enq_status, enq_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/connections/{conn_id}/discover"),
+        Some(&h.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(enq_status, StatusCode::ACCEPTED, "enqueue: {enq_body}");
+    let job_id: Uuid = serde_json::from_value(enq_body["id"].clone()).expect("job_id");
+
+    let (lease_status, lease_body) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/discovery/lease",
+        Some(&h.operator_tok),
+        Some(json!({ "worker_id": "worker-preview-mask-test", "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(lease_status, StatusCode::OK, "lease: {lease_body}");
+
+    // 2. Complete the discovery job with raw table_samples where `custom_note` is suggested
+    // `public`, `approved_code` is suggested `public`, and `unflagged_note` has no suggestion.
+    let id_col_id = Uuid::new_v4();
+    let custom_note_col_id = Uuid::new_v4();
+    let unflagged_note_col_id = Uuid::new_v4();
+    let approved_code_col_id = Uuid::new_v4();
+
+    let complete_payload = json!({
+        "worker_id": "worker-preview-mask-test",
+        "snapshot_key": "snap-fail-closed-preview.bak",
+        "database_name": "SyntheticClinic",
+        "tables": [{
+            "id": Uuid::new_v4(),
+            "schema_name": "dbo",
+            "table_name": "patients",
+            "primary_key": ["id"],
+            "columns": [
+                {
+                    "id": id_col_id,
+                    "ordinal": 0,
+                    "name": "id",
+                    "native_type": "bigint",
+                    "logical_type": "int64",
+                    "nullable": false,
+                    "is_primary_key": true
+                },
+                {
+                    "id": custom_note_col_id,
+                    "ordinal": 1,
+                    "name": "custom_note",
+                    "native_type": "nvarchar(256)",
+                    "logical_type": "utf8",
+                    "nullable": true,
+                    "is_primary_key": false
+                },
+                {
+                    "id": unflagged_note_col_id,
+                    "ordinal": 2,
+                    "name": "unflagged_note",
+                    "native_type": "nvarchar(256)",
+                    "logical_type": "utf8",
+                    "nullable": true,
+                    "is_primary_key": false
+                },
+                {
+                    "id": approved_code_col_id,
+                    "ordinal": 3,
+                    "name": "approved_code",
+                    "native_type": "varchar(32)",
+                    "logical_type": "utf8",
+                    "nullable": true,
+                    "is_primary_key": false
+                }
+            ],
+            "foreign_keys": []
+        }],
+        "suggestions": [
+            {
+                "table_ref": "dbo.patients",
+                "column_name": "custom_note",
+                "suggested_label": "public",
+                "detector": "synthetic_detector",
+                "score": 0.90,
+                "masked_samples": []
+            },
+            {
+                "table_ref": "dbo.patients",
+                "column_name": "approved_code",
+                "suggested_label": "public",
+                "detector": "synthetic_detector",
+                "score": 0.95,
+                "masked_samples": []
+            }
+        ],
+        "table_samples": [{
+            "table_ref": "dbo.patients",
+            "columns": ["id", "custom_note", "unflagged_note", "approved_code"],
+            "masked_rows": [
+                ["1001", "SYNTH-PHI-001", "SYNTH-UNCLASSIFIED-002", "SYNTH-CODE-A"]
+            ]
+        }]
+    });
+
+    let (comp_status, comp_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/worker/discovery/{job_id}/complete"),
+        Some(&h.operator_tok),
+        Some(complete_payload),
+    )
+    .await;
+    assert_eq!(comp_status, StatusCode::OK, "complete: {comp_body}");
+    let new_snapshot_id: Uuid =
+        serde_json::from_value(comp_body["snapshot"]["id"].clone()).expect("snapshot id");
+
+    // Find suggestion IDs for `custom_note` and `approved_code`.
+    let (cls_status, cls_body) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/snapshots/{new_snapshot_id}/classifications"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(
+        cls_status,
+        StatusCode::OK,
+        "list classifications: {cls_body}"
+    );
+    let suggestions = cls_body.as_array().expect("suggestions array");
+    let custom_note_sug_id: Uuid = serde_json::from_value(
+        suggestions
+            .iter()
+            .find(|s| s["column_name"] == "custom_note")
+            .expect("custom_note suggestion")["id"]
+            .clone(),
+    )
+    .expect("custom_note suggestion id");
+    let approved_code_sug_id: Uuid = serde_json::from_value(
+        suggestions
+            .iter()
+            .find(|s| s["column_name"] == "approved_code")
+            .expect("approved_code suggestion")["id"]
+            .clone(),
+    )
+    .expect("approved_code suggestion id");
+
+    // 3. Override `custom_note` to `phi.direct` (and verify other sensitive labels too).
+    let (rev_status, rev_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/classifications/{custom_note_sug_id}/review"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "decision": "override",
+            "label": "phi.direct",
+            "rationale": "Contains patient clinical notes"
+        })),
+    )
+    .await;
+    assert_eq!(rev_status, StatusCode::OK, "override review: {rev_body}");
+
+    // 4. Call POST /api/policies/{id}/preview as data_steward with use_unmasked: false.
+    let preview_uri = format!("/api/policies/{}/preview", h.policy_id);
+    let preview_payload = json!({
+        "snapshot_id": new_snapshot_id,
+        "table_rule": {
+            "schema_name": "dbo",
+            "table_name": "patients",
+            "columns": [
+                { "column": "id", "action": "keep" },
+                { "column": "custom_note", "action": "redact" },
+                { "column": "unflagged_note", "action": "keep" },
+                { "column": "approved_code", "action": "keep" }
+            ]
+        },
+        "use_unmasked": false
+    });
+
+    let (pv_status, pv_body) = send_json(
+        &h.app,
+        Method::POST,
+        &preview_uri,
+        Some(&h.steward_tok),
+        Some(preview_payload.clone()),
+    )
+    .await;
+    assert_eq!(pv_status, StatusCode::OK, "preview failed: {pv_body}");
+    let pv_resp: PolicyPreviewResponse =
+        serde_json::from_value(pv_body).expect("parse preview resp");
+    assert!(pv_resp.audit_entry_id.is_none());
+    assert_eq!(pv_resp.sample_source, PreviewSampleSource::CatalogMasked);
+
+    let row0 = &pv_resp.rows[0].cells;
+    assert_ne!(
+        row0["custom_note"].input.as_deref(),
+        Some("SYNTH-PHI-001"),
+        "overridden phi.direct column must never return raw value"
+    );
+    assert_eq!(
+        row0["custom_note"].input.as_deref(),
+        Some("<redacted:13 chars>")
+    );
+    assert_ne!(
+        row0["unflagged_note"].input.as_deref(),
+        Some("SYNTH-UNCLASSIFIED-002"),
+        "unflagged column must never return raw value"
+    );
+    assert_eq!(
+        row0["unflagged_note"].input.as_deref(),
+        Some("<redacted:22 chars>")
+    );
+    // Unreviewed `public` suggestion is still masked fail-closed.
+    assert_ne!(row0["approved_code"].input.as_deref(), Some("SYNTH-CODE-A"));
+    for col in &pv_resp.columns {
+        assert!(
+            col.samples.iter().all(|s| {
+                s.input != "SYNTH-PHI-001"
+                    && s.input != "SYNTH-UNCLASSIFIED-002"
+                    && s.input != "SYNTH-CODE-A"
+            }),
+            "raw sample leaked in column `{}`: {:?}",
+            col.column,
+            col.samples
+        );
+    }
+
+    // 5. Verify review_classification atomically re-masks any pre-existing unmasked cells in
+    // `table_masked_samples` when overridden to each sensitive label, while approved `public`
+    // columns can still display usable samples.
+    let (acc_status, acc_body) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/classifications/{approved_code_sug_id}/review"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "decision": "accept",
+            "rationale": "Confirmed public lookup code"
+        })),
+    )
+    .await;
+    assert_eq!(acc_status, StatusCode::OK, "accept public: {acc_body}");
+
+    for label in [
+        "phi.quasi",
+        "pii",
+        "secret",
+        "confidential",
+        "free_text_possible_phi",
+    ] {
+        h.store
+            .register_table_samples(
+                new_snapshot_id,
+                "dbo.patients".to_owned(),
+                vec![
+                    "id".to_owned(),
+                    "custom_note".to_owned(),
+                    "unflagged_note".to_owned(),
+                    "approved_code".to_owned(),
+                ],
+                vec![vec![
+                    Some("1001".to_owned()),
+                    Some("SYNTH-PHI-001".to_owned()),
+                    Some("SYNTH-UNCLASSIFIED-002".to_owned()),
+                    Some("SYNTH-CODE-A".to_owned()),
+                ]],
+                None,
+            )
+            .await
+            .expect("seed raw cached table samples");
+
+        let (ov_status, ov_body) = send_json(
+            &h.app,
+            Method::POST,
+            &format!("/api/classifications/{custom_note_sug_id}/review"),
+            Some(&h.steward_tok),
+            Some(json!({
+                "decision": "override",
+                "label": label,
+                "rationale": format!("Override to {label}")
+            })),
+        )
+        .await;
+        assert_eq!(ov_status, StatusCode::OK, "override {label}: {ov_body}");
+
+        let (p_status, p_body) = send_json(
+            &h.app,
+            Method::POST,
+            &preview_uri,
+            Some(&h.steward_tok),
+            Some(preview_payload.clone()),
+        )
+        .await;
+        assert_eq!(p_status, StatusCode::OK, "preview {label}: {p_body}");
+        let p_resp: PolicyPreviewResponse = serde_json::from_value(p_body).expect("parse resp");
+        let cells = &p_resp.rows[0].cells;
+        assert_ne!(
+            cells["custom_note"].input.as_deref(),
+            Some("SYNTH-PHI-001"),
+            "label `{label}` leaked raw value"
+        );
+        assert_ne!(
+            cells["unflagged_note"].input.as_deref(),
+            Some("SYNTH-UNCLASSIFIED-002"),
+            "unflagged column leaked raw value under `{label}`"
+        );
+        assert_eq!(
+            cells["approved_code"].input.as_deref(),
+            Some("SYNTH-CODE-A"),
+            "approved public column should display usable preview sample"
+        );
+    }
 }
