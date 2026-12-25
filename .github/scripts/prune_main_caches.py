@@ -4,12 +4,12 @@
 Retention policy (applied exclusively to caches scoped to ``refs/heads/main``):
 - Keep the newest 2 ``v0-rust-rust-workspace-*`` entries.
 - Keep the newest 2 ``codeql-overlay-base-database-*`` entries.
-- Keep the latest ``index-ci-unbak-server`` and ``index-ci-unbak-worker``
-  revisions (deleting older revisions per scope and legacy
-  ``index-ci-containers`` indexes once both active target indexes exist).
+- Keep the latest ``index-ci-containers-builder`` revision (deleting older
+  revisions and retired ``index-ci-containers``, ``index-ci-unbak-server``, and
+  ``index-ci-unbak-worker`` indexes once the active index exists).
 - Keep any ``buildkit-blob-1-*`` entry accessed or created during or after the
-  latest successful ``main`` container build; delete older blobs only when both
-  active target indexes and a valid build start cutoff exist.
+  latest successful ``main`` container build; delete older blobs only when the
+  active index and a valid build start cutoff exist.
 - Never delete protected caches (``nightly``, ``playwright``, ``node-cache``,
   ``rust-fuzz`` / ``v0-rust-fuzz-``, ``unbak-testdata-p0``) or any unmanaged key.
 """
@@ -45,8 +45,12 @@ ISO_FRAC_RE = re.compile(r"(\.\d+)")
 
 RUST_WORKSPACE_PREFIX = "v0-rust-rust-workspace-"
 CODEQL_OVERLAY_PREFIX = "codeql-overlay-base-database-"
-BUILDKIT_INDEX_KEYS = ("index-ci-unbak-server", "index-ci-unbak-worker")
-BUILDKIT_LEGACY_INDEX_KEYS = ("index-ci-containers",)
+BUILDKIT_INDEX_KEYS = ("index-ci-containers-builder",)
+BUILDKIT_LEGACY_INDEX_KEYS = (
+    "index-ci-containers",
+    "index-ci-unbak-server",
+    "index-ci-unbak-worker",
+)
 BUILDKIT_BLOB_PREFIX = "buildkit-blob-1-"
 CONTAINER_JOB_PREFIX = "Containers · build"
 
@@ -127,12 +131,14 @@ def buildkit_index_scope(key: str) -> str | None:
 
 
 def is_buildkit_index_key(key: str) -> bool:
-    """Return True if key is an active per-target CI BuildKit cache index."""
+    """Return True if key is an active CI BuildKit cache index."""
     return buildkit_index_scope(key) is not None
 
 
 def is_legacy_buildkit_index_key(key: str) -> bool:
-    """Return True if key is a superseded shared CI BuildKit cache index."""
+    """Return True if key is a retired CI BuildKit cache index."""
+    if is_buildkit_index_key(key):
+        return False
     return any(
         key == prefix or key.startswith(f"{prefix}-")
         for prefix in BUILDKIT_LEGACY_INDEX_KEYS
@@ -246,9 +252,9 @@ def plan_prune(
     plan.keep.extend(sorted_codeql[:codeql_keep])
     plan.delete.extend(sorted_codeql[codeql_keep:])
 
-    # 3. Keep latest revision for each active per-target BuildKit index; delete
-    #    older revisions per scope, and delete legacy index-ci-containers only
-    #    after both active target indexes exist on target_ref.
+    # 3. Keep latest revision for the active CI BuildKit index; delete older
+    #    revisions and retired legacy indexes only after the active index
+    #    exists on target_ref.
     missing_scopes: list[str] = []
     for scope in BUILDKIT_INDEX_KEYS:
         sorted_scope = _sort_newest_first(buildkit_indexes_by_scope[scope])
