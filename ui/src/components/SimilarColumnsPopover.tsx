@@ -193,7 +193,7 @@ export function SimilarColumnsPopover({
         aria-haspopup="dialog"
         aria-controls={isOpen ? popoverId : undefined}
         onClick={() => setIsOpen((prev) => !prev)}
-        className="inline-flex shrink-0 items-center whitespace-nowrap rounded-md border border-sky-200 bg-sky-50 px-1.5 py-0.5 text-[11px] font-semibold text-sky-800 hover:bg-sky-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600 transition-colors cursor-pointer"
+        className="inline-flex shrink-0 items-center whitespace-nowrap rounded-md border border-outline bg-sky-50 px-1.5 py-0.5 text-[11px] font-semibold text-sky-800 hover:bg-sky-100 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600 transition-colors cursor-pointer"
       >
         {count} similar
       </button>
