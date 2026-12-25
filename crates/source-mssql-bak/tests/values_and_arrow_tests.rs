@@ -4,7 +4,6 @@
 //! payloads.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used)]
 
 use source_mssql_bak::error::BakError;
 use source_mssql_bak::values::{

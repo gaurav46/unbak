@@ -118,11 +118,6 @@ fn ratio_to_pct(ratio: f64) -> f64 {
 
 /// Scale a catalog count by a `[0.0, 1.0]` retention ratio, clamping to `[0, source]`.
 #[must_use]
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
 fn scale_count(source: u64, ratio: f64) -> u64 {
     let clamped = ratio.clamp(0.0, 1.0);
     let scaled = ((source as f64) * clamped).round();
@@ -135,7 +130,6 @@ fn scale_count(source: u64, ratio: f64) -> u64 {
 
 /// Compute reduction percentage `(1 - output / source) * 100` rounded to 1 decimal place.
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
 fn reduction_pct(source: Option<u64>, output: Option<u64>) -> Option<f64> {
     let (src, out) = (source?, output?);
     if src == 0 {
@@ -399,7 +393,6 @@ fn compile_subset_plan(
 /// Compute calibrated retention ratio for a downstream or upstream lookup table using a prior
 /// completed run's manifest counters, scaled linearly when `sample_percent` changed.
 #[must_use]
-#[allow(clippy::cast_precision_loss)]
 fn calibrated_ratio_for_table(
     calibration: &RunCalibrationData,
     schema_name: &str,
@@ -429,7 +422,6 @@ fn calibrated_ratio_for_table(
 /// # Errors
 /// Returns [`ServerError::Validation`] if the policy's subsetting configuration is invalid
 /// (for example, an unresolved FK cycle, invalid `sample_percent`, or invalid `root_predicate`).
-#[allow(clippy::too_many_lines)]
 pub fn compute_policy_subset_estimate(
     input: &PolicySubsetEstimateInput<'_>,
 ) -> Result<PolicySubsetEstimateResponse> {

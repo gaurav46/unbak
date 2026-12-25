@@ -357,7 +357,7 @@ impl AppState {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_event(
     state: &AppState,
     actor: &AuthUser,
@@ -383,7 +383,7 @@ fn emit_event(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn emit_event_with_route_context(
     state: &AppState,
     actor: &AuthUser,
@@ -1698,7 +1698,7 @@ enum ProbeTargetInput {
     },
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn authorize_draft_probe_secret_binding(
     user: &AuthUser,
     state: &AppState,

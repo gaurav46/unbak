@@ -15,7 +15,7 @@
 //!    `PartitionSpec::Columnstore` rowgroup partitioning.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::panic, clippy::disallowed_methods)]
+#![expect(clippy::expect_used)]
 
 mod common;
 
@@ -84,7 +84,7 @@ struct ColSpec<'a> {
     ordkey: u16,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn build_catalog_for_table(
     object_id: i32,
     hobt_id: u64,

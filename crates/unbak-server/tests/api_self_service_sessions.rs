@@ -18,7 +18,7 @@
 //!   `auth.sessions_revoked_other`) are recorded and pass `GET /api/audit/verify`.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

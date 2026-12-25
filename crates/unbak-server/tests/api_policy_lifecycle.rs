@@ -5,7 +5,7 @@
 //! - `GET /api/policies?include_archived=true|false`
 //! - RBAC (`Permission::PoliciesAuthor` enforcement), audit entries, and realtime events.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

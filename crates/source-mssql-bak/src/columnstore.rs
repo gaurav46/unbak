@@ -148,7 +148,7 @@ impl ColumnstoreDictionary {
     /// # Errors
     /// Returns [`BakError::InvalidColumnstore`], [`BakError::DecompressionBomb`], or
     /// [`BakError::Core`] (`BudgetExceeded`).
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub fn parse_budgeted(bytes: &[u8], budget: &ByteBudget) -> BakResult<(Self, BudgetPermit)> {
         if bytes.len() > MAX_DICTIONARY_BYTES {
             return Err(BakError::DecompressionBomb {
@@ -354,7 +354,7 @@ impl<'a> ColumnstoreSegment<'a> {
     /// Returns [`BakError::InvalidColumnstore`], [`BakError::UnsupportedFeature`], or
     /// [`BakError::DecompressionBomb`] on malformed headers, invalid bit widths, or truncated
     /// buffers.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub fn parse(bytes: &'a [u8]) -> BakResult<Self> {
         let hdr = bytes
             .get(0..SEGMENT_HEADER_SIZE)
@@ -741,7 +741,7 @@ fn compute_dict_max_var_len(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(test), expect(dead_code))]
 fn estimate_arrow_slice_bytes(
     logical_type: &LogicalType,
     slice_rows: usize,
@@ -1578,7 +1578,7 @@ pub fn plan_rowgroup_partitions(
 /// Returns [`BakError::InvalidColumnstore`] or [`BakError::Overflow`] on invalid bit width or
 /// oversized counts.
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn encode_bitpacked_segment(
     segment_id: u32,
     column_id: i32,
@@ -1655,7 +1655,6 @@ pub fn encode_bitpacked_segment(
 /// Returns [`BakError::InvalidColumnstore`] or [`BakError::Overflow`] on zero-length runs or
 /// overflow.
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::too_many_arguments)]
 pub fn encode_rle_segment(
     segment_id: u32,
     column_id: i32,
@@ -1719,7 +1718,7 @@ pub fn encode_rle_segment(
 }
 
 #[cfg(any(test, feature = "test-support"))]
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn assemble_segment_bytes(
     encoding_tag: u8,
     bit_width: u8,
@@ -1783,7 +1782,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn decodes_rle_and_bitpacked_dictionary_rowgroup_in_bounded_arrow_slices() {
         // 100-row synthetic columnstore rowgroup:
         // - id:     ValueBitPacked (base=10_000, bit_width=7, values 10_000..10_100)
@@ -2313,7 +2312,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn rle_cursor_produces_identical_arrays_across_slice_sizes_with_nulls_and_var_dicts() {
         // Multi-run ValueRle + DictionaryRle (Utf8 and Binary) with irregular run lengths and nulls.
         let val_runs: &[(u64, u32)] = &[

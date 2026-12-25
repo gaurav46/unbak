@@ -7,7 +7,7 @@
 //! `cargo bench -p unbak-worker --bench discovery_table_concurrency`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

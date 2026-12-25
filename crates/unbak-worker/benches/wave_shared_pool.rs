@@ -6,7 +6,7 @@
 //! `cargo bench -p unbak-worker --bench wave_shared_pool`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

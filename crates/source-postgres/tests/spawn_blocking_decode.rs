@@ -6,7 +6,7 @@
 //! - Framing and EOF errors propagate unchanged from offloaded `push_chunk` and `finish`.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

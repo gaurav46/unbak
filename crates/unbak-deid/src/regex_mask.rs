@@ -100,7 +100,7 @@ impl CompiledRegexMaskPlan {
 /// Returns [`DeidError`] if the array type is not `Utf8`/`LargeUtf8`, if any regex pattern or
 /// capture-group rule is invalid, if a referenced key is missing, if `entity_keys` length
 /// mismatches, or if an unmatched cell triggers `NoMatchFallback::FailRun`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn regex_mask_array(
     column: &str,
     array: &dyn Array,
@@ -159,7 +159,7 @@ pub fn regex_mask_array(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn regex_mask_array_compiled<'a>(
     column: &str,
     array: &dyn Array,
@@ -236,7 +236,7 @@ pub(crate) fn regex_mask_array_compiled<'a>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn regex_mask_string_array<'a, O: OffsetSizeTrait>(
     column: &str,
     array: &dyn Array,

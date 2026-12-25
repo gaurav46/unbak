@@ -1,7 +1,7 @@
 //! Integration tests for `TableMode` (`DeIdentify` / `Truncate`) and multi-table FK-graph
 //! percentage subsetting compilation in `unbak-policy`.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::BTreeMap;
 

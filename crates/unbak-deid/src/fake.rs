@@ -479,7 +479,7 @@ impl FakeSeedLookup<'_> {
 }
 
 /// Apply entity-consistent fake generation with an optional per-batch [`LinkedFakeSeedCache`].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn fake_array_with_cache(
     column: &str,
     array: &dyn Array,

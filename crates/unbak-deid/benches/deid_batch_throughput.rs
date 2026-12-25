@@ -10,7 +10,7 @@
 //! `cargo bench -p unbak-deid --bench deid_batch_throughput`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::hint::black_box;

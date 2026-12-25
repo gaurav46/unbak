@@ -6,7 +6,7 @@
 //! 5. Bounded `tokio::sync::mpsc` streaming channel with per-batch `ByteBudget` backpressure.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::panic, clippy::disallowed_methods)]
+#![expect(clippy::disallowed_methods, clippy::expect_used)]
 
 mod common;
 

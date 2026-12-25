@@ -139,7 +139,7 @@ pub fn build_sample_discovery_job(now: Timestamp, actor_id: Option<Uuid>) -> Dis
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn col(
     index: u32,
     ordinal: u32,

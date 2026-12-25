@@ -661,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn regex_mask_compiles_valid_rules_and_rejects_invalid_and_unsafe_configs() {
         let valid_rule = ColumnRule::RegexMask {
             regex_rules: vec![RegexMaskRule {

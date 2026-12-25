@@ -5,7 +5,7 @@
 //! `cargo bench -p unbak-worker --bench probe_runtime_setup`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used)]
 
 use std::hint::black_box;
 use std::net::SocketAddr;

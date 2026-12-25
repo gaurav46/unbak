@@ -2,7 +2,7 @@
 //! heartbeat resilience, fatal auth fail-fast, bounded grace-period drop, shutdown propagation,
 //! and end-to-end server `abort_run` revocation.
 
-#![allow(clippy::expect_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

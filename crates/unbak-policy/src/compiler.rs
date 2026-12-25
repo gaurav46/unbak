@@ -235,7 +235,7 @@ impl PolicyCompiler {
         )
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub(crate) fn compile_table_with_helpers(
         policy: &PolicySpec,
         table_policy: &TablePolicy,
@@ -832,7 +832,7 @@ fn require_key_ref(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn validate_date_shift(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -940,7 +940,7 @@ fn plain_rule(ty: LogicalType, nullable: bool) -> ValidatedColumnRule {
     (ty, nullable, None, None, None)
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn validate_column_rule(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -1125,7 +1125,7 @@ fn validate_column_rule(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn validate_fake(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -1169,7 +1169,7 @@ fn validate_fake(
     ))
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 fn validate_semi_structured_mask(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -1347,7 +1347,7 @@ fn validate_semi_structured_mask(
     ))
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 fn validate_regex_mask(
     table_name: &str,
     col_meta: &ColumnMeta,

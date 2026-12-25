@@ -1055,7 +1055,7 @@ pub fn shannon_entropy(s: &str) -> f64 {
     for &b in bytes {
         counts[usize::from(b)] = counts[usize::from(b)].saturating_add(1);
     }
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     let total = bytes.len() as f64;
     let mut entropy = 0.0_f64;
     for &count in &counts {
@@ -1111,7 +1111,7 @@ fn is_high_entropy_secret_body(trimmed: &str, min_entropy: f64) -> bool {
         has_symbol |= b.is_ascii_punctuation();
     }
 
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     let total = bytes.len() as f64;
     let mut entropy = 0.0_f64;
     for &count in &counts {
@@ -1320,7 +1320,7 @@ pub fn timestamp_year_and_is_midnight(value: i64, unit: TimeUnit) -> (i32, bool)
     (i32::try_from(year).unwrap_or(i32::MIN), rem == 0)
 }
 
-#[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+#[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn ratio_f32(num: usize, den: usize) -> f32 {
     if den == 0 {
         return 0.0;
@@ -1328,7 +1328,7 @@ fn ratio_f32(num: usize, den: usize) -> f32 {
     ((num as f64) / (den as f64)).clamp(0.0, 1.0) as f32
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[expect(clippy::cast_precision_loss)]
 fn ratio_f64(num: usize, den: usize) -> f64 {
     if den == 0 {
         return 0.0;

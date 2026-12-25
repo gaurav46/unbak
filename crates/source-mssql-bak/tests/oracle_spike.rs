@@ -14,7 +14,7 @@
 //! cache files are absent.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::panic, clippy::disallowed_methods)]
+#![expect(clippy::disallowed_methods, clippy::expect_used, clippy::panic)]
 
 use std::collections::BTreeMap;
 use std::env;

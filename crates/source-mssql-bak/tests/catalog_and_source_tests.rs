@@ -6,7 +6,6 @@
 //! selective modes, LOB selective fetch, `CD` + `PAGE` records, cancellation, and error paths).
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used)]
 
 mod common;
 

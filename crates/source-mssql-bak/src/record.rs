@@ -106,7 +106,7 @@ pub struct ParsedRecord<'a> {
 /// # Errors
 /// Returns [`BakError::InvalidRecord`] if headers, NULL bitmap, or variable-length offset array
 /// extend past `record_bytes` or exceed column caps.
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 pub fn parse_record<'a>(
     record_bytes: &'a [u8],
     file_id: i16,

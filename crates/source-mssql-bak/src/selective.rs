@@ -727,7 +727,7 @@ pub struct SelectiveReadStats {
 impl SelectiveReadStats {
     /// Fraction of container chunks decompressed (`chunks_decompressed / total_chunks`).
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     pub fn chunk_fraction(&self) -> f64 {
         if self.total_chunks == 0 {
             0.0
@@ -738,7 +738,7 @@ impl SelectiveReadStats {
 
     /// Fraction of container compressed bytes read (`compressed_bytes_read / total_compressed_bytes`).
     #[must_use]
-    #[allow(clippy::cast_precision_loss)]
+    #[expect(clippy::cast_precision_loss)]
     pub fn byte_fraction(&self) -> f64 {
         if self.total_compressed_bytes == 0 {
             0.0

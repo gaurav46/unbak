@@ -8,7 +8,7 @@
 //! - Clean scheduler task termination on `shutdown_token.cancel()`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 use std::time::Duration;

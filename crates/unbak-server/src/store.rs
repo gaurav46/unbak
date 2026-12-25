@@ -2683,7 +2683,7 @@ pub trait MetadataStore: Send + Sync {
     /// and `actor.permissions` otherwise (narrow `users:manage`-only callers receive no delegation).
     /// Returns [`ServerError::Forbidden`] naming any unauthorized permissions and records
     /// `high_risk: true` in the signed audit log whenever high-risk or approver permissions are granted.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     async fn create_user_admin(
         &self,
         actor: &AuthUser,
@@ -5249,7 +5249,6 @@ impl SchemaChangeBuilder {
 /// Compare `previous_tables` against `new_tables` and return all detected [`SchemaChange`] records.
 ///
 /// Pure, deterministic, metadata-only diff (zero raw data samples or PHI).
-#[allow(clippy::too_many_arguments)]
 pub fn compute_schema_drift(
     connection_id: Uuid,
     previous_snapshot_id: Uuid,

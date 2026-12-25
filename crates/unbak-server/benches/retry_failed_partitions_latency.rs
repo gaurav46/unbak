@@ -8,7 +8,7 @@
 //! `cargo bench -p unbak-server --bench retry_failed_partitions_latency`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used)]
 
 mod common;
 

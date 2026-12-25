@@ -1,7 +1,7 @@
 //! Integration tests for ClickHouse `FORMAT Native` multi-block HTTP insert coalescing,
 //! determinism, and tight `ByteBudget` safety.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
 use std::pin::Pin;

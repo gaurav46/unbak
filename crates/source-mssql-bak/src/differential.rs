@@ -317,7 +317,7 @@ impl<'a> DifferentialOverlay<'a> {
     ///   differential `checkpoint_lsn < base_checkpoint_lsn`, or omits a DCM page for a file
     ///   interval containing overlaid data/index/LOB/IAM pages.
     /// - [`BakError::InvalidPage`] if any encountered page header or DCM page is malformed.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub fn from_pages(base_pages: &[&'a [u8]], diff_pages: &[&'a [u8]]) -> BakResult<Self> {
         // 1. Validate full base boot page and extract base_checkpoint_lsn.
         let mut base_boot: Option<BootLsnInfo> = None;

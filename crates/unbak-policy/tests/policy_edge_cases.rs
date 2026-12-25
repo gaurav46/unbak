@@ -2,7 +2,6 @@
 //! and row-predicate lexer/parser/Arrow evaluator across all supported Arrow types and operators.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::str::FromStr;

@@ -2,7 +2,7 @@
 //! preview parameter parity, and workspace-scoped transform preset CRUD + RBAC + audit trail.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

@@ -5,7 +5,7 @@
 //! parsing, dictionary & prefix expansion, and bounds/bomb-protection error branches.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used)]
+#![expect(clippy::expect_used)]
 
 use source_mssql_bak::error::BakError;
 use source_mssql_bak::page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType};
@@ -599,7 +599,7 @@ fn page_compression_dictionary_ci_and_symbol_error_paths() {
 }
 
 #[test]
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn wide_4096_column_row_and_page_records_out_of_order_and_truncated() {
     use source_mssql_bak::record_cd::MAX_CD_COLUMNS;
 

@@ -8,7 +8,7 @@
 //! `cargo bench -p source-mssql-bak --bench selective_windowed_backpressure`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used)]
 
 #[path = "../tests/common/mod.rs"]
 mod common;

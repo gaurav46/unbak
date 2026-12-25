@@ -1395,7 +1395,7 @@ impl PostgresBackend for InMemoryPostgresBackend {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn stream_filtered_in_memory_pgcopy(
     raw_bytes: Arc<[u8]>,
     full_schema: arrow_schema::SchemaRef,
@@ -1483,7 +1483,7 @@ async fn stream_filtered_in_memory_pgcopy(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn emit_filtered_batch(
     batch: &RecordBatch,
     projected_schema: &arrow_schema::SchemaRef,
@@ -1650,7 +1650,6 @@ fn and_masks(a: &BooleanArray, b: &BooleanArray) -> BooleanArray {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use arrow_array::StringArray;
     use futures::TryStreamExt;

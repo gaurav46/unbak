@@ -75,7 +75,7 @@ impl XpressHuffmanDecoder {
     }
 
     /// Build canonical Huffman lookup tables from the 256-byte packed 4-bit length array.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn build_tables(&mut self, table_bytes: &[u8]) -> BakResult<()> {
         if table_bytes.len() < HUFFMAN_TABLE_BYTES {
             return Err(BakError::UnexpectedEof {
@@ -248,7 +248,7 @@ impl XpressHuffmanDecoder {
     /// Returns [`BakError::DecompressionBomb`] if `expected_out_len` exceeds
     /// [`MAX_XPRESS_CHUNK_OUTPUT`] or a match overflows `expected_out_len`, or
     /// [`BakError::InvalidXpress`] / [`BakError::UnexpectedEof`] on malformed compressed data.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     pub fn decompress_into(
         &mut self,
         src: &[u8],

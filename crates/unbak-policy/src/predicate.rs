@@ -122,7 +122,6 @@ enum CompiledInLookup {
 /// - `NaN` returns `None` (never matches under IEEE 754 equality).
 /// - `-0.0` and `+0.0` both canonicalize to `0.0_f64.to_bits()`.
 #[inline]
-#[allow(clippy::float_cmp)]
 fn canonical_f64_bits(v: f64) -> Option<u64> {
     if v.is_nan() {
         None
@@ -189,7 +188,7 @@ impl CompiledInList {
                     match *lit {
                         Literal::Int(i) => {
                             ints.insert(i);
-                            #[allow(clippy::cast_precision_loss)]
+                            #[expect(clippy::cast_precision_loss)]
                             if let Some(bits) = canonical_f64_bits(i as f64) {
                                 all_float_bits.insert(bits);
                             }
@@ -1845,7 +1844,7 @@ where
                     Ok(BooleanArray::from_unary(arr, |v| ints.contains(&to_i64(v))))
                 }
             } else if ints.is_empty() {
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(clippy::cast_precision_loss)]
                 let res = if negated {
                     BooleanArray::from_unary(arr, |v| {
                         !canonical_f64_bits(to_i64(v) as f64)
@@ -1859,7 +1858,7 @@ where
                 };
                 Ok(res)
             } else {
-                #[allow(clippy::cast_precision_loss)]
+                #[expect(clippy::cast_precision_loss)]
                 let res = if negated {
                     BooleanArray::from_unary(arr, |v| {
                         let iv = to_i64(v);
@@ -2000,7 +1999,7 @@ where
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[expect(clippy::cast_precision_loss)]
 fn eval_i64_target<P>(arr: &PrimitiveArray<P>, op: CompareOp, target: Int64Target) -> BooleanArray
 where
     P: ArrowPrimitiveType<Native = i64>,
@@ -2011,7 +2010,7 @@ where
     }
 }
 
-#[allow(clippy::float_cmp)]
+#[expect(clippy::float_cmp)]
 fn eval_float_cmp<T, F>(arr: T, op: CompareOp, target: f64, mut to_f64: F) -> BooleanArray
 where
     T: ArrayAccessor,
@@ -2089,7 +2088,7 @@ fn expect_bool(column: &str, literal: &Literal) -> Result<bool> {
 fn expect_float(column: &str, literal: &Literal) -> Result<f64> {
     match *literal {
         Literal::Float(f) => Ok(f),
-        #[allow(clippy::cast_precision_loss)]
+        #[expect(clippy::cast_precision_loss)]
         Literal::Int(i) => Ok(i as f64),
         _ => Err(PolicyError::PredicateEvaluation {
             column: column.to_owned(),
@@ -2217,7 +2216,7 @@ mod tests {
         }
     }
 
-    #[allow(clippy::float_cmp)]
+    #[expect(clippy::float_cmp)]
     fn reference_apply_float(lhs: f64, rhs: f64, op: CompareOp) -> bool {
         match op {
             CompareOp::Eq => lhs == rhs,
@@ -2229,7 +2228,7 @@ mod tests {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn reference_eval_expr(expr: &PredicateExpr, batch: &RecordBatch) -> BooleanArray {
         let n = batch.num_rows();
         match expr {
@@ -2417,7 +2416,7 @@ mod tests {
                                 (Some(v), Literal::Int(t)) => {
                                     builder.append_value(reference_apply_ord(v.cmp(t), *op));
                                 }
-                                #[allow(clippy::cast_precision_loss)]
+                                #[expect(clippy::cast_precision_loss)]
                                 (Some(v), Literal::Float(t)) => {
                                     builder.append_value(reference_apply_float(v as f64, *t, *op));
                                 }
@@ -2458,7 +2457,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn all_13_arrow_types_match_scalar_reference_across_nulls_slices_empty_and_nan() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("utf8", DataType::Utf8, true),

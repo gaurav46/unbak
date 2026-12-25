@@ -921,7 +921,7 @@ fn append_value(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn append_cd_value(
     builder: &mut ColumnBuilderKind,
     encoding: ColumnEncoding,
@@ -1104,7 +1104,7 @@ mod tests {
         parse_cd_record_page_into,
     };
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn make_col(
         name: &str,
         column_id: i32,
@@ -1448,7 +1448,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn row_cd_preserves_exact_error_details() {
         let int_col = make_col("id", 1, 56, "int", LogicalType::Int32, 4, 4, 1);
         let bit_col = make_col("flag", 1, 104, "bit", LogicalType::Boolean, 1, 4, 1);
@@ -1669,7 +1669,7 @@ mod tests {
         ));
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn make_col_full(
         name: &str,
         column_id: i32,
@@ -1810,7 +1810,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn arrow_builder_decodes_all_24_types_uncompressed_and_null_row() {
         let cols = vec![
             make_col_full(
@@ -2351,7 +2351,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn arrow_builder_decodes_all_24_types_in_cd_and_page_cd_modes() {
         let cols = vec![
             make_col_full(
@@ -2898,7 +2898,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn arrow_builder_error_branches_are_strict_and_typed() {
         let empty_schema = Arc::new(Schema::empty());
         let no_bits: &[bool] = &[false];
@@ -3187,7 +3187,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn cd_row_compression_decodes_all_types_and_enforces_zero_unselected_lob_fetches() {
         // Prepare multi-chunk LOB pages for an off-row nvarchar value ("Hello 🚀 LOB!")
         let full_text = "Hello 🚀 LOB!";

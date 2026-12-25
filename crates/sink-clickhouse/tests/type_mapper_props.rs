@@ -1,7 +1,7 @@
 //! Property tests for [`ClickHouseTypeMapper`], SQL identifier validation, LEB128 varint
 //! encoding, and ClickHouse `UUID` wire-format transposition.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::expect_used, clippy::panic)]
 
 use proptest::prelude::*;
 use sink_clickhouse::{

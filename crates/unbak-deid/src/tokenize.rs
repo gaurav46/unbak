@@ -388,7 +388,7 @@ fn feistel_permute_mixed_radix(tweak_prefix: &FramedHmacPrefix, scratch: &mut Fp
         {
             let r = u16::from(radix);
             let sum = u16::from(*val) + u16::from(mask % radix) + carry;
-            #[allow(clippy::cast_possible_truncation)]
+            #[expect(clippy::cast_possible_truncation)]
             {
                 *val = (sum % r) as u8;
             }

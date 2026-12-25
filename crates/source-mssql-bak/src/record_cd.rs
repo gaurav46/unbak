@@ -311,7 +311,7 @@ pub fn parse_cd_record_page_into<'a, 's>(
     Ok(meta.with_borrowed_offsets(&scratch.col_offsets))
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 fn parse_cd_record_into_scratch<'a>(
     record_bytes: &'a [u8],
     bit_columns: &'a [bool],
@@ -598,7 +598,6 @@ impl<'a> ParsedCdRecordRef<'a, '_> {
     /// # Errors
     /// Returns [`BakError::InvalidRecord`] if short/long offsets are malformed or out of bounds
     /// (including if `col_idx` exceeds the `max_col_idx` bound passed to [`parse_cd_record_into`]).
-    #[allow(clippy::too_many_lines)]
     pub fn column_value(&self, col_idx: usize) -> BakResult<CdColumnValue<'a>> {
         if col_idx >= usize::from(self.num_columns) {
             return Ok(CdColumnValue::Null);
@@ -1379,7 +1378,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn parses_4096_column_row_and_page_records_out_of_order_and_rejects_truncation() {
         // Build a MAX_CD_COLUMNS (4096) ROW record with mixed Null, ShortZero, Bit(false),
         // Bit(true), Short (1..=8 bytes), and Long (plain & complex) columns.

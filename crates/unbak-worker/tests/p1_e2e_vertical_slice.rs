@@ -11,7 +11,7 @@
 //! -> `unbak-testkit` (`CanaryScanner` verifying 0 of 25 planted PHI canaries survive anywhere).
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::expect_used, clippy::panic, clippy::unwrap_used)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
@@ -1467,7 +1467,6 @@ async fn p1_real_bak_to_deid_selective_e2e() {
         total_chunks > 0,
         "expected compressed chunks in p0_xpress.bak"
     );
-    #[allow(clippy::cast_precision_loss)]
     let fraction = (total_chunks_decompressed as f64) / (total_chunks as f64);
     assert!(
         fraction <= 0.10,

@@ -5,7 +5,7 @@
 //! `cargo bench -p unbak-server --bench openapi_latency`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used)]
 
 use std::hint::black_box;
 use std::sync::Arc;

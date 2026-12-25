@@ -1462,7 +1462,7 @@ impl DecodeContext {
     /// `batch_reserve` pool on contention, and returns [`PageDecodeOutcome::NeedBlockingSend`]
     /// only if `batch_reserve` cannot cover the batch so the caller can release all permits before
     /// waiting cooperatively on `ByteBudget::acquire_cancellable`.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn decode_page_slots(
         &mut self,
         page: &Page<'_>,
@@ -5134,7 +5134,7 @@ impl Source for MssqlBakSource {
             .await
     }
 
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    #[expect(clippy::too_many_lines, clippy::cast_precision_loss)]
     async fn plan(&self, ctx: &Ctx, sel: &Selection) -> CoreResult<ReadPlan> {
         if ctx.is_cancelled() {
             return Err(CoreError::Cancelled);

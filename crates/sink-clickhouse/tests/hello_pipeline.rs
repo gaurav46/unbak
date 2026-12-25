@@ -1,7 +1,7 @@
 //! End-to-end offline hello-world pipeline test: fake in-memory [`Source`] streaming Arrow
 //! [`RecordBatch`]es into [`ClickHouseSink`] against a local mock HTTP/1.1 server.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used, clippy::unwrap_used)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

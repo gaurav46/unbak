@@ -1,6 +1,6 @@
 //! Unit and property tests for `unbak-keys` envelope encryption, KEK loading, and key rotation.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -4,7 +4,7 @@
 //! executor, and aborts the spawned producer task if `execute_partition` is dropped.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::expect_used, clippy::panic)]
 
 use std::collections::HashSet;
 use std::pin::Pin;

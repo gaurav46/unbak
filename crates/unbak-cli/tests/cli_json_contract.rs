@@ -1,7 +1,7 @@
 //! CLI `--json` output contract tests for goal G9 (`unbak catalog`, `plan`, `run`, `verify`,
 //! `openapi`, `lake views`).
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use clap::Parser;
 use serde_json::{Value, json};

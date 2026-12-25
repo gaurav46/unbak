@@ -387,7 +387,7 @@ pub(crate) struct SemiStructuredScratch {
 /// Returns [`DeidError`] if the array type is not `Utf8`/`LargeUtf8`, if a referenced key is
 /// missing, if a path expression is invalid, if `entity_keys` length mismatches, or if a row
 /// fails to parse with `on_parse_error == ParseErrorFallback::FailRun`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn mask_semi_structured_array(
     column: &str,
     array: &dyn Array,
@@ -446,7 +446,7 @@ pub fn mask_semi_structured_array(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn mask_semi_structured_array_compiled<'a>(
     column: &str,
     array: &dyn Array,
@@ -548,7 +548,7 @@ enum DocumentMaskOutcome {
     ParseError,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn mask_string_array<'a, O: OffsetSizeTrait>(
     column: &str,
     array: &dyn Array,
@@ -932,7 +932,7 @@ fn generalize_leaf_into(raw: &str, mode: GeneralizeMode, out: &mut String) {
                 let _ = write!(out, "{}", v.div_euclid(width).saturating_mul(width));
             } else if let Ok(f) = trimmed.parse::<f64>() {
                 if f.is_finite() {
-                    #[allow(clippy::cast_precision_loss)]
+                    #[expect(clippy::cast_precision_loss)]
                     let w = width as f64;
                     out.clear();
                     let _ = write!(out, "{}", (f / w).floor() * w);
@@ -2814,7 +2814,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn cached_semi_structured_matches_scalar_helpers_bit_for_bit() {
         use crate::date_shift::{compute_entity_day_offset_opt, safe_harbor_over_89_bucket_day};
         use crate::fake::generate_fake_opt;

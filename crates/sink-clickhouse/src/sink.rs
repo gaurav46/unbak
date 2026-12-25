@@ -1218,7 +1218,7 @@ impl ClickHouseSink {
         execute_insert_request(&self.client, ctx.cancel(), request, &self.config.database).await
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     async fn dispatch_pending_payload(
         &self,
         ctx: &Ctx,

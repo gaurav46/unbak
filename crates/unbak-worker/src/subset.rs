@@ -2059,7 +2059,7 @@ pub struct RootSampleTransform {
 
 impl RootSampleTransform {
     /// Construct a new [`RootSampleTransform`].
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn new(
         table: TableId,
         sample_percent: u8,
@@ -2685,7 +2685,7 @@ where
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn prepare_wave_steps(
     ctx: &Ctx,
     wave_ctx: &Ctx,
@@ -2828,7 +2828,7 @@ async fn prepare_wave_steps(
     Ok((truncated_reports, prepared_tables))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn execute_wave_partitions(
     ctx: &Ctx,
     wave_cancel: &CancellationToken,
@@ -2959,7 +2959,7 @@ async fn execute_wave_partitions(
     Ok(reports_by_table)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn commit_wave_tables(
     ctx: &Ctx,
     wave_ctx: &Ctx,
@@ -3101,7 +3101,7 @@ impl WorkerRunner {
     ///
     /// # Errors
     /// Returns [`WorkerError`] on configuration, source, transform, spill, or sink failure.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn run_policy_plan(
         ctx: &Ctx,
         worker_count: usize,
@@ -3136,7 +3136,7 @@ impl WorkerRunner {
     /// # Errors
     /// Returns [`WorkerError`] on configuration, source, transform, spill, cancellation, or sink
     /// commit failure.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn run_policy_plan_with_post_job_scripts(
         ctx: &Ctx,
         worker_count: usize,
@@ -3172,7 +3172,7 @@ impl WorkerRunner {
     /// # Errors
     /// Returns [`WorkerError`] on configuration, naming validation, source, transform, spill,
     /// cancellation, or sink commit failure.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn run_policy_plan_with_naming(
         ctx: &Ctx,
         worker_count: usize,

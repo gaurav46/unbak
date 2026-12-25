@@ -13,7 +13,7 @@
 //!   with `GET /api/audit/verify` passing and zero secret leakage
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 use std::time::Duration;

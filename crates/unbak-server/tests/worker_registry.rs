@@ -1,7 +1,7 @@
 //! Passive worker registry, `/api/system/status` fleet metrics, `/api/system/workers`,
 //! transition-only `worker_fleet_updated` WebSocket broadcasts, and bounded eviction tests.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

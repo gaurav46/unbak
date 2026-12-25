@@ -215,7 +215,7 @@ struct ParsedCiParts<'a> {
     dictionary: Option<PageDictionary<'a>>,
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn parse_ci_parts(ci_slice: &[u8], file_id: i16, page_id: i32) -> BakResult<ParsedCiParts<'_>> {
     let hdr = ci_slice
         .get(0..CI_HEADER_SIZE)
@@ -859,7 +859,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn decodes_crafted_page_compressed_page_with_anchor_prefix_and_dictionary_symbols() {
         // Table schema: (id INT, mrn VARCHAR(32), dept VARCHAR(32), note VARCHAR(64))
         //

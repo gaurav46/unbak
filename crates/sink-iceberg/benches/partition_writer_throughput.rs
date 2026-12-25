@@ -7,7 +7,7 @@
 //! `cargo bench -p sink-iceberg --bench partition_writer_throughput --locked`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used)]
 
 use std::fs;
 use std::path::Path;

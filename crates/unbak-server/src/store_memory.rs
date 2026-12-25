@@ -1703,7 +1703,7 @@ impl PqcReplayState {
     fn new() -> Self {
         let mut mac_key = Zeroizing::new([0u8; 32]);
         // OS CSPRNG failure during store boot is unrecoverable; surface cleanly if it ever occurs.
-        #[allow(clippy::expect_used)]
+        #[expect(clippy::expect_used)]
         getrandom::fill(&mut *mac_key).expect("OS CSPRNG for PQC challenge MAC key");
         Self {
             challenge_ttl: SignedDuration::from_secs(DEFAULT_PQC_CHALLENGE_TTL_SECS),
@@ -2052,14 +2052,14 @@ impl PqcKeyState {
     fn initialize() -> Self {
         let now = Timestamp::now();
         // OS CSPRNG failure during store boot is unrecoverable; surface cleanly if it ever occurs.
-        #[allow(clippy::expect_used)]
+        #[expect(clippy::expect_used)]
         let credential_kem =
             Arc::new(MlKem768Keypair::generate("pqc-kem-v1").expect("OS CSPRNG for ML-KEM-768"));
-        #[allow(clippy::expect_used)]
+        #[expect(clippy::expect_used)]
         let audit_signing = Arc::new(
             MlDsa65Keypair::generate("pqc-audit-v1").expect("OS CSPRNG for ML-DSA-65 audit key"),
         );
-        #[allow(clippy::expect_used)]
+        #[expect(clippy::expect_used)]
         let token_signing = Arc::new(
             MlDsa65Keypair::generate("pqc-token-v1").expect("OS CSPRNG for ML-DSA-65 token key"),
         );
@@ -4355,7 +4355,7 @@ impl StoreInner {
         ))
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn start_scheduled_run_for_pipeline(
         &mut self,
         pipeline_id: Uuid,
@@ -6506,7 +6506,7 @@ impl InMemoryStore {
     /// discovered table without running the discovery job lifecycle.
     /// Zeroized row-aligned table sample buffer.
     #[cfg(any(test, feature = "test-support"))]
-    #[allow(clippy::type_complexity)]
+    #[expect(clippy::type_complexity)]
     pub async fn register_table_samples(
         &self,
         snapshot_id: Uuid,
@@ -7231,7 +7231,6 @@ fn plan_deterministic_partitions(
 }
 
 impl InMemoryStore {
-    #[allow(clippy::too_many_lines)]
     async fn complete_discovery_job_inner<F, Fut>(
         &self,
         actor: &AuthUser,

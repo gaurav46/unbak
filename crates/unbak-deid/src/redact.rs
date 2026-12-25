@@ -309,7 +309,7 @@ fn generalize_year_only_array(column: &str, array: &dyn Array) -> Result<ArrayRe
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn generalize_bucket_array(column: &str, array: &dyn Array, width: i64) -> Result<ArrayRef> {
     let width = width.max(1);
     let n = array.len();
@@ -381,14 +381,14 @@ fn generalize_bucket_array(column: &str, array: &dyn Array, width: i64) -> Resul
         DataType::Float32 => {
             let typed = downcast::<Float32Array>(array, column, "generalize_bucket")?;
             let mut builder = Float32Builder::with_capacity(n);
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let w = width as f64;
             for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
                     let v = f64::from(typed.value(i));
-                    #[allow(clippy::cast_possible_truncation)]
+                    #[expect(clippy::cast_possible_truncation)]
                     let b = if v.is_finite() {
                         ((v / w).floor() * w) as f32
                     } else {
@@ -402,7 +402,7 @@ fn generalize_bucket_array(column: &str, array: &dyn Array, width: i64) -> Resul
         DataType::Float64 => {
             let typed = downcast::<Float64Array>(array, column, "generalize_bucket")?;
             let mut builder = Float64Builder::with_capacity(n);
-            #[allow(clippy::cast_precision_loss)]
+            #[expect(clippy::cast_precision_loss)]
             let w = width as f64;
             for i in 0..n {
                 if typed.is_null(i) {

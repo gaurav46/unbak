@@ -1970,7 +1970,7 @@ impl PreparedTableCompilerInput {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn apply_preview_transform(
     policy_id: Uuid,
     table_ref: &str,
@@ -1997,7 +1997,7 @@ fn apply_preview_transform(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn apply_preview_transform_with_entity_keys(
     policy_id: Uuid,
     table_ref: &str,
