@@ -765,21 +765,21 @@ mod new_fake_kind_tests {
             assert_eq!(seed, seed2);
 
             // SSN: 900..=999-01..=99-0001..=9999
-            let ssn = render(FakeKind::Ssn, &seed);
-            let parts: Vec<&str> = ssn.split('-').collect();
-            assert_eq!(parts.len(), 3, "ssn={ssn}");
+            let fake_tax_id = render(FakeKind::Ssn, &seed);
+            let parts: Vec<&str> = fake_tax_id.split('-').collect();
+            assert_eq!(parts.len(), 3, "fake_tax_id={fake_tax_id}");
             let area: u32 = parts[0].parse().expect("area");
             let group: u32 = parts[1].parse().expect("group");
             let serial: u32 = parts[2].parse().expect("serial");
-            assert!((900..=999).contains(&area), "ssn={ssn}");
-            assert!((1..=99).contains(&group), "ssn={ssn}");
-            assert!((1..=9999).contains(&serial), "ssn={ssn}");
+            assert!((900..=999).contains(&area), "fake_tax_id={fake_tax_id}");
+            assert!((1..=99).contains(&group), "fake_tax_id={fake_tax_id}");
+            assert!((1..=9999).contains(&serial), "fake_tax_id={fake_tax_id}");
 
             // CreditCard: 16 digits starting with 400000 and Luhn-valid
-            let cc = render(FakeKind::CreditCard, &seed);
-            assert_eq!(cc.len(), 16, "cc={cc}");
-            assert!(cc.starts_with("400000"), "cc={cc}");
-            assert!(luhn_valid(&cc), "cc={cc} failed Luhn");
+            let fake_pan = render(FakeKind::CreditCard, &seed);
+            assert_eq!(fake_pan.len(), 16, "fake_pan={fake_pan}");
+            assert!(fake_pan.starts_with("400000"), "fake_pan={fake_pan}");
+            assert!(luhn_valid(&fake_pan), "fake_pan={fake_pan} failed Luhn");
 
             // IpAddress: RFC 5737 TEST-NET-1/2/3
             let ip_str = render(FakeKind::IpAddress, &seed);
@@ -795,17 +795,17 @@ mod new_fake_kind_tests {
             assert!((1..=254).contains(&octets[3]), "ip={ip_str}");
 
             // Uuid: RFC 4122 v4
-            let uuid = render(FakeKind::Uuid, &seed);
-            assert_eq!(uuid.len(), 36, "uuid={uuid}");
-            let bytes = uuid.as_bytes();
+            let id_val = render(FakeKind::Uuid, &seed);
+            assert_eq!(id_val.len(), 36, "id_val={id_val}");
+            let bytes = id_val.as_bytes();
             assert_eq!(bytes[8], b'-');
             assert_eq!(bytes[13], b'-');
             assert_eq!(bytes[18], b'-');
             assert_eq!(bytes[23], b'-');
-            assert_eq!(bytes[14], b'4', "uuid v4 nibble: {uuid}");
+            assert_eq!(bytes[14], b'4', "id_val v4 nibble: {id_val}");
             assert!(
                 matches!(bytes[19], b'8' | b'9' | b'a' | b'b'),
-                "uuid variant nibble: {uuid}"
+                "id_val variant nibble: {id_val}"
             );
 
             // State: 2-letter US state code
