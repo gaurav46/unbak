@@ -3,6 +3,7 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { TableSubsetEstimate } from '../api/types';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import type { SubsetGraphPreview, SubsetPreviewRole } from '../lib/subsetGraph';
 import { layoutSubsetGraph } from '../lib/subsetGraphLayout';
 import { setSubsetGraphRenderObserver, SubsetCascadeGraph } from './SubsetCascadeGraph';
@@ -518,6 +519,180 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
       name: /Remove virtual FK \(vfk_accounts_owner\)/i,
     });
     expect(firstBtnRef.current).toBe(virtualActionBtn);
+  });
+
+  it('makes the canvas inert and skips obscured table node buttons in Tab order when zero tables match', async () => {
+    const user = userEvent.setup();
+    const onClearFilters = vi.fn();
+
+    const { rerender } = render(
+      <>
+        <button type="button">Before graph</button>
+        <GraphHarness
+          activeRoleFilter="downstream"
+          roleFilterLabel="Downstream FK"
+          searchQuery="invoices_v2"
+          onClearFilters={onClearFilters}
+        />
+      </>,
+    );
+
+    const canvas = document.querySelector<HTMLDivElement>(
+      '[aria-label="Foreign-key cascade diagram canvas"]',
+    );
+    expect(canvas).not.toBeNull();
+    expect(canvas).toHaveAttribute('inert');
+    expect(canvas).not.toHaveAttribute('tabindex');
+
+    for (const tableId of ['dbo.Patients', 'dbo.Encounters', 'dbo.Payments']) {
+      expect(screen.getByTestId(`subset-graph-node-${tableId}`)).toHaveAttribute('tabindex', '-1');
+    }
+
+    const beforeBtn = screen.getByRole('button', { name: 'Before graph' });
+    beforeBtn.focus();
+    await user.tab();
+
+    const overlay = screen.getByTestId('subset-graph-empty-overlay');
+    const overlayClearBtn = within(overlay).getByRole('button', { name: 'Clear filters' });
+    expect(overlayClearBtn).toHaveFocus();
+
+    rerender(
+      <>
+        <button type="button">Before graph</button>
+        <GraphHarness activeRoleFilter={null} searchQuery="" onClearFilters={onClearFilters} />
+      </>,
+    );
+
+    expect(canvas).not.toHaveAttribute('inert');
+    expect(canvas).toHaveAttribute('tabindex', '0');
+    for (const tableId of ['dbo.Patients', 'dbo.Encounters', 'dbo.Payments']) {
+      expect(screen.getByTestId(`subset-graph-node-${tableId}`)).not.toHaveAttribute('tabindex');
+    }
+  });
+
+  it('restores focus to the overlay Clear filters button or #main-content when closing Table Inspector during zero matches', async () => {
+    const user = userEvent.setup();
+
+    const { unmount } = render(
+      <GraphHarness
+        initialSelectedTable="dbo.Encounters"
+        activeRoleFilter="downstream"
+        roleFilterLabel="Downstream FK"
+        searchQuery="invoices_v2"
+        onClearFilters={vi.fn()}
+      />,
+    );
+
+    const closeBtn = screen.getByRole('button', { name: 'Close table inspector selection' });
+    closeBtn.focus();
+    await user.keyboard('{Enter}');
+
+    const overlay = screen.getByTestId('subset-graph-empty-overlay');
+    expect(within(overlay).getByRole('button', { name: 'Clear filters' })).toHaveFocus();
+
+    unmount();
+
+    render(
+      <GraphHarness
+        initialSelectedTable="dbo.Encounters"
+        activeRoleFilter="downstream"
+        roleFilterLabel="Downstream FK"
+        searchQuery="invoices_v2"
+      />,
+    );
+
+    const closeBtnWithoutClear = screen.getByRole('button', {
+      name: 'Close table inspector selection',
+    });
+    closeBtnWithoutClear.focus();
+    await user.keyboard('{Enter}');
+
+    expect(document.getElementById('main-content')).toHaveFocus();
+  });
+
+  it('announces filter count changes and empty states via LiveAnnouncerProvider without announcing on initial mount, zoom, or hover', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <LiveAnnouncerProvider>
+        <GraphHarness activeRoleFilter={null} searchQuery="" zoom={1} />
+      </LiveAnnouncerProvider>,
+    );
+
+    const liveRegion = screen.getByTestId('live-announcer');
+    expect(liveRegion).toHaveAttribute('role', 'status');
+    expect(liveRegion).toHaveAttribute('aria-live', 'polite');
+    expect(liveRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(liveRegion).toHaveTextContent('');
+
+    // Zoom and hover changes must not trigger filter announcements.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness activeRoleFilter={null} searchQuery="" zoom={1.4} />
+      </LiveAnnouncerProvider>,
+    );
+    await user.hover(screen.getByTestId('subset-graph-node-dbo.Patients'));
+    await user.unhover(screen.getByTestId('subset-graph-node-dbo.Patients'));
+    expect(liveRegion).toHaveTextContent('');
+
+    // Non-zero filtered match announces matching count of total tables.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness
+          activeRoleFilter="downstream"
+          roleFilterLabel="Downstream FK"
+          searchQuery=""
+          zoom={1.4}
+        />
+      </LiveAnnouncerProvider>,
+    );
+    expect(liveRegion).toHaveTextContent('Showing 2 of 3 tables.');
+
+    // Zero matches with role + search announces emptyDetailText and keeps no duplicate live attributes.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness
+          activeRoleFilter="downstream"
+          roleFilterLabel="Downstream FK"
+          searchQuery="invoices_v2"
+          zoom={1.4}
+        />
+      </LiveAnnouncerProvider>,
+    );
+    expect(liveRegion).toHaveTextContent('0 Downstream FK tables match "invoices_v2".');
+    expect(screen.getByTestId('subset-graph-empty-overlay')).not.toHaveAttribute('role', 'status');
+    expect(screen.getByTestId('subset-inspector-matching-count')).not.toHaveAttribute(
+      'role',
+      'status',
+    );
+
+    // Zero matches with search-only filter.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness activeRoleFilter={null} searchQuery="nonexistent" zoom={1.4} />
+      </LiveAnnouncerProvider>,
+    );
+    expect(liveRegion).toHaveTextContent('0 tables match "nonexistent".');
+
+    // Zero matches with role-only filter.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness
+          activeRoleFilter="upstream_lookup"
+          roleFilterLabel="Lookup"
+          searchQuery=""
+          zoom={1.4}
+        />
+      </LiveAnnouncerProvider>,
+    );
+    expect(liveRegion).toHaveTextContent('0 tables match the Lookup role.');
+
+    // Clearing filters announces all tables restored.
+    rerender(
+      <LiveAnnouncerProvider>
+        <GraphHarness activeRoleFilter={null} searchQuery="" zoom={1.4} />
+      </LiveAnnouncerProvider>,
+    );
+    expect(liveRegion).toHaveTextContent('Showing all 3 tables.');
   });
 });
 
