@@ -1,4 +1,5 @@
 import type {
+  ClassificationLabel,
   ColumnAction,
   FakeKind,
   GeneralizeMode,
@@ -7,6 +8,7 @@ import type {
   ParseErrorFallback,
   PathRuleParam,
   PolicyColumnRule,
+  PolicyEnvironment,
   RegexCaptureGroupParam,
   RegexRuleParam,
   RowColumnOverride,
@@ -100,7 +102,59 @@ export function defaultPathRulesForAction(action: 'json_mask' | 'xml_mask'): Pat
   ];
 }
 
-export function defaultRegexRules(): RegexRuleParam[] {
+export interface PolicyColumnContext {
+  environment?: PolicyEnvironment | null;
+  classification?: ClassificationLabel | null;
+}
+
+/**
+ * Return true when `action` is forbidden as a `regex_mask` capture-group leaf action
+ * under `lower-env` sensitivity guardrails (mirrors `validate_lower_env_regex_sub_rule`
+ * in `crates/unbak-policy/src/regex_mask.rs`).
+ */
+export function isRegexGroupActionBlockedInLowerEnv(
+  action: ColumnAction,
+  context?: PolicyColumnContext,
+): boolean {
+  if (context?.environment !== 'lower-env') return false;
+  const label = context.classification;
+  if (label === 'secret') {
+    return action === 'keep' || action === 'cast' || action === 'redact' || action === 'generalize';
+  }
+  if (label === 'phi.direct' || label === 'free_text_possible_phi') {
+    return action === 'keep' || action === 'cast' || action === 'generalize';
+  }
+  return false;
+}
+
+/**
+ * Return the list of leaf actions permitted for a `regex_mask` capture group given
+ * the column's environment and classification.
+ */
+export function allowedRegexGroupActions(context?: PolicyColumnContext): ColumnAction[] {
+  return LEAF_COLUMN_ACTIONS.filter(
+    (action) => !isRegexGroupActionBlockedInLowerEnv(action, context),
+  );
+}
+
+/**
+ * Return a backend-compliant default capture-group leaf rule for the given
+ * environment and classification (avoids `redact` on `lower-env` `secret` columns).
+ */
+export function defaultRegexCaptureGroup(context?: PolicyColumnContext): RegexCaptureGroupParam {
+  if (isRegexGroupActionBlockedInLowerEnv('redact', context)) {
+    return {
+      action: 'character_scramble',
+      transform_params: { preserve_case: true },
+    };
+  }
+  return {
+    action: 'redact',
+    transform_params: { mask_char: '*', keep_last: 0 },
+  };
+}
+
+export function defaultRegexRules(context?: PolicyColumnContext): RegexRuleParam[] {
   return [
     {
       pattern: '^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$',
@@ -109,23 +163,167 @@ export function defaultRegexRules(): RegexRuleParam[] {
           action: 'character_scramble',
           transform_params: { preserve_case: true },
         },
-        {
-          action: 'redact',
-          transform_params: { mask_char: '*', keep_last: 0 },
-        },
+        defaultRegexCaptureGroup(context),
       ],
     },
   ];
 }
 
 export type RegexPatternInspection =
-  { valid: true; captureGroupCount: number } | { valid: false; error: string };
+  | { valid: true; captureGroupCount: number; topLevelCaptureIndices: number[] }
+  | { valid: false; error: string };
+
+const RUST_INLINE_FLAG_CHARS = new Set(['i', 'm', 's', 'u', 'x', 'U', 'R', '-']);
+const JS_SUPPORTED_FLAGS = new Set(['i', 'm', 's']);
+
+function isRustFlagSequence(raw: string): boolean {
+  if (raw.length === 0) return false;
+  let seenDash = false;
+  let flagCount = 0;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]!;
+    if (!RUST_INLINE_FLAG_CHARS.has(ch)) return false;
+    if (ch === '-') {
+      if (seenDash) return false;
+      seenDash = true;
+    } else {
+      flagCount += 1;
+    }
+  }
+  return flagCount > 0;
+}
+
+function splitRustFlags(raw: string): { enabled: string; disabled: string } {
+  const dashIdx = raw.indexOf('-');
+  const rawEnabled = dashIdx === -1 ? raw : raw.slice(0, dashIdx);
+  const rawDisabled = dashIdx === -1 ? '' : raw.slice(dashIdx + 1);
+  const disabledSet = new Set<string>();
+  for (const ch of rawDisabled) {
+    if (JS_SUPPORTED_FLAGS.has(ch)) disabledSet.add(ch);
+  }
+  const enabledSet = new Set<string>();
+  for (const ch of rawEnabled) {
+    if (JS_SUPPORTED_FLAGS.has(ch) && !disabledSet.has(ch)) enabledSet.add(ch);
+  }
+  return {
+    enabled: Array.from(enabledSet).join(''),
+    disabled: Array.from(disabledSet).join(''),
+  };
+}
+
+/**
+ * Translate Rust `regex` inline flags (`(?i)`, `(?im)`, `(?-i)`) and scoped flag groups
+ * (`(?i:...)`, `(?i-m:...)`) into a JS-compatible pattern and flag string in linear time,
+ * preserving escaped sequences and character classes.
+ */
+function translateRustRegexForJs(
+  pattern: string,
+  allowScopedModifiers = true,
+): { source: string; flags: string } {
+  let out = '';
+  let inClass = false;
+  let charClassDepth = 0;
+  let charClassStart = false;
+  const activeFlags = new Set<string>();
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i]!;
+    if (ch === '\\') {
+      out += ch;
+      if (i + 1 < pattern.length) {
+        out += pattern[i + 1]!;
+        i += 1;
+      }
+      charClassStart = false;
+      continue;
+    }
+    if (inClass) {
+      out += ch;
+      if (ch === ']' && !charClassStart) {
+        if (charClassDepth > 0) {
+          charClassDepth -= 1;
+        } else {
+          inClass = false;
+        }
+      } else if (ch === '[') {
+        charClassDepth += 1;
+        charClassStart = true;
+        continue;
+      } else if (ch === '^' && charClassStart) {
+        continue;
+      }
+      charClassStart = false;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      charClassDepth = 0;
+      charClassStart = true;
+      out += ch;
+      continue;
+    }
+    if (ch === '(' && pattern[i + 1] === '?') {
+      let j = i + 2;
+      while (j < pattern.length && RUST_INLINE_FLAG_CHARS.has(pattern[j]!)) {
+        j += 1;
+      }
+      const rawFlags = pattern.slice(i + 2, j);
+      const terminator = pattern[j];
+      if (isRustFlagSequence(rawFlags) && (terminator === ')' || terminator === ':')) {
+        const { enabled, disabled } = splitRustFlags(rawFlags);
+        if (terminator === ')') {
+          for (const f of enabled) activeFlags.add(f);
+          for (const f of disabled) activeFlags.delete(f);
+          i = j;
+          continue;
+        }
+        // Scoped flag group `(?flags:...)`.
+        if (allowScopedModifiers && (enabled.length > 0 || disabled.length > 0)) {
+          const modSpec = `${enabled}${disabled.length > 0 ? `-${disabled}` : ''}`;
+          out += `(?${modSpec}:`;
+        } else {
+          for (const f of enabled) activeFlags.add(f);
+          out += '(?:';
+        }
+        i = j;
+        continue;
+      }
+    }
+    out += ch;
+  }
+
+  return { source: out, flags: Array.from(activeFlags).join('') };
+}
+
+/**
+ * Compile a Rust `regex` pattern into a JS `RegExp` for client-side live preview
+ * highlighting, translating Rust inline flags and appending `extraFlags` (e.g. `'gd'`).
+ * Returns `null` if the pattern cannot be compiled.
+ */
+export function compileRustRegexForJs(pattern: string, extraFlags = ''): RegExp | null {
+  const tryCompile = (allowScopedModifiers: boolean): RegExp => {
+    const { source, flags } = translateRustRegexForJs(pattern, allowScopedModifiers);
+    const mergedFlags = Array.from(new Set([...flags, ...extraFlags])).join('');
+    return new RegExp(source, mergedFlags);
+  };
+  try {
+    return tryCompile(true);
+  } catch {
+    try {
+      return tryCompile(false);
+    } catch {
+      return null;
+    }
+  }
+}
 
 /**
  * Inspect a linear-time Rust `regex` pattern string in the UI:
  * - validates non-empty length (<= 1024 bytes) and JS RegExp syntax,
  * - rejects lookaround (`(?=`, `(?!`, `(?<=`, `(?<!`), backreferences (`\1`–`\9`), and named groups,
- * - counts top-level unnamed capture groups `(...)` (1..=32).
+ * - tracks capturing vs non-capturing groups separately (matching
+ *   `find_top_level_capture_group_indices` in `crates/unbak-policy/src/regex_mask.rs`),
+ * - returns top-level unnamed capture group count (1..=32) and 1-based `topLevelCaptureIndices`.
  */
 export function inspectRegexPattern(pattern: string): RegexPatternInspection {
   if (!pattern) {
@@ -136,8 +334,12 @@ export function inspectRegexPattern(pattern: string): RegexPatternInspection {
   }
 
   let inClass = false;
-  let depth = 0;
-  let topLevelCaptures = 0;
+  let charClassDepth = 0;
+  let charClassStart = false;
+  const groupStack: boolean[] = [];
+  let activeCaptureDepth = 0;
+  let nextCaptureIndex = 1;
+  const topLevelCaptureIndices: number[] = [];
 
   for (let i = 0; i < pattern.length; i += 1) {
     const ch = pattern[i];
@@ -150,18 +352,30 @@ export function inspectRegexPattern(pattern: string): RegexPatternInspection {
         };
       }
       i += 1;
+      charClassStart = false;
       continue;
     }
     if (inClass) {
-      if (ch === ']') {
-        inClass = false;
+      if (ch === ']' && !charClassStart) {
+        if (charClassDepth > 0) {
+          charClassDepth -= 1;
+        } else {
+          inClass = false;
+        }
+      } else if (ch === '[') {
+        charClassDepth += 1;
+        charClassStart = true;
+        continue;
+      } else if (ch === '^' && charClassStart) {
+        continue;
       }
+      charClassStart = false;
       continue;
     }
     if (ch === '[') {
       inClass = true;
-      if (pattern[i + 1] === '^') i += 1;
-      if (pattern[i + 1] === ']') i += 1;
+      charClassDepth = 0;
+      charClassStart = true;
       continue;
     }
     if (ch === '(') {
@@ -192,26 +406,29 @@ export function inspectRegexPattern(pattern: string): RegexPatternInspection {
             error: 'Named capture groups (?<name>...) are not supported; use unnamed (...) groups.',
           };
         }
-        // Inline flag modifier like (?i) does not open a capturing group;
-        // non-capturing group (?:...) or (?i:...) increments nesting depth.
-        depth += 1;
+        // Non-capturing group `(?:...)`, flag group `(?i:...)`, or inline flag `(?i)`.
+        groupStack.push(false);
       } else {
-        if (depth === 0) {
-          topLevelCaptures += 1;
+        groupStack.push(true);
+        const groupIdx = nextCaptureIndex;
+        nextCaptureIndex += 1;
+        if (activeCaptureDepth === 0) {
+          topLevelCaptureIndices.push(groupIdx);
         }
-        depth += 1;
+        activeCaptureDepth += 1;
       }
     } else if (ch === ')') {
-      if (depth > 0) {
-        depth -= 1;
+      const wasCapturing = groupStack.pop();
+      if (wasCapturing) {
+        activeCaptureDepth = Math.max(0, activeCaptureDepth - 1);
       }
     }
   }
 
   try {
-    // Validate syntax via RegExp; strip Rust inline flags like (?i) if needed for JS check.
-    const jsSafe = pattern.replace(/\(\?[imsuxU-]+:/g, '(?:').replace(/\(\?[imsuxU-]+\)/g, '');
-    new RegExp(jsSafe);
+    // Validate syntax via RegExp after translating Rust inline flags.
+    const { source, flags } = translateRustRegexForJs(pattern, false);
+    new RegExp(source, flags);
   } catch (err: unknown) {
     return {
       valid: false,
@@ -219,6 +436,7 @@ export function inspectRegexPattern(pattern: string): RegexPatternInspection {
     };
   }
 
+  const topLevelCaptures = topLevelCaptureIndices.length;
   if (topLevelCaptures === 0) {
     return {
       valid: false,
@@ -231,7 +449,11 @@ export function inspectRegexPattern(pattern: string): RegexPatternInspection {
       error: `Pattern defines ${topLevelCaptures} capture groups (maximum is 32).`,
     };
   }
-  return { valid: true, captureGroupCount: topLevelCaptures };
+  return {
+    valid: true,
+    captureGroupCount: topLevelCaptures,
+    topLevelCaptureIndices,
+  };
 }
 
 export const FAKE_KINDS: readonly FakeKind[] = [
@@ -442,7 +664,7 @@ export function sanitizeTransformParamsForAction(
   return Object.keys(clean).length > 0 ? clean : null;
 }
 
-interface ApplyRuleActionChangeOptions {
+interface ApplyRuleActionChangeOptions extends PolicyColumnContext {
   /**
    * Explicit key override. When omitted (`undefined`), any existing `key_name` is preserved
    * when `nextAction` supports keys. When provided (`string | null`), that value is trimmed
@@ -462,11 +684,17 @@ type RuleActionChangePatch = Pick<
  * preserves, applies, or clears `key_name` according to `actionSupportsKeyName`.
  */
 export function applyRuleActionChange(
-  current: Pick<PolicyColumnRule, 'key_name' | 'transform_params'>,
+  current: Pick<PolicyColumnRule, 'key_name' | 'transform_params'> &
+    Partial<Pick<PolicyColumnRule, 'classification'>>,
   nextAction: ColumnAction,
   options?: ApplyRuleActionChangeOptions,
 ): RuleActionChangePatch {
   const sanitized = sanitizeTransformParamsForAction(nextAction, current.transform_params);
+  const regexContext: PolicyColumnContext = {
+    environment: options?.environment,
+    classification:
+      options?.classification !== undefined ? options.classification : current.classification,
+  };
   const nextTransformParams =
     (nextAction === 'json_mask' || nextAction === 'xml_mask') &&
     (!sanitized?.path_rules || sanitized.path_rules.length === 0)
@@ -477,7 +705,7 @@ export function applyRuleActionChange(
       : nextAction === 'regex_mask' &&
           (!sanitized?.regex_rules || sanitized.regex_rules.length === 0)
         ? {
-            regex_rules: defaultRegexRules(),
+            regex_rules: defaultRegexRules(regexContext),
             replace_all: sanitized?.replace_all ?? true,
             on_no_match: sanitized?.on_no_match ?? 'null',
           }
