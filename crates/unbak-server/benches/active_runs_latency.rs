@@ -85,6 +85,7 @@ fn make_run(
         destination_targets: Vec::new(),
         selected_tables: None,
         policy_tables_total: None,
+        clear_only: false,
         partitions: Vec::new(),
     }
 }

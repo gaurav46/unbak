@@ -36,8 +36,8 @@ use crate::models::{
     ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
     BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
     CatalogTableDto, ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
-    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    ClassificationSuggestion, ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest,
+    ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
     CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport, Connection,
     ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
@@ -2400,6 +2400,15 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         pipeline_id: Uuid,
         req: StartRunRequest,
+    ) -> Result<Run>;
+
+    /// Queue a destination clear-only run (one clear partition per target table) without reading
+    /// source data or modifying the approved policy, and append a `pipeline.clear` audit entry.
+    async fn clear_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: ClearPipelineRequest,
     ) -> Result<Run>;
 
     /// List pipeline runs sorted by `started_at` descending with optional filters and pagination.

@@ -1231,6 +1231,26 @@ fn build_paths() -> Value {
         "/api/pipelines/{id}/runs",
         json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (runs:execute)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
     );
+    add(
+        "/api/pipelines/{id}/clear",
+        json!({
+            "post": op(
+                "clearPipeline",
+                "runs",
+                "Queue a clear-only run that truncates destination tables for a pipeline or selected tables without reading source data (runs:execute)",
+                true,
+                json!([id_param.clone()]),
+                Some(json!({
+                    "required": false,
+                    "content": {
+                        "application/json": { "schema": ref_schema("ClearPipelineRequest") }
+                    }
+                })),
+                "201",
+                ref_schema("Run"),
+            )
+        }),
+    );
     let mut list_runs_op = op(
         "listRuns",
         "runs",
@@ -4793,6 +4813,7 @@ fn build_schemas() -> Value {
                 "destination_targets": { "type": "array", "items": ref_schema("RunDestinationTarget") },
                 "selected_tables": { "type": ["array", "null"], "items": { "type": "string" } },
                 "policy_tables_total": { "type": ["integer", "null"], "minimum": 0 },
+                "clear_only": { "type": "boolean" },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),
@@ -4804,6 +4825,15 @@ fn build_schemas() -> Value {
             "properties": {
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "partition_count": { "type": ["integer", "null"], "minimum": 1, "maximum": 1024 },
+                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" }, "minItems": 1 }
+            }
+        }),
+    );
+    add(
+        "ClearPipelineRequest",
+        json!({
+            "type": "object",
+            "properties": {
                 "selected_tables": { "type": ["array", "null"], "items": { "type": "string" }, "minItems": 1 }
             }
         }),

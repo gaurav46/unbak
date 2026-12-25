@@ -28,7 +28,7 @@ use crate::auth::{
     Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, hash_bearer_token,
     secret_string,
 };
-use crate::error::{ApiJson, ApiPath, ApiQuery, Result, ServerError};
+use crate::error::{ApiJson, ApiPath, ApiQuery, OptionalApiJson, Result, ServerError};
 use crate::events::{
     EventHub, EventSeverity, RealtimeEventDraft, RealtimeEventKind, ws_events_handler,
 };
@@ -38,13 +38,13 @@ use crate::models::{
     AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleRequest,
     BulkPipelineScheduleResponse, CatalogResponse, ChangePasswordRequest, ChangePasswordResponse,
     ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
-    ClonePipelineRequest, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
-    CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
-    ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
-    CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
-    CreateConnectionRequest, CreateNotificationChannelRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, CreateTransformPresetRequest, CreateUserRequest,
+    ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest, CommitRunRequest,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    CompleteProbeJobRequest, ComplianceReport, Connection, ConnectionOverview,
+    ConnectionTestResponse, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
+    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest, CreateUserRequest,
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
     DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
@@ -653,6 +653,7 @@ pub fn build_router(mut state: AppState) -> Router {
             get(get_pipeline_sync_summary),
         )
         .route("/api/pipelines/{id}/runs", post(start_run))
+        .route("/api/pipelines/{id}/clear", post(clear_pipeline))
         .route("/api/runs", get(list_runs))
         .route("/api/runs/{id}", get(get_run))
         .route("/api/runs/{id}/commit", post(commit_run))
@@ -3446,6 +3447,33 @@ async fn start_run(
         ),
         None,
         EventSeverity::Info,
+    );
+    Ok((StatusCode::CREATED, Json(run)))
+}
+
+async fn clear_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    OptionalApiJson(req): OptionalApiJson<ClearPipelineRequest>,
+) -> Result<(StatusCode, Json<Run>)> {
+    user.require_permission(Permission::RunsExecute)?;
+    let run = state.store.clear_pipeline(&user, pipeline_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::RunStarted,
+        "run",
+        run.id.to_string(),
+        Some(pipeline_id.to_string()),
+        format!(
+            "{} queued destination clear run {} ({} table(s))",
+            user.profile.username,
+            &run.id.to_string()[..8],
+            run.partitions.len()
+        ),
+        None,
+        EventSeverity::Warning,
     );
     Ok((StatusCode::CREATED, Json(run)))
 }
