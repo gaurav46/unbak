@@ -1839,6 +1839,33 @@ mod tests {
             assert_eq!(blank_built.public_url, None);
         }
 
+        // 4b. Valid host:port and IPv6 origins are accepted and normalized.
+        for (input, expected) in [
+            (
+                "https://console.example.com:8443/",
+                "https://console.example.com:8443",
+            ),
+            ("http://[::1]:5173///", "http://[::1]:5173"),
+        ] {
+            let ok_args = ServerArgs::try_parse_from([
+                "unbak-server",
+                "--bind",
+                "127.0.0.1:0",
+                "--public-url",
+                input,
+            ])
+            .expect("parse valid --public-url");
+            let ok_built = build_app_components_with_store_init_and_env(
+                &ok_args,
+                CancellationToken::new(),
+                || Ok(InMemoryStore::new()),
+                StorageEnvPresence::default(),
+            )
+            .await
+            .expect("valid --public-url should succeed");
+            assert_eq!(ok_built.public_url.as_deref(), Some(expected));
+        }
+
         // 5. Invalid --public-url values fail closed at startup.
         for bad in [
             "",
@@ -1846,6 +1873,12 @@ mod tests {
             "ftp://console.example.com",
             "javascript:alert(1)",
             "https://",
+            "https://:8080",
+            "https://console.example.com:",
+            "https://console.example.com:notaport",
+            "https://console.example.com:99999",
+            "https://console.example.com\\evil",
+            "https://console.example.com\"x",
             "https://console.example.com/app",
             "https://console.example.com?foo=bar",
             "https://console.example.com#section",
