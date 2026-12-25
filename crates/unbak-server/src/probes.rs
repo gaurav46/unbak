@@ -23,8 +23,8 @@ use crate::models::{
 use crate::store::{
     MetadataStore, allowed_credential_secret_purposes_for_target, connector_supports_ssh_tunnel,
     extract_tls_client_secret_id, is_allowed_credential_secret_purpose_for_target,
-    is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
-    parse_ssh_tunnel_config, reject_credential_keys_in_config,
+    is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose, parse_azure_uri,
+    parse_ssh_tunnel_config, reject_credential_keys_in_config, resolve_azure_account_name,
     validate_connection_config as validate_store_connection_config, validate_object_store_url,
     validate_pem_ca_certificate,
 };
@@ -554,10 +554,9 @@ fn parse_optional_http_probe_target(
 }
 
 fn is_local_mssql_bak_location(location: &str) -> bool {
-    match location.split_once("://") {
-        Some((scheme, _)) => scheme.eq_ignore_ascii_case("file"),
-        None => true,
-    }
+    location
+        .split_once("://")
+        .is_none_or(|(scheme, _)| scheme.eq_ignore_ascii_case("file"))
 }
 
 fn validate_connection_config(
@@ -801,7 +800,10 @@ fn validate_connection_config(
             if let Err(err) =
                 validate_store_connection_config("mssql-bak", config, allowed_backup_dir)
             {
-                let hint = if allowed_backup_dir.is_none() {
+                let msg = err.to_string();
+                let hint = if msg.contains("Azure") || msg.contains("account_name") {
+                    "Provide a valid 3-24 character lowercase alphanumeric `account_name`, embed `@<account>.dfs.core.windows.net` in an `abfss://` URI, or configure a custom `endpoint_url`."
+                } else if allowed_backup_dir.is_none() {
                     "Use a relative local path (e.g. sample.bak), or configure `--allowed-backup-dir` on `unbak-server` to allow confined absolute `file:///` URIs."
                 } else {
                     "Use a relative path (e.g. sample.bak), a `file:///` URI inside the configured allowed backup directory, or a supported cloud URI without `..` traversal."
@@ -810,7 +812,7 @@ fn validate_connection_config(
                     ProbeStepResult {
                         name: "Configuration valid".to_owned(),
                         status: ProbeStepStatus::Fatal,
-                        message: err.to_string(),
+                        message: msg,
                         hint: Some(hint.to_owned()),
                         latency_ms: Some(0),
                     },
@@ -1065,9 +1067,25 @@ fn validate_sink_config(
                 Ok(target) => target,
                 Err(step) => return (step, None),
             };
-            let target = if let Some(target) = catalog_target {
-                Some(target)
-            } else {
+            let parsed_azure = match parse_azure_uri(warehouse) {
+                Ok(parsed) => parsed,
+                Err(msg) => {
+                    return (
+                        ProbeStepResult {
+                            name: "Configuration valid".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message: msg,
+                            hint: Some(
+                                "Use `az://<container>/<prefix>` with `account_name` or `abfss://<container>@<account>.dfs.core.windows.net/<prefix>`."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(0),
+                        },
+                        None,
+                    );
+                }
+            };
+            let storage_target = if catalog_target.is_none() || parsed_azure.is_some() {
                 match parse_optional_http_probe_target(
                     obj,
                     "endpoint",
@@ -1075,11 +1093,63 @@ fn validate_sink_config(
                     "Iceberg custom `endpoint` must be a valid http:// or https:// URL",
                     "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints.",
                 ) {
-                    Ok(Some(target)) => Some(target),
-                    Ok(None) => parse_uri_probe_target(warehouse),
+                    Ok(target) => target,
                     Err(step) => return (step, None),
                 }
+            } else {
+                None
             };
+            if let Some(parsed) = parsed_azure {
+                let config_account = match obj.get("account_name") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed)
+                        }
+                    }
+                    Some(_) => {
+                        return (
+                            ProbeStepResult {
+                                name: "Configuration valid".to_owned(),
+                                status: ProbeStepStatus::Fatal,
+                                message: "Iceberg config `account_name` must be a string"
+                                    .to_owned(),
+                                hint: Some(
+                                    "Provide a valid 3-24 character lowercase alphanumeric Azure `account_name`."
+                                        .to_owned(),
+                                ),
+                                latency_ms: Some(0),
+                            },
+                            None,
+                        );
+                    }
+                };
+                if let Err(msg) = resolve_azure_account_name(
+                    parsed.uri_account.as_deref(),
+                    config_account,
+                    storage_target.is_some(),
+                ) {
+                    return (
+                        ProbeStepResult {
+                            name: "Configuration valid".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message: msg,
+                            hint: Some(
+                                "Provide a valid 3-24 character lowercase alphanumeric `account_name`, embed `@<account>.dfs.core.windows.net` in an `abfss://` URI, or configure a custom `endpoint_url`."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(0),
+                        },
+                        None,
+                    );
+                }
+            }
+            let target = catalog_target
+                .or(storage_target)
+                .or_else(|| parse_uri_probe_target(warehouse));
             (
                 ProbeStepResult {
                     name: "Configuration valid".to_owned(),
@@ -2916,5 +2986,70 @@ mod tests {
             "expected canonical RFC 1918 clickhouse tunneled target to pass, got {:?}",
             ch_ok_res.steps
         );
+    }
+
+    #[test]
+    fn azure_connection_and_sink_preflight_validation_fails_closed() {
+        // Omitted account_name without endpoint_url fails closed for both connection and sink.
+        let (conn_step, _, _) =
+            validate_connection_config("mssql-bak", &json!({"uri": "az://backups/sql/"}), None);
+        assert_eq!(conn_step.status, ProbeStepStatus::Fatal);
+        assert!(conn_step.message.contains("account_name"));
+
+        let (sink_step, _) = validate_sink_config(
+            "iceberg",
+            Some("az://warehouse/iceberg/"),
+            &json!({"namespace": "clinical"}),
+        );
+        assert_eq!(sink_step.status, ProbeStepStatus::Fatal);
+        assert!(sink_step.message.contains("account_name"));
+
+        // Invalid account_name fails closed when no custom endpoint is configured.
+        let (bad_acct_step, _) = validate_sink_config(
+            "iceberg",
+            Some("az://warehouse/iceberg/"),
+            &json!({"namespace": "clinical", "account_name": "Bad_Acct"}),
+        );
+        assert_eq!(bad_acct_step.status, ProbeStepStatus::Fatal);
+        assert!(
+            bad_acct_step
+                .message
+                .contains("Invalid Azure storage account name")
+        );
+
+        // Conflicting URI authority and account_name fails closed.
+        let (conflict_step, _) = validate_sink_config(
+            "iceberg",
+            Some("abfss://warehouse@prodacct01.dfs.core.windows.net/iceberg/"),
+            &json!({"namespace": "clinical", "account_name": "otheracct02"}),
+        );
+        assert_eq!(conflict_step.status, ProbeStepStatus::Fatal);
+        assert!(conflict_step.message.contains("mismatch"));
+
+        // Standard @-authority URI passes without explicit account_name.
+        let (ok_conn, _, _) = validate_connection_config(
+            "mssql-bak",
+            &json!({"uri": "abfss://backups@prodacct01.dfs.core.windows.net/sql/"}),
+            None,
+        );
+        assert_eq!(ok_conn.status, ProbeStepStatus::Pass);
+
+        let (ok_sink, _) = validate_sink_config(
+            "iceberg",
+            Some("abfss://warehouse@prodacct01.blob.core.windows.net/iceberg/"),
+            &json!({"namespace": "clinical"}),
+        );
+        assert_eq!(ok_sink.status, ProbeStepStatus::Pass);
+
+        // Custom endpoint_url allows omitted account_name (Azurite).
+        let (azurite_sink, _) = validate_sink_config(
+            "iceberg",
+            Some("az://warehouse/iceberg/"),
+            &json!({
+                "namespace": "clinical",
+                "endpoint_url": "http://127.0.0.1:10000/devstoreaccount1"
+            }),
+        );
+        assert_eq!(azurite_sink.status, ProbeStepStatus::Pass);
     }
 }

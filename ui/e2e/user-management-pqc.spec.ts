@@ -69,7 +69,7 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
 
     // 2. Create user `taylor.auditor` via ML-KEM-768 assigned to `compliance_auditor` + explicit override.
     await page.getByRole('tab', { name: /^users$/i }).click();
-    await page.getByRole('button', { name: /new user/i }).click();
+    await page.getByRole('button', { name: /create manually/i }).click();
     const userForm = page.getByRole('form', { name: /create user/i });
     await userForm.getByLabel(/^username$/i).fill('taylor.auditor');
     await userForm.getByLabel(/display name/i).fill('Taylor Auditor');

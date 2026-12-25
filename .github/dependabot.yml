@@ -35,6 +35,7 @@ updates:
         patterns: ["*"]
     commit-message: { prefix: "ci(deps)" }
 
+  # Covers both Dockerfile and Dockerfile.release in the repository root.
   - package-ecosystem: docker
     directory: /
     schedule: { interval: weekly, day: monday }

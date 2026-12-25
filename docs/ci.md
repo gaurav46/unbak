@@ -12,24 +12,27 @@
 | `ci.yml` · **ui-checks**, **ui-e2e** & **ui** | same | Runs **ui-checks** (`npm ci`, `npm run gen:api:check`, `npm run format:check`, `npm run lint`, `npm run check:unused`, `npm run typecheck`, `npm test`, `npm run build`) in parallel with **ui-e2e** (`npm ci`, cached Playwright Chromium install, `npm run test:e2e` with 2 CI workers, uploading `playwright-report` on failure with 14-day retention), aggregated by the stable `UI · lint, typecheck, test, build, e2e` summary check | Yes |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; doc-sync contracts pass (`python3 .github/scripts/check_doc_sync.py`); relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `deploy/helm/verify_render.py`: render/CLI contract checks, `NetworkPolicy` rendering, fail-closed guards, and `helm lint` for both opt-out and default-enabled configurations | Yes |
-| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, every external container image in `Dockerfile` and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly workflow steps match `rust-toolchain.toml` (plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps and all `migrations/*.up.sql` files mounted in Compose), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks, and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
+| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, every external container image in `Dockerfile`, `Dockerfile.release`, and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly workflow steps match `rust-toolchain.toml` (plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps and all `migrations/*.up.sql` files mounted in Compose), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks, and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
 | `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`), starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), runs `python3 .github/scripts/verify_migrations_roundtrip.py` (reverse `.down.sql` rollback, empty catalog check, forward `.up.sql` re-apply, and `pg_dump --schema-only` parity check), and dumps logs on failure before tearing down volumes | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
-| `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) sequentially in one `Containers · build` job on a shared BuildKit daemon (compiling the shared `cacher` dependency stage once locally with `--locked`, without pushing, and cleaning `/src/target` in `build-server`/`build-worker` after stripping `/out/*`); reads per-target BuildKit GHA cache scopes (`ci-unbak-server`, `ci-unbak-worker`) on all events and exports `cache-to` (`mode=max`) per target only on `main` pushes | Yes |
+| `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) sequentially in one `Containers · build` job on a shared BuildKit daemon (compiling both binaries once in the unified `builder` stage branched from `cacher` with `--locked`, without pushing, and removing `/src/target` in the same layer after stripping `/out/*`); `unbak-server` restores the single `ci-containers-builder` BuildKit GHA cache scope on all events and exports `cache-to` (`mode=max`) only on `main` pushes, while `unbak-worker` reuses the local BuildKit `builder` stage without a second cache export | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push, merge queue, manual | Runs `.github/scripts/check_internal_terms.py`: fails if any tracked file or commit message matches the secret pattern (printing matching file names only), fails closed on invalid regexes or `git`/`grep` errors, and skips when `INTERNAL_TERMS_REGEX` is unset | When the secret is set |
-| `release.yml` | `v*` tag, manual dry-run | Validates manifest versions in `prepare`, builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), Rust CycloneDX SBOMs (`cargo-cyclonedx`), read-only multi-arch (`linux/amd64`, `linux/arm64`) OCI container archives + SPDX SBOMs (`syft`), and the validated `unbak-<version>.tgz` Helm chart archive (`package-helm`) in parallel, gates GHCR container (`publish-containers`) and OCI Helm chart (`publish-helm-oci`) promotion behind all builds, and publishes flat release archives + `unbak-<version>.tgz` + all five SBOMs with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA provenance | Yes |
+| `release.yml` | `v*` tag, manual dry-run | Validates manifest versions in `prepare`, builds release binaries (`cargo-zigbuild` with glibc `2.36` ceiling for Linux `x86_64`/`aarch64`, `cargo-zigbuild` for Windows, native `cargo build` for macOS), Rust CycloneDX SBOMs (`cargo-cyclonedx`), and the validated `unbak-<version>.tgz` Helm chart archive (`package-helm`) in parallel, packages the pre-built Linux `amd64`/`arm64` binaries into read-only multi-arch OCI container archives + SPDX SBOMs (`syft`) via `Dockerfile.release` without QEMU (`build-containers`), gates GHCR container (`publish-containers`) and OCI Helm chart (`publish-helm-oci`) promotion behind all builds, and publishes flat release archives + `unbak-<version>.tgz` + all five SBOMs with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA provenance | Yes |
 | `nightly.yml` | daily, manual | New advisories (root and `fuzz/`), the full Docker integration and factory matrix (caching `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` with a separate `--release` Rust cache), and a parallel `fail-fast: false` 10-minute fuzz campaign per discovered target (`--target x86_64-unknown-linux-gnu`), uploading crash inputs as `fuzz-crashes-<target>` (30-day retention) | Yes |
-| `cache-prune.yml` | every 6 h, manual, after `CI` push on `main` | Runs `.github/scripts/prune_main_caches.py` with job-scoped `actions: write` permission to delete superseded `refs/heads/main` caches (retaining newest 2 `v0-rust-rust-workspace-*`, newest 2 `codeql-overlay-base-database-*`, latest `index-ci-unbak-server` and `index-ci-unbak-worker` revisions, and `buildkit-blob-1-*` blobs accessed during or after the latest successful `main` container build) while protecting Nightly, Playwright, Node, Rust fuzz, and `unbak-testdata-p0` caches | Yes |
+| `cache-prune.yml` | every 6 h, manual, after `CI` push on `main` | Runs `.github/scripts/prune_main_caches.py` with job-scoped `actions: write` permission to delete superseded `refs/heads/main` caches (retaining newest 2 `v0-rust-rust-workspace-*`, newest 2 `codeql-overlay-base-database-*`, latest `index-ci-containers-builder` revision, and `buildkit-blob-1-*` blobs accessed during or after the latest successful `main` container build) while protecting Nightly, Playwright, Node, Rust fuzz, and `unbak-testdata-p0` caches; emits `::warning::` on HTTP 404 delete responses, and `::error::` with exit code 1 on non-404 HTTP, `URLError`, and `TimeoutError` delete failures | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
-| `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab | When `ENABLE_CODE_SCANNING=true` |
+| `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab with `fail_on_publish_error: true` and `if: always()` upload steps (`actions/upload-artifact` and `github/codeql-action/upload-sarif`) | When `ENABLE_CODE_SCANNING=true` |
 | `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |
-| `dependabot.yml` | weekly | Grouped updates for Cargo (`/` and `/fuzz`), npm (`/ui`), GitHub Actions, Docker (`/`), and Docker Compose (`/deploy`); ignores `rust` container image bumps so toolchain upgrades happen atomically with `rust-toolchain.toml` and workflows | Yes |
+| `dependabot.yml` | weekly | Grouped updates for Cargo (`/` and `/fuzz`), npm (`/ui`), GitHub Actions, Docker (`/` covering `Dockerfile` and `Dockerfile.release`), and Docker Compose (`/deploy`); ignores `rust` container image bumps so toolchain upgrades happen atomically with `rust-toolchain.toml` and workflows | Yes |
 
 **SHA-256 repository.** This repository uses SHA-256 object IDs. Every workflow sets
 `GIT_DEFAULT_HASH: sha256` so that `actions/checkout`'s `git init` can fetch 64-character commit
-IDs. Keep it in any new workflow, or checkout fails with "couldn't find remote ref".
+IDs (`scorecard.yml` scopes `GIT_DEFAULT_HASH: sha256` to the `actions/checkout` step because
+OpenSSF Scorecard rejects workflow-level and job-level `env` and `defaults` blocks when
+`publish_results: true` is set). Keep it in any new workflow, or checkout fails with "couldn't
+find remote ref".
 
 **Job timeouts.** Every job across `.github/workflows/*.yml` must declare an explicit positive
 integer `timeout-minutes` so hung steps cannot stall runners for GitHub's 360-minute default
@@ -49,10 +52,10 @@ so upstream tag retargeting cannot inject code into CI or release runners while 
 to open weekly SHA update PRs.
 
 **Container image digest pinning.** Every external image reference in `Dockerfile` (including
-`# syntax=`, `ARG`-backed `FROM` defaults, and runtime stages) and `deploy/docker-compose.yml` is
-pinned to both a tag and a multi-arch (`linux/amd64` + `linux/arm64`) `@sha256:` manifest list
-digest so builds are reproducible and immune to upstream tag drift while Dependabot updates tags
-and digests weekly.
+`# syntax=`, `ARG`-backed `FROM` defaults, and runtime stages), `Dockerfile.release` (`# syntax=`
+and distroless runtime stages), and `deploy/docker-compose.yml` is pinned to both a tag and a
+multi-arch (`linux/amd64` + `linux/arm64`) `@sha256:` manifest list digest so builds are
+reproducible and immune to upstream tag drift while Dependabot updates tags and digests weekly.
 
 All workflows default to top-level `permissions: contents: read` (granting narrower job-level
 permissions only where needed, such as SARIF upload in `scorecard.yml` and `codeql.yml` or
@@ -92,29 +95,32 @@ CI never hangs waiting for an unavailable runner.
   read-only with `save-if: false` when `rust` runs on `ubuntu-latest`). `fuzz-smoke-target`
   likewise sets `save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}`.
   In `Dockerfile`, `unbak-server` and `unbak-worker` share a single `cacher` stage
-  (`cargo chef cook --release --locked` for both binaries from `recipe.json`),
-  and `build-server`/`build-worker` remove `/src/target` in the same `RUN` layer after copying and
-  stripping `/out/unbak-server` and `/out/unbak-worker` so `mode=max` exports only minimal deltas.
+  (`cargo chef cook --release --locked` for both binaries from `recipe.json`) and a unified
+  `builder` stage (`cargo build --release --locked` for both binaries), which
+  removes `/src/target` in the same `RUN` layer after copying and stripping `/out/unbak-server`
+  and `/out/unbak-worker` so `mode=max` exports only minimal deltas.
   `containers` runs both `unbak-server` and `unbak-worker` sequentially inside a single
-  `Containers · build` job on one BuildKit daemon so the shared `cacher` stage compiles once per run
-  instead of twice across separate runners. Each target uses its own BuildKit cache scope
-  (`cache-from: type=gha,scope=ci-unbak-server` and `cache-from: type=gha,scope=ci-unbak-worker`) on
-  all events while exporting `cache-to: type=gha,mode=max,scope=ci-unbak-server` /
-  `scope=ci-unbak-worker` only on `push` to `refs/heads/main`, keeping both target indexes warm
-  without cross-target overwrites.
+  `Containers · build` job on one BuildKit daemon so the shared `cacher` and `builder` stages
+  compile once per run. `Build unbak-server container` uses a single BuildKit cache scope
+  (`cache-from: type=gha,scope=ci-containers-builder`) on all events while exporting
+  `cache-to: type=gha,mode=max,scope=ci-containers-builder` only on `push` to `refs/heads/main`,
+  and `Build unbak-worker container` reuses the local BuildKit daemon's cached `builder` stage
+  without a second cache restore or `mode=max` export.
 - **Main cache pruning (`cache-prune.yml`)**: Runs every 6 hours, on manual `workflow_dispatch`
   (with an optional `dry_run` input), and after successful `push` runs of `CI` on `main` (never on
   pull requests). Top-level permissions remain `contents: read`, with `actions: write` scoped to
   the `prune-main-caches` job. `.github/scripts/prune_main_caches.py` prunes superseded entries on
   `refs/heads/main` only: it keeps the newest 2 `v0-rust-rust-workspace-*` entries, the newest 2
-  `codeql-overlay-base-database-*` entries, the latest revision of each active per-target BuildKit
-  index (`index-ci-unbak-server` and `index-ci-unbak-worker`, deleting older revisions per scope and
-  removing legacy `index-ci-containers` entries only after both active target indexes exist), and
-  any `buildkit-blob-1-*` blob accessed or created during or after the latest successful `main`
-  container build (skipping blob pruning if either active target index or the build cutoff timestamp
-  is missing). Long-lived caches (`nightly`, `playwright`, `node-cache`, `rust-fuzz` /
-  `v0-rust-fuzz-`, and `unbak-testdata-p0`) and all unmanaged keys are explicitly protected from
-  deletion.
+  `codeql-overlay-base-database-*` entries, the latest revision of the active CI BuildKit index
+  (`index-ci-containers-builder`, deleting older revisions and removing retired
+  `index-ci-containers`, `index-ci-unbak-server`, and `index-ci-unbak-worker` entries only after
+  the active index exists), and any `buildkit-blob-1-*` blob accessed or created during or after
+  the latest successful `main` container build (skipping blob pruning if the active index or the
+  build cutoff timestamp is missing). Long-lived caches (`nightly`, `playwright`, `node-cache`,
+  `rust-fuzz` / `v0-rust-fuzz-`, and `unbak-testdata-p0`) and all unmanaged keys are explicitly
+  protected from deletion. When deleting entries, `prune_main_caches.py` emits `::warning::` on
+  HTTP 404 delete responses (already deleted), but emits `::error::` and exits with code 1 on
+  non-404 HTTP, `URLError`, and `TimeoutError` failures.
 - **Security on a public repo**: `select_runner.py` always routes fork PRs to `ubuntu-latest` and
   `ci.yml` withholds `RUNNER_CHECK_TOKEN` from them, but a fork PR can edit workflow files itself.
   Keep **Require approval for all outside collaborators** enabled under **Settings → Actions →
@@ -249,7 +255,7 @@ Do these in **Settings** on GitHub; they can't be committed.
   python3 .github/scripts/check_release_version.py 0.1.0    # match a planned release tag
   ```
 
-- **Read-only parallel builds (`build-binaries`, `sbom`, `build-containers`, `package-helm`)**: Binary archives (cross-compiled with `cargo-zigbuild` and Zig `0.17.0` for Linux `x86_64`, Linux `aarch64`, and Windows `x86_64` CLI, and natively compiled on `macos-latest` for macOS `aarch64`), Rust CycloneDX SBOMs (`cargo-cyclonedx`), multi-arch (`linux/amd64`, `linux/arm64`) OCI layout archives + container SPDX SBOMs (`syft` scanning `oci-archive:`), and the Helm chart archive (`package-helm`, installing Helm `v3.17.2`, running `deploy/helm/verify_render.py` including `helm lint`, packaging `unbak-<version>.tgz` in memory via `helm package --version "$VERSION" --app-version "$VERSION"`, and uploading `helm-chart-unbak`) all build in parallel with read-only permissions (`contents: read`) and never push to GHCR.
+- **Read-only builds (`build-binaries`, `sbom`, `package-helm`, and `build-containers`)**: Binary archives (cross-compiled with `cargo-zigbuild` and Zig `0.17.0` using a glibc `2.36` target ceiling for Linux `x86_64` and `aarch64` so binaries run cleanly on `gcr.io/distroless/cc-debian12:nonroot`, `cargo-zigbuild` for Windows `x86_64` CLI, and natively compiled on `macos-latest` for macOS `aarch64`), Rust CycloneDX SBOMs (`cargo-cyclonedx`), and the Helm chart archive (`package-helm`, installing Helm `v3.17.2`, running `deploy/helm/verify_render.py` including `helm lint`, packaging `unbak-<version>.tgz` in memory via `helm package --version "$VERSION" --app-version "$VERSION"`, and uploading `helm-chart-unbak`) all build in parallel after `prepare`. Once `build-binaries` finishes, `build-containers` (`needs: [prepare, build-binaries]`, 15-minute timeout, zero QEMU emulation, and zero `release-*` BuildKit GHA caches) downloads the Linux `x86_64` and `aarch64` binary archives for `unbak-server` and `unbak-worker`, strips debug symbols, stages them by `$TARGETOS/$TARGETARCH`, packages them into multi-arch (`linux/amd64`, `linux/arm64`) OCI layout archives via `Dockerfile.release`, and generates container SPDX SBOMs (`syft` scanning `oci-archive:`). All build jobs run with read-only permissions (`contents: read`) and never push to GHCR.
 - **Gated OCI promotion (`publish-containers`, `publish-helm-oci`)**: Both jobs run in parallel only on `v*` tags (`is_release == 'true'`) after `prepare`, `build-binaries`, `sbom`, `build-containers`, and `package-helm` all succeed. `publish-containers` downloads both OCI archives, pushes both multi-arch manifests to `ghcr.io/gaurav46/unbak-{server,worker}` (`<version>` and `sha-<short_sha>`) with `crane`, signs each pushed digest with keyless `cosign`, and attaches SLSA build provenance (`actions/attest-build-provenance`, `push-to-registry: true`). `publish-helm-oci` downloads `helm-chart-unbak`, pushes `unbak-<version>.tgz` to `oci://ghcr.io/gaurav46/charts`, resolves and validates the immutable `sha256` digest, signs `ghcr.io/gaurav46/charts/unbak@<digest>` with keyless `cosign`, and attaches SLSA build provenance (`push-to-registry: true`). If any build, SBOM, or chart validation job fails, zero container images and zero OCI charts are pushed to GHCR.
 - **Unified release publishing (`publish-release`)**: Runs only on `v*` tag pushes (`is_release == 'true'`) after `publish-containers` and `publish-helm-oci` succeed. Stages all binary archives (`*.tar.gz`, `*.zip`), the Helm chart archive (`unbak-<version>.tgz`), and all five SBOM files (`*.cdx.json`, `*-container.spdx.json`) flat into `dist/`, generates `dist/SHA256SUMS` covering every binary archive, the Helm chart archive, and all five SBOMs, signs `dist/SHA256SUMS` with keyless `cosign sign-blob`, attaches SLSA build provenance to every archive, the Helm chart, all five SBOMs, and `SHA256SUMS`, and publishes the GitHub Release.
 - **Dry-runs (`workflow_dispatch`)**: Runs `prepare` (consistency mode), `build-binaries`, `sbom`, `build-containers`, `package-helm` (producing `unbak-0.0.0-dryrun.<sha>.tgz` without modifying `Chart.yaml`), and read-only `bundle-dry-run` (`contents: read`, generating `SHA256SUMS` covering binaries, `unbak-0.0.0-dryrun.<sha>.tgz`, and all five SBOMs, and uploading `release-dry-run-bundle`) while skipping `publish-containers`, `publish-helm-oci`, and `publish-release` (all of which run only on `v*` tag pushes).

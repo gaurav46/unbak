@@ -573,18 +573,20 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       const strip = await screen.findByTestId('privacy-hub-strip');
       const csvBtn = await within(strip).findByTestId('privacy-hub-export-csv');
       const jsonBtn = within(strip).getByTestId('privacy-hub-export-json');
+      const reviewBtn = within(strip).getByTestId('privacy-hub-review-apply-btn');
       const syncStatus = within(strip).getByTestId('privacy-hub-sync-status');
 
       await waitFor(() => {
         expect(csvBtn).toBeEnabled();
         expect(jsonBtn).toBeEnabled();
+        expect(reviewBtn).toBeEnabled();
         expect(strip).toHaveAttribute('aria-busy', 'false');
       });
       expect(syncStatus).toHaveAttribute('aria-live', 'polite');
       expect(syncStatus).toHaveAttribute('aria-atomic', 'true');
       expect(syncStatus).toHaveTextContent('');
 
-      // Edit a column rule in the draft: exports must disable immediately during the 300ms debounce window.
+      // Edit a column rule in the draft: exports and Review & Apply must disable immediately during the 300ms debounce window.
       const tableEditor = screen.getByRole('table');
       const allowFirstName = within(tableEditor).getByRole('checkbox', {
         name: /allow column first_name/i,
@@ -597,14 +599,16 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       expect(syncStatus).toHaveTextContent('Updating coverage…');
       expect(csvBtn).toBeDisabled();
       expect(jsonBtn).toBeDisabled();
+      expect(reviewBtn).toBeDisabled();
       expect(csvBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
       expect(jsonBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
+      expect(reviewBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
       // Previous coverage remains visible (keepPreviousData) instead of collapsing to a blank skeleton.
       expect(within(strip).getByTestId('privacy-hub-at-risk-metric')).toHaveTextContent(
         '2 At-Risk (50%)',
       );
 
-      // Wait for the 300ms debounce to fire and enter the in-flight refetch; exports must remain disabled.
+      // Wait for the 300ms debounce to fire and enter the in-flight refetch; exports and Review & Apply must remain disabled.
       await waitFor(() => {
         expect(summaryRequests).toBe(2);
       });
@@ -612,13 +616,15 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       expect(syncStatus).toHaveTextContent('Updating coverage…');
       expect(csvBtn).toBeDisabled();
       expect(jsonBtn).toBeDisabled();
+      expect(reviewBtn).toBeDisabled();
       expect(allowFirstName).toHaveFocus();
 
-      // Release the network response: strip settles, exports re-enable, and exported payload matches fresh counts.
+      // Release the network response: strip settles, exports and Review & Apply re-enable, and exported payload matches fresh counts.
       summaryGate.release?.();
       await waitFor(() => {
         expect(csvBtn).toBeEnabled();
         expect(jsonBtn).toBeEnabled();
+        expect(reviewBtn).toBeEnabled();
         expect(strip).toHaveAttribute('aria-busy', 'false');
       });
       expect(syncStatus).toHaveTextContent('');

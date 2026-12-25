@@ -126,4 +126,48 @@ describe('ScrollableRegion', () => {
     expect(region.style.scrollPaddingLeft).toBe('18rem');
     expect(region.style.maxWidth).toBe('100%');
   });
+
+  it('omits tabIndex and skips the region in Tab order when inert is true', async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <>
+        <button type="button">Before</button>
+        <ScrollableRegion ariaLabel="Obscured diagram canvas" data-testid="inert-region" inert>
+          <div>Canvas content</div>
+        </ScrollableRegion>
+        <button type="button">After</button>
+      </>,
+    );
+
+    const region = screen.getByTestId('inert-region');
+    expect(region).toHaveAttribute('inert');
+    expect(region).not.toHaveAttribute('tabindex');
+
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'Before' })).toHaveFocus();
+    await user.tab();
+    expect(screen.getByRole('button', { name: 'After' })).toHaveFocus();
+
+    rerender(
+      <>
+        <button type="button">Before</button>
+        <ScrollableRegion
+          ariaLabel="Obscured diagram canvas"
+          data-testid="inert-region"
+          inert={false}
+        >
+          <div>Canvas content</div>
+        </ScrollableRegion>
+        <button type="button">After</button>
+      </>,
+    );
+
+    expect(region).not.toHaveAttribute('inert');
+    expect(region).toHaveAttribute('tabindex', '0');
+
+    const beforeBtn = screen.getByRole('button', { name: 'Before' });
+    beforeBtn.focus();
+    await user.tab();
+    expect(region).toHaveFocus();
+  });
 });

@@ -374,20 +374,19 @@ class CiWorkflowRoutingTest(unittest.TestCase):
             if str(step.get("uses", "")).startswith("docker/build-push-action@")
         ]
         self.assertEqual(len(build_push_steps), 2)
-        expected_targets = [
-            ("unbak-server", "ci-unbak-server"),
-            ("unbak-worker", "ci-unbak-worker"),
-        ]
-        for step, (target, scope) in zip(build_push_steps, expected_targets):
-            self.assertEqual(step["with"]["target"], target)
-            self.assertEqual(
-                step["with"]["cache-from"],
-                f"type=gha,scope={scope}",
-            )
-            self.assertEqual(
-                step["with"]["cache-to"],
-                f"${{{{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope={scope}' || '' }}}}",
-            )
+        server_step, worker_step = build_push_steps
+        self.assertEqual(server_step["with"]["target"], "unbak-server")
+        self.assertEqual(
+            server_step["with"]["cache-from"],
+            "type=gha,scope=ci-containers-builder",
+        )
+        self.assertEqual(
+            server_step["with"]["cache-to"],
+            "${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=ci-containers-builder' || '' }}",
+        )
+        self.assertEqual(worker_step["with"]["target"], "unbak-worker")
+        self.assertNotIn("cache-from", worker_step["with"])
+        self.assertNotIn("cache-to", worker_step["with"])
 
         for job_name in ("helm", "workflows"):
             for step in jobs[job_name]["steps"]:

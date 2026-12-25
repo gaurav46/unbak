@@ -13,12 +13,15 @@
 
 use arrow_array::Array;
 
+pub mod categorical;
 pub mod character_scramble;
 mod composite_string;
+pub mod constant;
 pub mod date_shift;
 pub mod entity;
 pub mod error;
 pub mod fake;
+pub mod noise;
 mod path_automaton;
 pub mod redact;
 pub mod regex_mask;
@@ -26,21 +29,28 @@ pub mod semi_structured;
 pub mod tokenize;
 pub mod transform;
 
+pub use categorical::{
+    CategoricalProfile, CategoricalProfiler, WeightedCategoryTable, categorical_array,
+    custom_categorical_array,
+};
 pub use character_scramble::{character_scramble_array, character_scramble_str};
+pub use constant::constant_array;
 pub use date_shift::{
     DEFAULT_REFERENCE_DATE_DAYS, MICROS_PER_DAY, NANOS_PER_DAY, civil_from_days,
     compute_entity_day_offset, compute_entity_day_offset_opt, date_shift_array, days_from_civil,
     is_age_over_89, safe_harbor_over_89_bucket_day,
 };
 pub use entity::{
-    DOMAIN_CHAR_SCRAMBLE, DOMAIN_DATE_SHIFT, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE,
-    DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap,
-    extract_entity_keys, hmac_sha256_delimited, hmac_sha256_framed,
+    DOMAIN_CATEGORICAL, DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_DATE_SHIFT,
+    DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_NOISE, DOMAIN_TOKENIZE,
+    ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap, extract_entity_keys,
+    hmac_sha256_delimited, hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
 pub use fake::fake_array_with_link_group;
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{generate_fake, generate_fake_opt};
+pub use noise::noise_array;
 pub use redact::{
     HIPAA_LOW_POP_ZIP3, cast_array, generalize_array, generalize_zip3_safe_harbor, null_array,
     redact_array, redact_str,

@@ -9,13 +9,19 @@ import { diffPolicyDefinitions } from './policyDiff';
 import { formatPolicyExportJson, parsePolicyImportJson } from './policyJson';
 import {
   actionSupportsKeyName,
+  allowedLowerEnvLeafActions,
   allowedRegexGroupActions,
   applyRuleActionChange,
   compileRustRegexForJs,
+  defaultPathRuleForAction,
+  defaultPathRulesForAction,
   defaultRegexCaptureGroup,
   defaultRegexRules,
+  FAKE_KINDS,
+  formatFakeKind,
   formatTransformParamsForDiff,
   inspectRegexPattern,
+  isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
   sanitizeTransformParamsForAction,
   summarizeColumnParams,
@@ -660,5 +666,334 @@ describe('policyJson and policyDiff with transform_params', () => {
     };
     expect(isRegexGroupActionBlockedInLowerEnv('redact', prodSecret)).toBe(false);
     expect(isRegexGroupActionBlockedInLowerEnv('keep', prodSecret)).toBe(false);
+  });
+
+  it('supports noise and constant actions across key gating, sanitization, summaries, diffs, and JSON import', () => {
+    expect(actionSupportsKeyName('noise', { consistent: false })).toBe(false);
+    expect(actionSupportsKeyName('noise', { consistent: true })).toBe(true);
+    expect(actionSupportsKeyName('constant', { value: 'ACTIVE' })).toBe(false);
+
+    expect(
+      sanitizeTransformParamsForAction('noise', {
+        noise_mode: 'multiplicative',
+        scale: 0.05,
+        min: 0,
+        max: 50000,
+        consistent: true,
+        preserve_nulls: true,
+        mask_char: '*',
+        value: 'ignored',
+      }),
+    ).toEqual({
+      noise_mode: 'multiplicative',
+      scale: 0.05,
+      min: 0,
+      max: 50000,
+      consistent: true,
+      preserve_nulls: true,
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('constant', {
+        value: 'ACTIVE',
+        preserve_nulls: false,
+        scale: 10,
+      }),
+    ).toEqual({
+      value: 'ACTIVE',
+      preserve_nulls: false,
+    });
+
+    expect(
+      summarizeColumnParams({
+        column: 'billing_amount',
+        action: 'noise',
+        key_name: 'finance-noise-key',
+        transform_params: {
+          noise_mode: 'multiplicative',
+          scale: 0.05,
+          min: 0,
+          max: 50000,
+          consistent: true,
+          preserve_nulls: true,
+        },
+      }),
+    ).toBe('±5% · [0, 50000]');
+
+    expect(
+      summarizeColumnParams({
+        column: 'status_code',
+        action: 'constant',
+        transform_params: {
+          value: 'ACTIVE',
+          preserve_nulls: true,
+        },
+      }),
+    ).toBe('"ACTIVE" · keep nulls');
+
+    const switchedNoise = applyRuleActionChange(
+      { key_name: 'k1', transform_params: { mask_char: '*' } },
+      'noise',
+    );
+    expect(switchedNoise.action).toBe('noise');
+    expect(switchedNoise.key_name).toBeNull();
+    expect(switchedNoise.transform_params?.scale).toBeGreaterThan(0);
+
+    const diffParts = formatTransformParamsForDiff({
+      noise_mode: 'multiplicative',
+      scale: 0.05,
+      min: 0,
+      max: 50000,
+      consistent: true,
+      preserve_nulls: true,
+    });
+    expect(diffParts).toEqual([
+      'consistent=true',
+      'noise_mode=multiplicative',
+      'scale=0.05',
+      'min=0',
+      'max=50000',
+      'preserve_nulls=true',
+    ]);
+
+    const rawJson = JSON.stringify({
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Encounters',
+          columns: [
+            {
+              column: 'billing_amount',
+              action: 'noise',
+              classification: 'phi.direct',
+              key_name: 'finance-noise-key',
+              transform_params: {
+                noise_mode: 'multiplicative',
+                scale: 0.05,
+                min: 0,
+                max: 50000,
+                consistent: true,
+                preserve_nulls: true,
+              },
+            },
+            {
+              column: 'status_code',
+              action: 'constant',
+              classification: 'public',
+              transform_params: {
+                value: 'ACTIVE',
+                preserve_nulls: true,
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    });
+    expect(parsePolicyImportJson(rawJson).ok).toBe(true);
+
+    // Rejects invalid zero scale on import.
+    const badScaleJson = JSON.stringify({
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Encounters',
+          columns: [
+            {
+              column: 'billing_amount',
+              action: 'noise',
+              classification: 'phi.direct',
+              transform_params: { scale: 0 },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    });
+    expect(parsePolicyImportJson(badScaleJson).ok).toBe(false);
+  });
+
+  it('supports categorical, custom_categorical, and all 16 fake kinds', () => {
+    expect(FAKE_KINDS).toHaveLength(16);
+    expect(FAKE_KINDS).toContain('ssn');
+    expect(FAKE_KINDS).toContain('credit_card');
+    expect(FAKE_KINDS).toContain('ip_address');
+    expect(FAKE_KINDS).toContain('uuid');
+    expect(FAKE_KINDS).toContain('state');
+    expect(FAKE_KINDS).toContain('zip');
+    expect(FAKE_KINDS).toContain('country');
+    expect(formatFakeKind('ssn')).toBe('SSN');
+    expect(formatFakeKind('ip_address')).toBe('IP address');
+
+    expect(actionSupportsKeyName('categorical')).toBe(false);
+    expect(actionSupportsKeyName('categorical', { consistent: true })).toBe(true);
+    expect(actionSupportsKeyName('custom_categorical')).toBe(false);
+    expect(actionSupportsKeyName('custom_categorical', { consistent: true })).toBe(true);
+
+    const switched = applyRuleActionChange(
+      { key_name: 'k-cat', transform_params: null },
+      'custom_categorical',
+    );
+    expect(switched.action).toBe('custom_categorical');
+    expect(switched.key_name).toBeNull();
+    expect(switched.transform_params?.values).toHaveLength(3);
+
+    expect(
+      summarizeColumnParams({
+        column: 'plan_tier',
+        action: 'custom_categorical',
+        key_name: 'k-cat',
+        transform_params: {
+          values: [
+            { value: 'Gold', weight: 60 },
+            { value: 'Silver', weight: 40 },
+          ],
+          consistent: true,
+        },
+      }),
+    ).toBe('2 values · k-cat · Consistent');
+
+    expect(
+      summarizeColumnParams({
+        column: 'region',
+        action: 'categorical',
+        transform_params: { max_categories: 500 },
+      }),
+    ).toBe('Observed · max 500');
+
+    expect(
+      formatTransformParamsForDiff({
+        values: [{ value: 'Gold', weight: 60 }, { value: 'Silver' }],
+        consistent: true,
+      }),
+    ).toEqual(['consistent=true', 'values=[Gold:60, Silver]']);
+
+    const catJson = JSON.stringify({
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          columns: [
+            {
+              column: 'plan_tier',
+              action: 'custom_categorical',
+              classification: 'phi.quasi',
+              key_name: 'k-cat',
+              transform_params: {
+                values: [
+                  { value: 'Gold', weight: 60 },
+                  { value: 'Silver', weight: 40 },
+                ],
+                consistent: true,
+              },
+            },
+            {
+              column: 'region',
+              action: 'categorical',
+              classification: 'phi.quasi',
+              transform_params: { max_categories: 250 },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    });
+    expect(parsePolicyImportJson(catJson).ok).toBe(true);
+  });
+
+  it('enforces lower-env semi-structured leaf guardrails and compliant path rule defaults', () => {
+    const lowerSecret = { environment: 'lower-env' as const, classification: 'secret' as const };
+    for (const blocked of ['keep', 'cast', 'redact', 'generalize'] as const) {
+      expect(isLowerEnvLeafActionBlocked(blocked, lowerSecret)).toBe(true);
+      expect(allowedLowerEnvLeafActions(lowerSecret)).not.toContain(blocked);
+    }
+    for (const allowed of [
+      'drop',
+      'null',
+      'tokenize',
+      'fake',
+      'date_shift',
+      'character_scramble',
+    ] as const) {
+      expect(isLowerEnvLeafActionBlocked(allowed, lowerSecret)).toBe(false);
+      expect(allowedLowerEnvLeafActions(lowerSecret)).toContain(allowed);
+    }
+
+    // Lower-env secret columns seed character_scramble with preserve_case: true.
+    expect(defaultPathRuleForAction('json_mask', '$.api.token', lowerSecret)).toEqual({
+      path: '$.api.token',
+      action: 'character_scramble',
+      transform_params: { preserve_case: true },
+    });
+    expect(defaultPathRulesForAction('json_mask', lowerSecret)).toEqual([
+      {
+        path: '$.patient.ssn',
+        action: 'character_scramble',
+        transform_params: { preserve_case: true },
+      },
+    ]);
+    expect(defaultPathRulesForAction('xml_mask', lowerSecret)).toEqual([
+      {
+        path: '/record/patient/ssn',
+        action: 'character_scramble',
+        transform_params: { preserve_case: true },
+      },
+    ]);
+
+    for (const semiAction of ['json_mask', 'xml_mask'] as const) {
+      const secretPatch = applyRuleActionChange(
+        { key_name: null, transform_params: null, classification: 'secret' },
+        semiAction,
+        lowerSecret,
+      );
+      expect(secretPatch.transform_params?.path_rules?.[0]).toMatchObject({
+        action: 'character_scramble',
+        transform_params: { preserve_case: true },
+      });
+    }
+
+    // Lower-env phi.direct and free_text_possible_phi block keep/cast/generalize but allow redact (keep_last: 4).
+    for (const phiLabel of ['phi.direct', 'free_text_possible_phi'] as const) {
+      const ctx = { environment: 'lower-env' as const, classification: phiLabel };
+      for (const blocked of ['keep', 'cast', 'generalize'] as const) {
+        expect(isLowerEnvLeafActionBlocked(blocked, ctx)).toBe(true);
+        expect(allowedLowerEnvLeafActions(ctx)).not.toContain(blocked);
+      }
+      expect(isLowerEnvLeafActionBlocked('redact', ctx)).toBe(false);
+      expect(defaultPathRulesForAction('json_mask', ctx)).toEqual([
+        {
+          path: '$.patient.ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+      ]);
+      const phiPatch = applyRuleActionChange(
+        { key_name: null, transform_params: null, classification: phiLabel },
+        'json_mask',
+        ctx,
+      );
+      expect(phiPatch.transform_params?.path_rules?.[0]).toEqual({
+        path: '$.patient.ssn',
+        action: 'redact',
+        transform_params: { mask_char: '*', keep_last: 4 },
+      });
+    }
+
+    // Lower-env public, prod-analytics secret, and omitted context allow all actions and default to redact.
+    for (const ctx of [
+      { environment: 'lower-env' as const, classification: 'public' as const },
+      { environment: 'prod-analytics' as const, classification: 'secret' as const },
+      undefined,
+    ]) {
+      expect(isLowerEnvLeafActionBlocked('keep', ctx)).toBe(false);
+      expect(isLowerEnvLeafActionBlocked('redact', ctx)).toBe(false);
+      expect(defaultPathRulesForAction('json_mask', ctx)).toEqual([
+        {
+          path: '$.patient.ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+      ]);
+    }
   });
 });

@@ -7,13 +7,17 @@ import type {
   SubsetPreviewStep,
 } from './subsetGraph';
 
-const NODE_WIDTH = 228;
-const NODE_HEIGHT = 76;
+const NODE_WIDTH = 256;
+const NODE_HEIGHT = 96;
 const NODE_GAP_X = 28;
 const WAVE_GAP_Y = 76;
 const WAVE_LABEL_GUTTER = 88;
 const PADDING_X = 24;
 const PADDING_Y = 20;
+const OBSTACLE_CLEARANCE = 12;
+const SKIP_LANE_CLEARANCE = 34;
+const SKIP_LANE_SPACING = 28;
+const SKIP_LANE_LEFT_MIN_X = WAVE_LABEL_GUTTER + 16;
 
 export interface DagLayoutNode {
   id: string;
@@ -99,6 +103,26 @@ function spreadPortOffset(index: number, total: number, span: number): number {
   return -usable / 2 + (index / (total - 1)) * usable;
 }
 
+function evaluateCubicBezier(
+  x0: number,
+  y0: number,
+  cx1: number,
+  cy1: number,
+  cx2: number,
+  cy2: number,
+  x3: number,
+  y3: number,
+  t: number,
+): { x: number; y: number } {
+  const mt = 1 - t;
+  const mt2 = mt * mt;
+  const t2 = t * t;
+  return {
+    x: mt2 * mt * x0 + 3 * mt2 * t * cx1 + 3 * mt * t2 * cx2 + t2 * t * x3,
+    y: mt2 * mt * y0 + 3 * mt2 * t * cy1 + 3 * mt * t2 * cy2 + t2 * t * y3,
+  };
+}
+
 function cubicBezierMidpoint(
   x0: number,
   y0: number,
@@ -109,10 +133,72 @@ function cubicBezierMidpoint(
   x3: number,
   y3: number,
 ): { x: number; y: number } {
-  return {
-    x: 0.125 * x0 + 0.375 * cx1 + 0.375 * cx2 + 0.125 * x3,
-    y: 0.125 * y0 + 0.375 * cy1 + 0.375 * cy2 + 0.125 * y3,
-  };
+  return evaluateCubicBezier(x0, y0, cx1, cy1, cx2, cy2, x3, y3, 0.5);
+}
+
+function segmentIntersectsBox(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  left: number,
+  top: number,
+  right: number,
+  bottom: number,
+): boolean {
+  let t0 = 0;
+  let t1 = 1;
+  const dx = bx - ax;
+  const dy = by - ay;
+  const checks: readonly [number, number][] = [
+    [-dx, ax - left],
+    [dx, right - ax],
+    [-dy, ay - top],
+    [dy, bottom - ay],
+  ];
+  for (const [p, q] of checks) {
+    if (p === 0) {
+      if (q < 0) return false;
+    } else {
+      const r = q / p;
+      if (p < 0) {
+        if (r > t1) return false;
+        if (r > t0) t0 = r;
+      } else {
+        if (r < t0) return false;
+        if (r < t1) t1 = r;
+      }
+    }
+  }
+  return t0 <= t1;
+}
+
+function cubicIntersectsNode(
+  x0: number,
+  y0: number,
+  cx1: number,
+  cy1: number,
+  cx2: number,
+  cy2: number,
+  x3: number,
+  y3: number,
+  node: DagLayoutNode,
+  margin: number,
+): boolean {
+  const left = node.x - margin;
+  const top = node.y - margin;
+  const right = node.x + node.width + margin;
+  const bottom = node.y + node.height + margin;
+  const steps = 40;
+  let prev = { x: x0, y: y0 };
+  for (let i = 1; i <= steps; i++) {
+    const next = evaluateCubicBezier(x0, y0, cx1, cy1, cx2, cy2, x3, y3, i / steps);
+    if (segmentIntersectsBox(prev.x, prev.y, next.x, next.y, left, top, right, bottom)) {
+      return true;
+    }
+    prev = next;
+  }
+  return false;
 }
 
 /**
@@ -166,16 +252,22 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
   for (const wave of preview.waves) {
     const steps = [...wave.steps];
     if (wave.index > 0) {
+      const barycenterByTable = new Map<string, number>();
+      for (const step of steps) {
+        let sum = 0;
+        let count = 0;
+        for (const edge of step.incomingEdges) {
+          const pos = xOrderByTable.get(edge.fromTable);
+          if (pos !== undefined) {
+            sum += pos;
+            count += 1;
+          }
+        }
+        barycenterByTable.set(step.table, count === 0 ? Number.POSITIVE_INFINITY : sum / count);
+      }
       steps.sort((a, b) => {
-        const scoreFor = (step: SubsetPreviewStep): number => {
-          const parentPositions = step.incomingEdges
-            .map((e) => xOrderByTable.get(e.fromTable))
-            .filter((pos): pos is number => pos !== undefined);
-          if (parentPositions.length === 0) return Number.POSITIVE_INFINITY;
-          return parentPositions.reduce((acc, p) => acc + p, 0) / parentPositions.length;
-        };
-        const sa = scoreFor(a);
-        const sb = scoreFor(b);
+        const sa = barycenterByTable.get(a.table) ?? Number.POSITIVE_INFINITY;
+        const sb = barycenterByTable.get(b.table) ?? Number.POSITIVE_INFINITY;
         if (sa !== sb) return sa - sb;
         return a.table.localeCompare(b.table);
       });
@@ -190,7 +282,7 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
 
   const maxNodesInWave = Math.max(1, ...orderedWaves.map((w) => w.length));
   const contentWidth = maxNodesInWave * NODE_WIDTH + (maxNodesInWave - 1) * NODE_GAP_X;
-  const width = Math.max(440, WAVE_LABEL_GUTTER + PADDING_X + contentWidth + PADDING_X);
+  let width = Math.max(440, WAVE_LABEL_GUTTER + PADDING_X + contentWidth + PADDING_X);
   const height =
     PADDING_Y * 2 +
     orderedWaves.length * NODE_HEIGHT +
@@ -229,69 +321,329 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
 
   // Sort outgoing/incoming edges per node by the opposite endpoint's X coordinate so
   // port offsets never cross unnecessarily at the node boundary.
-  const sortedOutIds = new Map<string, string[]>();
-  const sortedInIds = new Map<string, string[]>();
-
   interface RawEdge {
     id: string;
     edge: SubsetPreviewEdge;
     from: DagLayoutNode;
     to: DagLayoutNode;
+    outPortIndex: number;
+    outPortTotal: number;
+    inPortIndex: number;
+    inPortTotal: number;
   }
 
   const rawEdges: RawEdge[] = [];
+  const outEdgesByNode = new Map<string, RawEdge[]>();
+  const inEdgesByNode = new Map<string, RawEdge[]>();
+
   for (const node of nodes) {
     node.step.incomingEdges.forEach((edge, idx) => {
       const from = nodesById.get(edge.fromTable);
       if (!from) return;
       const id = `${edge.origin}:${edge.fromTable}->${edge.toTable}:${edge.constraintName}:${idx}`;
-      rawEdges.push({ id, edge, from, to: node });
+      const rawEdge: RawEdge = {
+        id,
+        edge,
+        from,
+        to: node,
+        outPortIndex: 0,
+        outPortTotal: 1,
+        inPortIndex: 0,
+        inPortTotal: 1,
+      };
+      rawEdges.push(rawEdge);
+
+      const outBucket = outEdgesByNode.get(from.id);
+      if (outBucket) {
+        outBucket.push(rawEdge);
+      } else {
+        outEdgesByNode.set(from.id, [rawEdge]);
+      }
+
+      const inBucket = inEdgesByNode.get(node.id);
+      if (inBucket) {
+        inBucket.push(rawEdge);
+      } else {
+        inEdgesByNode.set(node.id, [rawEdge]);
+      }
     });
   }
 
-  for (const node of nodes) {
-    const outs = rawEdges
-      .filter((r) => r.from.id === node.id)
-      .sort((a, b) => a.to.x - b.to.x || a.id.localeCompare(b.id));
-    sortedOutIds.set(
-      node.id,
-      outs.map((r) => r.id),
-    );
-    const ins = rawEdges
-      .filter((r) => r.to.id === node.id)
-      .sort((a, b) => a.from.x - b.from.x || a.id.localeCompare(b.id));
-    sortedInIds.set(
-      node.id,
-      ins.map((r) => r.id),
-    );
+  for (const outs of outEdgesByNode.values()) {
+    outs.sort((a, b) => a.to.x - b.to.x || a.id.localeCompare(b.id));
+    const total = outs.length;
+    for (let i = 0; i < total; i += 1) {
+      const rawEdge = outs[i]!;
+      rawEdge.outPortIndex = i;
+      rawEdge.outPortTotal = total;
+    }
   }
 
-  // Count parallel edges between the same (from, to) pair so their labels stagger vertically.
+  for (const ins of inEdgesByNode.values()) {
+    ins.sort((a, b) => a.from.x - b.from.x || a.id.localeCompare(b.id));
+    const total = ins.length;
+    for (let i = 0; i < total; i += 1) {
+      const rawEdge = ins[i]!;
+      rawEdge.inPortIndex = i;
+      rawEdge.inPortTotal = total;
+    }
+  }
+
+  // Detect skip-wave edges whose direct cubic Bézier curve intersects any intermediate node,
+  // and assign them to staggered left/right bypass lanes before finalizing coordinates.
+  interface SkipLaneAssignment {
+    side: 'left' | 'right';
+    laneIndex: number;
+    sideTotal: number;
+    laneX: number;
+    anchorX: number;
+  }
+
+  interface SkipCandidate {
+    raw: RawEdge;
+    side: 'left' | 'right';
+    anchorX: number;
+  }
+
+  const computeDirectCubic = (raw: RawEdge) => {
+    const startX =
+      raw.from.x +
+      raw.from.width / 2 +
+      spreadPortOffset(raw.outPortIndex, raw.outPortTotal, raw.from.width * 0.55);
+    const startY = raw.from.y + raw.from.height;
+    const endX =
+      raw.to.x +
+      raw.to.width / 2 +
+      spreadPortOffset(raw.inPortIndex, raw.inPortTotal, raw.to.width * 0.55);
+    const endY = raw.to.y;
+
+    const dy = Math.max(32, Math.abs(endY - startY) * 0.5);
+    return {
+      startX,
+      startY,
+      cx1: startX,
+      cy1: startY + dy,
+      cx2: endX,
+      cy2: endY - dy,
+      endX,
+      endY,
+    };
+  };
+
+  const skipCandidates: SkipCandidate[] = [];
+  for (const raw of rawEdges) {
+    if (raw.to.waveIndex - raw.from.waveIndex <= 1) continue;
+    const intermediateNodes = nodes.filter(
+      (n) => n.waveIndex > raw.from.waveIndex && n.waveIndex < raw.to.waveIndex,
+    );
+    if (intermediateNodes.length === 0) continue;
+
+    const direct = computeDirectCubic(raw);
+    const collides = intermediateNodes.some((n) =>
+      cubicIntersectsNode(
+        direct.startX,
+        direct.startY,
+        direct.cx1,
+        direct.cy1,
+        direct.cx2,
+        direct.cy2,
+        direct.endX,
+        direct.endY,
+        n,
+        OBSTACLE_CLEARANCE,
+      ),
+    );
+    if (!collides) continue;
+
+    const interMinX = Math.min(...intermediateNodes.map((n) => n.x));
+    const interMaxRight = Math.max(...intermediateNodes.map((n) => n.x + n.width));
+    const fromCenterX = raw.from.x + raw.from.width / 2;
+    const toCenterX = raw.to.x + raw.to.width / 2;
+    const leftCost = fromCenterX - interMinX + (toCenterX - interMinX);
+    const rightCost = interMaxRight - fromCenterX + (interMaxRight - toCenterX);
+    const side: 'left' | 'right' = leftCost <= rightCost ? 'left' : 'right';
+    const anchorX =
+      side === 'left'
+        ? Math.min(interMinX, raw.from.x, raw.to.x)
+        : Math.max(interMaxRight, raw.from.x + raw.from.width, raw.to.x + raw.to.width);
+
+    skipCandidates.push({ raw, side, anchorX });
+  }
+
+  const compareSkipCandidates = (a: SkipCandidate, b: SkipCandidate): number =>
+    a.raw.from.waveIndex - b.raw.from.waveIndex ||
+    a.raw.to.waveIndex - b.raw.to.waveIndex ||
+    a.raw.id.localeCompare(b.raw.id);
+
+  const leftCandidates = skipCandidates
+    .filter((c) => c.side === 'left')
+    .sort(compareSkipCandidates);
+  const rightCandidates = skipCandidates
+    .filter((c) => c.side === 'right')
+    .sort(compareSkipCandidates);
+
+  let leftShift = 0;
+  if (leftCandidates.length > 0) {
+    const minUnshiftedLeftLaneX = Math.min(
+      ...leftCandidates.map((c, idx) => c.anchorX - SKIP_LANE_CLEARANCE - idx * SKIP_LANE_SPACING),
+    );
+    if (minUnshiftedLeftLaneX < SKIP_LANE_LEFT_MIN_X) {
+      leftShift = Math.ceil(SKIP_LANE_LEFT_MIN_X - minUnshiftedLeftLaneX);
+    }
+  }
+
+  if (leftShift > 0) {
+    for (const node of nodes) {
+      node.x += leftShift;
+    }
+    width += leftShift;
+  }
+
+  const skipAssignments = new Map<string, SkipLaneAssignment>();
+  leftCandidates.forEach((c, idx) => {
+    const shiftedAnchorX = c.anchorX + leftShift;
+    skipAssignments.set(c.raw.id, {
+      side: 'left',
+      laneIndex: idx,
+      sideTotal: leftCandidates.length,
+      laneX: shiftedAnchorX - SKIP_LANE_CLEARANCE - idx * SKIP_LANE_SPACING,
+      anchorX: shiftedAnchorX,
+    });
+  });
+
+  rightCandidates.forEach((c, idx) => {
+    const shiftedAnchorX = c.anchorX + leftShift;
+    const laneX = shiftedAnchorX + SKIP_LANE_CLEARANCE + idx * SKIP_LANE_SPACING;
+    skipAssignments.set(c.raw.id, {
+      side: 'right',
+      laneIndex: idx,
+      sideTotal: rightCandidates.length,
+      laneX,
+      anchorX: shiftedAnchorX,
+    });
+  });
+
+  if (rightCandidates.length > 0) {
+    const maxRightLaneX = Math.max(
+      ...rightCandidates.map((c) => skipAssignments.get(c.raw.id)!.laneX),
+    );
+    if (maxRightLaneX + PADDING_X > width) {
+      width = Math.ceil(maxRightLaneX + PADDING_X);
+    }
+  }
+
+  // Track side-port counts per (node, side) so multiple skip-wave edges exiting/entering the
+  // same side of a card do not overlap at the node boundary.
+  const sideOutByNode = new Map<string, string[]>();
+  const sideInByNode = new Map<string, string[]>();
+  for (const [edgeId, assign] of skipAssignments) {
+    const raw = rawEdges.find((r) => r.id === edgeId);
+    if (!raw) continue;
+    const outKey = `${raw.from.id}:${assign.side}`;
+    const inKey = `${raw.to.id}:${assign.side}`;
+    const outs = sideOutByNode.get(outKey) ?? [];
+    outs.push(edgeId);
+    sideOutByNode.set(outKey, outs);
+    const ins = sideInByNode.get(inKey) ?? [];
+    ins.push(edgeId);
+    sideInByNode.set(inKey, ins);
+  }
+
+  const hasSiblingOnSide = (node: DagLayoutNode, side: 'left' | 'right'): boolean =>
+    nodes.some(
+      (other) =>
+        other.waveIndex === node.waveIndex &&
+        other.id !== node.id &&
+        (side === 'left' ? other.x < node.x : other.x > node.x),
+    );
+
+  // Count parallel direct edges between the same (from, to) pair so their labels stagger vertically.
   const pairTotals = new Map<string, number>();
   const pairIndexes = new Map<string, number>();
   for (const r of rawEdges) {
+    if (skipAssignments.has(r.id)) continue;
     const key = `${r.from.id}->${r.to.id}`;
     pairTotals.set(key, (pairTotals.get(key) ?? 0) + 1);
   }
 
-  const edges: DagLayoutEdge[] = rawEdges.map(({ id, edge, from, to }) => {
-    const outList = sortedOutIds.get(from.id) ?? [id];
-    const inList = sortedInIds.get(to.id) ?? [id];
-    const outIdx = Math.max(0, outList.indexOf(id));
-    const inIdx = Math.max(0, inList.indexOf(id));
+  const edges: DagLayoutEdge[] = rawEdges.map((raw) => {
+    const { id, edge, from, to } = raw;
+    const skip = skipAssignments.get(id);
 
-    const startX =
-      from.x + from.width / 2 + spreadPortOffset(outIdx, outList.length, from.width * 0.55);
-    const startY = from.y + from.height;
-    const endX = to.x + to.width / 2 + spreadPortOffset(inIdx, inList.length, to.width * 0.55);
-    const endY = to.y;
+    if (skip) {
+      const { side, laneIndex, sideTotal, laneX } = skip;
+      const fromHasSibling = hasSiblingOnSide(from, side);
+      const toHasSibling = hasSiblingOnSide(to, side);
+      const direct = computeDirectCubic(raw);
 
-    const dy = Math.max(32, Math.abs(endY - startY) * 0.5);
-    const cx1 = startX;
-    const cy1 = startY + dy;
-    const cx2 = endX;
-    const cy2 = endY - dy;
+      const sideOutList = sideOutByNode.get(`${from.id}:${side}`) ?? [id];
+      const sideInList = sideInByNode.get(`${to.id}:${side}`) ?? [id];
+      const sideOutOffset = spreadPortOffset(
+        Math.max(0, sideOutList.indexOf(id)),
+        sideOutList.length,
+        from.height * 0.45,
+      );
+      const sideInOffset = spreadPortOffset(
+        Math.max(0, sideInList.indexOf(id)),
+        sideInList.length,
+        to.height * 0.45,
+      );
 
+      let laneTopY: number;
+      let topPath: string;
+      if (!fromHasSibling) {
+        const startX = side === 'left' ? from.x : from.x + from.width;
+        const startY = from.y + from.height / 2 + sideOutOffset;
+        laneTopY = from.y + from.height + Math.min(28, WAVE_GAP_Y * 0.35);
+        topPath = `M ${startX.toFixed(1)} ${startY.toFixed(1)} C ${laneX.toFixed(1)} ${startY.toFixed(1)}, ${laneX.toFixed(1)} ${startY.toFixed(1)}, ${laneX.toFixed(1)} ${laneTopY.toFixed(1)}`;
+      } else {
+        const startX = direct.startX;
+        const startY = direct.startY;
+        const channelOffset = Math.min(WAVE_GAP_Y - 22, 20 + (laneIndex % 3) * 10);
+        const topChannelY = startY + channelOffset;
+        const sign = laneX < startX ? -1 : 1;
+        const r = Math.min(14, Math.abs(laneX - startX) / 2, channelOffset - 4);
+        laneTopY = topChannelY + r;
+        topPath = `M ${startX.toFixed(1)} ${startY.toFixed(1)} Q ${startX.toFixed(1)} ${topChannelY.toFixed(1)}, ${(startX + sign * r).toFixed(1)} ${topChannelY.toFixed(1)} L ${(laneX - sign * r).toFixed(1)} ${topChannelY.toFixed(1)} Q ${laneX.toFixed(1)} ${topChannelY.toFixed(1)}, ${laneX.toFixed(1)} ${laneTopY.toFixed(1)}`;
+      }
+
+      let laneBottomY: number;
+      let bottomPath: string;
+      if (!toHasSibling) {
+        const endX = side === 'left' ? to.x : to.x + to.width;
+        const endY = to.y + to.height / 2 + sideInOffset;
+        laneBottomY = to.y - Math.min(28, WAVE_GAP_Y * 0.35);
+        bottomPath = `L ${laneX.toFixed(1)} ${laneBottomY.toFixed(1)} C ${laneX.toFixed(1)} ${endY.toFixed(1)}, ${laneX.toFixed(1)} ${endY.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`;
+      } else {
+        const endX = direct.endX;
+        const endY = direct.endY;
+        const channelOffset = Math.min(WAVE_GAP_Y - 22, 20 + (laneIndex % 3) * 10);
+        const bottomChannelY = endY - channelOffset;
+        const sign = endX > laneX ? 1 : -1;
+        const r = Math.min(14, Math.abs(endX - laneX) / 2, channelOffset - 4);
+        laneBottomY = bottomChannelY - r;
+        bottomPath = `L ${laneX.toFixed(1)} ${laneBottomY.toFixed(1)} Q ${laneX.toFixed(1)} ${bottomChannelY.toFixed(1)}, ${(laneX + sign * r).toFixed(1)} ${bottomChannelY.toFixed(1)} L ${(endX - sign * r).toFixed(1)} ${bottomChannelY.toFixed(1)} Q ${endX.toFixed(1)} ${bottomChannelY.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`;
+      }
+
+      const midY = (laneTopY + laneBottomY) / 2;
+      const laneStaggerY = sideTotal > 1 ? Math.round((laneIndex - (sideTotal - 1) / 2) * 28) : 0;
+      const clampedLabelY = Math.round(
+        Math.min(laneBottomY - 12, Math.max(laneTopY + 12, midY + laneStaggerY)),
+      );
+
+      return {
+        id,
+        edge,
+        fromId: from.id,
+        toId: to.id,
+        path: `${topPath} ${bottomPath}`,
+        labelX: Math.round(laneX),
+        labelY: clampedLabelY,
+        columnLabel: formatEdgeColumnLabel(edge),
+      };
+    }
+
+    const { startX, startY, cx1, cy1, cx2, cy2, endX, endY } = computeDirectCubic(raw);
     const path = `M ${startX.toFixed(1)} ${startY.toFixed(1)} C ${cx1.toFixed(1)} ${cy1.toFixed(1)}, ${cx2.toFixed(1)} ${cy2.toFixed(1)}, ${endX.toFixed(1)} ${endY.toFixed(1)}`;
     const mid = cubicBezierMidpoint(startX, startY, cx1, cy1, cx2, cy2, endX, endY);
 
@@ -414,7 +766,7 @@ export function layoutCyclicSubgraph(preview: SubsetGraphPreview): CyclicGraphLa
   } else if (orderedIds.length === 2) {
     // Stack 2-node cycles vertically so wide table cards and constraint pills never clip horizontally.
     width = 480;
-    height = 310;
+    height = 350;
     const x = Math.round((width - NODE_WIDTH) / 2);
     const topY = 24;
     const bottomY = height - NODE_HEIGHT - 24;
