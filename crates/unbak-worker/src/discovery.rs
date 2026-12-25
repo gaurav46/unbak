@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,7 +28,7 @@ use unbak_core::{
 };
 use unbak_server::models::{
     CatalogColumnDto, CatalogFkDto, CatalogTableDto, ClassificationLabel,
-    CompleteDiscoveryJobRequest, Connection, LeasedDiscoveryJob, MAX_PREVIEW_ROWS,
+    CompleteDiscoveryJobRequest, Connection, DiscoveryJob, LeasedDiscoveryJob, MAX_PREVIEW_ROWS,
     ReportedClassificationSuggestion, ReportedTableSampleRows,
 };
 use uuid::Uuid;
@@ -827,14 +828,21 @@ where
     // Consume the immediate first tick so the first renewal fires after `heartbeat_secs`.
     ticker.tick().await;
 
+    let mut pending_hb: Option<Pin<Box<dyn Future<Output = Result<DiscoveryJob>> + Send + '_>>> =
+        None;
+
     let outcome = loop {
         tokio::select! {
+            biased;
             res = &mut exec_fut => break res,
-            _ = ticker.tick() => {
-                if let Err(hb_err) = client
-                    .heartbeat_discovery(job_id, worker_id, lease_ttl_secs)
-                    .await
-                {
+            hb_res = async {
+                match pending_hb.as_mut() {
+                    Some(fut) => fut.await,
+                    None => std::future::pending().await,
+                }
+            }, if pending_hb.is_some() => {
+                pending_hb = None;
+                if let Err(hb_err) = hb_res {
                     tracing::warn!(
                         job_id = %job_id,
                         operation = hb_err.operation_context().unwrap_or("heartbeat_discovery"),
@@ -846,8 +854,16 @@ where
                     );
                 }
             }
+            _ = ticker.tick(), if pending_hb.is_none() => {
+                pending_hb = Some(Box::pin(client.heartbeat_discovery(
+                    job_id,
+                    worker_id,
+                    lease_ttl_secs,
+                )));
+            }
         }
     };
+    drop(pending_hb);
 
     match outcome {
         Ok(complete_req) => {
@@ -1553,5 +1569,378 @@ mod tests {
         assert_eq!(row1[1], None);
         assert_eq!(row1[2].as_deref(), Some("<redacted:15 chars>"));
         assert_eq!(row1[3], None);
+    }
+
+    struct InFlightGuard {
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl Drop for InFlightGuard {
+        fn drop(&mut self) {
+            self.in_flight
+                .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    enum HeartbeatBehavior {
+        BlockUntilNotified {
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        },
+        Delayed {
+            delay: Duration,
+            fail_first: bool,
+        },
+    }
+
+    struct ScriptedDiscoveryClient {
+        leased: std::sync::Mutex<Option<LeasedDiscoveryJob>>,
+        behavior: HeartbeatBehavior,
+        hb_started_count: std::sync::atomic::AtomicUsize,
+        hb_completed_count: std::sync::atomic::AtomicUsize,
+        in_flight: Arc<std::sync::atomic::AtomicUsize>,
+        max_in_flight: std::sync::atomic::AtomicUsize,
+        completed: std::sync::Mutex<Option<CompleteDiscoveryJobRequest>>,
+        failed: std::sync::Mutex<Option<String>>,
+    }
+
+    impl ScriptedDiscoveryClient {
+        fn new(leased: LeasedDiscoveryJob, behavior: HeartbeatBehavior) -> Self {
+            Self {
+                leased: std::sync::Mutex::new(Some(leased)),
+                behavior,
+                hb_started_count: std::sync::atomic::AtomicUsize::new(0),
+                hb_completed_count: std::sync::atomic::AtomicUsize::new(0),
+                in_flight: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+                max_in_flight: std::sync::atomic::AtomicUsize::new(0),
+                completed: std::sync::Mutex::new(None),
+                failed: std::sync::Mutex::new(None),
+            }
+        }
+    }
+
+    impl DiscoveryLeaseClient for ScriptedDiscoveryClient {
+        async fn lease_next_discovery(
+            &self,
+            _worker_id: &str,
+            _lease_ttl_secs: i64,
+        ) -> Result<Option<LeasedDiscoveryJob>> {
+            Ok(self.leased.lock().expect("leased lock").take())
+        }
+
+        async fn heartbeat_discovery(
+            &self,
+            job_id: Uuid,
+            worker_id: &str,
+            _lease_ttl_secs: i64,
+        ) -> Result<unbak_server::models::DiscoveryJob> {
+            use std::sync::atomic::Ordering;
+
+            let attempt = self.hb_started_count.fetch_add(1, Ordering::SeqCst) + 1;
+            let active = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_in_flight.fetch_max(active, Ordering::SeqCst);
+            let _guard = InFlightGuard {
+                in_flight: Arc::clone(&self.in_flight),
+            };
+
+            match &self.behavior {
+                HeartbeatBehavior::BlockUntilNotified { started, release } => {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                HeartbeatBehavior::Delayed { delay, fail_first } => {
+                    tokio::time::sleep(*delay).await;
+                    self.hb_completed_count.fetch_add(1, Ordering::SeqCst);
+                    if *fail_first && attempt == 1 {
+                        return Err(WorkerError::ControlPlaneHttp {
+                            context: "heartbeat_discovery",
+                            detail: "simulated transient 503".to_owned(),
+                        });
+                    }
+                }
+            }
+
+            let now = jiff::Timestamp::now();
+            Ok(unbak_server::models::DiscoveryJob {
+                id: job_id,
+                connection_id: Uuid::new_v4(),
+                status: unbak_server::models::DiscoveryJobStatus::Leased,
+                trigger_source: unbak_server::models::DiscoveryJobTrigger::Manual,
+                requested_by: None,
+                lease_owner: Some(worker_id.to_owned()),
+                lease_expires_at: None,
+                snapshot_id: None,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: None,
+                created_at: now,
+                started_at: Some(now),
+                finished_at: None,
+            })
+        }
+
+        async fn complete_discovery(
+            &self,
+            job_id: Uuid,
+            req: CompleteDiscoveryJobRequest,
+        ) -> Result<unbak_server::models::CompleteDiscoveryJobResponse> {
+            let now = jiff::Timestamp::now();
+            let snap_id = Uuid::new_v4();
+            let conn_id = Uuid::new_v4();
+            let snapshot_key = req.snapshot_key.clone();
+            let database_name = req.database_name.clone();
+            let backup_lsn = req.backup_lsn.clone();
+            *self.completed.lock().expect("completed lock") = Some(req);
+            Ok(unbak_server::models::CompleteDiscoveryJobResponse {
+                job: unbak_server::models::DiscoveryJob {
+                    id: job_id,
+                    connection_id: conn_id,
+                    status: unbak_server::models::DiscoveryJobStatus::Completed,
+                    trigger_source: unbak_server::models::DiscoveryJobTrigger::Manual,
+                    requested_by: None,
+                    lease_owner: Some("worker-hb-test".to_owned()),
+                    lease_expires_at: None,
+                    snapshot_id: Some(snap_id),
+                    tables_discovered: 0,
+                    suggestions_registered: 0,
+                    error_detail: None,
+                    created_at: now,
+                    started_at: Some(now),
+                    finished_at: Some(now),
+                },
+                snapshot: unbak_server::models::SourceSnapshot {
+                    id: snap_id,
+                    connection_id: conn_id,
+                    snapshot_key,
+                    database_name,
+                    backup_lsn,
+                    content_hash: None,
+                    discovered_at: now,
+                    is_sample: false,
+                },
+                schema_changes_detected: 0,
+                breaking_changes_detected: 0,
+                idempotent_retry: false,
+            })
+        }
+
+        async fn fail_discovery(
+            &self,
+            job_id: Uuid,
+            worker_id: &str,
+            error_detail: &str,
+        ) -> Result<unbak_server::models::DiscoveryJob> {
+            let now = jiff::Timestamp::now();
+            *self.failed.lock().expect("failed lock") = Some(error_detail.to_owned());
+            Ok(unbak_server::models::DiscoveryJob {
+                id: job_id,
+                connection_id: Uuid::new_v4(),
+                status: unbak_server::models::DiscoveryJobStatus::Failed,
+                trigger_source: unbak_server::models::DiscoveryJobTrigger::Manual,
+                requested_by: None,
+                lease_owner: Some(worker_id.to_owned()),
+                lease_expires_at: None,
+                snapshot_id: None,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: Some(error_detail.to_owned()),
+                created_at: now,
+                started_at: Some(now),
+                finished_at: Some(now),
+            })
+        }
+    }
+
+    fn sample_leased_discovery_job() -> LeasedDiscoveryJob {
+        let now = jiff::Timestamp::now();
+        let conn_id = Uuid::new_v4();
+        LeasedDiscoveryJob {
+            job: unbak_server::models::DiscoveryJob {
+                id: Uuid::new_v4(),
+                connection_id: conn_id,
+                status: unbak_server::models::DiscoveryJobStatus::Leased,
+                trigger_source: unbak_server::models::DiscoveryJobTrigger::Manual,
+                requested_by: None,
+                lease_owner: Some("worker-hb-test".to_owned()),
+                lease_expires_at: None,
+                snapshot_id: None,
+                tables_discovered: 0,
+                suggestions_registered: 0,
+                error_detail: None,
+                created_at: now,
+                started_at: Some(now),
+                finished_at: None,
+            },
+            connection: Connection {
+                id: conn_id,
+                name: "synthetic-hb-conn".to_owned(),
+                kind: "postgres".to_owned(),
+                config: json!({ "host": "db.example.invalid" }),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: None,
+                created_at: now,
+                latest_snapshot_id: None,
+                is_sample: false,
+            },
+            custom_rule_packs: Vec::new(),
+        }
+    }
+
+    fn sample_complete_discovery_request(worker_id: String) -> CompleteDiscoveryJobRequest {
+        CompleteDiscoveryJobRequest {
+            worker_id,
+            snapshot_key: "synthetic-hb-snap".to_owned(),
+            database_name: None,
+            backup_lsn: None,
+            tables: Vec::new(),
+            suggestions: Vec::new(),
+            table_samples: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn process_leased_discovery_does_not_stall_on_blocked_heartbeat() {
+        use std::sync::atomic::Ordering;
+
+        fn assert_send<T: Send>(_: &T) {}
+
+        let hb_started = Arc::new(tokio::sync::Notify::new());
+        let hb_release = Arc::new(tokio::sync::Notify::new());
+        let client = ScriptedDiscoveryClient::new(
+            sample_leased_discovery_job(),
+            HeartbeatBehavior::BlockUntilNotified {
+                started: Arc::clone(&hb_started),
+                release: Arc::clone(&hb_release),
+            },
+        );
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let cancel = CancellationToken::new();
+
+        let hb_started_exec = Arc::clone(&hb_started);
+        let poll_fut = poll_discovery_once_with(
+            &client,
+            "worker-hb-test",
+            2,
+            budget,
+            cancel,
+            move |wid, _conn, _packs, _budget, _cancel| async move {
+                // Wait until the first heartbeat is actively in flight, then finish immediately.
+                hb_started_exec.notified().await;
+                Ok(sample_complete_discovery_request(wid))
+            },
+        );
+        assert_send(&poll_fut);
+
+        let result = tokio::time::timeout(Duration::from_secs(3), poll_fut)
+            .await
+            .expect("exec_fut must complete promptly without waiting for blocked heartbeat")
+            .expect("poll_discovery_once_with should succeed");
+
+        assert!(result, "expected a leased discovery job to be processed");
+        assert_eq!(client.hb_started_count.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            client.in_flight.load(Ordering::SeqCst),
+            0,
+            "in-flight heartbeat future must be dropped immediately when exec_fut completes"
+        );
+        assert!(client.completed.lock().expect("completed lock").is_some());
+        assert!(client.failed.lock().expect("failed lock").is_none());
+    }
+
+    #[tokio::test]
+    async fn process_leased_discovery_overlaps_slow_heartbeats_without_stalling_execution() {
+        use std::sync::atomic::Ordering;
+
+        let client = ScriptedDiscoveryClient::new(
+            sample_leased_discovery_job(),
+            HeartbeatBehavior::Delayed {
+                delay: Duration::from_secs(2),
+                fail_first: false,
+            },
+        );
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let cancel = CancellationToken::new();
+
+        let started = std::time::Instant::now();
+        let processed = poll_discovery_once_with(
+            &client,
+            "worker-hb-test",
+            2,
+            budget,
+            cancel,
+            |wid, _conn, _packs, _budget, _cancel| async move {
+                // 5 sequential 500ms steps = 2.5s total work.
+                // Inline heartbeat awaits would stall at t=1.0s and t=4.0s (>= 6.5s total).
+                for _ in 0..5 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                Ok(sample_complete_discovery_request(wid))
+            },
+        )
+        .await
+        .expect("poll_discovery_once_with should succeed");
+        let elapsed = started.elapsed();
+
+        assert!(processed);
+        assert!(client.completed.lock().expect("completed lock").is_some());
+        assert_eq!(client.max_in_flight.load(Ordering::SeqCst), 1);
+        assert_eq!(client.in_flight.load(Ordering::SeqCst), 0);
+        assert!(
+            elapsed < Duration::from_secs(4),
+            "expected concurrent heartbeats to overlap with 2.5s execution, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_leased_discovery_serializes_slow_heartbeats_and_continues_on_error() {
+        use std::sync::atomic::Ordering;
+
+        let client = ScriptedDiscoveryClient::new(
+            sample_leased_discovery_job(),
+            HeartbeatBehavior::Delayed {
+                delay: Duration::from_millis(1200),
+                fail_first: true,
+            },
+        );
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let cancel = CancellationToken::new();
+
+        let processed = poll_discovery_once_with(
+            &client,
+            "worker-hb-test",
+            2,
+            budget,
+            cancel,
+            |wid, _conn, _packs, _budget, _cancel| async move {
+                // Run for 2.6s so heartbeat #1 (starts at 1.0s, errors at 2.2s) finishes
+                // and heartbeat #2 starts immediately afterwards without overlapping #1.
+                for _ in 0..13 {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                Ok(sample_complete_discovery_request(wid))
+            },
+        )
+        .await
+        .expect("poll_discovery_once_with should succeed despite heartbeat error");
+
+        assert!(processed);
+        assert!(
+            client.hb_started_count.load(Ordering::SeqCst) >= 2,
+            "expected at least 2 heartbeat attempts, got {}",
+            client.hb_started_count.load(Ordering::SeqCst)
+        );
+        assert!(
+            client.hb_completed_count.load(Ordering::SeqCst) >= 1,
+            "expected first heartbeat error to resolve before completion"
+        );
+        assert_eq!(
+            client.max_in_flight.load(Ordering::SeqCst),
+            1,
+            "at most one discovery heartbeat may be in flight at a time"
+        );
+        assert_eq!(client.in_flight.load(Ordering::SeqCst), 0);
+        assert!(client.completed.lock().expect("completed lock").is_some());
+        assert!(client.failed.lock().expect("failed lock").is_none());
     }
 }
