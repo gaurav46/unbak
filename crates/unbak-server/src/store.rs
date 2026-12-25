@@ -3160,14 +3160,17 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 col.classification
             };
 
-            if col.action == ColumnAction::CharacterScramble
-                && let Some(key) = col.key_name.as_deref()
+            if matches!(
+                col.action,
+                ColumnAction::CharacterScramble | ColumnAction::Noise
+            ) && let Some(key) = col.key_name.as_deref()
                 && !key.trim().is_empty()
                 && !action_supports_key_name_with_params(col.action, col.transform_params.as_ref())
             {
                 return Err(ServerError::Validation(format!(
-                    "column `{table_key}.{}` `key_name` for `character_scramble` requires `transform_params.consistent: true`",
-                    col.column
+                    "column `{table_key}.{}` `key_name` for `{}` requires `transform_params.consistent: true`",
+                    col.column,
+                    col.action.as_str()
                 )));
             }
 
@@ -3459,6 +3462,8 @@ pub fn validate_transform_params(
         SemiStructured,
         CharacterScramble,
         RegexMask,
+        Noise,
+        Constant,
     }
 
     let allowed_group = match action {
@@ -3472,6 +3477,8 @@ pub fn validate_transform_params(
         ColumnAction::JsonMask | ColumnAction::XmlMask => Some(ParamGroup::SemiStructured),
         ColumnAction::CharacterScramble => Some(ParamGroup::CharacterScramble),
         ColumnAction::RegexMask => Some(ParamGroup::RegexMask),
+        ColumnAction::Noise => Some(ParamGroup::Noise),
+        ColumnAction::Constant => Some(ParamGroup::Constant),
     };
 
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
@@ -3480,7 +3487,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 9] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 11] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -3514,8 +3521,7 @@ pub fn validate_transform_params(
         ),
         (
             ParamGroup::CharacterScramble,
-            (params.preserve_case.is_some() || params.consistent.is_some())
-                .then_some("preserve_case/consistent"),
+            params.preserve_case.is_some().then_some("preserve_case"),
         ),
         (
             ParamGroup::RegexMask,
@@ -3524,13 +3530,35 @@ pub fn validate_transform_params(
                 || params.on_no_match.is_some())
             .then_some("regex_rules/replace_all/on_no_match"),
         ),
+        (
+            ParamGroup::Noise,
+            (params.noise_mode.is_some()
+                || params.scale.is_some()
+                || params.min.is_some()
+                || params.max.is_some())
+            .then_some("noise_mode/scale/min/max"),
+        ),
+        (
+            ParamGroup::Constant,
+            params.value.is_some().then_some("value"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
         None => (!params.is_empty()).then_some("transform_params"),
         Some(allowed) => set_groups
             .into_iter()
-            .find_map(|(group, field)| if group != allowed { field } else { None }),
+            .find_map(|(group, field)| if group != allowed { field } else { None })
+            .or_else(|| {
+                (params.consistent.is_some()
+                    && !matches!(allowed, ParamGroup::CharacterScramble | ParamGroup::Noise))
+                .then_some("consistent")
+            })
+            .or_else(|| {
+                (params.preserve_nulls.is_some()
+                    && !matches!(allowed, ParamGroup::Noise | ParamGroup::Constant))
+                .then_some("preserve_nulls")
+            }),
     };
 
     if let Some(field) = wrong_field {
@@ -3538,6 +3566,25 @@ pub fn validate_transform_params(
             "{target_desc} sets `{field}`, which is not valid for action `{}`",
             action.as_str()
         )));
+    }
+
+    if action == ColumnAction::Noise {
+        if let Some(scale) = params.scale
+            && scale.get() <= 0.0
+        {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `noise` requires a strictly positive `scale` (> 0.0); zero scale is a no-op"
+            )));
+        }
+        if let (Some(min), Some(max)) = (params.min, params.max)
+            && min.get() > max.get()
+        {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `noise` `min` bound ({}) cannot exceed `max` bound ({})",
+                min.get(),
+                max.get()
+            )));
+        }
     }
 
     if let Some(mask_char) = params.mask_char.as_deref() {
@@ -3772,6 +3819,8 @@ const fn semi_structured_leaf_action(
         ColumnAction::XmlMask => SemiStructuredLeafAction::XmlMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
+        ColumnAction::Noise => SemiStructuredLeafAction::Noise { zero_scale: false },
+        ColumnAction::Constant => SemiStructuredLeafAction::Constant,
     }
 }
 
@@ -5635,7 +5684,7 @@ pub const fn action_supports_key_name_with_params(
 ) -> bool {
     match action {
         ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => true,
-        ColumnAction::CharacterScramble => match params {
+        ColumnAction::CharacterScramble | ColumnAction::Noise => match params {
             Some(p) => matches!(p.consistent, Some(true)),
             None => false,
         },
@@ -8502,6 +8551,12 @@ mod tests {
             regex_rules: None,
             replace_all: None,
             on_no_match: None,
+            noise_mode: None,
+            scale: None,
+            min: None,
+            max: None,
+            value: None,
+            preserve_nulls: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.

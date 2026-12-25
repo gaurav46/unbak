@@ -2559,4 +2559,71 @@ describe('TransformPresetDrawer', () => {
     fireEvent.change(patternInput, { target: { value: '(?=foo)([0-9]+)' } });
     expect(within(dialog).getByRole('alert')).toHaveTextContent(/lookahead/i);
   });
+
+  it('configures noise mode, scale, bounds, keyed consistency, and preserve nulls in the drawer', async () => {
+    const user = userEvent.setup();
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'billing_amount',
+        action: 'noise',
+        classification: 'phi.direct',
+        transform_params: {
+          noise_mode: 'additive',
+          scale: 10,
+          preserve_nulls: true,
+        },
+      },
+    });
+
+    const dialog = screen.getByRole('dialog');
+    const additiveRadio = within(dialog).getByRole('radio', { name: 'Additive' });
+    const multRadio = within(dialog).getByRole('radio', { name: 'Multiplicative' });
+    expect(additiveRadio).toHaveAttribute('aria-checked', 'true');
+    expect(multRadio).toHaveAttribute('aria-checked', 'false');
+
+    // Switch to Multiplicative mode.
+    await user.click(multRadio);
+    expect(multRadio).toHaveAttribute('aria-checked', 'true');
+    expect(within(dialog).getByText(/maximum relative perturbation/i)).toBeInTheDocument();
+
+    // Key selector is hidden until Consistent output (keyed) is enabled.
+    expect(within(dialog).queryByLabelText(/^key name$/i)).not.toBeInTheDocument();
+    const consistentBox = within(dialog).getByLabelText(/consistent output \(keyed\)/i);
+    await user.click(consistentBox);
+    expect(within(dialog).getByLabelText(/^key name$/i)).toBeInTheDocument();
+
+    // Preserve NULL values is checked by default and can be toggled.
+    const preserveNullsBox = within(dialog).getByLabelText(/preserve null values/i);
+    expect(preserveNullsBox).toBeChecked();
+    await user.click(preserveNullsBox);
+    expect(preserveNullsBox).not.toBeChecked();
+  });
+
+  it('configures constant value and preserve nulls in the drawer', async () => {
+    const user = userEvent.setup();
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'status_code',
+        action: 'constant',
+        classification: 'public',
+        transform_params: {
+          value: 'ACTIVE',
+          preserve_nulls: true,
+        },
+      },
+    });
+
+    const dialog = screen.getByRole('dialog');
+    const valueInput = within(dialog).getByLabelText(/constant value/i);
+    expect(valueInput).toHaveValue('ACTIVE');
+    await user.clear(valueInput);
+    await user.type(valueInput, 'ARCHIVED');
+    expect(valueInput).toHaveValue('ARCHIVED');
+
+    // Key selector is never shown for constant.
+    expect(within(dialog).queryByLabelText(/^key name$/i)).not.toBeInTheDocument();
+
+    const preserveNullsBox = within(dialog).getByLabelText(/preserve null values/i);
+    expect(preserveNullsBox).toBeChecked();
+  });
 });

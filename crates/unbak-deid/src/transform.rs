@@ -19,6 +19,7 @@ use unbak_types::LogicalType;
 use zeroize::Zeroizing;
 
 use crate::character_scramble::character_scramble_array;
+use crate::constant::constant_array;
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
 use crate::date_shift::{
@@ -29,6 +30,7 @@ use crate::error::{DeidError, Result};
 #[cfg(test)]
 use crate::fake::FakeSeedLookupStats;
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, fake_array_with_cache};
+use crate::noise::noise_array;
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
 use crate::regex_mask::{CompiledRegexMaskPlan, regex_mask_array_compiled};
 use crate::semi_structured::{
@@ -774,6 +776,44 @@ impl DeidTransform {
                 entity_key_column,
                 row_indices,
                 ctx,
+            ),
+            ColumnRule::Noise {
+                mode,
+                scale,
+                min,
+                max,
+                consistent,
+                key_ref,
+                preserve_nulls,
+            } => {
+                let key = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    Some(self.lookup_key(kr)?)
+                } else {
+                    None
+                };
+                let ent = entity_type.unwrap_or(&EntityType::Patient);
+                noise_array(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    *mode,
+                    *scale,
+                    *min,
+                    *max,
+                    *preserve_nulls,
+                    ent,
+                    key,
+                )
+            }
+            ColumnRule::Constant {
+                value,
+                preserve_nulls,
+            } => constant_array(
+                &col_plan.name,
+                src_arr.as_ref(),
+                &col_plan.source_type,
+                value,
+                *preserve_nulls,
             ),
         }
     }

@@ -3,6 +3,7 @@ import type {
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
+  NoiseMode,
   NoMatchFallback,
   ParseErrorFallback,
   PathRuleParam,
@@ -48,7 +49,11 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'generalize',
   'cast',
   'character_scramble',
+  'noise',
+  'constant',
 ];
+
+export const NOISE_MODES: readonly NoiseMode[] = ['additive', 'multiplicative'];
 
 export const PARSE_ERROR_FALLBACKS: readonly ParseErrorFallback[] = [
   'null',
@@ -273,7 +278,7 @@ export function actionSupportsKeyName(
   if (action === 'tokenize' || action === 'fake' || action === 'date_shift') {
     return true;
   }
-  if (action === 'character_scramble') {
+  if (action === 'character_scramble' || action === 'noise') {
     return params?.consistent === true;
   }
   return false;
@@ -403,6 +408,34 @@ export function sanitizeTransformParamsForAction(
         clean.consistent = params.consistent;
       }
       break;
+    case 'noise':
+      if (params.noise_mode !== undefined && params.noise_mode !== null) {
+        clean.noise_mode = params.noise_mode;
+      }
+      if (params.scale !== undefined && params.scale !== null) {
+        clean.scale = params.scale;
+      }
+      if (params.min !== undefined && params.min !== null) {
+        clean.min = params.min;
+      }
+      if (params.max !== undefined && params.max !== null) {
+        clean.max = params.max;
+      }
+      if (params.consistent !== undefined && params.consistent !== null) {
+        clean.consistent = params.consistent;
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
+    case 'constant':
+      if (params.value !== undefined && params.value !== null) {
+        clean.value = params.value;
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
     case 'regex_mask': {
       if (Array.isArray(params.regex_rules)) {
         clean.regex_rules = params.regex_rules.map((rule) => ({
@@ -481,7 +514,28 @@ export function applyRuleActionChange(
             replace_all: sanitized?.replace_all ?? true,
             on_no_match: sanitized?.on_no_match ?? 'null',
           }
-        : sanitized;
+        : nextAction === 'noise' && (sanitized?.scale === undefined || sanitized.scale === null)
+          ? {
+              noise_mode: sanitized?.noise_mode ?? 'additive',
+              scale: 1,
+              preserve_nulls: sanitized?.preserve_nulls ?? true,
+              ...(sanitized?.min !== undefined && sanitized.min !== null
+                ? { min: sanitized.min }
+                : {}),
+              ...(sanitized?.max !== undefined && sanitized.max !== null
+                ? { max: sanitized.max }
+                : {}),
+              ...(sanitized?.consistent !== undefined && sanitized.consistent !== null
+                ? { consistent: sanitized.consistent }
+                : {}),
+            }
+          : nextAction === 'constant' &&
+              (sanitized?.value === undefined || sanitized.value === null)
+            ? {
+                value: '',
+                preserve_nulls: sanitized?.preserve_nulls ?? true,
+              }
+            : sanitized;
   const nextKeyName = actionSupportsKeyName(nextAction, nextTransformParams)
     ? options?.keyName !== undefined
       ? options.keyName?.trim() || null
@@ -575,6 +629,39 @@ export function summarizeColumnParams(
       const ruleLabel = `${count} ${count === 1 ? 'rule' : 'rules'}`;
       return `${ruleLabel} · fallback: ${fallback}`;
     }
+    case 'noise': {
+      const mode = params?.noise_mode ?? 'additive';
+      const scale = params?.scale;
+      const parts: string[] = [];
+      if (scale !== undefined && scale !== null) {
+        if (mode === 'multiplicative') {
+          const pct = Number((scale * 100).toFixed(4));
+          parts.push(`±${pct}%`);
+        } else {
+          parts.push(`±${scale}`);
+        }
+      } else {
+        parts.push(mode === 'multiplicative' ? 'Multiplicative' : 'Additive');
+      }
+      const hasMin = params?.min !== undefined && params.min !== null;
+      const hasMax = params?.max !== undefined && params.max !== null;
+      if (hasMin && hasMax) {
+        parts.push(`[${params.min}, ${params.max}]`);
+      } else if (hasMin) {
+        parts.push(`≥ ${params.min}`);
+      } else if (hasMax) {
+        parts.push(`≤ ${params.max}`);
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.join(' · ');
+    }
+    case 'constant': {
+      const val = params?.value ?? '';
+      const nullLabel = params?.preserve_nulls === false ? 'overwrite nulls' : 'keep nulls';
+      return `${JSON.stringify(val)} · ${nullLabel}`;
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -665,6 +752,24 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.on_no_match !== undefined && params.on_no_match !== null) {
     parts.push(`on_no_match=${params.on_no_match}`);
+  }
+  if (params.noise_mode !== undefined && params.noise_mode !== null) {
+    parts.push(`noise_mode=${params.noise_mode}`);
+  }
+  if (params.scale !== undefined && params.scale !== null) {
+    parts.push(`scale=${params.scale}`);
+  }
+  if (params.min !== undefined && params.min !== null) {
+    parts.push(`min=${params.min}`);
+  }
+  if (params.max !== undefined && params.max !== null) {
+    parts.push(`max=${params.max}`);
+  }
+  if (params.value !== undefined && params.value !== null) {
+    parts.push(`value=${JSON.stringify(params.value)}`);
+  }
+  if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+    parts.push(`preserve_nulls=${params.preserve_nulls}`);
   }
   return parts;
 }

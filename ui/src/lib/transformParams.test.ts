@@ -567,4 +567,149 @@ describe('policyJson and policyDiff with transform_params', () => {
     const parsed = parsePolicyImportJson(json);
     expect(parsed.ok).toBe(true);
   });
+
+  it('supports noise and constant actions across key gating, sanitization, summaries, diffs, and JSON import', () => {
+    expect(actionSupportsKeyName('noise', { consistent: false })).toBe(false);
+    expect(actionSupportsKeyName('noise', { consistent: true })).toBe(true);
+    expect(actionSupportsKeyName('constant', { value: 'ACTIVE' })).toBe(false);
+
+    expect(
+      sanitizeTransformParamsForAction('noise', {
+        noise_mode: 'multiplicative',
+        scale: 0.05,
+        min: 0,
+        max: 50000,
+        consistent: true,
+        preserve_nulls: true,
+        mask_char: '*',
+        value: 'ignored',
+      }),
+    ).toEqual({
+      noise_mode: 'multiplicative',
+      scale: 0.05,
+      min: 0,
+      max: 50000,
+      consistent: true,
+      preserve_nulls: true,
+    });
+
+    expect(
+      sanitizeTransformParamsForAction('constant', {
+        value: 'ACTIVE',
+        preserve_nulls: false,
+        scale: 10,
+      }),
+    ).toEqual({
+      value: 'ACTIVE',
+      preserve_nulls: false,
+    });
+
+    expect(
+      summarizeColumnParams({
+        column: 'billing_amount',
+        action: 'noise',
+        key_name: 'finance-noise-key',
+        transform_params: {
+          noise_mode: 'multiplicative',
+          scale: 0.05,
+          min: 0,
+          max: 50000,
+          consistent: true,
+          preserve_nulls: true,
+        },
+      }),
+    ).toBe('±5% · [0, 50000]');
+
+    expect(
+      summarizeColumnParams({
+        column: 'status_code',
+        action: 'constant',
+        transform_params: {
+          value: 'ACTIVE',
+          preserve_nulls: true,
+        },
+      }),
+    ).toBe('"ACTIVE" · keep nulls');
+
+    const switchedNoise = applyRuleActionChange(
+      { key_name: 'k1', transform_params: { mask_char: '*' } },
+      'noise',
+    );
+    expect(switchedNoise.action).toBe('noise');
+    expect(switchedNoise.key_name).toBeNull();
+    expect(switchedNoise.transform_params?.scale).toBeGreaterThan(0);
+
+    const diffParts = formatTransformParamsForDiff({
+      noise_mode: 'multiplicative',
+      scale: 0.05,
+      min: 0,
+      max: 50000,
+      consistent: true,
+      preserve_nulls: true,
+    });
+    expect(diffParts).toEqual([
+      'consistent=true',
+      'noise_mode=multiplicative',
+      'scale=0.05',
+      'min=0',
+      'max=50000',
+      'preserve_nulls=true',
+    ]);
+
+    const rawJson = JSON.stringify({
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Encounters',
+          columns: [
+            {
+              column: 'billing_amount',
+              action: 'noise',
+              classification: 'phi.direct',
+              key_name: 'finance-noise-key',
+              transform_params: {
+                noise_mode: 'multiplicative',
+                scale: 0.05,
+                min: 0,
+                max: 50000,
+                consistent: true,
+                preserve_nulls: true,
+              },
+            },
+            {
+              column: 'status_code',
+              action: 'constant',
+              classification: 'public',
+              transform_params: {
+                value: 'ACTIVE',
+                preserve_nulls: true,
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    });
+    expect(parsePolicyImportJson(rawJson).ok).toBe(true);
+
+    // Rejects invalid zero scale on import.
+    const badScaleJson = JSON.stringify({
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Encounters',
+          columns: [
+            {
+              column: 'billing_amount',
+              action: 'noise',
+              classification: 'phi.direct',
+              transform_params: { scale: 0 },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    });
+    expect(parsePolicyImportJson(badScaleJson).ok).toBe(false);
+  });
 });

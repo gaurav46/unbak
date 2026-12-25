@@ -447,7 +447,8 @@ pub const fn validate_lower_env_regex_sub_rule(
         ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => match action {
             SemiStructuredLeafAction::Keep
             | SemiStructuredLeafAction::Cast
-            | SemiStructuredLeafAction::Generalize => true,
+            | SemiStructuredLeafAction::Generalize
+            | SemiStructuredLeafAction::Noise { zero_scale: true } => true,
             SemiStructuredLeafAction::Redact { keep_last } => {
                 keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
             }
@@ -459,6 +460,7 @@ pub const fn validate_lower_env_regex_sub_rule(
                 | SemiStructuredLeafAction::Cast
                 | SemiStructuredLeafAction::Redact { .. }
                 | SemiStructuredLeafAction::Generalize
+                | SemiStructuredLeafAction::Noise { zero_scale: true }
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii

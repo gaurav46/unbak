@@ -2258,7 +2258,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "noise" | "constant";
         ColumnPreviewResult: {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
@@ -2796,6 +2796,8 @@ export interface components {
         LookupTableMode: "full" | "referenced_only";
         /** @enum {string} */
         NoMatchFallback: "null" | "redact" | "fail_run" | "keep";
+        /** @enum {string} */
+        NoiseMode: "additive" | "multiplicative";
         NotificationChannel: {
             /** Format: date-time */
             created_at: string;
@@ -3812,15 +3814,21 @@ export interface components {
             kind?: components["schemas"]["FakeKind"] | null;
             link_group?: string | null;
             mask_char?: string | null;
+            max?: number | null;
             max_days?: number | null;
+            min?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
+            noise_mode?: components["schemas"]["NoiseMode"] | null;
             on_no_match?: components["schemas"]["NoMatchFallback"] | null;
             on_parse_error?: components["schemas"]["ParseErrorFallback"] | null;
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             preserve_case?: boolean | null;
+            preserve_nulls?: boolean | null;
             regex_rules?: components["schemas"]["RegexRuleParam"][] | null;
             replace_all?: boolean | null;
+            scale?: number | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;
+            value?: string | null;
         };
         TransformPresetRecord: {
             action: components["schemas"]["ColumnAction"];

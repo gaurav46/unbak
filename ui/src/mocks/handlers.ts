@@ -10242,6 +10242,36 @@ function mockTransformSamples(
           .join('');
         return { input, output: scrambled };
       }
+      case 'noise': {
+        const parsed = Number(input);
+        if (!Number.isFinite(parsed)) {
+          return { input, output: input };
+        }
+        const mode = params?.noise_mode ?? 'additive';
+        const scale = params?.scale ?? 1;
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const hex = deterministicHex(seed, 8);
+        const u = Number.parseInt(hex, 16) / 0xffffffff;
+        const unit = u * 2 - 1; // [-1, 1]
+        let perturbed =
+          mode === 'multiplicative' ? parsed * (1 + unit * scale) : parsed + unit * scale;
+        if (params?.min !== undefined && params?.min !== null) {
+          perturbed = Math.max(params.min, perturbed);
+        }
+        if (params?.max !== undefined && params?.max !== null) {
+          perturbed = Math.min(params.max, perturbed);
+        }
+        const decimals = input.includes('.') ? (input.split('.')[1]?.length ?? 2) : 0;
+        const formatted =
+          decimals > 0 ? perturbed.toFixed(decimals) : String(Math.round(perturbed));
+        return { input, output: formatted };
+      }
+      case 'constant': {
+        return { input, output: params?.value ?? '' };
+      }
       case 'regex_mask': {
         const rules = params?.regex_rules ?? [];
         const replaceAll = params?.replace_all !== false;

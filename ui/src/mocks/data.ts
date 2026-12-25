@@ -1394,11 +1394,19 @@ export function validateTransformParams(
   const hasGeneralize = params.mode !== undefined;
   const hasCast = params.target_type !== undefined;
   const hasSemiStructured = params.path_rules !== undefined || params.on_parse_error !== undefined;
-  const hasCharScramble = params.preserve_case !== undefined || params.consistent !== undefined;
+  const hasCharScrambleOnly = params.preserve_case !== undefined;
+  const hasConsistent = params.consistent !== undefined;
   const hasRegexMask =
     params.regex_rules !== undefined ||
     params.replace_all !== undefined ||
     params.on_no_match !== undefined;
+  const hasNoiseOnly =
+    params.noise_mode !== undefined ||
+    params.scale !== undefined ||
+    params.min !== undefined ||
+    params.max !== undefined;
+  const hasConstantOnly = params.value !== undefined;
+  const hasPreserveNulls = params.preserve_nulls !== undefined;
   const isSemiStructured = action === 'json_mask' || action === 'xml_mask';
 
   if (hasRedact && action !== 'redact') {
@@ -1422,11 +1430,41 @@ export function validateTransformParams(
   if (hasSemiStructured && !isSemiStructured) {
     return `${context}: semi-structured parameters (\`path_rules\`, \`on_parse_error\`) are only valid for \`json_mask\` or \`xml_mask\`, not \`${action}\``;
   }
-  if (hasCharScramble && action !== 'character_scramble') {
-    return `${context}: character_scramble parameters (\`preserve_case\`, \`consistent\`) are only valid for action \`character_scramble\`, not \`${action}\``;
+  if (hasCharScrambleOnly && action !== 'character_scramble') {
+    return `${context}: character_scramble parameter (\`preserve_case\`) is only valid for action \`character_scramble\`, not \`${action}\``;
+  }
+  if (hasConsistent && action !== 'character_scramble' && action !== 'noise') {
+    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\` or \`noise\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
+  }
+  if (hasNoiseOnly && action !== 'noise') {
+    return `${context}: noise parameters (\`noise_mode\`, \`scale\`, \`min\`, \`max\`) are only valid for action \`noise\`, not \`${action}\``;
+  }
+  if (hasConstantOnly && action !== 'constant') {
+    return `${context}: constant parameter (\`value\`) is only valid for action \`constant\`, not \`${action}\``;
+  }
+  if (hasPreserveNulls && action !== 'noise' && action !== 'constant') {
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\` or \`constant\`, not \`${action}\``;
+  }
+  if (action === 'noise') {
+    if (
+      params.scale !== undefined &&
+      params.scale !== null &&
+      (!Number.isFinite(params.scale) || params.scale <= 0)
+    ) {
+      return `${context}: \`noise\` scale must be a finite number greater than 0`;
+    }
+    if (
+      params.min !== undefined &&
+      params.min !== null &&
+      params.max !== undefined &&
+      params.max !== null &&
+      params.min > params.max
+    ) {
+      return `${context}: \`noise\` min (${params.min}) cannot exceed max (${params.max})`;
+    }
   }
   if (isSemiStructured) {
     if (!params.path_rules || params.path_rules.length === 0) {

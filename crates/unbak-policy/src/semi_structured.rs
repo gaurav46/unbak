@@ -65,6 +65,13 @@ pub enum SemiStructuredLeafAction {
     Generalize,
     /// Type cast.
     Cast,
+    /// Numeric perturbation (`noise`).
+    Noise {
+        /// True when the configured noise scale is non-positive (`<= 0.0`), which acts as a no-op.
+        zero_scale: bool,
+    },
+    /// Fixed constant literal replacement (`constant`).
+    Constant,
     /// Nested `json_mask` (always forbidden inside a semi-structured mask).
     JsonMask,
     /// Nested `xml_mask` (always forbidden inside a semi-structured mask).
@@ -88,6 +95,8 @@ impl SemiStructuredLeafAction {
             Self::DateShift => "date_shift",
             Self::Generalize => "generalize",
             Self::Cast => "cast",
+            Self::Noise { .. } => "noise",
+            Self::Constant => "constant",
             Self::JsonMask => "json_mask",
             Self::XmlMask => "xml_mask",
             Self::RegexMask => "regex_mask",
@@ -121,6 +130,10 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::DateShift { .. } => Self::DateShift,
             ColumnRule::Generalize { .. } => Self::Generalize,
             ColumnRule::Cast(_) => Self::Cast,
+            ColumnRule::Noise { scale, .. } => Self::Noise {
+                zero_scale: scale.get() <= 0.0,
+            },
+            ColumnRule::Constant { .. } => Self::Constant,
             ColumnRule::JsonMask { .. } => Self::JsonMask,
             ColumnRule::XmlMask { .. } => Self::XmlMask,
             ColumnRule::RegexMask { .. } => Self::RegexMask,
@@ -415,7 +428,8 @@ pub const fn validate_lower_env_semi_structured_sub_rule(
         ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => match action {
             SemiStructuredLeafAction::Keep
             | SemiStructuredLeafAction::Cast
-            | SemiStructuredLeafAction::Generalize => true,
+            | SemiStructuredLeafAction::Generalize
+            | SemiStructuredLeafAction::Noise { zero_scale: true } => true,
             SemiStructuredLeafAction::Redact { keep_last } => {
                 keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
             }
@@ -427,6 +441,7 @@ pub const fn validate_lower_env_semi_structured_sub_rule(
                 | SemiStructuredLeafAction::Cast
                 | SemiStructuredLeafAction::Redact { .. }
                 | SemiStructuredLeafAction::Generalize
+                | SemiStructuredLeafAction::Noise { zero_scale: true }
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii

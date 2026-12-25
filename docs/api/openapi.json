@@ -1167,7 +1167,9 @@
           "json_mask",
           "xml_mask",
           "character_scramble",
-          "regex_mask"
+          "regex_mask",
+          "noise",
+          "constant"
         ],
         "type": "string"
       },
@@ -3391,6 +3393,13 @@
           "redact",
           "fail_run",
           "keep"
+        ],
+        "type": "string"
+      },
+      "NoiseMode": {
+        "enum": [
+          "additive",
+          "multiplicative"
         ],
         "type": "string"
       },
@@ -7738,6 +7747,12 @@
               "null"
             ]
           },
+          "max": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "max_days": {
             "maximum": 65535,
             "minimum": 1,
@@ -7746,10 +7761,26 @@
               "null"
             ]
           },
+          "min": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "mode": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/GeneralizeMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "noise_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NoiseMode"
               },
               {
                 "type": "null"
@@ -7797,6 +7828,12 @@
               "null"
             ]
           },
+          "preserve_nulls": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "regex_rules": {
             "oneOf": [
               {
@@ -7818,6 +7855,13 @@
               "null"
             ]
           },
+          "scale": {
+            "exclusiveMinimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "target_type": {
             "oneOf": [
               {
@@ -7826,6 +7870,12 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
             ]
           }
         },
