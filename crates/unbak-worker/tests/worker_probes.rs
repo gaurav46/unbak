@@ -1960,3 +1960,614 @@ async fn postgres_tls_verify_ca_verify_full_bundle_and_mtls() {
         "mTLS server must reject untrusted client cert: {resp_mtls_untrusted:?}"
     );
 }
+
+#[tokio::test]
+async fn gcs_iceberg_warehouse_probe_verifies_upload_delete_and_error_hints() {
+    use axum::body::Bytes;
+    use axum::extract::OriginalUri;
+    use axum::routing::delete;
+
+    #[derive(Clone, Copy)]
+    enum GcsMode {
+        AllowAll,
+        DeleteReturns404,
+        FailUpload403,
+        FailDelete403,
+    }
+
+    #[derive(Clone)]
+    struct GcsMock {
+        expected_auth: String,
+        mode: GcsMode,
+        requests: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    async fn gcs_upload(
+        State(state): State<GcsMock>,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> StatusCode {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth != state.expected_auth {
+            return StatusCode::UNAUTHORIZED;
+        }
+        let content_type = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if content_type != "application/octet-stream" || body.as_ref() != b"unbak-probe" {
+            return StatusCode::BAD_REQUEST;
+        }
+        state
+            .requests
+            .lock()
+            .await
+            .push(("POST".to_owned(), uri.to_string()));
+        match state.mode {
+            GcsMode::FailUpload403 => StatusCode::FORBIDDEN,
+            _ => StatusCode::OK,
+        }
+    }
+
+    async fn gcs_delete(
+        State(state): State<GcsMock>,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
+    ) -> StatusCode {
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth != state.expected_auth {
+            return StatusCode::UNAUTHORIZED;
+        }
+        state
+            .requests
+            .lock()
+            .await
+            .push(("DELETE".to_owned(), uri.to_string()));
+        match state.mode {
+            GcsMode::DeleteReturns404 => StatusCode::NOT_FOUND,
+            GcsMode::FailDelete403 => StatusCode::FORBIDDEN,
+            _ => StatusCode::NO_CONTENT,
+        }
+    }
+
+    async fn spawn_gcs_mock(
+        expected_auth: String,
+        mode: GcsMode,
+    ) -> (u16, Arc<tokio::sync::Mutex<Vec<(String, String)>>>) {
+        let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/upload/storage/v1/b/{bucket}/o", post(gcs_upload))
+            .route("/storage/v1/b/{bucket}/o/{object}", delete(gcs_delete))
+            .with_state(GcsMock {
+                expected_auth,
+                mode,
+                requests: Arc::clone(&requests),
+            });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        (port, requests)
+    }
+
+    let kek: Arc<dyn KekProvider> = Arc::new(MemoryKekProvider::new());
+    let runtime = WorkerProbeRuntime::new(
+        Some(Arc::clone(&kek)),
+        ProbePolicy::allow_loopback_for_tests(),
+        None,
+        4,
+    );
+    let bearer_val = format!("gcs-tok-{}", Uuid::new_v4());
+    let expected_auth = format!("Bearer {bearer_val}");
+    let wrapped_cred = wrap_secret_json(&kek, json!({"bearer_token": bearer_val})).await;
+
+    // 1. Upload + delete success with nested prefix containing special chars (percent-encoded).
+    let (ok_port, ok_requests) = spawn_gcs_mock(expected_auth.clone(), GcsMode::AllowAll).await;
+    let ok_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({"endpoint": format!("http://127.0.0.1:{ok_port}")}),
+        Some("gs://synth-gcs-bucket/warehouse/nested+dir".to_owned()),
+        Some(Uuid::new_v4()),
+        Some(wrapped_cred.clone()),
+    );
+    let ok_resp = execute_probe_job("worker-gcs-ok", &ok_lease, &runtime).await;
+    assert!(
+        ok_resp.ok,
+        "expected GCS write+delete probe to pass: {ok_resp:?}"
+    );
+    assert_eq!(ok_resp.steps[3].name, "Warehouse Write Access");
+    assert_eq!(ok_resp.steps[3].status, ProbeStepStatus::Pass);
+    {
+        let recorded = ok_requests.lock().await;
+        assert_eq!(
+            recorded.len(),
+            2,
+            "expected POST + DELETE, got: {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "POST");
+        assert!(
+            recorded[0].1.starts_with(
+                "/upload/storage/v1/b/synth-gcs-bucket/o?uploadType=media&name=warehouse%2Fnested%2Bdir%2F.unbak-probe-"
+            ),
+            "unexpected GCS upload URI: {}",
+            recorded[0].1
+        );
+        assert_eq!(recorded[1].0, "DELETE");
+        assert!(
+            recorded[1].1.starts_with(
+                "/storage/v1/b/synth-gcs-bucket/o/warehouse%2Fnested%2Bdir%2F.unbak-probe-"
+            ),
+            "unexpected GCS delete URI: {}",
+            recorded[1].1
+        );
+    }
+
+    // 2. gcs:// scheme and HTTP 404 on DELETE treated as clean.
+    let (not_found_port, _) =
+        spawn_gcs_mock(expected_auth.clone(), GcsMode::DeleteReturns404).await;
+    let gcs_404_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({"endpoint": format!("http://127.0.0.1:{not_found_port}")}),
+        Some("gcs://synth-gcs-bucket/warehouse".to_owned()),
+        Some(Uuid::new_v4()),
+        Some(wrapped_cred.clone()),
+    );
+    let gcs_404_resp = execute_probe_job("worker-gcs-404", &gcs_404_lease, &runtime).await;
+    assert!(
+        gcs_404_resp.ok,
+        "expected GCS 404 on DELETE to be clean: {gcs_404_resp:?}"
+    );
+
+    // 3. Read-only HTTP 403 upload failure -> Fatal with GCS permission hint and no DELETE.
+    let (upload_fail_port, upload_fail_reqs) =
+        spawn_gcs_mock(expected_auth.clone(), GcsMode::FailUpload403).await;
+    let upload_fail_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({"endpoint": format!("http://127.0.0.1:{upload_fail_port}")}),
+        Some("gs://synth-gcs-bucket/warehouse".to_owned()),
+        Some(Uuid::new_v4()),
+        Some(wrapped_cred.clone()),
+    );
+    let upload_fail_resp = execute_probe_job("worker-gcs-ro", &upload_fail_lease, &runtime).await;
+    assert!(!upload_fail_resp.ok);
+    assert_eq!(upload_fail_resp.status, ProbeStepStatus::Fatal);
+    assert_eq!(upload_fail_resp.steps[3].name, "Warehouse Write Access");
+    assert_eq!(upload_fail_resp.steps[3].status, ProbeStepStatus::Fatal);
+    assert!(
+        upload_fail_resp.steps[3].message.contains("HTTP 403"),
+        "expected HTTP 403 in message: {:?}",
+        upload_fail_resp.steps[3]
+    );
+    assert!(
+        upload_fail_resp.steps[3].hint.as_deref().is_some_and(|h| h
+            .contains("storage.objects.create")
+            && h.contains("storage.objects.delete")),
+        "expected GCS create/delete hint: {:?}",
+        upload_fail_resp.steps[3]
+    );
+    {
+        let recorded = upload_fail_reqs.lock().await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected only POST on 403 upload: {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "POST");
+    }
+
+    // 4. HTTP 403 delete cleanup failure -> Fatal with storage.objects.delete hint.
+    let (del_fail_port, del_fail_reqs) =
+        spawn_gcs_mock(expected_auth, GcsMode::FailDelete403).await;
+    let del_fail_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({"endpoint": format!("http://127.0.0.1:{del_fail_port}")}),
+        Some("gs://synth-gcs-bucket/warehouse".to_owned()),
+        Some(Uuid::new_v4()),
+        Some(wrapped_cred),
+    );
+    let del_fail_resp = execute_probe_job("worker-gcs-del403", &del_fail_lease, &runtime).await;
+    assert!(!del_fail_resp.ok);
+    assert_eq!(del_fail_resp.status, ProbeStepStatus::Fatal);
+    assert_eq!(del_fail_resp.steps[3].name, "Warehouse Write Access");
+    assert_eq!(del_fail_resp.steps[3].status, ProbeStepStatus::Fatal);
+    assert!(
+        del_fail_resp.steps[3].message.contains("HTTP 403"),
+        "expected HTTP 403 in message: {:?}",
+        del_fail_resp.steps[3]
+    );
+    assert!(
+        del_fail_resp.steps[3]
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("storage.objects.delete")),
+        "expected GCS delete hint: {:?}",
+        del_fail_resp.steps[3]
+    );
+    {
+        let recorded = del_fail_reqs.lock().await;
+        assert_eq!(recorded.len(), 2, "expected POST + DELETE: {recorded:?}");
+        assert_eq!(recorded[0].0, "POST");
+        assert_eq!(recorded[1].0, "DELETE");
+    }
+}
+
+#[tokio::test]
+async fn azure_iceberg_warehouse_probe_verifies_upload_delete_sas_and_unknown_scheme() {
+    use axum::body::Bytes;
+    use axum::extract::OriginalUri;
+    use axum::routing::put;
+
+    #[derive(Clone, Copy)]
+    enum AzMode {
+        AllowAll,
+        DeleteReturns404,
+        FailUpload403,
+        FailDelete403,
+    }
+
+    #[derive(Clone)]
+    enum AzAuth {
+        Bearer(String),
+        SasQuery(String),
+    }
+
+    #[derive(Clone)]
+    struct AzMock {
+        auth: AzAuth,
+        mode: AzMode,
+        requests: Arc<tokio::sync::Mutex<Vec<(String, String)>>>,
+    }
+
+    fn check_az_auth(auth: &AzAuth, headers: &HeaderMap, uri: &axum::http::Uri) -> bool {
+        let auth_hdr = headers.get("authorization").and_then(|v| v.to_str().ok());
+        match auth {
+            AzAuth::Bearer(expected) => auth_hdr == Some(expected.as_str()),
+            AzAuth::SasQuery(expected_query) => {
+                auth_hdr.is_none() && uri.query() == Some(expected_query.as_str())
+            }
+        }
+    }
+
+    async fn az_put(
+        State(state): State<AzMock>,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
+        body: Bytes,
+    ) -> StatusCode {
+        if !check_az_auth(&state.auth, &headers, &uri) {
+            return StatusCode::UNAUTHORIZED;
+        }
+        let blob_type = headers
+            .get("x-ms-blob-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let version = headers
+            .get("x-ms-version")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if blob_type != "BlockBlob" || version != "2020-10-02" || body.as_ref() != b"unbak-probe" {
+            return StatusCode::BAD_REQUEST;
+        }
+        state
+            .requests
+            .lock()
+            .await
+            .push(("PUT".to_owned(), uri.to_string()));
+        match state.mode {
+            AzMode::FailUpload403 => StatusCode::FORBIDDEN,
+            _ => StatusCode::CREATED,
+        }
+    }
+
+    async fn az_delete(
+        State(state): State<AzMock>,
+        OriginalUri(uri): OriginalUri,
+        headers: HeaderMap,
+    ) -> StatusCode {
+        if !check_az_auth(&state.auth, &headers, &uri) {
+            return StatusCode::UNAUTHORIZED;
+        }
+        let version = headers
+            .get("x-ms-version")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if version != "2020-10-02" {
+            return StatusCode::BAD_REQUEST;
+        }
+        state
+            .requests
+            .lock()
+            .await
+            .push(("DELETE".to_owned(), uri.to_string()));
+        match state.mode {
+            AzMode::DeleteReturns404 => StatusCode::NOT_FOUND,
+            AzMode::FailDelete403 => StatusCode::FORBIDDEN,
+            _ => StatusCode::ACCEPTED,
+        }
+    }
+
+    async fn spawn_az_mock(
+        auth: AzAuth,
+        mode: AzMode,
+    ) -> (u16, Arc<tokio::sync::Mutex<Vec<(String, String)>>>) {
+        let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/{container}/{*blob}", put(az_put).delete(az_delete))
+            .with_state(AzMock {
+                auth,
+                mode,
+                requests: Arc::clone(&requests),
+            });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        (port, requests)
+    }
+
+    let kek: Arc<dyn KekProvider> = Arc::new(MemoryKekProvider::new());
+    let runtime = WorkerProbeRuntime::new(
+        Some(Arc::clone(&kek)),
+        ProbePolicy::allow_loopback_for_tests(),
+        None,
+        4,
+    );
+    let bearer_val = format!("az-tok-{}", Uuid::new_v4());
+    let expected_bearer = format!("Bearer {bearer_val}");
+    let wrapped_bearer = wrap_secret_json(&kek, json!({"bearer_token": bearer_val})).await;
+
+    // 1. Azure Blob bearer upload + delete success with nested prefix containing special chars.
+    let (ok_port, ok_requests) =
+        spawn_az_mock(AzAuth::Bearer(expected_bearer.clone()), AzMode::AllowAll).await;
+    let ok_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({
+            "account_name": "synthacct",
+            "endpoint": format!("http://127.0.0.1:{ok_port}")
+        }),
+        Some("az://synth-container/warehouse/nested+dir".to_owned()),
+        Some(Uuid::new_v4()),
+        Some(wrapped_bearer.clone()),
+    );
+    let ok_resp = execute_probe_job("worker-az-ok", &ok_lease, &runtime).await;
+    assert!(
+        ok_resp.ok,
+        "expected Azure write+delete probe to pass: {ok_resp:?}"
+    );
+    assert_eq!(ok_resp.steps[3].name, "Warehouse Write Access");
+    assert_eq!(ok_resp.steps[3].status, ProbeStepStatus::Pass);
+    {
+        let recorded = ok_requests.lock().await;
+        assert_eq!(
+            recorded.len(),
+            2,
+            "expected PUT + DELETE, got: {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "PUT");
+        assert!(
+            recorded[0]
+                .1
+                .starts_with("/synth-container/warehouse/nested%2Bdir/.unbak-probe-"),
+            "unexpected Azure PUT URI: {}",
+            recorded[0].1
+        );
+        assert_eq!(recorded[1].0, "DELETE");
+        assert_eq!(recorded[0].1, recorded[1].1);
+    }
+
+    // 2. abfss:// scheme and HTTP 404 on DELETE treated as clean.
+    let (not_found_port, _) = spawn_az_mock(
+        AzAuth::Bearer(expected_bearer.clone()),
+        AzMode::DeleteReturns404,
+    )
+    .await;
+    let abfss_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({
+            "account_name": "synthacct",
+            "endpoint": format!("http://127.0.0.1:{not_found_port}")
+        }),
+        Some("abfss://synth-container/warehouse".to_owned()),
+        Some(Uuid::new_v4()),
+        Some(wrapped_bearer.clone()),
+    );
+    let abfss_resp = execute_probe_job("worker-az-abfss", &abfss_lease, &runtime).await;
+    assert!(
+        abfss_resp.ok,
+        "expected abfss:// 404 on DELETE to be clean: {abfss_resp:?}"
+    );
+
+    // 3. Read-only HTTP 403 upload failure -> Fatal with Azure write/delete hint and no DELETE.
+    let (upload_fail_port, upload_fail_reqs) = spawn_az_mock(
+        AzAuth::Bearer(expected_bearer.clone()),
+        AzMode::FailUpload403,
+    )
+    .await;
+    let upload_fail_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({
+            "account_name": "synthacct",
+            "endpoint": format!("http://127.0.0.1:{upload_fail_port}")
+        }),
+        Some("az://synth-container/warehouse".to_owned()),
+        Some(Uuid::new_v4()),
+        Some(wrapped_bearer.clone()),
+    );
+    let upload_fail_resp = execute_probe_job("worker-az-ro", &upload_fail_lease, &runtime).await;
+    assert!(!upload_fail_resp.ok);
+    assert_eq!(upload_fail_resp.status, ProbeStepStatus::Fatal);
+    assert_eq!(upload_fail_resp.steps[3].name, "Warehouse Write Access");
+    assert_eq!(upload_fail_resp.steps[3].status, ProbeStepStatus::Fatal);
+    assert!(
+        upload_fail_resp.steps[3].message.contains("HTTP 403"),
+        "expected HTTP 403 in message: {:?}",
+        upload_fail_resp.steps[3]
+    );
+    assert!(
+        upload_fail_resp.steps[3]
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Azure Blob")
+                && h.contains("write")
+                && h.contains("delete")),
+        "expected Azure Blob write/delete hint: {:?}",
+        upload_fail_resp.steps[3]
+    );
+    {
+        let recorded = upload_fail_reqs.lock().await;
+        assert_eq!(
+            recorded.len(),
+            1,
+            "expected only PUT on 403 upload: {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "PUT");
+    }
+
+    // 4. HTTP 403 delete cleanup failure -> Fatal with Azure delete hint.
+    let (del_fail_port, del_fail_reqs) =
+        spawn_az_mock(AzAuth::Bearer(expected_bearer), AzMode::FailDelete403).await;
+    let del_fail_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({
+            "account_name": "synthacct",
+            "endpoint": format!("http://127.0.0.1:{del_fail_port}")
+        }),
+        Some("az://synth-container/warehouse".to_owned()),
+        Some(Uuid::new_v4()),
+        Some(wrapped_bearer),
+    );
+    let del_fail_resp = execute_probe_job("worker-az-del403", &del_fail_lease, &runtime).await;
+    assert!(!del_fail_resp.ok);
+    assert_eq!(del_fail_resp.status, ProbeStepStatus::Fatal);
+    assert_eq!(del_fail_resp.steps[3].name, "Warehouse Write Access");
+    assert_eq!(del_fail_resp.steps[3].status, ProbeStepStatus::Fatal);
+    assert!(
+        del_fail_resp.steps[3]
+            .hint
+            .as_deref()
+            .is_some_and(|h| h.contains("Azure Blob") && h.contains("delete")),
+        "expected Azure Blob delete hint: {:?}",
+        del_fail_resp.steps[3]
+    );
+    {
+        let recorded = del_fail_reqs.lock().await;
+        assert_eq!(recorded.len(), 2, "expected PUT + DELETE: {recorded:?}");
+        assert_eq!(recorded[0].0, "PUT");
+        assert_eq!(recorded[1].0, "DELETE");
+    }
+
+    // 5. Azure SAS query authentication: attaches SAS query, omits Authorization header,
+    //    and does not leak SAS query parameters on transport failure.
+    let sas_sig = Uuid::new_v4().simple().to_string();
+    let sas_query = format!("sv=2024-01-01&sp=cwd&sig={sas_sig}");
+    let wrapped_sas = wrap_secret_json(
+        &kek,
+        json!({
+            "sas_token": format!("?{sas_query}"),
+            "bearer_token": format!("ignored-when-sas-{}", Uuid::new_v4())
+        }),
+    )
+    .await;
+    let (sas_port, sas_reqs) =
+        spawn_az_mock(AzAuth::SasQuery(sas_query.clone()), AzMode::AllowAll).await;
+    let sas_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({
+            "account_name": "synthacct",
+            "endpoint": format!("http://127.0.0.1:{sas_port}")
+        }),
+        Some("abfs://synth-container/warehouse".to_owned()),
+        Some(Uuid::new_v4()),
+        Some(wrapped_sas.clone()),
+    );
+    let sas_resp = execute_probe_job("worker-az-sas", &sas_lease, &runtime).await;
+    assert!(
+        sas_resp.ok,
+        "expected Azure SAS write+delete probe to pass: {sas_resp:?}"
+    );
+    {
+        let recorded = sas_reqs.lock().await;
+        assert_eq!(
+            recorded.len(),
+            2,
+            "expected PUT + DELETE with SAS: {recorded:?}"
+        );
+        assert_eq!(recorded[0].0, "PUT");
+        assert_eq!(recorded[1].0, "DELETE");
+    }
+
+    // Deterministic transport failure must strip SAS query string from error messages.
+    let drop_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let drop_port = drop_listener.local_addr().expect("addr").port();
+    let drop_task = tokio::spawn(async move {
+        if let Ok((sock, _)) = drop_listener.accept().await {
+            drop(sock);
+        }
+    });
+    let sas_drop_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({
+            "account_name": "synthacct",
+            "endpoint": format!("http://127.0.0.1:{drop_port}")
+        }),
+        Some("az://synth-container/warehouse".to_owned()),
+        Some(Uuid::new_v4()),
+        Some(wrapped_sas),
+    );
+    let sas_drop_resp = execute_probe_job("worker-az-sas-drop", &sas_drop_lease, &runtime).await;
+    let _ = drop_task.await;
+    assert!(!sas_drop_resp.ok);
+    assert_eq!(sas_drop_resp.status, ProbeStepStatus::Fatal);
+    for step in &sas_drop_resp.steps {
+        assert!(!step.message.contains(&sas_sig), "SAS leaked in message");
+        assert!(
+            !step.message.contains("sig="),
+            "SAS query leaked in message"
+        );
+        if let Some(hint) = &step.hint {
+            assert!(!hint.contains(&sas_sig), "SAS leaked in hint");
+            assert!(!hint.contains("sig="), "SAS query leaked in hint");
+        }
+    }
+
+    // 6. Unknown URI scheme fails closed instead of falling back to LIST.
+    let unknown_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({}),
+        Some("ftp://synth-bucket/warehouse".to_owned()),
+        None,
+        None,
+    );
+    let unknown_resp = execute_probe_job("worker-ice-unknown", &unknown_lease, &runtime).await;
+    assert!(!unknown_resp.ok);
+    assert_eq!(unknown_resp.status, ProbeStepStatus::Fatal);
+    assert_eq!(unknown_resp.steps[3].name, "Warehouse Write Access");
+    assert_eq!(unknown_resp.steps[3].status, ProbeStepStatus::Fatal);
+    assert!(
+        unknown_resp.steps[3]
+            .message
+            .contains("Unsupported Iceberg warehouse URI scheme"),
+        "expected unsupported scheme error, got: {:?}",
+        unknown_resp.steps[3]
+    );
+}
