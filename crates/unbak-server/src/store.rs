@@ -68,13 +68,13 @@ use crate::models::{
     SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse,
     SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
     TransformParams, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerFleetSummary, WorkerFleetTransition, WorkerStatus, WorkspaceSmtpSettings,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
+    WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 

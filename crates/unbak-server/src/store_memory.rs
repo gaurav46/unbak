@@ -96,12 +96,11 @@ use crate::models::{
     PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse,
     PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
     ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PushPartitionLogItem,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
+    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
+    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
     RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
     SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
     SecretUsageRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
@@ -7135,9 +7134,10 @@ impl InMemoryStore {
         partition_count: u32,
     ) -> Result<(usize, BTreeMap<String, u32>)> {
         let mut guard = self.write()?;
-        let (conn_kind, pv, max_attempts) = {
+        let (conn_id, conn_kind, pv, max_attempts) = {
             let ctx = guard.resolve_pipeline_execution_context(pipeline_id)?;
             (
+                ctx.connection.id,
                 ctx.connection.kind.clone(),
                 ctx.policy_version.clone(),
                 ctx.pipeline.retry_max_attempts,
@@ -7146,6 +7146,8 @@ impl InMemoryStore {
         let run_id = Uuid::new_v4();
         let planned = guard.plan_and_index_run_partitions(
             run_id,
+            conn_id,
+            None,
             &conn_kind,
             &pv,
             partition_count,
@@ -47099,7 +47101,16 @@ mod tests {
 
         let mut guard = store.write().expect("write store");
         let planned = guard
-            .plan_and_index_run_partitions(Uuid::new_v4(), "mssql-bak", &pv, 2, 3, Some(&selected))
+            .plan_and_index_run_partitions(
+                Uuid::new_v4(),
+                Uuid::new_v4(),
+                None,
+                "mssql-bak",
+                &pv,
+                2,
+                3,
+                Some(&selected),
+            )
             .expect("plan partitions");
 
         let expected = BTreeMap::from([
