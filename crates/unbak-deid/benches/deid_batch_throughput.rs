@@ -1408,24 +1408,153 @@ async fn build_regex_mask_multi_rule_transform(
         .expect("build regex_mask multi-rule transform")
 }
 
+fn build_multi_override_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "multi_override_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Int64, false),
+            col_meta(1, "bucket", LogicalType::Int64, false),
+            col_meta(2, "ssn", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Int64, false),
+        Field::new("bucket", DataType::Int64, false),
+        Field::new("ssn", DataType::Utf8, false),
+    ]));
+
+    let patient_ids: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(100_000 + i).expect("i64"))
+        .collect();
+    // 20 buckets (0..20): each `bucket = k` matches 5% of rows (disjoint sparse),
+    // and each `bucket >= k` for k in 1..=8 matches 60%-95% of rows (overlapping dense).
+    let buckets: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(i % 20).expect("i64"))
+        .collect();
+    let ssns: Vec<String> = (0..rows)
+        .map(|i| {
+            format!(
+                "{:03}-{:02}-{:04}",
+                (i % 899) + 100,
+                (i % 89) + 10,
+                i % 10_000
+            )
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(patient_ids)),
+            Arc::new(Int64Array::from(buckets)),
+            Arc::new(StringArray::from(ssns)),
+        ],
+    )
+    .expect("multi_override bench batch");
+
+    (meta, batch)
+}
+
+async fn build_multi_override_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    override_count: usize,
+    dense_overlapping: bool,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let mask_chars = ['*', '#', 'X', '9', '@', '%', '&', '?'];
+    let mut row_rules = Vec::with_capacity(override_count);
+    for idx in 0..override_count {
+        let pred_expr = if dense_overlapping {
+            // bucket >= (idx + 1) matches 95%, 90%, ..., 60% of rows (dense & overlapping).
+            format!("bucket >= {}", idx + 1)
+        } else {
+            // bucket = idx matches 5% of rows each (disjoint & sparse).
+            format!("bucket = {idx}")
+        };
+        let mask_char = mask_chars[idx % mask_chars.len()];
+        let keep_last = (idx % 4) + 1;
+        row_rules.push(RowRule::ConditionalColumn {
+            when: RowPredicate::parse(&pred_expr).expect("multi_override pred"),
+            column: "ssn".to_owned(),
+            rule: ColumnRule::Redact {
+                mask_char,
+                keep_last,
+            },
+        });
+    }
+
+    let policy = PolicySpec {
+        subsetting: None,
+        id: format!(
+            "pol-bench-multi-override-{}-{override_count}",
+            if dense_overlapping { "dense" } else { "sparse" }
+        ),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id,
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                ColumnPolicy::new("bucket", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "ssn",
+                    ColumnRule::Redact {
+                        mask_char: '0',
+                        keep_last: 4,
+                    },
+                ),
+            ],
+            row_rules,
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::Public),
+        ("bucket".to_owned(), ClassificationLabel::Public),
+        ("ssn".to_owned(), ClassificationLabel::PhiDirect),
+    ]);
+
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build multi_override transform")
+}
+
 fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {
     for _ in 0..WARMUP_ITERS {
         let out = transform.apply(batch.clone()).expect("warmup apply");
         black_box(out);
     }
 
-    let start = Instant::now();
+    let mut iter_secs = Vec::with_capacity(BENCH_ITERS);
     for _ in 0..BENCH_ITERS {
+        let start = Instant::now();
         let out = transform.apply(batch.clone()).expect("bench apply");
         black_box(out);
+        iter_secs.push(start.elapsed().as_secs_f64());
     }
-    let elapsed = start.elapsed();
+    let total_secs: f64 = iter_secs.iter().sum();
+    iter_secs.sort_by(f64::total_cmp);
+    let median_secs = iter_secs[iter_secs.len() / 2];
+    let rows = batch.num_rows() as f64;
     let total_rows = (batch.num_rows() * BENCH_ITERS) as f64;
-    let avg_batch_ms = (elapsed.as_secs_f64() * 1000.0) / BENCH_ITERS as f64;
-    let rows_per_sec = total_rows / elapsed.as_secs_f64();
-    let us_per_row = (elapsed.as_secs_f64() * 1_000_000.0) / total_rows;
+    let median_batch_ms = median_secs * 1000.0;
+    let avg_batch_ms = (total_secs * 1000.0) / BENCH_ITERS as f64;
+    let rows_per_sec = rows / median_secs;
+    let us_per_row = (total_secs * 1_000_000.0) / total_rows;
     println!(
-        "{label:<44} avg_batch_ms={avg_batch_ms:>7.3}  us_per_row={us_per_row:>6.2}  throughput_rows_per_sec={rows_per_sec:>10.1}"
+        "{label:<44} median_batch_ms={median_batch_ms:>7.3}  avg_batch_ms={avg_batch_ms:>7.3}  us_per_row={us_per_row:>6.2}  throughput_rows_per_sec={rows_per_sec:>10.1}"
     );
 }
 
@@ -1620,5 +1749,22 @@ fn main() {
             &t_rm_multi,
             &batch_rm_multi,
         );
+
+        // 8. Multi-override single-column workloads (K = 1, 4, 8; disjoint sparse & overlapping dense).
+        let (meta_mo, batch_mo) = build_multi_override_batch(ROWS_PER_BATCH);
+        for k in [1_usize, 4, 8] {
+            let t_sparse = build_multi_override_transform(&meta_mo, &keys, k, false).await;
+            bench_scenario(
+                &format!("multi_override_disjoint_sparse_k{k}"),
+                &t_sparse,
+                &batch_mo,
+            );
+            let t_dense = build_multi_override_transform(&meta_mo, &keys, k, true).await;
+            bench_scenario(
+                &format!("multi_override_overlapping_dense_k{k}"),
+                &t_dense,
+                &batch_mo,
+            );
+        }
     });
 }
