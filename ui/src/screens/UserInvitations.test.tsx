@@ -205,4 +205,168 @@ describe('Email invitations, activation, and password reset flows', () => {
     expect(await screen.findByRole('heading', { name: /password updated/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /sign in with new password/i })).toBeInTheDocument();
   });
+
+  it('shows loading, 503 Server unreachable alert with Retry, preserves typed passwords, and recovers on InviteActivationScreen', async () => {
+    const user = userEvent.setup();
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => {
+      releaseInitial = resolve;
+    });
+    let failKeys = true;
+    let pqcKeyCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, async () => {
+        pqcKeyCalls += 1;
+        if (pqcKeyCalls === 1) {
+          await initialGate;
+        }
+        if (failKeys) {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-invite-recovered',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-invite-recovered',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /activation security status/i });
+    expect(statusRegion).toHaveClass('bg-slate-50');
+    expect(within(statusRegion).getByRole('status')).toHaveTextContent(
+      /connecting to unbak-server/i,
+    );
+    expect(statusRegion).toHaveTextContent(/preparing encrypted account activation/i);
+
+    await screen.findByText(/elena\.rostova@acme\.io/i);
+    expect(screen.getByRole('button', { name: /activate account & sign in/i })).toBeDisabled();
+
+    releaseInitial();
+
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(statusRegion).toHaveClass('bg-rose-50');
+    expect(screen.getByRole('button', { name: /activate account & sign in/i })).toBeDisabled();
+
+    // Enter passwords while server is unreachable; Retry must preserve them.
+    const newPasswordInput = screen.getByLabelText(/^new password$/i);
+    const confirmPasswordInput = screen.getByLabelText(/^confirm password$/i);
+    await user.click(newPasswordInput);
+    await user.paste('ElenaStrongPass!2026');
+    await user.click(confirmPasswordInput);
+    await user.paste('ElenaStrongPass!2026');
+
+    failKeys = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveClass('bg-emerald-50');
+    });
+    expect(statusRegion).toHaveTextContent(
+      /password encrypted with ml-kem-768 before leaving your browser/i,
+    );
+    expect(screen.getByRole('button', { name: /activate account & sign in/i })).toBeEnabled();
+    expect(newPasswordInput).toHaveValue('ElenaStrongPass!2026');
+    expect(confirmPasswordInput).toHaveValue('ElenaStrongPass!2026');
+    expect(pqcKeyCalls).toBe(2);
+  });
+
+  it('shows loading, 503 Server unreachable alert with Retry, preserves typed passwords, and recovers on PasswordResetScreen', async () => {
+    const user = userEvent.setup();
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => {
+      releaseInitial = resolve;
+    });
+    let failKeys = true;
+    let pqcKeyCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, async () => {
+        pqcKeyCalls += 1;
+        if (pqcKeyCalls === 1) {
+          await initialGate;
+        }
+        if (failKeys) {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-reset-recovered',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-reset-recovered',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    window.history.pushState({}, '', '/reset-password/unbak_rst_seed_casey_demo');
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /password reset security status/i });
+    expect(statusRegion).toHaveClass('bg-slate-50');
+    expect(within(statusRegion).getByRole('status')).toHaveTextContent(
+      /connecting to unbak-server/i,
+    );
+    expect(statusRegion).toHaveTextContent(/preparing encrypted password reset/i);
+
+    await screen.findByRole('form', { name: /confirm password reset/i });
+    expect(screen.getByRole('button', { name: /update password/i })).toBeDisabled();
+
+    releaseInitial();
+
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(statusRegion).toHaveClass('bg-rose-50');
+    expect(screen.getByRole('button', { name: /update password/i })).toBeDisabled();
+
+    // Enter passwords while server is unreachable; Retry must preserve them.
+    const newPasswordInput = screen.getByLabelText(/^new password$/i);
+    const confirmPasswordInput = screen.getByLabelText(/^confirm password$/i);
+    await user.click(newPasswordInput);
+    await user.paste('CaseyResetPass!2026');
+    await user.click(confirmPasswordInput);
+    await user.paste('CaseyResetPass!2026');
+
+    failKeys = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveClass('bg-emerald-50');
+    });
+    expect(statusRegion).toHaveTextContent(
+      /new password encrypted with ml-kem-768 before transmission/i,
+    );
+    expect(screen.getByRole('button', { name: /update password/i })).toBeEnabled();
+    expect(newPasswordInput).toHaveValue('CaseyResetPass!2026');
+    expect(confirmPasswordInput).toHaveValue('CaseyResetPass!2026');
+    expect(pqcKeyCalls).toBe(2);
+  });
 });

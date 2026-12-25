@@ -1,13 +1,5 @@
 import { useState, type SubmitEvent } from 'react';
-import {
-  AlertTriangle,
-  ArrowLeft,
-  CheckCircle2,
-  KeyRound,
-  Loader2,
-  Mail,
-  Shield,
-} from 'lucide-react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, Loader2, Mail, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useAcceptInvitation, useValidateInvitation } from '../api/hooks';
 import { usePqcKeys } from '../api/pqcKeys';
@@ -19,7 +11,7 @@ import {
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
-import { SecureContextBanner } from '../components/SecureContextBanner';
+import { PqcKeyStatusBanner } from '../components/PqcKeyStatusBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { formatRoleLabel, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
@@ -37,7 +29,7 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
   const { activateSession } = useSession();
   const inviteQuery = useValidateInvitation(token);
   const acceptMutation = useAcceptInvitation();
-  const pqcKeysQuery = usePqcKeys({ retry: false });
+  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true, retry: false });
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -50,7 +42,8 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
   const webCryptoAvailable = isWebCryptoAvailable();
   const kemKey = pqcKeysQuery.data?.credential_kem;
   const invite = inviteQuery.data;
-  const canSubmit = webCryptoAvailable && Boolean(kemKey) && Boolean(invite) && !pending;
+  const canSubmit =
+    webCryptoAvailable && Boolean(kemKey) && !pqcKeysQuery.isError && Boolean(invite) && !pending;
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -113,7 +106,17 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
           </div>
         </div>
 
-        {!webCryptoAvailable && <SecureContextBanner ariaLabel="Activation security status" />}
+        <PqcKeyStatusBanner
+          ariaLabel="Activation security status"
+          webCryptoAvailable={webCryptoAvailable}
+          isError={pqcKeysQuery.isError}
+          error={pqcKeysQuery.error}
+          isRetrying={pqcKeysQuery.isFetching}
+          onRetry={() => void pqcKeysQuery.refetch()}
+          kemKey={kemKey}
+          readyLabel="Password encrypted with ML-KEM-768 before leaving your browser."
+          loadingLabel="Preparing encrypted account activation…"
+        />
 
         {inviteQuery.isLoading ? (
           <section
@@ -186,13 +189,6 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
                 Invitation expires {formatTimestamp(invite.expires_at)}.
               </p>
             </div>
-
-            {kemKey && (
-              <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Password encrypted with ML-KEM-768 before leaving your browser.</span>
-              </div>
-            )}
 
             <FormField
               id="invite-password"
