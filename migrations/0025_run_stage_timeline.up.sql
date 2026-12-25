@@ -1,6 +1,6 @@
--- Migration 0024: Add stage timeline timestamps, topological wave order, and
+-- Migration 0025: Add stage timeline timestamps, topological wave order, and
 -- bounded per-attempt execution history to runs and run_partitions.
--- Reversible via 0024_run_stage_timeline.down.sql.
+-- Reversible via 0025_run_stage_timeline.down.sql.
 
 ALTER TABLE runs
     ADD COLUMN IF NOT EXISTS commit_started_at TIMESTAMPTZ,

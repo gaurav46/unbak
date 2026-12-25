@@ -1,4 +1,4 @@
--- Reverse migration 0024: drop stage timeline columns from runs and run_partitions.
+-- Reverse migration 0025: drop stage timeline columns from runs and run_partitions.
 
 ALTER TABLE run_partitions
     DROP COLUMN IF EXISTS attempt_history,

@@ -113,6 +113,7 @@ async fn run_benchmark() {
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
+                clear_only: false,
             })
             .expect("seed historical run");
     }
@@ -279,6 +280,7 @@ async fn run_high_history_benchmark() {
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
+                clear_only: false,
             })
             .expect("seed high-history run");
     }

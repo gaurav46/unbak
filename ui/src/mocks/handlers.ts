@@ -29,6 +29,7 @@ import {
   normalizeRowOverride,
 } from '../lib/transformParams';
 import type {
+  AcceptInvitationRequest,
   AbortRunRequest,
   ApiTokenStatus,
   ApiTokenSummary,
@@ -44,18 +45,21 @@ import type {
   ColumnAction,
   ColumnPreviewResult,
   ComplianceReport,
+  ConfirmPasswordResetRequest,
   ConnectionTestResponse,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
   CreateNotificationChannelRequest,
   CreatePipelineRequest,
+  CreatePipelineTagRequest,
   CreatePolicyRequest,
   CreatePolicyVersionRequest,
   CreateRoleRequest,
   CreateSecretRequest,
   CreateSinkRequest,
   CreateTransformPresetRequest,
+  CreateUserInvitationRequest,
   CreateUserRequest,
   DeleteSampleDatasetResponse,
   DiscoveryJob,
@@ -70,6 +74,8 @@ import type {
   PipelineSyncRunPoint,
   PipelineSyncSummaryResponse,
   PipelineTableFreshness,
+  PipelineTag,
+  PipelineTagColor,
   PolicyColumnRule,
   TableSyncStatus,
   PolicyDefinition,
@@ -99,6 +105,8 @@ import type {
   ResetPasswordRequest,
   ApplyDriftColumnOverride,
   ApplySchemaChangesToDraftRequest,
+  DriftPreviewRow,
+  PreviewSchemaChangesForDraftRequest,
   ResolveSchemaChangeRequest,
   RetryFailedPartitionsRequest,
   ReviewClassificationRequest,
@@ -113,11 +121,16 @@ import type {
   SecretRef,
   SecretUsageRef,
   SensitivityRecommendationGroup,
+  ClearPipelineRequest,
   StartRunRequest,
   SubsetEstimateProvenance,
   SubsetEstimateRole,
   TablePrivacySummary,
   TableSubsetEstimate,
+  TestNotificationChannelDraftRequest,
+  TestNotificationChannelDraftResponse,
+  TestWorkspaceSmtpSettingsRequest,
+  TestWorkspaceSmtpSettingsResponse,
   TestConnectionRequest,
   TestSinkRequest,
   TransformParams,
@@ -128,6 +141,7 @@ import type {
   UpdateNotificationChannelRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
+  UpdatePipelineTagRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
   UpdateSecretRequest,
@@ -135,6 +149,7 @@ import type {
   UpdateTransformPresetRequest,
   UpdateUserRequest,
   UpdateWorkspaceSmtpSettingsRequest,
+  RequestPasswordResetRequest,
   UserProfile,
   WorkerFleetStatus,
   WorkerStatus,
@@ -162,6 +177,7 @@ import {
   definitionHash,
   ensureMockPqc,
   GENESIS_AUDIT_HASH,
+  getLowerEnvForbiddenActions,
   hasFullAdminPermissions,
   MOCK_ID_KIND,
   nextAuditId,
@@ -171,6 +187,7 @@ import {
   recommendedV1Action,
   resolveEffectivePermissions,
   toProfile,
+  toPublicInvitation,
   validatePolicyDefinition,
   validateTransformParams,
   type MockPqcKeyRuntime,
@@ -683,6 +700,8 @@ const badRequest = (detail: string) =>
   new MockHttpError(400, 'bad_request', `bad request: ${detail}`);
 const validation = (detail: string) =>
   new MockHttpError(422, 'validation_error', `validation error: ${detail}`);
+const invalidRowFilter = (detail: string) =>
+  new MockHttpError(422, 'invalid_row_filter', `invalid row filter: ${detail}`);
 
 function validateMockRulePack(
   name: string,
@@ -734,6 +753,25 @@ function validateMockRulePack(
       throw badRequest(`rule \`${id}\`: invalid regex pattern: ${msg}`);
     }
   }
+}
+
+function resolveMockPipelineTags(mockState: MockState, tagIds: readonly string[]): PipelineTag[] {
+  const uniqueIds = Array.from(new Set(tagIds));
+  if (uniqueIds.length > 10) {
+    throw validation('a pipeline can have at most 10 tags');
+  }
+  const resolved: PipelineTag[] = [];
+  for (const id of uniqueIds) {
+    const found = mockState.pipelineTags.find((t) => t.id === id);
+    if (!found) {
+      throw notFound('pipeline_tag', id);
+    }
+    resolved.push({ ...found });
+  }
+  resolved.sort(
+    (a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.id.localeCompare(b.id),
+  );
+  return resolved;
 }
 
 function filterMockAuditEntries(url: URL) {
@@ -2114,9 +2152,12 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
   const next = run.partitions.find((p) => p.status !== 'completed');
   if (next) {
     const idx = run.partitions.indexOf(next);
-    const rows = 25_000 + idx * 1_250;
+    const isClearOnly = Boolean(run.clear_only);
+    const rows = isClearOnly ? 0 : 25_000 + idx * 1_250;
+    const rowsOut = isClearOnly ? 0 : rows - 40;
+    const bytesWritten = isClearOnly ? 0 : rows * 96;
     const finishedMs = Date.now();
-    const durationMs = 18_000 + idx * 4_500;
+    const durationMs = isClearOnly ? 1_200 + idx * 400 : 18_000 + idx * 4_500;
     const startedMs = next.started_at ? Date.parse(next.started_at) : finishedMs - durationMs;
     const workerId = idx % 2 === 0 ? 'worker-prod-east-1' : 'worker-prod-east-2';
     next.status = 'completed';
@@ -2162,13 +2203,13 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
     next.write_manifest = {
       partition_id: next.partition_id,
       rows_in: rows,
-      rows_out: rows - 40,
-      bytes_written: rows * 96,
-      artifact_ids: [`part-${next.partition_id}`],
+      rows_out: rowsOut,
+      bytes_written: bytesWritten,
+      artifact_ids: isClearOnly ? [] : [`part-${next.partition_id}`],
     };
     run.rows_in += rows;
-    run.rows_out += rows - 40;
-    run.bytes_written += rows * 96;
+    run.rows_out += rowsOut;
+    run.bytes_written += bytesWritten;
     run.partitions_total = run.partitions.length;
     run.partitions_completed = run.partitions.filter((p) => p.status === 'completed').length;
     return 'progressed';
@@ -2181,13 +2222,18 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
   const commitStartMs = Math.min(commitEndMs, Math.max(lastPartEndMs, commitEndMs - 4_000));
   run.status = 'committed';
   run.data_committed = true;
-  run.commit_id = `commit-${run.id.slice(-6)}`;
+  run.commit_id = `${run.clear_only ? 'clear' : 'commit'}-${run.id.slice(-6)}`;
   run.commit_started_at = run.commit_started_at ?? new Date(commitStartMs).toISOString();
   run.commit_finished_at = new Date(commitEndMs).toISOString();
   let runEndMs = commitEndMs;
   const pipeline = state.pipelines.find((p) => p.id === run.pipeline_id);
   const pv = state.policyVersions.find((v) => v.id === run.policy_version_id);
-  if (pipeline && run.post_job_results.length === 0 && pipeline.post_job_scripts.length > 0) {
+  if (
+    !run.clear_only &&
+    pipeline &&
+    run.post_job_results.length === 0 &&
+    pipeline.post_job_scripts.length > 0
+  ) {
     const sink = state.sinks.find((s) => s.id === pipeline.sink_id);
     const destinationKind = sink?.kind ?? 'clickhouse';
     run.post_job_started_at = new Date(commitEndMs).toISOString();
@@ -2647,6 +2693,53 @@ function computeMockSubsetEstimate(
     tables,
     caveats,
   };
+}
+
+/**
+ * Mirrors `prefers_fake_in_lower_env` in `crates/unbak-server/src/privacy.rs`.
+ */
+function prefersFakeInLowerEnv(columnName: string): boolean {
+  const lower = columnName.trim().toLowerCase();
+  return (
+    lower.includes('email') ||
+    lower.includes('first_name') ||
+    lower.includes('last_name') ||
+    lower.includes('full_name') ||
+    lower === 'name' ||
+    lower.endsWith('_name') ||
+    lower.includes('address') ||
+    lower.includes('street') ||
+    lower.includes('city')
+  );
+}
+
+/**
+ * Mirrors `resolve_recommended_action` in `crates/unbak-server/src/privacy.rs` and
+ * deny-by-default unclassified handling in `crates/unbak-server/src/store_memory.rs`.
+ */
+function resolveMockDriftDefaultAction(
+  label: ClassificationLabel | null,
+  logicalType: string,
+  columnName: string,
+  environment: PolicyEnvironment,
+): ColumnAction {
+  if (!label) return 'drop';
+  if (label === 'public') return 'keep';
+  if (label === 'secret' || label === 'free_text_possible_phi') return 'drop';
+  if (label === 'phi.direct') return 'tokenize';
+  if (label === 'pii') {
+    if (environment === 'lower-env' && prefersFakeInLowerEnv(columnName)) {
+      return 'fake';
+    }
+    return 'tokenize';
+  }
+  if (label === 'phi.quasi') {
+    const lowerType = logicalType.trim().toLowerCase();
+    return lowerType.includes('date') || lowerType.includes('timestamp')
+      ? 'date_shift'
+      : 'generalize';
+  }
+  return 'redact';
 }
 
 export const handlers: HttpHandler[] = [
@@ -3189,6 +3282,379 @@ export const handlers: HttpHandler[] = [
     });
     return { revoked_count: revokedCount };
   }),
+  // --- user invitations & self-service password reset -----------------------------------------
+  route('get', '/users/invitations', ({ caller }) => {
+    requirePermission(caller, 'users:manage');
+    return {
+      invitations: [...state.invitations]
+        .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+        .map(toPublicInvitation),
+      smtp_configured: state.smtpSettings.configured,
+      default_expiry_hours: 72,
+    };
+  }),
+  route(
+    'post',
+    '/users/invitations',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'users:manage');
+      const body = await jsonBody<CreateUserInvitationRequest>(request);
+      const email = body.email?.trim().toLowerCase() ?? '';
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        throw validation('email must be a valid email address');
+      }
+      const displayName = body.display_name?.trim() ?? '';
+      if (!displayName) throw validation('display_name must be non-empty');
+      const username = body.username?.trim() ?? '';
+      if (!/^[A-Za-z0-9._-]{2,64}$/.test(username)) {
+        throw validation('username must be 2–64 ASCII letters, digits, `.`, `_`, or `-`');
+      }
+      if (state.users.some((u) => u.username === username)) {
+        throw conflict(`username \`${username}\` already exists`);
+      }
+      if (
+        state.invitations.some(
+          (inv) =>
+            inv.status === 'pending' &&
+            Date.parse(inv.expires_at) > Date.now() &&
+            (inv.username === username || inv.email === email),
+        )
+      ) {
+        throw conflict('a pending invitation already exists for that email or username');
+      }
+      const roles = validateRolesList(body.roles ?? []);
+      const overrides = validateOverrides(body.permission_overrides ?? []);
+      const grantedPerms = resolveEffectivePermissions(roles, overrides, state.roles);
+      requirePermissionSubset(
+        delegablePermissionsFor(caller.permissions),
+        grantedPerms,
+        'privilege escalation blocked: cannot invite a user with permissions you do not hold',
+      );
+      const hours = body.expires_in_hours ?? 72;
+      if (hours < 1 || hours > 168) {
+        throw validation('expires_in_hours must be between 1 and 168');
+      }
+      const id = nextMockId(MOCK_ID_KIND.user);
+      const rawToken = `unbak_inv_${id.replace(/-/g, '')}.${Math.random().toString(36).slice(2, 14)}`;
+      const nowIso = new Date().toISOString();
+      const expiresAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+      const smtpActive = state.smtpSettings.configured;
+      const inv = {
+        id,
+        email,
+        display_name: displayName,
+        username,
+        roles,
+        permission_overrides: overrides,
+        status: 'pending' as const,
+        delivery_status: smtpActive ? ('email_sent' as const) : ('manual_link' as const),
+        delivery_error: null,
+        invited_by: caller.id,
+        invited_by_username: caller.username,
+        created_at: nowIso,
+        expires_at: expiresAt,
+        redeemed_at: null,
+        revoked_at: null,
+        last_sent_at: smtpActive ? nowIso : null,
+        raw_token: rawToken,
+      };
+      state.invitations.unshift(inv);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'user.invitation.create',
+        resource_kind: 'user_invitation',
+        resource_id: id,
+        metadata: {
+          email,
+          username,
+          roles,
+          delivery_status: inv.delivery_status,
+        },
+      });
+      return {
+        invitation: toPublicInvitation(inv),
+        invite_path: `/invite/${rawToken}`,
+        smtp_configured: smtpActive,
+      };
+    },
+    { status: 201 },
+  ),
+  route('post', '/users/invitations/{id}/resend', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const id = params.id ?? '';
+    const inv = state.invitations.find((item) => item.id === id);
+    if (!inv) throw notFound('invitation', id);
+    if (inv.status !== 'pending') {
+      throw conflict(`cannot resend invitation in status \`${inv.status}\``);
+    }
+    const rawToken = `unbak_inv_${inv.id.replace(/-/g, '')}.${Math.random().toString(36).slice(2, 14)}`;
+    const nowIso = new Date().toISOString();
+    inv.raw_token = rawToken;
+    inv.expires_at = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
+    inv.delivery_status = state.smtpSettings.configured ? 'email_sent' : 'manual_link';
+    inv.delivery_error = null;
+    inv.last_sent_at = state.smtpSettings.configured ? nowIso : null;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'user.invitation.resend',
+      resource_kind: 'user_invitation',
+      resource_id: inv.id,
+      metadata: {
+        email: inv.email,
+        username: inv.username,
+        delivery_status: inv.delivery_status,
+      },
+    });
+    return {
+      invitation: toPublicInvitation(inv),
+      invite_path: `/invite/${rawToken}`,
+      smtp_configured: state.smtpSettings.configured,
+    };
+  }),
+  route('post', '/users/invitations/{id}/revoke', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const id = params.id ?? '';
+    const inv = state.invitations.find((item) => item.id === id);
+    if (!inv) throw notFound('invitation', id);
+    if (inv.status !== 'pending') {
+      throw conflict(`cannot revoke invitation in status \`${inv.status}\``);
+    }
+    inv.status = 'revoked';
+    inv.revoked_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'user.invitation.revoke',
+      resource_kind: 'user_invitation',
+      resource_id: inv.id,
+      metadata: { email: inv.email, username: inv.username },
+    });
+    return { invitation: toPublicInvitation(inv) };
+  }),
+  route(
+    'get',
+    '/invitations/{token}',
+    ({ params }) => {
+      const token = params.token ?? '';
+      const inv = state.invitations.find((item) => item.raw_token === token);
+      if (!inv) throw notFound('invitation', 'token');
+      if (inv.status === 'revoked') throw conflict('this invitation has been revoked');
+      if (inv.status === 'redeemed') throw conflict('this invitation has already been redeemed');
+      if (Date.parse(inv.expires_at) <= Date.now()) {
+        throw conflict('this invitation has expired');
+      }
+      return {
+        valid: true,
+        invitation_id: inv.id,
+        email: inv.email,
+        display_name: inv.display_name,
+        username: inv.username,
+        roles: [...inv.roles],
+        invited_by_username: inv.invited_by_username,
+        expires_at: inv.expires_at,
+      };
+    },
+    { public: true },
+  ),
+  route(
+    'post',
+    '/invitations/{token}/accept',
+    async ({ params, request }) => {
+      const token = params.token ?? '';
+      const inv = state.invitations.find((item) => item.raw_token === token);
+      if (!inv) throw notFound('invitation', 'token');
+      if (inv.status !== 'pending' || Date.parse(inv.expires_at) <= Date.now()) {
+        throw conflict('invitation is no longer valid');
+      }
+      const body = await jsonBody<AcceptInvitationRequest>(request);
+      const { password, transport } = await resolvePasswordInput(
+        `auth.invite.accept:${inv.id}`,
+        body.pqc_encrypted_password,
+        body.password,
+      );
+      if (password.length < 8 || password.length > 256) {
+        throw validation('password must be between 8 and 256 characters');
+      }
+      if (state.users.some((u) => u.username === inv.username)) {
+        throw conflict(`username \`${inv.username}\` already exists`);
+      }
+      const nowIso = new Date().toISOString();
+      const created = {
+        id: nextMockId(MOCK_ID_KIND.user),
+        username: inv.username,
+        display_name: inv.display_name,
+        email: inv.email,
+        roles: [...inv.roles],
+        permission_overrides: inv.permission_overrides.map((ov) => ({ ...ov })),
+        active: true,
+        created_at: nowIso,
+        password,
+      };
+      state.users.push(created);
+      inv.status = 'redeemed';
+      inv.redeemed_at = nowIso;
+
+      const accessToken = `unbak_pqt_mock_${created.username}_${state.tokens.size + 1}`;
+      state.tokens.set(accessToken, created.id);
+      const expiresAt = new Date(Date.now() + 12 * 3600 * 1000).toISOString();
+      registerMockInteractiveSession(accessToken, created.id, {
+        device: 'Chrome 134 on macOS',
+        clientIp: '10.24.8.14',
+        expiresAt,
+      });
+      const profile = toProfile(created, state);
+      await appendMockAuditEntry(state, {
+        actor_id: profile.id,
+        actor_role: primaryRoleOf(profile),
+        action: 'user.invitation.redeem',
+        resource_kind: 'user_invitation',
+        resource_id: inv.id,
+        metadata: {
+          username: profile.username,
+          email: inv.email,
+          transport_crypto: transport,
+        },
+      });
+      return {
+        access_token: accessToken,
+        token_type: 'Bearer',
+        expires_at: expiresAt,
+        pqc_transport: transport,
+        token_signature_algorithm: PQC_SIG_ALGORITHM,
+        user: profile,
+      };
+    },
+    { public: true },
+  ),
+  route(
+    'get',
+    '/auth/password-reset/status',
+    () => ({
+      smtp_configured: state.smtpSettings.configured,
+    }),
+    { public: true },
+  ),
+  route(
+    'post',
+    '/auth/password-reset/request',
+    async ({ request }) => {
+      const body = await jsonBody<RequestPasswordResetRequest>(request);
+      const identifier = body.identifier?.trim().toLowerCase() ?? '';
+      if (!identifier) {
+        throw validation('identifier must be non-empty');
+      }
+      if (!state.smtpSettings.configured) {
+        return {
+          accepted: false,
+          smtp_configured: false,
+          message:
+            'Self-service password reset is unavailable because workspace SMTP is not configured. Contact your workspace administrator to reset your password.',
+        };
+      }
+      const matched = state.users.find(
+        (u) =>
+          u.active &&
+          (u.username.toLowerCase() === identifier ||
+            (u.email?.toLowerCase() ?? '') === identifier),
+      );
+      if (matched && matched.email) {
+        const id = nextMockId(MOCK_ID_KIND.user);
+        const rawToken = `unbak_rst_${id.replace(/-/g, '')}.${Math.random().toString(36).slice(2, 14)}`;
+        state.passwordResets.push({
+          id,
+          user_id: matched.id,
+          username: matched.username,
+          display_name: matched.display_name,
+          expires_at: new Date(Date.now() + 3600 * 1000).toISOString(),
+          used_at: null,
+          raw_token: rawToken,
+        });
+        await appendMockAuditEntry(state, {
+          actor_id: matched.id,
+          actor_role: primaryRoleOf(toProfile(matched, state)),
+          action: 'auth.password_reset.request',
+          resource_kind: 'user',
+          resource_id: matched.id,
+          metadata: { username: matched.username },
+        });
+      }
+      return {
+        accepted: true,
+        smtp_configured: true,
+        message:
+          'If an active account with a verified email matches that identifier, a password reset link has been sent.',
+      };
+    },
+    { public: true },
+  ),
+  route(
+    'get',
+    '/auth/password-reset/{token}',
+    ({ params }) => {
+      const token = params.token ?? '';
+      const reset = state.passwordResets.find((item) => item.raw_token === token);
+      if (!reset) throw notFound('password_reset', 'token');
+      if (reset.used_at || Date.parse(reset.expires_at) <= Date.now()) {
+        throw conflict('this password reset link is expired or has already been used');
+      }
+      return {
+        valid: true,
+        reset_id: reset.id,
+        username: reset.username,
+        display_name: reset.display_name,
+        expires_at: reset.expires_at,
+      };
+    },
+    { public: true },
+  ),
+  route(
+    'post',
+    '/auth/password-reset/{token}/confirm',
+    async ({ params, request }) => {
+      const token = params.token ?? '';
+      const reset = state.passwordResets.find((item) => item.raw_token === token);
+      if (!reset) throw notFound('password_reset', 'token');
+      if (reset.used_at || Date.parse(reset.expires_at) <= Date.now()) {
+        throw conflict('this password reset link is expired or has already been used');
+      }
+      const body = await jsonBody<ConfirmPasswordResetRequest>(request);
+      const { password, transport } = await resolvePasswordInput(
+        `auth.password-reset.confirm:${reset.id}`,
+        body.pqc_encrypted_password,
+        body.password,
+      );
+      if (password.length < 8 || password.length > 256) {
+        throw validation('password must be between 8 and 256 characters');
+      }
+      const user = state.users.find((u) => u.id === reset.user_id);
+      if (!user || !user.active) {
+        throw conflict('account is inactive or no longer exists');
+      }
+      user.password = password;
+      reset.used_at = new Date().toISOString();
+      const revoked = revokeUserTokens(user.id, true).total;
+      await appendMockAuditEntry(state, {
+        actor_id: user.id,
+        actor_role: primaryRoleOf(toProfile(user, state)),
+        action: 'auth.password_reset.confirm',
+        resource_kind: 'user',
+        resource_id: user.id,
+        metadata: {
+          username: user.username,
+          revoked_sessions: revoked,
+          transport_crypto: transport,
+        },
+      });
+      return {
+        reset: true,
+        username: user.username,
+        revoked_sessions: revoked,
+      };
+    },
+    { public: true },
+  ),
 
   // --- permissions, users & roles (Admin RBAC) ------------------------------------------------
   route('get', '/permissions', () => [...PERMISSION_CATALOG]),
@@ -3229,10 +3695,16 @@ export const handlers: HttpHandler[] = [
         grantedPerms,
         'privilege escalation blocked: cannot grant permissions you do not hold',
       );
+      const rawEmail = body.email?.trim() ?? '';
+      const normalizedEmail = rawEmail ? rawEmail.toLowerCase() : null;
+      if (normalizedEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+        throw validation('email must be a valid email address');
+      }
       const created = {
         id: nextMockId(MOCK_ID_KIND.user),
         username,
         display_name: displayName,
+        email: normalizedEmail,
         roles,
         permission_overrides: overrides,
         active: true,
@@ -3343,6 +3815,18 @@ export const handlers: HttpHandler[] = [
     if (body.display_name !== undefined && body.display_name !== null) {
       if (!body.display_name.trim()) throw validation('display_name must be non-empty');
       existing.display_name = body.display_name.trim();
+    }
+    if (body.email !== undefined && body.email !== null) {
+      const trimmed = body.email.trim();
+      if (!trimmed) {
+        existing.email = null;
+      } else {
+        const normalized = trimmed.toLowerCase();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalized)) {
+          throw validation('email must be a valid email address');
+        }
+        existing.email = normalized;
+      }
     }
     existing.active = nextActive;
     existing.roles = nextRoles;
@@ -6078,7 +6562,7 @@ export const handlers: HttpHandler[] = [
       throw validation('reason exceeds maximum length of 1024 bytes');
     }
     if (body.row_filter && body.row_filter.length > 1024) {
-      throw validation('row_filter exceeds maximum length of 1024 bytes');
+      throw invalidRowFilter('row_filter exceeds maximum length of 1024 bytes');
     }
     if (body.use_unmasked) {
       requirePermission(caller, 'samples:unmask');
@@ -6092,7 +6576,7 @@ export const handlers: HttpHandler[] = [
         ? compileMockRowPredicate(body.row_filter.trim())
         : null;
     if (parsedRowFilter && 'error' in parsedRowFilter) {
-      throw validation(`Invalid row_filter predicate: ${parsedRowFilter.error}`);
+      throw invalidRowFilter(`invalid row_filter predicate: ${parsedRowFilter.error}`);
     }
 
     const policy = findPolicy(params.id ?? '');
@@ -6581,15 +7065,22 @@ export const handlers: HttpHandler[] = [
     const catalogTables = catalog?.tables ?? [];
     const tableRules = new Map<
       string,
-      Map<string, { action: ColumnAction; classification: ClassificationLabel | null }>
+      Map<
+        string,
+        { action: ColumnAction; classification: ClassificationLabel | null; comment: string | null }
+      >
     >();
     for (const t of resolvedDefinition.tables) {
       const colMap = new Map<
         string,
-        { action: ColumnAction; classification: ClassificationLabel | null }
+        { action: ColumnAction; classification: ClassificationLabel | null; comment: string | null }
       >();
       for (const c of t.columns) {
-        colMap.set(c.column, { action: c.action, classification: c.classification ?? null });
+        colMap.set(c.column, {
+          action: c.action,
+          classification: c.classification ?? null,
+          comment: c.comment?.trim() || null,
+        });
       }
       tableRules.set(`${t.schema_name}.${t.table_name}`, colMap);
     }
@@ -6672,6 +7163,7 @@ export const handlers: HttpHandler[] = [
         const bestSug = bestSuggestionByCol.get(col.id);
         const activeRule = activeTable?.get(col.name);
         const currentAction = activeRule?.action ?? null;
+        const policyComment = activeRule?.comment?.trim() || null;
         const approvedLabel = (col.classification_label ?? null) as ClassificationLabel | null;
         let effectiveLabel: ClassificationLabel | null = null;
         let labelSource: 'approved' | 'suggested' | 'policy' | 'none' = 'none';
@@ -6703,6 +7195,7 @@ export const handlers: HttpHandler[] = [
             recommended_action: null,
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
+            policy_comment: policyComment,
           });
           continue;
         }
@@ -6724,6 +7217,7 @@ export const handlers: HttpHandler[] = [
             recommended_action: null,
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
+            policy_comment: null,
           });
           continue;
         }
@@ -6753,6 +7247,7 @@ export const handlers: HttpHandler[] = [
             recommended_action: recAction,
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
+            policy_comment: policyComment,
           });
           const item: RecommendedColumnRule = {
             schema_name: tbl.schema_name,
@@ -6789,6 +7284,7 @@ export const handlers: HttpHandler[] = [
             recommended_action: null,
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
+            policy_comment: policyComment,
           });
         }
       }
@@ -7134,6 +7630,235 @@ export const handlers: HttpHandler[] = [
     });
     return { ...change };
   }),
+  route('post', '/schema-changes/preview-draft', async ({ request, caller }) => {
+    requirePermission(caller, 'policies:author');
+    const body = await jsonBody<PreviewSchemaChangesForDraftRequest>(request);
+    if (!Array.isArray(body.schema_change_ids) || body.schema_change_ids.length === 0) {
+      throw validation('schema_change_ids must contain at least one schema change ID');
+    }
+    const policy = findPolicy(body.policy_id);
+    if (policy.archived_at) {
+      throw conflict(`archived policy \`${policy.name}\` cannot be modified`);
+    }
+
+    const dedupedIds: string[] = [];
+    const seenIds = new Set<string>();
+    for (const id of body.schema_change_ids) {
+      if (!seenIds.has(id)) {
+        seenIds.add(id);
+        dedupedIds.push(id);
+      }
+    }
+
+    const changes = dedupedIds.map((id) => {
+      const ch = state.schemaChanges.find((c) => c.id === id);
+      if (!ch) throw notFound('schema_change', id);
+      if (ch.status === 'resolved') {
+        throw validation(`schema change \`${id}\` is already resolved`);
+      }
+      return ch;
+    });
+
+    const firstConnId = changes[0]?.connection_id;
+    for (const ch of changes) {
+      if (ch.connection_id !== firstConnId) {
+        throw validation(
+          'schema_change_ids cannot mix schema changes from different source connections',
+        );
+      }
+      if (ch.connection_id !== policy.connection_id) {
+        throw validation(
+          `schema change \`${ch.id}\` belongs to a different source connection than target policy \`${policy.name}\``,
+        );
+      }
+    }
+
+    const baseVersion =
+      policy.latest_approved_version ?? (policy.latest_version > 0 ? policy.latest_version : null);
+    const baseDefinition =
+      baseVersion !== null ? findVersion(policy.id, baseVersion).definition : null;
+
+    const existingRuleFor = (
+      schemaName: string,
+      tableName: string,
+      colName: string,
+    ): PolicyColumnRule | null => {
+      if (!baseDefinition) return null;
+      const tbl = baseDefinition.tables.find(
+        (t) => t.schema_name === schemaName && t.table_name === tableName,
+      );
+      return tbl?.columns.find((c) => c.column === colName) ?? null;
+    };
+
+    const lookupClassification = (
+      snapshotId: string,
+      schemaName: string,
+      tableName: string,
+      colName: string,
+    ): ClassificationLabel | null => {
+      const tableRef = `${schemaName}.${tableName}`;
+      const catalogTables = state.catalogs.get(snapshotId)?.tables ?? [];
+      const tbl = catalogTables.find(
+        (t) => t.schema_name === schemaName && t.table_name === tableName,
+      );
+      const col = tbl?.columns.find((c) => c.name === colName);
+      if (col?.classification_label) {
+        return col.classification_label as ClassificationLabel;
+      }
+      const sug = state.suggestions.find(
+        (s) =>
+          s.snapshot_id === snapshotId && s.table_ref === tableRef && s.column_name === colName,
+      );
+      return sug ? sug.suggested_label : null;
+    };
+
+    const resolveDefault = (
+      label: ClassificationLabel | null,
+      logicalType: string,
+      columnName: string,
+    ): ColumnAction =>
+      resolveMockDriftDefaultAction(label, logicalType, columnName, policy.environment);
+
+    const rows: DriftPreviewRow[] = [];
+    for (const ch of changes) {
+      if (ch.change_kind === 'column_added') {
+        if (!ch.column_name) {
+          throw validation(`column_added schema change \`${ch.id}\` is missing column_name`);
+        }
+        const classification = lookupClassification(
+          ch.snapshot_id,
+          ch.schema_name,
+          ch.table_name,
+          ch.column_name,
+        );
+        rows.push({
+          schema_change_id: ch.id,
+          schema_name: ch.schema_name,
+          table_name: ch.table_name,
+          column_name: ch.column_name,
+          type_hint: ch.new_native_type ?? ch.new_logical_type ?? null,
+          change_kind: ch.change_kind,
+          classification,
+          default_action: resolveDefault(
+            classification,
+            ch.new_logical_type ?? ch.new_native_type ?? 'utf8',
+            ch.column_name,
+          ),
+          forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+          existing_rule: existingRuleFor(ch.schema_name, ch.table_name, ch.column_name),
+          editable: true,
+        });
+      } else if (ch.change_kind === 'table_added') {
+        const catTbl = (state.catalogs.get(ch.snapshot_id)?.tables ?? []).find(
+          (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
+        );
+        if (catTbl && catTbl.columns.length > 0) {
+          for (const col of catTbl.columns) {
+            const existing = existingRuleFor(ch.schema_name, ch.table_name, col.name);
+            const detected = lookupClassification(
+              ch.snapshot_id,
+              ch.schema_name,
+              ch.table_name,
+              col.name,
+            );
+            const classification = existing?.classification ?? detected;
+            const defaultAction =
+              existing?.action ?? resolveDefault(detected, col.logical_type, col.name);
+            rows.push({
+              schema_change_id: ch.id,
+              schema_name: ch.schema_name,
+              table_name: ch.table_name,
+              column_name: col.name,
+              type_hint: col.native_type || col.logical_type || null,
+              change_kind: ch.change_kind,
+              classification,
+              default_action: defaultAction,
+              forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+              existing_rule: existing,
+              editable: true,
+            });
+          }
+        } else {
+          rows.push({
+            schema_change_id: ch.id,
+            schema_name: ch.schema_name,
+            table_name: ch.table_name,
+            column_name: null,
+            type_hint: null,
+            change_kind: ch.change_kind,
+            classification: null,
+            default_action: null,
+            forbidden_actions: [],
+            existing_rule: null,
+            editable: false,
+          });
+        }
+      } else if (ch.change_kind === 'column_removed' && ch.column_name) {
+        const existing = existingRuleFor(ch.schema_name, ch.table_name, ch.column_name);
+        const classification =
+          existing?.classification ??
+          lookupClassification(ch.snapshot_id, ch.schema_name, ch.table_name, ch.column_name);
+        rows.push({
+          schema_change_id: ch.id,
+          schema_name: ch.schema_name,
+          table_name: ch.table_name,
+          column_name: ch.column_name,
+          type_hint: ch.previous_native_type ?? ch.previous_logical_type ?? null,
+          change_kind: ch.change_kind,
+          classification,
+          default_action: null,
+          forbidden_actions: [],
+          existing_rule: existing,
+          editable: false,
+        });
+      } else if (ch.change_kind === 'table_removed') {
+        rows.push({
+          schema_change_id: ch.id,
+          schema_name: ch.schema_name,
+          table_name: ch.table_name,
+          column_name: null,
+          type_hint: null,
+          change_kind: ch.change_kind,
+          classification: null,
+          default_action: null,
+          forbidden_actions: [],
+          existing_rule: null,
+          editable: false,
+        });
+      } else if (ch.column_name) {
+        const existing = existingRuleFor(ch.schema_name, ch.table_name, ch.column_name);
+        const classification =
+          existing?.classification ??
+          lookupClassification(ch.snapshot_id, ch.schema_name, ch.table_name, ch.column_name);
+        rows.push({
+          schema_change_id: ch.id,
+          schema_name: ch.schema_name,
+          table_name: ch.table_name,
+          column_name: ch.column_name,
+          type_hint:
+            ch.new_native_type ??
+            ch.previous_native_type ??
+            ch.new_logical_type ??
+            ch.previous_logical_type ??
+            null,
+          change_kind: ch.change_kind,
+          classification,
+          default_action: existing?.action ?? null,
+          forbidden_actions: getLowerEnvForbiddenActions(policy.environment, classification),
+          existing_rule: existing,
+          editable: existing !== null,
+        });
+      }
+    }
+
+    return {
+      policy_id: policy.id,
+      policy_name: policy.name,
+      environment: policy.environment,
+      base_version: baseVersion,
+      rows,
+    };
+  }),
   route(
     'post',
     '/schema-changes/apply-to-draft',
@@ -7202,33 +7927,8 @@ export const handlers: HttpHandler[] = [
         label: ClassificationLabel | null,
         logicalType: string,
         columnName: string,
-      ): ColumnAction => {
-        if (!label) return 'drop';
-        if (label === 'public') return 'keep';
-        if (label === 'secret' || label === 'free_text_possible_phi') return 'drop';
-        if (label === 'phi.direct') return 'tokenize';
-        if (label === 'pii') {
-          const lower = columnName.toLowerCase();
-          if (
-            policy.environment === 'lower-env' &&
-            (lower.includes('email') ||
-              lower.includes('name') ||
-              lower.includes('address') ||
-              lower.includes('street') ||
-              lower.includes('city'))
-          ) {
-            return 'fake';
-          }
-          return 'tokenize';
-        }
-        if (label === 'phi.quasi') {
-          const lowerType = logicalType.toLowerCase();
-          return lowerType.includes('date') || lowerType.includes('timestamp')
-            ? 'date_shift'
-            : 'generalize';
-        }
-        return 'redact';
-      };
+      ): ColumnAction =>
+        resolveMockDriftDefaultAction(label, logicalType, columnName, policy.environment);
 
       const lookupClassification = (
         snapshotId: string,
@@ -7434,13 +8134,161 @@ export const handlers: HttpHandler[] = [
   ),
 
   // --- pipelines and runs ---------------------------------------------------------------------
+  route('get', '/pipeline-tags', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return [...state.pipelineTags].sort(
+      (a, b) =>
+        a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.id.localeCompare(b.id),
+    );
+  }),
+  route(
+    'post',
+    '/pipeline-tags',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'pipelines:manage');
+      const body = await jsonBody<CreatePipelineTagRequest>(request);
+      const trimmedName = body.name?.trim() ?? '';
+      if (!trimmedName) throw validation('pipeline tag name must be non-empty');
+      if (trimmedName.length > 40) {
+        throw validation('pipeline tag name must be at most 40 characters');
+      }
+      const allowedColors: readonly PipelineTagColor[] = [
+        'blue',
+        'purple',
+        'emerald',
+        'amber',
+        'rose',
+        'slate',
+      ];
+      if (!allowedColors.includes(body.color)) {
+        throw validation('invalid pipeline tag color');
+      }
+      const lower = trimmedName.toLowerCase();
+      if (state.pipelineTags.some((t) => t.name.toLowerCase() === lower)) {
+        throw conflict(`pipeline tag \`${trimmedName}\` already exists`);
+      }
+      const created: PipelineTag = {
+        id: nextMockId(MOCK_ID_KIND.pipelineTag),
+        name: trimmedName,
+        color: body.color,
+        created_by: caller.id,
+        created_at: new Date().toISOString(),
+      };
+      state.pipelineTags.push(created);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'pipeline_tag.create',
+        resource_kind: 'pipeline_tag',
+        resource_id: created.id,
+        metadata: { name: created.name, color: created.color },
+      });
+      emitMockEvent(caller, {
+        kind: 'pipeline_updated',
+        resourceKind: 'pipeline_tag',
+        resourceId: created.id,
+        summary: `${caller.username} created pipeline tag "${created.name}"`,
+        severity: 'success',
+      });
+      return created;
+    },
+    { status: 201 },
+  ),
+  route('patch', '/pipeline-tags/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const tagId = params.id ?? '';
+    const existing = state.pipelineTags.find((t) => t.id === tagId);
+    if (!existing) throw notFound('pipeline_tag', tagId);
+    const body = await jsonBody<UpdatePipelineTagRequest>(request);
+    if (body.name !== undefined) {
+      const trimmed = body.name.trim();
+      if (!trimmed) throw validation('pipeline tag name must be non-empty');
+      if (trimmed.length > 40) {
+        throw validation('pipeline tag name must be at most 40 characters');
+      }
+      const lower = trimmed.toLowerCase();
+      if (state.pipelineTags.some((t) => t.id !== tagId && t.name.toLowerCase() === lower)) {
+        throw conflict(`pipeline tag \`${trimmed}\` already exists`);
+      }
+      existing.name = trimmed;
+    }
+    if (body.color !== undefined) {
+      existing.color = body.color;
+    }
+    for (const pipe of state.pipelines) {
+      if (pipe.tags.some((t) => t.id === tagId)) {
+        pipe.tags = pipe.tags
+          .map((t) => (t.id === tagId ? { ...existing } : t))
+          .sort(
+            (a, b) =>
+              a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.id.localeCompare(b.id),
+          );
+      }
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline_tag.update',
+      resource_kind: 'pipeline_tag',
+      resource_id: existing.id,
+      metadata: { name: existing.name, color: existing.color },
+    });
+    emitMockEvent(caller, {
+      kind: 'pipeline_updated',
+      resourceKind: 'pipeline_tag',
+      resourceId: existing.id,
+      summary: `${caller.username} updated pipeline tag "${existing.name}"`,
+      severity: 'info',
+    });
+    return { ...existing };
+  }),
+  route('delete', '/pipeline-tags/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const tagId = params.id ?? '';
+    const idx = state.pipelineTags.findIndex((t) => t.id === tagId);
+    const removed = idx === -1 ? undefined : state.pipelineTags[idx];
+    if (!removed) throw notFound('pipeline_tag', tagId);
+    state.pipelineTags.splice(idx, 1);
+    for (const pipe of state.pipelines) {
+      pipe.tags = pipe.tags.filter((t) => t.id !== tagId);
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline_tag.delete',
+      resource_kind: 'pipeline_tag',
+      resource_id: tagId,
+      metadata: { name: removed.name, color: removed.color },
+    });
+    emitMockEvent(caller, {
+      kind: 'pipeline_updated',
+      resourceKind: 'pipeline_tag',
+      resourceId: tagId,
+      summary: `${caller.username} deleted pipeline tag "${removed.name}"`,
+      severity: 'warning',
+    });
+    return { tag_id: tagId, deleted: true };
+  }),
   route('get', '/pipelines', ({ request, caller }) => {
     requirePermission(caller, 'catalog:read');
     const url = new URL(request.url);
     const q = url.searchParams.get('q')?.trim().toLowerCase() ?? '';
     const scheduleStatus = url.searchParams.get('schedule_status') as PipelineScheduleStatus | null;
+    const rawTagIds = url.searchParams.get('tag_ids') ?? '';
+    const requiredTagIds = Array.from(
+      new Set(
+        rawTagIds
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    );
     return state.pipelines.filter((p) => {
       if (q && !p.name.toLowerCase().includes(q)) return false;
+      if (requiredTagIds.length > 0) {
+        const assigned = new Set(p.tags.map((t) => t.id));
+        if (!requiredTagIds.every((id) => assigned.has(id))) return false;
+      }
       if (scheduleStatus === 'active') return Boolean(p.schedule_cron && p.schedule_enabled);
       if (scheduleStatus === 'paused') return Boolean(p.schedule_cron && !p.schedule_enabled);
       if (scheduleStatus === 'manual') return !p.schedule_cron;
@@ -7728,6 +8576,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,
+        tags: resolveMockPipelineTags(state, body.tag_ids ?? source.tags.map((t) => t.id)),
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -7886,6 +8735,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: destMode,
         destination_namespace_format: destFormat,
         destination_table_prefix: destPrefix,
+        tags: resolveMockPipelineTags(state, body.tag_ids ?? []),
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -8104,6 +8954,9 @@ export const handlers: HttpHandler[] = [
     existing.destination_namespace_mode = nextDestMode;
     existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
     existing.destination_table_prefix = nextDestPrefix;
+    if (body.tag_ids !== undefined) {
+      existing.tags = resolveMockPipelineTags(state, body.tag_ids);
+    }
 
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -8678,6 +9531,7 @@ export const handlers: HttpHandler[] = [
         destination_targets: destinationTargets,
         ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
         policy_tables_total: policyTablesTotal,
+        clear_only: false,
         partitions,
         rows_in: 0,
         rows_out: 0,
@@ -8715,6 +9569,149 @@ export const handlers: HttpHandler[] = [
         parentId: pipeline.id,
         summary: `${caller.username} started run ${run.id.slice(-8)} on ${pipeline.name}`,
         severity: 'info',
+      });
+      scheduleMockRunProgress(run.id, caller);
+      return run;
+    },
+    { status: 201 },
+  ),
+  route(
+    'post',
+    '/pipelines/{id}/clear',
+    async ({ request, params, caller }) => {
+      requirePermission(caller, 'runs:execute');
+      let body: ClearPipelineRequest = {};
+      const rawText = await request.text();
+      if (rawText.trim().length > 0) {
+        try {
+          body = JSON.parse(rawText) as ClearPipelineRequest;
+        } catch {
+          throw validation('request body contains malformed JSON');
+        }
+      }
+      const rawSelected = body.selected_tables ?? null;
+      const basePipeline = state.pipelines.find((p) => p.id === (params.id ?? ''));
+      if (!basePipeline) throw notFound('pipeline', params.id ?? '');
+      const basePv = findVersion(basePipeline.policy_id, basePipeline.policy_version);
+      if (basePv.state !== 'approved') {
+        throw validation(
+          `cannot clear destination with an unapproved policy version (v${basePv.version} is ${basePv.state})`,
+        );
+      }
+      if (rawSelected !== null) {
+        if (rawSelected.length === 0) {
+          throw badRequest('selected_tables must contain at least one table');
+        }
+        const allowed = new Set(
+          basePv.definition.tables.map((t) => qualifiedTableName(t.schema_name, t.table_name)),
+        );
+        const seen = new Set<string>();
+        for (const tableId of rawSelected) {
+          if (seen.has(tableId)) {
+            throw badRequest(`duplicate table in selected_tables: \`${tableId}\``);
+          }
+          if (!allowed.has(tableId)) {
+            throw badRequest(`unknown table in selected_tables: \`${tableId}\``);
+          }
+          seen.add(tableId);
+        }
+      }
+      const { pipeline, pv, activeTables, specs } = partitionsFor(params.id ?? '', 1, rawSelected);
+      const runId = nextMockId(MOCK_ID_KIND.run);
+      const partitions: RunPartition[] = specs.map((s) => ({
+        id: nextMockId(MOCK_ID_KIND.partition),
+        run_id: runId,
+        partition_id: s.partitionId,
+        table_schema: s.schema,
+        table_name: s.table,
+        spec: { kind: 'clear', ordinal: 0 },
+        status: 'pending',
+        attempts: 0,
+        max_attempts: pipeline.retry_max_attempts,
+        lease_owner: null,
+        lease_expires_at: null,
+        next_attempt_at: null,
+        checkpoint: null,
+        error_kind: null,
+        error_detail: null,
+        write_manifest: null,
+        started_at: null,
+        finished_at: null,
+      }));
+      const sink = state.sinks.find((s) => s.id === pipeline.sink_id);
+      const destinationTargets = activeTables.map((t) => {
+        const resolved = resolveDestinationTarget(
+          { schema_name: t.schema_name, table_name: t.table_name },
+          {
+            mode: pipeline.destination_namespace_mode,
+            format: pipeline.destination_namespace_format ?? '',
+            tablePrefix: pipeline.destination_table_prefix ?? '',
+          },
+          sinkDefaultNamespace(sink),
+          sinkKindFromRecord(sink),
+        );
+        return {
+          source_schema: t.schema_name,
+          source_table: t.table_name,
+          destination_namespace: resolved.destinationNamespace,
+          destination_table: resolved.destinationTable,
+        };
+      });
+      const policyTablesTotal = pv.definition.tables.length;
+      const run: Run = {
+        id: runId,
+        pipeline_id: pipeline.id,
+        pipeline_name: pipeline.name,
+        policy_version_id: pv.id,
+        snapshot_id: null,
+        status: 'planned',
+        read_mode: 'selective',
+        partitions_total: partitions.length,
+        partitions_completed: 0,
+        data_committed: false,
+        post_job_results: [],
+        destination_namespace_mode: pipeline.destination_namespace_mode,
+        destination_namespace_format: pipeline.destination_namespace_format ?? null,
+        destination_table_prefix: pipeline.destination_table_prefix ?? null,
+        destination_targets: destinationTargets,
+        ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
+        policy_tables_total: policyTablesTotal,
+        clear_only: true,
+        partitions,
+        rows_in: 0,
+        rows_out: 0,
+        bytes_written: 0,
+        key_versions: {},
+        triggered_by: caller.id,
+        started_at: new Date().toISOString(),
+        finished_at: null,
+        commit_id: null,
+        stage_id: `clear-${runId.slice(-6)}`,
+      };
+      state.runs.push(run);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'pipeline.clear',
+        resource_kind: 'run',
+        resource_id: run.id,
+        metadata: {
+          pipeline_id: pipeline.id,
+          policy_version_id: pv.id,
+          partition_count: run.partitions.length,
+          destination_targets: destinationTargets,
+          selected_tables: rawSelected,
+          policy_tables_total: policyTablesTotal,
+          clear_only: true,
+        },
+      });
+      emitMockEvent(caller, {
+        kind: 'run_started',
+        resourceKind: 'run',
+        resourceId: run.id,
+        parentId: pipeline.id,
+        summary: `${caller.username} queued destination clear run ${run.id.slice(-8)} on ${pipeline.name} (${partitions.length} table(s))`,
+        severity: 'warning',
       });
       scheduleMockRunProgress(run.id, caller);
       return run;
@@ -9086,6 +10083,81 @@ export const handlers: HttpHandler[] = [
     };
     return { ...state.smtpSettings };
   }),
+  route('post', '/notifications/smtp/test', async ({ request, caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    const body = await jsonBody<TestWorkspaceSmtpSettingsRequest>(request);
+    const host = body.host?.trim() ?? '';
+    const fromAddress = body.from_address?.trim() ?? '';
+    const testRecipient = body.test_recipient?.trim() || null;
+    if (!host) throw validation('SMTP relay host must not be empty');
+    if (!Number.isInteger(body.port) || body.port < 1 || body.port > 65535) {
+      throw validation('SMTP relay port must be between 1 and 65535');
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fromAddress)) {
+      throw validation('SMTP sender address must be a valid RFC 5322 email address');
+    }
+    if (testRecipient && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(testRecipient)) {
+      throw validation('SMTP test recipient address must be a valid RFC 5322 email address');
+    }
+    const nextSecretId = body.secret_id ?? null;
+    const secretChanged = nextSecretId !== (state.smtpSettings.secret_id ?? null);
+    const endpointChangedWithSecret =
+      nextSecretId !== null &&
+      (!state.smtpSettings.configured ||
+        host !== state.smtpSettings.host ||
+        body.port !== state.smtpSettings.port);
+    if ((secretChanged && nextSecretId !== null) || endpointChangedWithSecret) {
+      requirePermission(caller, 'keys:manage');
+    }
+    if (nextSecretId) {
+      const secret = state.secrets.find((s) => s.id === nextSecretId);
+      if (!secret) throw notFound('secret', nextSecretId);
+      if (secret.purpose !== 'smtp_credential') {
+        throw validation(
+          caller.permissions.includes('keys:read')
+            ? `SMTP relay authentication requires an \`smtp_credential\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
+            : 'SMTP relay authentication requires an `smtp_credential` secret',
+        );
+      }
+    }
+    const tlsMode = body.tls_mode ?? 'starttls';
+    const tlsLabel = tlsMode === 'tls' ? 'Implicit TLS' : 'STARTTLS';
+    const authenticated = Boolean(body.username?.trim() || nextSecretId);
+    const mode = testRecipient ? 'test_email' : 'connection_check';
+    if (/^(localhost|127\.|10\.|192\.168\.|169\.254\.|\[::1\])/i.test(host)) {
+      const blocked: TestWorkspaceSmtpSettingsResponse = {
+        status: 'blocked',
+        mode,
+        tls_mode: tlsMode,
+        authenticated: false,
+        latency_ms: 4,
+        smtp_status: null,
+        detail: 'SMTP relay blocked by SSRF policy (loopback/private host)',
+        response_snippet: null,
+        tested_at: new Date().toISOString(),
+      };
+      return blocked;
+    }
+    const res: TestWorkspaceSmtpSettingsResponse = {
+      status: 'delivered',
+      mode,
+      tls_mode: tlsMode,
+      authenticated,
+      latency_ms: 142,
+      smtp_status: 250,
+      detail:
+        mode === 'test_email'
+          ? authenticated
+            ? `${tlsLabel} handshake, AUTH, and test email delivery succeeded`
+            : `${tlsLabel} handshake and test email delivery succeeded`
+          : authenticated
+            ? `${tlsLabel} handshake and AUTH succeeded`
+            : `${tlsLabel} handshake succeeded`,
+      response_snippet: mode === 'test_email' ? '250 2.0.0 OK queued' : '250 OK',
+      tested_at: new Date().toISOString(),
+    };
+    return res;
+  }),
   route('get', '/notifications/channels', ({ caller }) => {
     requirePermission(caller, 'notifications:manage');
     return [...state.notificationChannels];
@@ -9309,6 +10381,82 @@ export const handlers: HttpHandler[] = [
       severity: 'warning',
     });
     return { id: removed!.id, deleted: true };
+  }),
+  route('post', '/notifications/channels/test', async ({ request, caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    const body = await jsonBody<TestNotificationChannelDraftRequest>(request);
+    const url = body.url?.trim() ?? '';
+    const rawRecipients = body.recipients ?? [];
+    const existing = body.channel_id
+      ? state.notificationChannels.find((c) => c.id === body.channel_id)
+      : undefined;
+    const nextSecretId = body.secret_id ?? null;
+    if (body.kind === 'email') {
+      if (url) {
+        throw validation('email notification channels must not specify a webhook URL');
+      }
+      if (nextSecretId) {
+        throw validation(
+          'email notification channels use workspace SMTP relay credentials and must not attach a webhook signing secret',
+        );
+      }
+      const validRecipients = rawRecipients
+        .map((r) => r.trim())
+        .filter((r) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r));
+      if (validRecipients.length === 0) {
+        throw validation('email notification channel must include at least one recipient');
+      }
+    } else {
+      if (!url.startsWith('https://')) {
+        throw validation('notification webhook URL must use https://');
+      }
+      if (rawRecipients.length > 0) {
+        throw validation('recipients are only supported for email notification channels');
+      }
+      if (nextSecretId) {
+        if (body.kind !== 'generic_webhook') {
+          throw validation(
+            'secret_id is only supported for `generic_webhook` notification channels',
+          );
+        }
+        const secretChanged = (existing?.secret_id ?? null) !== nextSecretId;
+        const urlChanged = !existing || existing.url !== url;
+        if (secretChanged || urlChanged) {
+          requirePermission(caller, 'keys:manage');
+        }
+        const secret = state.secrets.find((s) => s.id === nextSecretId);
+        if (!secret) throw notFound('secret', nextSecretId);
+        if (secret.purpose !== 'webhook_signing') {
+          throw validation('webhook signing requires a `webhook_signing` secret');
+        }
+      }
+    }
+    const eventKind = body.events?.[0] ?? 'run_failed';
+    const isEmail = body.kind === 'email';
+    const smtpUnconfigured = isEmail && !state.smtpSettings.configured;
+    const isBlockedHost =
+      !isEmail && /^https:\/\/(localhost|127\.|10\.|192\.168\.|169\.254\.)/i.test(url);
+    const res: TestNotificationChannelDraftResponse = {
+      status: isBlockedHost ? 'blocked' : smtpUnconfigured ? 'failed' : 'delivered',
+      channel_kind: body.kind,
+      event_kind: eventKind,
+      http_status: isBlockedHost || smtpUnconfigured ? null : isEmail ? 250 : 200,
+      latency_ms: isBlockedHost ? 3 : 118,
+      error_detail: isBlockedHost
+        ? 'target blocked by SSRF policy (loopback/private host)'
+        : smtpUnconfigured
+          ? 'workspace SMTP relay is not configured'
+          : null,
+      request_payload_preview: JSON.stringify({
+        event_kind: eventKind,
+        summary: `Draft test notification for channel "${body.name?.trim() || 'Draft alert channel'}" from unbak Governance Console`,
+        is_test: true,
+      }),
+      response_body_snippet:
+        isBlockedHost || smtpUnconfigured ? null : isEmail ? '250 2.0.0 OK queued' : '{"ok":true}',
+      tested_at: new Date().toISOString(),
+    };
+    return res;
   }),
   route('post', '/notifications/channels/{id}/test', ({ params, caller }) => {
     requirePermission(caller, 'notifications:manage');
@@ -10313,6 +11461,65 @@ function mockTransformSamples(
           })
           .join('');
         return { input, output: scrambled };
+      }
+      case 'noise': {
+        const parsed = Number(input);
+        if (!Number.isFinite(parsed)) {
+          return { input, output: input };
+        }
+        const mode = params?.noise_mode ?? 'additive';
+        const scale = params?.scale ?? 1;
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const hex = deterministicHex(seed, 8);
+        const u = Number.parseInt(hex, 16) / 0xffffffff;
+        const unit = u * 2 - 1; // [-1, 1]
+        let perturbed =
+          mode === 'multiplicative' ? parsed * (1 + unit * scale) : parsed + unit * scale;
+        if (params?.min !== undefined && params?.min !== null) {
+          perturbed = Math.max(params.min, perturbed);
+        }
+        if (params?.max !== undefined && params?.max !== null) {
+          perturbed = Math.min(params.max, perturbed);
+        }
+        const decimals = input.includes('.') ? (input.split('.')[1]?.length ?? 2) : 0;
+        const formatted =
+          decimals > 0 ? perturbed.toFixed(decimals) : String(Math.round(perturbed));
+        return { input, output: formatted };
+      }
+      case 'constant': {
+        return { input, output: params?.value ?? '' };
+      }
+      case 'categorical': {
+        if (inputs.length === 0) return { input, output: null };
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const pickIdx = Number.parseInt(deterministicHex(seed, 8), 16) % inputs.length;
+        return { input, output: inputs[pickIdx] ?? inputs[0] ?? input };
+      }
+      case 'custom_categorical': {
+        const entries = params?.values ?? [];
+        if (entries.length === 0) return { input, output: null };
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const totalWeight = entries.reduce((acc, e) => acc + (e.weight ?? 1), 0);
+        let draw = Number.parseInt(deterministicHex(seed, 8), 16) % Math.max(1, totalWeight);
+        let picked = entries[0]?.value ?? '';
+        for (const entry of entries) {
+          const w = entry.weight ?? 1;
+          if (draw < w) {
+            picked = entry.value;
+            break;
+          }
+          draw -= w;
+        }
+        return { input, output: picked };
       }
       case 'regex_mask': {
         const rules = params?.regex_rules ?? [];
