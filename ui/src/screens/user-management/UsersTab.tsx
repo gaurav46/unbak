@@ -10,6 +10,7 @@ import {
   type SubmitEvent,
 } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   ChevronUp,
   KeyRound,
@@ -212,9 +213,22 @@ export function UsersTab({
   const users = useMemo(() => usersQuery.data ?? [], [usersQuery.data]);
   const roles = useMemo(() => rolesQuery.data ?? [], [rolesQuery.data]);
 
+  const roleFilterExistsInCatalog =
+    roleFilter === 'all' || roles.some((r) => r.name === roleFilter);
+  if (
+    rolesQuery.isSuccess &&
+    !rolesQuery.error &&
+    roleFilter !== 'all' &&
+    !roleFilterExistsInCatalog
+  ) {
+    setRoleFilter('all');
+  }
+  const effectiveRoleFilter =
+    rolesQuery.error || rolesQuery.isLoading || !roleFilterExistsInCatalog ? 'all' : roleFilter;
+
   const filteredUsers = useMemo(
-    () => users.filter((u) => matchesUserFilters(u, search, statusFilter, roleFilter)),
-    [users, search, statusFilter, roleFilter],
+    () => users.filter((u) => matchesUserFilters(u, search, statusFilter, effectiveRoleFilter)),
+    [users, search, statusFilter, effectiveRoleFilter],
   );
 
   const liveEditingUser = editingUserId
@@ -305,12 +319,12 @@ export function UsersTab({
   };
 
   const handleSearchChange = (nextSearch: string) => {
-    closeCleanEditorIfFilteredOut(nextSearch, statusFilter, roleFilter);
+    closeCleanEditorIfFilteredOut(nextSearch, statusFilter, effectiveRoleFilter);
     setSearch(nextSearch);
   };
 
   const handleStatusFilterChange = (nextStatus: 'all' | 'active' | 'inactive') => {
-    closeCleanEditorIfFilteredOut(search, nextStatus, roleFilter);
+    closeCleanEditorIfFilteredOut(search, nextStatus, effectiveRoleFilter);
     setStatusFilter(nextStatus);
   };
 
@@ -319,10 +333,21 @@ export function UsersTab({
     setRoleFilter(nextRole);
   };
 
-  const hasActiveFilters = Boolean(search.trim() || statusFilter !== 'all' || roleFilter !== 'all');
+  const hasActiveFilters = Boolean(
+    search.trim() || statusFilter !== 'all' || effectiveRoleFilter !== 'all',
+  );
+  const hasPausedRoleFilter = Boolean(rolesQuery.error && roleFilter !== 'all');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const armFilterResetFocus = useDismissFocusRestore({
     isVisible: hasActiveFilters,
+    returnFocusRef: searchInputRef,
+  });
+  const armPausedRoleFilterFocus = useDismissFocusRestore({
+    isVisible: hasPausedRoleFilter,
+    returnFocusRef: searchInputRef,
+  });
+  const armDeletedUserDismissFocus = useDismissFocusRestore({
+    isVisible: isEditingUserDeletedByOtherAdmin,
     returnFocusRef: searchInputRef,
   });
 
@@ -331,6 +356,19 @@ export function UsersTab({
     setSearch('');
     setStatusFilter('all');
     setRoleFilter('all');
+  };
+
+  const handleClearPausedRoleFilter = () => {
+    armPausedRoleFilterFocus();
+    setRoleFilter('all');
+  };
+
+  const dismissDeletedUser = () => {
+    armDeletedUserDismissFocus();
+    setEditingUserId(null);
+    setIsEditingDirty(false);
+    setLastEditingUser(null);
+    onRegisterDirtyGuard?.(null);
   };
 
   const activeCount = users.filter((u) => u.active).length;
@@ -479,7 +517,7 @@ export function UsersTab({
                     </Select>
                     <Select
                       aria-label="Filter by role"
-                      value={rolesQuery.error || rolesQuery.isLoading ? 'all' : roleFilter}
+                      value={effectiveRoleFilter}
                       disabled={Boolean(rolesQuery.error || rolesQuery.isLoading)}
                       title={
                         rolesQuery.error
@@ -506,6 +544,39 @@ export function UsersTab({
                           </option>
                         ))}
                     </Select>
+                    {rolesQuery.error && (
+                      <div
+                        data-testid="role-filter-error-controls"
+                        className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-900"
+                      >
+                        <AlertCircle
+                          className="h-3.5 w-3.5 text-rose-700 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span className="font-medium">
+                          {hasPausedRoleFilter ? 'Role filter paused' : 'Roles unavailable'}
+                        </span>
+                        <div className="inline-flex items-center gap-1.5">
+                          <OutlinedButton
+                            tone="danger"
+                            disabled={rolesQuery.isFetching}
+                            onClick={() => void rolesQuery.refetch()}
+                            className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                          >
+                            {rolesQuery.isFetching ? 'Retrying…' : 'Retry'}
+                          </OutlinedButton>
+                          {hasPausedRoleFilter && (
+                            <OutlinedButton
+                              tone="neutral"
+                              onClick={handleClearPausedRoleFilter}
+                              className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                            >
+                              Clear filter
+                            </OutlinedButton>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
                   <ActionButton
@@ -587,6 +658,10 @@ export function UsersTab({
                 onOpenChange={(next) => {
                   if (next && isEditing) return;
                   if (!next && !isEditing) return;
+                  if (!next && isDeletedCard) {
+                    dismissDeletedUser();
+                    return;
+                  }
                   guardAction(() => {
                     setEditingUserId(next ? u.id : null);
                     setIsEditingDirty(false);
@@ -791,13 +866,7 @@ export function UsersTab({
                             rolesFetching={rolesQuery.isFetching}
                             onRetryRoles={() => void rolesQuery.refetch()}
                             deletedByOtherAdmin={isDeletedCard}
-                            onDismissDeletedUser={() => {
-                              setEditingUserId(null);
-                              setIsEditingDirty(false);
-                              setLastEditingUser(null);
-                              onRegisterDirtyGuard?.(null);
-                            }}
-                            deletedBannerReturnFocusRef={searchInputRef}
+                            onDismissDeletedUser={dismissDeletedUser}
                             permissions={permissions}
                             callerPermissions={callerPermissions}
                             pending={updateUser.isPending}
@@ -815,6 +884,10 @@ export function UsersTab({
                               });
                             }}
                             onCancel={() => {
+                              if (isDeletedCard) {
+                                dismissDeletedUser();
+                                return;
+                              }
                               guardAction(() => {
                                 setEditingUserId(null);
                                 setIsEditingDirty(false);
@@ -1587,7 +1660,6 @@ interface EditUserAccessPanelProps {
   onRetryRoles: () => void;
   deletedByOtherAdmin?: boolean;
   onDismissDeletedUser?: () => void;
-  deletedBannerReturnFocusRef?: RefObject<HTMLElement | null>;
   permissions: readonly PermissionInfo[];
   callerPermissions: readonly Permission[];
   pending: boolean;
@@ -1611,7 +1683,6 @@ function EditUserAccessPanel({
   onRetryRoles,
   deletedByOtherAdmin = false,
   onDismissDeletedUser,
-  deletedBannerReturnFocusRef,
   permissions,
   callerPermissions,
   pending,
@@ -1639,11 +1710,6 @@ function EditUserAccessPanel({
   const displayNameInputRef = useRef<HTMLInputElement | null>(null);
   const announce = useLiveAnnounce();
   const announcedDeletedRef = useRef(false);
-  const armDeletedBannerFocus = useDismissFocusRestore({
-    isVisible: deletedByOtherAdmin,
-    returnFocusRef: deletedBannerReturnFocusRef,
-    restoreOnUnmount: true,
-  });
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
 
   const isDirty =
@@ -1859,7 +1925,7 @@ function EditUserAccessPanel({
 
   useEffect(() => {
     if (!onRegisterDirtyGuard) return;
-    if (!isDirty) {
+    if (!isDirty || deletedByOtherAdmin) {
       onRegisterDirtyGuard(null);
       return;
     }
@@ -1880,6 +1946,7 @@ function EditUserAccessPanel({
     return () => onRegisterDirtyGuard(null);
   }, [
     isDirty,
+    deletedByOtherAdmin,
     onRegisterDirtyGuard,
     user.display_name,
     user.username,
@@ -1960,10 +2027,7 @@ function EditUserAccessPanel({
           </div>
           {onDismissDeletedUser && (
             <OutlinedButton
-              onClick={() => {
-                armDeletedBannerFocus();
-                onDismissDeletedUser();
-              }}
+              onClick={onDismissDeletedUser}
               className="min-h-8 rounded-full border-amber-400! bg-white! px-3.5 py-1 text-xs font-semibold text-amber-950! hover:bg-amber-100!"
             >
               Return to users
@@ -1987,6 +2051,7 @@ function EditUserAccessPanel({
         <FormField
           id={`edit-display-${user.id}`}
           label="Display name"
+          hint={deletedByOtherAdmin ? 'Read-only — preserved for reference.' : undefined}
           error={fieldErrors.displayName}
         >
           {(controlProps) => (
@@ -1995,14 +2060,18 @@ function EditUserAccessPanel({
               ref={displayNameInputRef}
               type="text"
               required
+              readOnly={deletedByOtherAdmin}
               value={displayName}
               onChange={(e) => {
+                if (deletedByOtherAdmin) return;
                 setDisplayName(e.target.value);
                 if (fieldErrors.displayName) {
                   setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
                 }
               }}
-              className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+              className={`mt-1 w-full rounded-lg px-3 py-1.5 text-sm ${
+                deletedByOtherAdmin ? 'bg-slate-100! text-slate-700 cursor-default' : ''
+              }`}
             />
           )}
         </FormField>
@@ -2039,17 +2108,19 @@ function EditUserAccessPanel({
                   r.permissions,
                   isSelf,
                 );
-                const disabled = !checked && missing.length > 0;
+                const disabled = deletedByOtherAdmin || (!checked && missing.length > 0);
                 const delegated = isDelegatedApproverRole(r, callerPermissions, isSelf);
                 return (
                   <div key={r.id} className="inline-flex items-center gap-1">
                     <label
                       title={
-                        disabled
-                          ? isSelf
-                            ? `Separation of duties: cannot self-assign ${r.display_name} or unheld permission(s) [${missing.join(', ')}]`
-                            : `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
-                          : undefined
+                        deletedByOtherAdmin
+                          ? 'This user was deleted by another administrator'
+                          : disabled
+                            ? isSelf
+                              ? `Separation of duties: cannot self-assign ${r.display_name} or unheld permission(s) [${missing.join(', ')}]`
+                              : `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                            : undefined
                       }
                       className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
                         disabled
@@ -2100,6 +2171,7 @@ function EditUserAccessPanel({
         permissions={permissions}
         callerPermissions={callerPermissions}
         isSelf={isSelf}
+        disabled={deletedByOtherAdmin}
         defaultEffect="deny"
         draft={overrideDraft}
         onChange={setOverrides}
@@ -2113,7 +2185,7 @@ function EditUserAccessPanel({
         removeAriaLabel={(permission) => `Remove ${permission} override`}
       />
 
-      {showPendingOverridePrompt && overrideDraft.hasPendingDraft && (
+      {!deletedByOtherAdmin && showPendingOverridePrompt && overrideDraft.hasPendingDraft && (
         <PendingOverridePrompt
           draft={overrideDraft}
           canApply={canApplyDraft}
@@ -2198,6 +2270,7 @@ function EditUserAccessPanel({
             : undefined
         }
         confirmed={highRiskConfirmed}
+        disabled={deletedByOtherAdmin}
         onConfirmedChange={(next) => {
           setHighRiskConfirmed(next);
           if (next && fieldErrors.highRisk) {
