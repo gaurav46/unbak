@@ -55,16 +55,19 @@ import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/polic
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   actionSupportsKeyName,
+  allowedLowerEnvLeafActions,
   allowedRegexGroupActions,
   applyRuleActionChange,
   compactRowOverride,
   compileRustRegexForJs,
+  defaultPathRuleForAction,
   defaultPathRulesForAction,
   defaultRegexCaptureGroup,
   defaultRegexRules,
   formatNoMatchFallback,
   formatParseErrorFallback,
   inspectRegexPattern,
+  isLowerEnvLeafActionBlocked,
   LEAF_COLUMN_ACTIONS,
   NO_MATCH_FALLBACKS,
   PARSE_ERROR_FALLBACKS,
@@ -852,15 +855,31 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       effectiveRule.classification === 'secret');
   const isLowerEnvSecret = environment === 'lower-env' && effectiveRule.classification === 'secret';
 
+  const columnClassification = effectiveRule.classification;
+  const columnContext = useMemo(
+    () => ({
+      environment,
+      classification: columnClassification,
+    }),
+    [environment, columnClassification],
+  );
+  const allowedLowerEnvLeafActionSet = useMemo(
+    () => new Set(allowedLowerEnvLeafActions(columnContext)),
+    [columnContext],
+  );
+
   const pathRulesParam = params?.path_rules;
   const currentPathRules: PathRuleParam[] = useMemo(
     () =>
       isSemiStructured && pathRulesParam && pathRulesParam.length > 0
         ? pathRulesParam
         : isSemiStructured
-          ? defaultPathRulesForAction(effectiveRule.action as 'json_mask' | 'xml_mask')
+          ? defaultPathRulesForAction(
+              effectiveRule.action as 'json_mask' | 'xml_mask',
+              columnContext,
+            )
           : [],
-    [isSemiStructured, pathRulesParam, effectiveRule.action],
+    [isSemiStructured, pathRulesParam, effectiveRule.action, columnContext],
   );
   const [initialPathRulesState] = useState<{
     key: string;
@@ -903,11 +922,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       effectiveRule.action === 'json_mask' ? '$.patient.name' : '/record/patient/name';
     updateSemiStructuredParams([
       ...currentPathRules,
-      {
-        path: defaultPath,
-        action: 'redact',
-        transform_params: { mask_char: '*', keep_last: 4 },
-      },
+      defaultPathRuleForAction(
+        effectiveRule.action as 'json_mask' | 'xml_mask',
+        defaultPath,
+        columnContext,
+      ),
     ]);
   };
 
@@ -947,14 +966,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     updateSemiStructuredParams(next);
   };
 
-  const regexColumnClassification = effectiveRule.classification;
-  const regexColumnContext = useMemo(
-    () => ({
-      environment,
-      classification: regexColumnClassification,
-    }),
-    [environment, regexColumnClassification],
-  );
+  const regexColumnContext = columnContext;
   const allowedRegexGroupActionSet = useMemo(
     () => new Set(allowedRegexGroupActions(regexColumnContext)),
     [regexColumnContext],
@@ -2064,6 +2076,18 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 : 'XPath (e.g. /record/patient/ssn)'}
               . Nested semi-structured rules are not allowed.
             </p>
+            {isLowerEnvSensitive && (
+              <p
+                data-testid="semi-structured-lower-env-guardrail"
+                className="text-[11px] text-slate-500"
+              >
+                In <span className="font-mono">lower-env</span>,{' '}
+                <span className="font-mono">{effectiveRule.classification}</span> columns block{' '}
+                {isLowerEnvSecret
+                  ? 'keep, cast, redact, and generalize leaf actions.'
+                  : 'keep, cast, and generalize leaf actions (redact keep_last is capped at 4).'}
+              </p>
+            )}
           </div>
 
           {/* Ordered Path Rule Cards */}
@@ -2165,11 +2189,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         }
                         className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
                       >
-                        {LEAF_COLUMN_ACTIONS.map((leaf) => (
-                          <option key={leaf} value={leaf}>
-                            {leaf}
-                          </option>
-                        ))}
+                        {LEAF_COLUMN_ACTIONS.map((leaf) => {
+                          const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
+                          return (
+                            <option key={leaf} value={leaf} disabled={disabledOption}>
+                              {leaf}
+                              {disabledOption ? ' (blocked in lower-env)' : ''}
+                            </option>
+                          );
+                        })}
                       </Select>
                     </label>
 
@@ -2192,6 +2220,25 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       />
                     )}
                   </div>
+
+                  {isLowerEnvLeafActionBlocked(sub.action, columnContext) && (
+                    <p
+                      role="alert"
+                      data-testid={`path-rule-${idx}-blocked-action-warning`}
+                      className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
+                    >
+                      <AlertTriangle
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        Leaf action <span className="font-mono">{sub.action}</span> is blocked in{' '}
+                        <span className="font-mono">lower-env</span> for{' '}
+                        <span className="font-mono">{effectiveRule.classification}</span> columns.
+                        Choose an allowed action before saving.
+                      </span>
+                    </p>
+                  )}
 
                   {/* Leaf-specific parameters via shared LeafTransformParamsEditor */}
                   <LeafTransformParamsEditor
@@ -2282,8 +2329,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             </label>
             {isLowerEnvSensitive && (
               <p className="text-[11px] text-slate-500">
-                In <span className="font-mono">lower-env</span>, raw passthrough on parse errors is
-                blocked for sensitive columns.
+                In <span className="font-mono">lower-env</span>,{' '}
+                {isLowerEnvSecret
+                  ? 'raw passthrough and redaction on parse errors are blocked for secret columns.'
+                  : 'raw passthrough on parse errors is blocked for sensitive columns.'}
               </p>
             )}
           </div>

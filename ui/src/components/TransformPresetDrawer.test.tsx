@@ -5,7 +5,12 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
-import type { PolicyColumnRule, PolicyTableRule, TransformPresetRecord } from '../api/types';
+import type {
+  PolicyColumnRule,
+  PolicyEnvironment,
+  PolicyTableRule,
+  TransformPresetRecord,
+} from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
 import { POLICY_CLINICAL, SNAP_CLINICAL_FULL } from '../mocks/data';
@@ -57,9 +62,11 @@ function createQueryClient() {
 function DrawerHostHarness({
   initialColumnRule = SAMPLE_COLUMN_RULE,
   canPreview = true,
+  environment = 'lower-env',
 }: {
   initialColumnRule?: PolicyColumnRule;
   canPreview?: boolean;
+  environment?: PolicyEnvironment;
 }) {
   const [open, setOpen] = useState(false);
   const [columnRule, setColumnRule] = useState<PolicyColumnRule>(initialColumnRule);
@@ -74,7 +81,7 @@ function DrawerHostHarness({
         <TransformPresetDrawer
           policyId={POLICY_CLINICAL}
           snapshotId={SNAP_CLINICAL_FULL}
-          environment="lower-env"
+          environment={environment}
           tableRule={{ ...SAMPLE_TABLE_RULE, columns: [columnRule] }}
           columnRule={columnRule}
           presets={SAMPLE_PRESETS}
@@ -89,7 +96,11 @@ function DrawerHostHarness({
   );
 }
 
-function renderHarness(props?: { initialColumnRule?: PolicyColumnRule; canPreview?: boolean }) {
+function renderHarness(props?: {
+  initialColumnRule?: PolicyColumnRule;
+  canPreview?: boolean;
+  environment?: PolicyEnvironment;
+}) {
   const queryClient = createQueryClient();
   const session = issueMockSession('alex.steward');
   return render(
@@ -2811,4 +2822,165 @@ describe('TransformPresetDrawer', () => {
     const group1Card = within(dialog).getByTestId('regex-rule-0-group-1');
     expect(within(group1Card).getByLabelText(/keep last \(0–4\)/i)).toBeInTheDocument();
   });
+
+  it('seeds compliant character_scramble defaults and disables blocked leaf actions for lower-env secret json_mask columns', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      environment: 'lower-env',
+      initialColumnRule: {
+        column: 'credentials_payload',
+        action: 'json_mask',
+        classification: 'secret',
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+
+    // Shows inline lower-env guardrail note for secret columns.
+    expect(within(dialog).getByTestId('semi-structured-lower-env-guardrail')).toHaveTextContent(
+      /secret columns block keep, cast, redact, and generalize leaf actions/i,
+    );
+
+    // Default path rule seeds character_scramble (with preserve_case: true), not redact.
+    const rule0Card = within(dialog).getByTestId('path-rule-0');
+    const rule0Select = within(rule0Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
+    expect(rule0Select.value).toBe('character_scramble');
+    expect(within(rule0Card).getByLabelText<HTMLInputElement>(/preserve case/i).checked).toBe(true);
+
+    // Blocked options are disabled with `(blocked in lower-env)` suffix; allowed options stay enabled.
+    for (const blocked of ['keep', 'cast', 'redact', 'generalize']) {
+      const opt = within(rule0Select).getByRole<HTMLOptionElement>('option', {
+        name: `${blocked} (blocked in lower-env)`,
+      });
+      expect(opt.disabled).toBe(true);
+    }
+    for (const allowed of [
+      'drop',
+      'null',
+      'tokenize',
+      'fake',
+      'date_shift',
+      'character_scramble',
+    ]) {
+      const opt = within(rule0Select).getByRole<HTMLOptionElement>('option', { name: allowed });
+      expect(opt.disabled).toBe(false);
+    }
+
+    // Adding a second path rule also seeds character_scramble (not redact).
+    await user.click(within(dialog).getByTestId('add-path-rule-button'));
+    const rule1Card = within(dialog).getByTestId('path-rule-1');
+    const rule1Select = within(rule1Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
+    expect(rule1Select.value).toBe('character_scramble');
+    expect(within(rule1Card).getByLabelText<HTMLInputElement>(/preserve case/i).checked).toBe(true);
+  });
+
+  it.each(['phi.direct', 'free_text_possible_phi'] as const)(
+    'disables keep/cast/generalize while permitting redact (keep_last <= 4) for lower-env %s xml_mask columns',
+    async (classification) => {
+      const user = userEvent.setup();
+      renderHarness({
+        canPreview: false,
+        environment: 'lower-env',
+        initialColumnRule: {
+          column: 'clinical_xml',
+          action: 'xml_mask',
+          classification,
+        },
+      });
+
+      await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+      const dialog = screen.getByRole('dialog');
+
+      expect(within(dialog).getByTestId('semi-structured-lower-env-guardrail')).toHaveTextContent(
+        /block keep, cast, and generalize leaf actions/i,
+      );
+
+      const rule0Card = within(dialog).getByTestId('path-rule-0');
+      const rule0Select = within(rule0Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
+      expect(rule0Select.value).toBe('redact');
+
+      for (const blocked of ['keep', 'cast', 'generalize']) {
+        const opt = within(rule0Select).getByRole<HTMLOptionElement>('option', {
+          name: `${blocked} (blocked in lower-env)`,
+        });
+        expect(opt.disabled).toBe(true);
+      }
+      const redactOpt = within(rule0Select).getByRole<HTMLOptionElement>('option', {
+        name: 'redact',
+      });
+      expect(redactOpt.disabled).toBe(false);
+      expect(within(rule0Card).getByLabelText(/keep last \(0–4\)/i)).toBeInTheDocument();
+    },
+  );
+
+  it('preserves a loaded forbidden leaf action in Select while displaying an inline warning', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      environment: 'lower-env',
+      initialColumnRule: {
+        column: 'credentials_payload',
+        action: 'json_mask',
+        classification: 'secret',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.api.token',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+    const rule0Card = within(dialog).getByTestId('path-rule-0');
+    const rule0Select = within(rule0Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
+
+    // Pre-existing saved value remains visible in the select while warning the author.
+    expect(rule0Select.value).toBe('redact');
+    const warning = within(rule0Card).getByTestId('path-rule-0-blocked-action-warning');
+    expect(warning).toHaveTextContent(/leaf action redact is blocked in lower-env for secret/i);
+
+    // Switching to an allowed leaf action clears the warning.
+    await user.selectOptions(rule0Select, 'tokenize');
+    expect(rule0Select.value).toBe('tokenize');
+    expect(within(rule0Card).queryByTestId('path-rule-0-blocked-action-warning')).toBeNull();
+  });
+
+  it.each([
+    { environment: 'lower-env' as const, classification: 'public' as const },
+    { environment: 'prod-analytics' as const, classification: 'secret' as const },
+  ])(
+    'leaves all semi-structured leaf actions enabled for $environment $classification columns',
+    async ({ environment, classification }) => {
+      const user = userEvent.setup();
+      renderHarness({
+        canPreview: false,
+        environment,
+        initialColumnRule: {
+          column: 'payload_json',
+          action: 'json_mask',
+          classification,
+        },
+      });
+
+      await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+      const dialog = screen.getByRole('dialog');
+
+      expect(within(dialog).queryByTestId('semi-structured-lower-env-guardrail')).toBeNull();
+      const rule0Card = within(dialog).getByTestId('path-rule-0');
+      const rule0Select = within(rule0Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
+      expect(rule0Select.value).toBe('redact');
+
+      const options = Array.from(rule0Select.querySelectorAll('option'));
+      expect(options.every((opt) => !opt.disabled)).toBe(true);
+      expect(options.every((opt) => !opt.textContent?.includes('blocked in lower-env'))).toBe(true);
+    },
+  );
 });

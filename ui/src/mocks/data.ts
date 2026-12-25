@@ -48,6 +48,7 @@ import {
 } from '../lib/pqcMock';
 import {
   inspectRegexPattern,
+  isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
   normalizeRowOverride,
 } from '../lib/transformParams';
@@ -1454,6 +1455,9 @@ export function validateTransformParams(
     ) {
       return `${context}: lower-env policy forbids \`on_parse_error: keep\` on ${classification} columns`;
     }
+    if (environment === 'lower-env' && classification === 'secret' && fallback === 'redact') {
+      return `${context}: lower-env policy forbids \`on_parse_error: redact\` on secret columns`;
+    }
     for (let i = 0; i < params.path_rules.length; i += 1) {
       const sub = params.path_rules[i]!;
       if (!sub.path.trim()) {
@@ -1467,6 +1471,9 @@ export function validateTransformParams(
       }
       if (sub.action === 'json_mask' || sub.action === 'xml_mask' || sub.action === 'regex_mask') {
         return `${context}: path_rules[${i}] cannot nest \`${sub.action}\` inside \`${action}\``;
+      }
+      if (isLowerEnvLeafActionBlocked(sub.action, { environment, classification })) {
+        return `${context}: lower-env policy forbids path rule action \`${sub.action}\` on ${classification} columns`;
       }
       const subErr = validateTransformParams(
         sub.action,

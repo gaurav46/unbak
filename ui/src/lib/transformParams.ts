@@ -92,27 +92,18 @@ export function formatNoMatchFallback(fallback: NoMatchFallback): string {
   }
 }
 
-export function defaultPathRulesForAction(action: 'json_mask' | 'xml_mask'): PathRuleParam[] {
-  return [
-    {
-      path: action === 'json_mask' ? '$.patient.ssn' : '/record/patient/ssn',
-      action: 'redact',
-      transform_params: { mask_char: '*', keep_last: 4 },
-    },
-  ];
-}
-
 export interface PolicyColumnContext {
   environment?: PolicyEnvironment | null;
   classification?: ClassificationLabel | null;
 }
 
 /**
- * Return true when `action` is forbidden as a `regex_mask` capture-group leaf action
- * under `lower-env` sensitivity guardrails (mirrors `validate_lower_env_regex_sub_rule`
+ * Return true when `action` is forbidden as a semi-structured or `regex_mask` leaf sub-rule
+ * action under `lower-env` sensitivity guardrails (mirrors `is_lower_env_leaf_action_forbidden`
+ * in `crates/unbak-policy/src/semi_structured.rs` and `validate_lower_env_regex_sub_rule`
  * in `crates/unbak-policy/src/regex_mask.rs`).
  */
-export function isRegexGroupActionBlockedInLowerEnv(
+export function isLowerEnvLeafActionBlocked(
   action: ColumnAction,
   context?: PolicyColumnContext,
 ): boolean {
@@ -128,13 +119,62 @@ export function isRegexGroupActionBlockedInLowerEnv(
 }
 
 /**
+ * Return the list of leaf actions permitted for semi-structured or `regex_mask` sub-rules
+ * given the column's environment and classification.
+ */
+export function allowedLowerEnvLeafActions(context?: PolicyColumnContext): ColumnAction[] {
+  return LEAF_COLUMN_ACTIONS.filter((action) => !isLowerEnvLeafActionBlocked(action, context));
+}
+
+/**
+ * Return a backend-compliant default path rule for `json_mask` or `xml_mask` given the
+ * column's environment and classification (avoids `redact` on `lower-env` `secret` columns).
+ */
+export function defaultPathRuleForAction(
+  action: 'json_mask' | 'xml_mask',
+  path?: string,
+  context?: PolicyColumnContext,
+): PathRuleParam {
+  const resolvedPath = path ?? (action === 'json_mask' ? '$.patient.ssn' : '/record/patient/ssn');
+  if (isLowerEnvLeafActionBlocked('redact', context)) {
+    return {
+      path: resolvedPath,
+      action: 'character_scramble',
+      transform_params: { preserve_case: true },
+    };
+  }
+  return {
+    path: resolvedPath,
+    action: 'redact',
+    transform_params: { mask_char: '*', keep_last: 4 },
+  };
+}
+
+export function defaultPathRulesForAction(
+  action: 'json_mask' | 'xml_mask',
+  context?: PolicyColumnContext,
+): PathRuleParam[] {
+  return [defaultPathRuleForAction(action, undefined, context)];
+}
+
+/**
+ * Return true when `action` is forbidden as a `regex_mask` capture-group leaf action
+ * under `lower-env` sensitivity guardrails (mirrors `validate_lower_env_regex_sub_rule`
+ * in `crates/unbak-policy/src/regex_mask.rs`).
+ */
+export function isRegexGroupActionBlockedInLowerEnv(
+  action: ColumnAction,
+  context?: PolicyColumnContext,
+): boolean {
+  return isLowerEnvLeafActionBlocked(action, context);
+}
+
+/**
  * Return the list of leaf actions permitted for a `regex_mask` capture group given
  * the column's environment and classification.
  */
 export function allowedRegexGroupActions(context?: PolicyColumnContext): ColumnAction[] {
-  return LEAF_COLUMN_ACTIONS.filter(
-    (action) => !isRegexGroupActionBlockedInLowerEnv(action, context),
-  );
+  return allowedLowerEnvLeafActions(context);
 }
 
 /**
@@ -690,7 +730,7 @@ export function applyRuleActionChange(
   options?: ApplyRuleActionChangeOptions,
 ): RuleActionChangePatch {
   const sanitized = sanitizeTransformParamsForAction(nextAction, current.transform_params);
-  const regexContext: PolicyColumnContext = {
+  const columnContext: PolicyColumnContext = {
     environment: options?.environment,
     classification:
       options?.classification !== undefined ? options.classification : current.classification,
@@ -699,13 +739,13 @@ export function applyRuleActionChange(
     (nextAction === 'json_mask' || nextAction === 'xml_mask') &&
     (!sanitized?.path_rules || sanitized.path_rules.length === 0)
       ? {
-          path_rules: defaultPathRulesForAction(nextAction),
+          path_rules: defaultPathRulesForAction(nextAction, columnContext),
           on_parse_error: sanitized?.on_parse_error ?? 'null',
         }
       : nextAction === 'regex_mask' &&
           (!sanitized?.regex_rules || sanitized.regex_rules.length === 0)
         ? {
-            regex_rules: defaultRegexRules(regexContext),
+            regex_rules: defaultRegexRules(columnContext),
             replace_all: sanitized?.replace_all ?? true,
             on_no_match: sanitized?.on_no_match ?? 'null',
           }
