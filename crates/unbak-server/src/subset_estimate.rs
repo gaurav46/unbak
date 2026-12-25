@@ -703,6 +703,65 @@ pub fn compute_policy_subset_estimate(
     })
 }
 
+/// Compute the deterministic topological table wave order for a pipeline run using the same
+/// [`PolicyCompiler::compile_policy_preview`] wave schedule executed by `unbak-worker`.
+///
+/// When `selected_tables` is provided for a selective run, waves are filtered to only the selected
+/// tables and empty waves are omitted so returned wave indices remain contiguous (`0..waves.len()`).
+/// Falls back to a single wave containing all planned tables if policy compilation fails.
+#[must_use]
+pub(crate) fn compute_table_wave_order(
+    input: &PolicySubsetEstimateInput<'_>,
+    selected_tables: Option<&std::collections::HashSet<String>>,
+) -> Vec<Vec<String>> {
+    let catalog_by_key: BTreeMap<(&str, &str), &CatalogTableDto> = input
+        .catalog_tables
+        .iter()
+        .map(|t| ((t.schema_name.as_str(), t.table_name.as_str()), t))
+        .collect();
+
+    if let Ok(compiled) = compile_subset_plan(input, &catalog_by_key) {
+        let mut waves: Vec<Vec<String>> = Vec::with_capacity(compiled.waves.len());
+        for wave in &compiled.waves {
+            let mut wave_tables: Vec<String> = wave
+                .tables
+                .iter()
+                .map(|step| format!("{}.{}", step.table.schema, step.table.name))
+                .filter(|table_ref| {
+                    selected_tables
+                        .is_none_or(|selected| selected.contains(&table_ref.to_ascii_lowercase()))
+                })
+                .collect();
+            if !wave_tables.is_empty() {
+                wave_tables.sort();
+                wave_tables.dedup();
+                waves.push(wave_tables);
+            }
+        }
+        if !waves.is_empty() {
+            return waves;
+        }
+    }
+
+    let mut fallback: Vec<String> = input
+        .definition
+        .tables
+        .iter()
+        .map(|t| format!("{}.{}", t.schema_name, t.table_name))
+        .filter(|table_ref| {
+            selected_tables
+                .is_none_or(|selected| selected.contains(&table_ref.to_ascii_lowercase()))
+        })
+        .collect();
+    fallback.sort();
+    fallback.dedup();
+    if fallback.is_empty() {
+        Vec::new()
+    } else {
+        vec![fallback]
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4435,6 +4435,42 @@ pub struct PartitionWriteManifest {
     pub artifact_ids: Vec<String>,
 }
 
+/// Maximum number of per-attempt execution intervals retained on a [`RunPartition`].
+pub const MAX_PARTITION_ATTEMPT_HISTORY: usize = 32;
+
+/// Execution outcome of a single partition lease attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartitionAttemptOutcome {
+    /// Attempt is currently leased by a worker.
+    Running,
+    /// Attempt completed and persisted its write manifest.
+    Completed,
+    /// Attempt failed with a retryable or terminal error.
+    Failed,
+    /// Attempt lease expired before completion and was reclaimed by another worker.
+    LeaseExpired,
+}
+
+/// Bounded per-attempt execution interval recorded on a [`RunPartition`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartitionAttemptInterval {
+    /// 1-based attempt number.
+    pub attempt: u32,
+    /// Worker identifier that leased this attempt.
+    pub worker_id: String,
+    /// UTC timestamp when the worker leased this attempt.
+    pub started_at: Timestamp,
+    /// UTC timestamp when this attempt completed, failed, or expired (`None` while running).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    /// Current or final outcome of this attempt.
+    pub outcome: PartitionAttemptOutcome,
+    /// Optional value-free error classification (`"data"`, `"transient"`, `"bug"`, `"aborted"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+}
+
 /// Single leaseable partition row in the distributed queue (ADR 0010).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunPartition {
@@ -4477,6 +4513,12 @@ pub struct RunPartition {
     /// UTC timestamp when this partition completed or permanently failed.
     #[serde(default)]
     pub finished_at: Option<Timestamp>,
+    /// Zero-based topological execution wave index planned for this partition's table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_index: Option<u32>,
+    /// Bounded history of per-attempt lease intervals recorded for this partition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempt_history: Vec<PartitionAttemptInterval>,
 }
 
 /// Resolved destination namespace and table name snapshotted at run start.
@@ -4528,6 +4570,18 @@ pub struct Run {
     pub started_at: Timestamp,
     /// Run completion timestamp.
     pub finished_at: Option<Timestamp>,
+    /// UTC timestamp when sink commit started (recorded during commit or post-job transition).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_started_at: Option<Timestamp>,
+    /// UTC timestamp when sink data commit completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_finished_at: Option<Timestamp>,
+    /// UTC timestamp when post-job SQL script execution started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_job_started_at: Option<Timestamp>,
+    /// Ordered topological table execution waves (`wave_order[wave_index]` lists qualified `schema.table` names).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wave_order: Vec<Vec<String>>,
     /// Total number of partitions planned for this run.
     #[serde(default)]
     pub partitions_total: u32,
@@ -5984,5 +6038,90 @@ mod tests {
             serde_json::from_str(r#"{"reason":"quarterly"}"#).expect("rotate pqc req");
         assert!(rot_req.rotate_kem);
         assert!(rot_req.rotate_signing);
+    }
+
+    #[test]
+    fn run_and_partition_timeline_fields_are_backwards_compatible() {
+        let now = Timestamp::now();
+        let run_id = Uuid::new_v4();
+        let part_id = Uuid::new_v4();
+        let pvid = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+
+        // Historical JSON lacking commit timestamps, wave_order, wave_index, and attempt_history.
+        let legacy_json = serde_json::json!({
+            "id": run_id,
+            "pipeline_id": null,
+            "snapshot_id": null,
+            "policy_version_id": pvid,
+            "status": "committed",
+            "read_mode": "selective",
+            "stage_id": "stage_legacy",
+            "commit_id": "commit_legacy",
+            "key_versions": {},
+            "rows_in": 100,
+            "rows_out": 100,
+            "bytes_written": 2048,
+            "triggered_by": actor_id,
+            "started_at": now,
+            "finished_at": now,
+            "partitions": [{
+                "id": part_id,
+                "run_id": run_id,
+                "partition_id": "p0",
+                "table_schema": "dbo",
+                "table_name": "patients",
+                "spec": {},
+                "status": "completed",
+                "lease_owner": null,
+                "lease_expires_at": null,
+                "attempts": 1,
+                "max_attempts": 3,
+                "checkpoint": null,
+                "write_manifest": null,
+                "error_kind": null,
+                "error_detail": null
+            }]
+        });
+
+        let parsed: Run =
+            serde_json::from_value(legacy_json).expect("legacy Run JSON must deserialize cleanly");
+        assert!(parsed.commit_started_at.is_none());
+        assert!(parsed.commit_finished_at.is_none());
+        assert!(parsed.post_job_started_at.is_none());
+        assert!(parsed.wave_order.is_empty());
+        assert_eq!(parsed.partitions.len(), 1);
+        assert!(parsed.partitions[0].wave_index.is_none());
+        assert!(parsed.partitions[0].attempt_history.is_empty());
+
+        // Serializing populated timeline fields round-trips accurately.
+        let mut instrumented = parsed;
+        instrumented.commit_started_at = Some(now);
+        instrumented.commit_finished_at = Some(now);
+        instrumented.post_job_started_at = Some(now);
+        instrumented.wave_order = vec![
+            vec!["dbo.patients".to_owned()],
+            vec!["dbo.encounters".to_owned()],
+        ];
+        instrumented.partitions[0].wave_index = Some(0);
+        instrumented.partitions[0].attempt_history = vec![PartitionAttemptInterval {
+            attempt: 1,
+            worker_id: "worker-1".to_owned(),
+            started_at: now,
+            finished_at: Some(now),
+            outcome: PartitionAttemptOutcome::Completed,
+            error_kind: None,
+        }];
+
+        let serialized = serde_json::to_value(&instrumented).expect("serialize instrumented Run");
+        assert_eq!(serialized["wave_order"][0][0], "dbo.patients");
+        assert_eq!(serialized["wave_order"][1][0], "dbo.encounters");
+        assert_eq!(serialized["partitions"][0]["wave_index"], 0);
+        assert_eq!(
+            serialized["partitions"][0]["attempt_history"][0]["outcome"],
+            "completed"
+        );
+        let round_trip: Run = serde_json::from_value(serialized).expect("round-trip Run");
+        assert_eq!(round_trip, instrumented);
     }
 }

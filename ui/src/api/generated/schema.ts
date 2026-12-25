@@ -2843,6 +2843,18 @@ export interface components {
         NotificationDeliveryStatus: "delivered" | "failed" | "blocked";
         /** @enum {string} */
         ParseErrorFallback: "null" | "redact" | "fail_run" | "keep";
+        PartitionAttemptInterval: {
+            attempt: number;
+            error_kind?: string | null;
+            /** Format: date-time */
+            finished_at?: string | null;
+            outcome: components["schemas"]["PartitionAttemptOutcome"];
+            /** Format: date-time */
+            started_at: string;
+            worker_id: string;
+        };
+        /** @enum {string} */
+        PartitionAttemptOutcome: "running" | "completed" | "failed" | "lease_expired";
         /** @enum {string} */
         PartitionStatus: "pending" | "leased" | "completed" | "failed";
         PartitionWriteManifest: {
@@ -3510,7 +3522,11 @@ export interface components {
         };
         Run: {
             bytes_written: number;
+            /** Format: date-time */
+            commit_finished_at?: string | null;
             commit_id?: string | null;
+            /** Format: date-time */
+            commit_started_at?: string | null;
             data_committed: boolean;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"] | null;
@@ -3533,6 +3549,8 @@ export interface components {
             /** Format: uuid */
             policy_version_id: string;
             post_job_results: components["schemas"]["PostJobScriptExecution"][];
+            /** Format: date-time */
+            post_job_started_at?: string | null;
             read_mode: components["schemas"]["PlannedReadMode"];
             rows_in: number;
             rows_out: number;
@@ -3545,6 +3563,7 @@ export interface components {
             status: components["schemas"]["RunStatus"];
             /** Format: uuid */
             triggered_by: string;
+            wave_order?: string[][];
         };
         RunDestinationTarget: {
             destination_namespace: string;
@@ -3593,6 +3612,7 @@ export interface components {
             truncated: boolean;
         };
         RunPartition: {
+            attempt_history?: components["schemas"]["PartitionAttemptInterval"][];
             attempts: number;
             checkpoint?: unknown;
             error_detail?: string | null;
@@ -3616,6 +3636,7 @@ export interface components {
             status: components["schemas"]["PartitionStatus"];
             table_name: string;
             table_schema: string;
+            wave_index?: number | null;
             write_manifest?: components["schemas"]["PartitionWriteManifest"] | null;
         };
         /** @enum {string} */

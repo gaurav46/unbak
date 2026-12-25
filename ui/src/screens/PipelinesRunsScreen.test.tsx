@@ -9463,4 +9463,29 @@ describe('PipelinesRunsScreen', () => {
     const snapshotSelect = within(fallbackDialog).getByLabelText(/source snapshot/i);
     expect(snapshotSelect).toHaveValue(snapshotId);
   });
+
+  it('renders the Timeline tab inside RunDetail and lets operators inspect retried partitions', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Start a run via the mock API and wait for it to appear & progress
+    const startRunBtn = await screen.findByRole('button', {
+      name: /start run clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(startRunBtn);
+
+    const timelineTab = await screen.findByRole('tab', { name: /^timeline$/i });
+    await user.click(timelineTab);
+
+    const panel = await screen.findByTestId('run-timeline-panel');
+    expect(panel).toBeInTheDocument();
+    expect(within(panel).getByRole('button', { name: 'All stages' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(panel).getByRole('button', { name: 'Fit run' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+  });
 });

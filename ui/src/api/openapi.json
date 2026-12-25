@@ -3581,6 +3581,53 @@
         ],
         "type": "string"
       },
+      "PartitionAttemptInterval": {
+        "properties": {
+          "attempt": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "error_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/PartitionAttemptOutcome"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt",
+          "worker_id",
+          "started_at",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "PartitionAttemptOutcome": {
+        "enum": [
+          "running",
+          "completed",
+          "failed",
+          "lease_expired"
+        ],
+        "type": "string"
+      },
       "PartitionStatus": {
         "enum": [
           "pending",
@@ -6476,7 +6523,21 @@
             "minimum": 0,
             "type": "integer"
           },
+          "commit_finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commit_started_at": {
+            "format": "date-time",
             "type": [
               "string",
               "null"
@@ -6574,6 +6635,13 @@
             },
             "type": "array"
           },
+          "post_job_started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "read_mode": {
             "$ref": "#/components/schemas/PlannedReadMode"
           },
@@ -6617,6 +6685,15 @@
           "triggered_by": {
             "format": "uuid",
             "type": "string"
+          },
+          "wave_order": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -6819,6 +6896,12 @@
       },
       "RunPartition": {
         "properties": {
+          "attempt_history": {
+            "items": {
+              "$ref": "#/components/schemas/PartitionAttemptInterval"
+            },
+            "type": "array"
+          },
           "attempts": {
             "minimum": 0,
             "type": "integer"
@@ -6894,6 +6977,13 @@
           },
           "table_schema": {
             "type": "string"
+          },
+          "wave_index": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "write_manifest": {
             "anyOf": [

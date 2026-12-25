@@ -42,6 +42,7 @@ import {
 } from 'lucide-react';
 import { ApiClientError, apiCall, errorMessage } from '../api/client';
 import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
+import { RunTimelinePanel } from '../components/RunTimelinePanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { VirtualizedList } from '../components/VirtualizedList';
 import {
@@ -5460,7 +5461,9 @@ function RunDetail({
   const rerun = useStartRun();
   const { mutate: mutateRetryFailed, isPending: isRetryFailedPending } = useRetryFailedPartitions();
   const downloadLogs = useDownloadRunLogs();
-  const [activeTab, setActiveTab] = useState<'partitions' | 'logs' | 'post_job'>('partitions');
+  const [activeTab, setActiveTab] = useState<'partitions' | 'timeline' | 'logs' | 'post_job'>(
+    'partitions',
+  );
   const [rerunError, setRerunError] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
@@ -5504,6 +5507,12 @@ function RunDetail({
   const currentRunId = run?.id;
   const handleToggleTable = useCallback((tableKey: string, currentlyExpanded: boolean) => {
     setToggledTables((prev) => ({ ...prev, [tableKey]: !currentlyExpanded }));
+  }, []);
+
+  const handleInspectPartitionFromTimeline = useCallback((tableKey: string) => {
+    setPartitionsViewOverride('tables');
+    setToggledTables((prev) => ({ ...prev, [tableKey]: true }));
+    setActiveTab('partitions');
   }, []);
 
   const handleRetryTable = useCallback(
@@ -5696,7 +5705,7 @@ function RunDetail({
   const postJobResults = run.post_job_results ?? [];
   const postJobFailedCount = postJobResults.filter((r) => r.status === 'failed').length;
   const postJobWarnedCount = postJobResults.filter((r) => r.status === 'warned').length;
-  const detailTabs: readonly TabItem<'partitions' | 'logs' | 'post_job'>[] = [
+  const detailTabs: readonly TabItem<'partitions' | 'timeline' | 'logs' | 'post_job'>[] = [
     {
       id: 'partitions',
       label:
@@ -5704,6 +5713,7 @@ function RunDetail({
           ? `Tables (${tableRollups.length}) & Partitions (${total})`
           : `Tables & Partitions (${total})`,
     },
+    { id: 'timeline', label: 'Timeline' },
     { id: 'logs', label: 'Job Log' },
     { id: 'post_job', label: `Post-Job Scripts (${postJobResults.length})` },
   ];
@@ -6368,6 +6378,12 @@ function RunDetail({
                   </ScrollableRegion>
                 )}
               </div>
+            ) : tabId === 'timeline' ? (
+              <RunTimelinePanel
+                key={run.id}
+                run={run}
+                onInspectPartition={handleInspectPartitionFromTimeline}
+              />
             ) : tabId === 'logs' ? (
               <JobLogPanel key={run.id} run={run} />
             ) : (
