@@ -2042,6 +2042,59 @@ fn filter_batch_by_vec(batch: &RecordBatch, keep: &[bool]) -> unbak_core::Result
     filter_record_batch(batch, &mask).map_err(|err| Error::arrow("subset_filter", &err))
 }
 
+fn apply_fk_filters_all(
+    batch: &RecordBatch,
+    filters: &[ForeignKeyFilter],
+    key_store: &KeptKeyStore,
+    keep: &mut [bool],
+) -> unbak_core::Result<()> {
+    if filters.is_empty() || !keep.iter().any(|&b| b) {
+        return Ok(());
+    }
+    let schema = batch.schema();
+    let mut key_buf = Vec::new();
+    let mut query_rows: Vec<usize> = Vec::new();
+    let mut query_digests: Vec<Option<KeyDigest>> = Vec::new();
+
+    for filter in filters {
+        let indices = resolve_col_indices(&schema, &filter.local_columns)?;
+        let encoder = BatchKeyEncoder::try_new(batch, &indices)?;
+        query_rows.clear();
+        query_digests.clear();
+
+        for (row_idx, slot) in keep.iter_mut().enumerate() {
+            if !*slot {
+                continue;
+            }
+            if encoder.encode_row_into(row_idx, &mut key_buf)? {
+                query_rows.push(row_idx);
+                query_digests.push(Some(key_store.hash_key(&key_buf)));
+            } else {
+                *slot = false;
+            }
+        }
+
+        if query_rows.is_empty() {
+            break;
+        }
+
+        let matches = key_store.contains_digests(&filter.referenced_key_set, &query_digests)?;
+        let mut any_remaining = false;
+        for (&row_idx, matched) in query_rows.iter().zip(matches) {
+            if matched {
+                any_remaining = true;
+            } else {
+                keep[row_idx] = false;
+            }
+        }
+        if !any_remaining {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
 /// Deterministic root-table percentage sampling transform that records kept keys into
 /// [`KeptKeyStore`] before downstream de-identification strips hidden helper columns.
 pub struct RootSampleTransform {
@@ -2181,48 +2234,12 @@ impl Transform for RootSampleTransform {
                 .collect();
 
             if parent_keep.iter().any(|&b| b) {
-                let schema = batch.schema();
-                let mut key_buf = Vec::new();
-                let mut query_rows: Vec<usize> = Vec::new();
-                let mut query_digests: Vec<Option<KeyDigest>> = Vec::new();
-
-                for filter in &self.parent_filters {
-                    let indices = resolve_col_indices(&schema, &filter.local_columns)?;
-                    let encoder = BatchKeyEncoder::try_new(&batch, &indices)?;
-                    query_rows.clear();
-                    query_digests.clear();
-
-                    for (row_idx, slot) in parent_keep.iter_mut().enumerate() {
-                        if !*slot {
-                            continue;
-                        }
-                        if encoder.encode_row_into(row_idx, &mut key_buf)? {
-                            query_rows.push(row_idx);
-                            query_digests.push(Some(self.key_store.hash_key(&key_buf)));
-                        } else {
-                            *slot = false;
-                        }
-                    }
-
-                    if query_rows.is_empty() {
-                        break;
-                    }
-
-                    let matches = self
-                        .key_store
-                        .contains_digests(&filter.referenced_key_set, &query_digests)?;
-                    let mut any_remaining = false;
-                    for (&row_idx, matched) in query_rows.iter().zip(matches) {
-                        if matched {
-                            any_remaining = true;
-                        } else {
-                            parent_keep[row_idx] = false;
-                        }
-                    }
-                    if !any_remaining {
-                        break;
-                    }
-                }
+                apply_fk_filters_all(
+                    &batch,
+                    &self.parent_filters,
+                    &self.key_store,
+                    &mut parent_keep,
+                )?;
 
                 for (slot, matched_parent) in keep.iter_mut().zip(parent_keep) {
                     *slot |= matched_parent;
@@ -2299,54 +2316,16 @@ impl Transform for ForeignKeyFilterTransform {
             &self.exclude_predicates,
             &self.bound_exclude_predicates,
         )?;
-        let schema = batch.schema();
-
         if !self.filters.is_empty() && keep.iter().any(|&b| b) {
-            let mut key_buf = Vec::new();
-            let mut query_rows: Vec<usize> = Vec::new();
-            let mut query_digests: Vec<Option<KeyDigest>> = Vec::new();
-
             match self.combine_mode {
                 FilterCombineMode::All => {
-                    for filter in &self.filters {
-                        let indices = resolve_col_indices(&schema, &filter.local_columns)?;
-                        let encoder = BatchKeyEncoder::try_new(&batch, &indices)?;
-                        query_rows.clear();
-                        query_digests.clear();
-
-                        for (row_idx, slot) in keep.iter_mut().enumerate() {
-                            if !*slot {
-                                continue;
-                            }
-                            if encoder.encode_row_into(row_idx, &mut key_buf)? {
-                                query_rows.push(row_idx);
-                                query_digests.push(Some(self.key_store.hash_key(&key_buf)));
-                            } else {
-                                *slot = false;
-                            }
-                        }
-
-                        if query_rows.is_empty() {
-                            break;
-                        }
-
-                        let matches = self
-                            .key_store
-                            .contains_digests(&filter.referenced_key_set, &query_digests)?;
-                        let mut any_remaining = false;
-                        for (&row_idx, matched) in query_rows.iter().zip(matches) {
-                            if matched {
-                                any_remaining = true;
-                            } else {
-                                keep[row_idx] = false;
-                            }
-                        }
-                        if !any_remaining {
-                            break;
-                        }
-                    }
+                    apply_fk_filters_all(&batch, &self.filters, &self.key_store, &mut keep)?;
                 }
                 FilterCombineMode::Any => {
+                    let schema = batch.schema();
+                    let mut key_buf = Vec::new();
+                    let mut query_rows: Vec<usize> = Vec::new();
+                    let mut query_digests: Vec<Option<KeyDigest>> = Vec::new();
                     let mut fk_keep = vec![false; n];
                     for filter in &self.filters {
                         let indices = resolve_col_indices(&schema, &filter.local_columns)?;
@@ -4380,6 +4359,251 @@ mod tests {
             "Any mode must exit the filter loop early when every kept row already matched"
         );
         assert_eq!(store.lookup_key_count.load(Ordering::Relaxed), 20);
+    }
+
+    #[test]
+    fn root_sample_with_parent_filters_union_exclusions_nulls_and_short_circuit() {
+        let store = Arc::new(KeptKeyStore::in_temp_dir(64 * 1024).expect("store"));
+        let ks_a = KeySetId {
+            source_table: TableId::new("dbo", "parent_a"),
+            columns: vec!["fk_a".to_owned()],
+        };
+        let ks_b = KeySetId {
+            source_table: TableId::new("dbo", "parent_b"),
+            columns: vec!["fk_b".to_owned()],
+        };
+        let ks_c = KeySetId {
+            source_table: TableId::new("dbo", "parent_c"),
+            columns: vec!["fk_c".to_owned()],
+        };
+
+        let encode_i64 = |v: i64| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(17);
+            buf.push(1);
+            buf.extend_from_slice(&i128::from(v).to_le_bytes());
+            buf
+        };
+
+        store
+            .insert_batch(
+                &ks_a,
+                [10_i64, 20, 30, 40, 50]
+                    .into_iter()
+                    .map(encode_i64)
+                    .collect(),
+            )
+            .expect("insert a");
+        store
+            .insert_batch(
+                &ks_b,
+                [20_i64, 30, 50].into_iter().map(encode_i64).collect(),
+            )
+            .expect("insert b");
+        store
+            .insert_batch(&ks_c, [30_i64, 50].into_iter().map(encode_i64).collect())
+            .expect("insert c");
+        store.seal_key_set(&ks_a).expect("seal a");
+        store.seal_key_set(&ks_b).expect("seal b");
+        store.seal_key_set(&ks_c).expect("seal c");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("status", DataType::Utf8, true),
+            Field::new("fk_a", DataType::Int64, true),
+            Field::new("fk_b", DataType::Int64, true),
+            Field::new("fk_c", DataType::Int64, true),
+        ]));
+
+        // Row breakdown (root rule: id <= 2, exclusion: status = 'deleted'):
+        // - id=1: active, null FKs       -> kept by root rule (must not query parent filters)
+        // - id=2: deleted, FKs=(30,30,30)-> excluded despite root + all parent filters matching
+        // - id=3: deleted, FKs=(30,30,30)-> excluded despite all parent filters matching
+        // - id=4: active, FKs=(30,30,30) -> kept by parent conjunction union
+        // - id=5: active, FKs=(20,20,20) -> matches a & b, rejected by c
+        // - id=6: active, FKs=(10,10,10) -> matches a, rejected by b (short-circuited before c)
+        // - id=7: active, FKs=(99,30,30) -> rejected by a (short-circuited before b & c)
+        // - id=8: active, FKs=(None,30,30) -> null key in a (rejected without querying a, b, c)
+        // - id=9: active, FKs=(50,None,50) -> matches a, null key in b (rejected without querying b, c)
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6, 7, 8, 9])),
+                Arc::new(StringArray::from(vec![
+                    Some("active"),
+                    Some("deleted"),
+                    Some("deleted"),
+                    Some("active"),
+                    Some("active"),
+                    Some("active"),
+                    Some("active"),
+                    Some("active"),
+                    Some("active"),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    Some(30),
+                    Some(30),
+                    Some(30),
+                    Some(20),
+                    Some(10),
+                    Some(99),
+                    None,
+                    Some(50),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    Some(30),
+                    Some(30),
+                    Some(30),
+                    Some(20),
+                    Some(10),
+                    Some(30),
+                    Some(30),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    Some(30),
+                    Some(30),
+                    Some(30),
+                    Some(20),
+                    Some(10),
+                    Some(30),
+                    Some(30),
+                    Some(50),
+                ])),
+            ],
+        )
+        .expect("batch");
+
+        let parent_filters = vec![
+            ForeignKeyFilter {
+                constraint_name: "fk_a".to_owned(),
+                local_columns: vec!["fk_a".to_owned()],
+                referenced_key_set: ks_a,
+            },
+            ForeignKeyFilter {
+                constraint_name: "fk_b".to_owned(),
+                local_columns: vec!["fk_b".to_owned()],
+                referenced_key_set: ks_b,
+            },
+            ForeignKeyFilter {
+                constraint_name: "fk_c".to_owned(),
+                local_columns: vec!["fk_c".to_owned()],
+                referenced_key_set: ks_c,
+            },
+        ];
+
+        let transform = RootSampleTransform::new(
+            TableId::new("dbo", "child_root"),
+            100,
+            "seed".to_owned(),
+            vec!["id".to_owned()],
+            Some(RowPredicate::parse("id <= 2").expect("root pred")),
+            vec![RowPredicate::parse("status = 'deleted'").expect("excl pred")],
+            Vec::new(),
+            Arc::clone(&store),
+        )
+        .with_parent_filters(parent_filters);
+
+        store.lookup_batch_calls.store(0, Ordering::Relaxed);
+        store.lookup_key_count.store(0, Ordering::Relaxed);
+        let out = transform
+            .apply(batch)
+            .expect("apply root with parent filters");
+        let kept_ids: Vec<i64> = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id col")
+            .values()
+            .to_vec();
+        assert_eq!(
+            kept_ids,
+            vec![1, 4],
+            "must keep root-matched and all-parent-matched non-excluded rows only"
+        );
+        assert_eq!(store.lookup_batch_calls.load(Ordering::Relaxed), 3);
+        // Filter a queries ids {4,5,6,7,9} = 5; filter b queries {4,5,6} = 3; filter c queries {4,5} = 2.
+        assert_eq!(
+            store.lookup_key_count.load(Ordering::Relaxed),
+            10,
+            "parent filters must skip root-kept, excluded, null-key, and already-rejected rows"
+        );
+
+        // Early exit 1: filter a rejects every non-root candidate -> never query filters b or c.
+        let miss_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 10, 11, 12])),
+                Arc::new(StringArray::from(vec![
+                    Some("active"),
+                    Some("active"),
+                    Some("active"),
+                    Some("active"),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    None,
+                    Some(991),
+                    Some(992),
+                    Some(993),
+                ])),
+                Arc::new(Int64Array::from(vec![None, Some(30), Some(30), Some(30)])),
+                Arc::new(Int64Array::from(vec![None, Some(30), Some(30), Some(30)])),
+            ],
+        )
+        .expect("miss batch");
+        store.lookup_batch_calls.store(0, Ordering::Relaxed);
+        store.lookup_key_count.store(0, Ordering::Relaxed);
+        let miss_out = transform.apply(miss_batch).expect("apply miss batch");
+        let miss_ids: Vec<i64> = miss_out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id col")
+            .values()
+            .to_vec();
+        assert_eq!(miss_ids, vec![1]);
+        assert_eq!(
+            store.lookup_batch_calls.load(Ordering::Relaxed),
+            1,
+            "must exit parent filter loop early when filter 1 rejects every candidate row"
+        );
+        assert_eq!(store.lookup_key_count.load(Ordering::Relaxed), 3);
+
+        // Early exit 2: every non-root candidate has a null key in filter 1 -> zero store lookups.
+        let null_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 10, 11])),
+                Arc::new(StringArray::from(vec![
+                    Some("active"),
+                    Some("active"),
+                    Some("active"),
+                ])),
+                Arc::new(Int64Array::from(vec![None, None, None])),
+                Arc::new(Int64Array::from(vec![None, Some(30), Some(30)])),
+                Arc::new(Int64Array::from(vec![None, Some(30), Some(30)])),
+            ],
+        )
+        .expect("null batch");
+        store.lookup_batch_calls.store(0, Ordering::Relaxed);
+        store.lookup_key_count.store(0, Ordering::Relaxed);
+        let null_out = transform.apply(null_batch).expect("apply null batch");
+        let null_ids: Vec<i64> = null_out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id col")
+            .values()
+            .to_vec();
+        assert_eq!(null_ids, vec![1]);
+        assert_eq!(
+            store.lookup_batch_calls.load(Ordering::Relaxed),
+            0,
+            "must exit early before querying store when all candidates have null keys"
+        );
+        assert_eq!(store.lookup_key_count.load(Ordering::Relaxed), 0);
     }
 
     #[test]
