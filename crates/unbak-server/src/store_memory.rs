@@ -46723,10 +46723,9 @@ mod tests {
             "secrets_by_name cardinality must match secrets"
         );
         for (id, stored) in &guard.secrets {
-            assert_eq!(
-                guard.secrets_by_name.get(&stored.meta.name),
-                Some(id),
-                "secrets_by_name index entry mismatch for {id}"
+            assert!(
+                guard.secrets_by_name.get(&stored.meta.name) == Some(id),
+                "name index entry mismatch"
             );
             let looked_up = guard
                 .secret_by_name(&stored.meta.name)
