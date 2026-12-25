@@ -96,7 +96,7 @@ as an opt-in.
 
 ## 3.6 UI surfaces (React)
 
-The authenticated React application (`ui/src/App.tsx`, `ui/src/components/AppShell.tsx`) wires 12 authenticated screens:
+Before sign-in, `ui/src/App.tsx` renders 3 public auth screens outside `AppShell` and `RealtimeProvider`: **`LoginScreen`**, **`InviteActivationScreen`** (`/invite/:token`, self-service invitation link validation and PQC `ML-KEM-768` account activation), and **`PasswordResetScreen`** (`/reset-password/:token`, self-service password reset request, token validation, and PQC `ML-KEM-768` confirmation). Once authenticated, `ui/src/AuthenticatedWorkspace.tsx` and `ui/src/components/AppShell.tsx` wire 10 authenticated screens:
 
 1. **Connections & Snapshots** (`ConnectionsSnapshotsScreen`): create, edit, delete, and probe backup locations (blob or file share) and sinks, and list backup sets (full + diff chains).
 2. **Catalog Explorer** (`CatalogExplorerScreen`): a tree of schemas and tables, and a virtualized column grid (TanStack Table + TanStack Virtual) with types, size, classification, docs, and "unsupported" flags.
@@ -108,5 +108,3 @@ The authenticated React application (`ui/src/App.tsx`, `ui/src/components/AppShe
 8. **Users & Access** (`UserManagementScreen`): users, custom roles, and granular permissions (including per-user overrides and scoped approver delegation).
 9. **Security & Audit** (`SecurityAuditScreen`): active and retired FIPS 203 `ML-KEM-768` and FIPS 204 `ML-DSA-65` keys, key rotation, audit log filtering and export, and independent client-side and server-side signature verification.
 10. **Account Settings** (`AccountScreen`): personal profile, effective permissions, and self-service `ML-DSA-65` personal API tokens for workers and automation.
-11. **Invite Activation** (`InviteActivationScreen`): self-service invitation link validation and PQC `ML-KEM-768` account activation.
-12. **Password Reset** (`PasswordResetScreen`): self-service password reset request, token validation, and PQC `ML-KEM-768` confirmation.
