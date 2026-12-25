@@ -101,7 +101,6 @@ const DagEdgeItem = memo(function DagEdgeItem({
 }: DagEdgeItemProps) {
   subsetGraphRenderObserver?.('edge', edge.id);
   const isVirtual = edge.edge.origin === 'virtual';
-  const showLabel = isHovered || (hasActiveFocus && isConnected);
   const strokeColor = isVirtual ? 'var(--md-accent)' : 'var(--md-primary)';
   const markerId = isVirtual ? `${markerPrefix}-arrow-virtual` : `${markerPrefix}-arrow-physical`;
 
@@ -111,9 +110,6 @@ const DagEdgeItem = memo(function DagEdgeItem({
   } else if (hasActiveFocus) {
     strokeOpacity = 0.25;
   }
-
-  const labelText = isVirtual ? `Virtual · ${edge.columnLabel}` : edge.columnLabel;
-  const pillWidth = estimatePillWidth(labelText);
 
   return (
     <g
@@ -135,31 +131,6 @@ const DagEdgeItem = memo(function DagEdgeItem({
         strokeDasharray={isVirtual ? '6 4' : undefined}
         markerEnd={`url(#${markerId})`}
       />
-      {showLabel && (
-        <g className="pointer-events-none">
-          <rect
-            x={edge.labelX - pillWidth / 2}
-            y={edge.labelY - 10}
-            width={pillWidth}
-            height={20}
-            rx={4}
-            fill="var(--md-surface-container-lowest)"
-            stroke={isVirtual ? 'var(--md-accent-border)' : 'var(--md-outline-variant)'}
-            strokeWidth={1}
-          />
-          <text
-            x={edge.labelX}
-            y={edge.labelY + 4}
-            textAnchor="middle"
-            fontSize={10.5}
-            fontWeight={500}
-            fontFamily="var(--font-mono)"
-            fill={isVirtual ? 'var(--md-on-accent-container)' : 'var(--md-primary-text)'}
-          >
-            {labelText.length > 28 ? `${labelText.slice(0, 27)}…` : labelText}
-          </text>
-        </g>
-      )}
     </g>
   );
 });
@@ -225,7 +196,7 @@ const DagNodeCard = memo(function DagNodeCard({
       }}
       className={`absolute flex flex-col justify-between rounded-xl ${
         isDimmed ? 'bg-slate-100' : 'bg-white'
-      } p-2.5 text-left transition-all focus-ring-visible ${
+      } p-3 text-left transition-all focus-ring-visible ${
         isSelected
           ? 'border-2 border-indigo-600 ring-2 ring-indigo-200 z-20'
           : isSearchMatch
@@ -235,17 +206,17 @@ const DagNodeCard = memo(function DagNodeCard({
               : 'border border-slate-300 hover:border-slate-500 z-10'
       }`}
     >
-      <div className="flex items-center justify-between gap-1.5 w-full min-w-0">
+      <span
+        title={node.id}
+        className={`block w-full font-mono text-xs font-semibold truncate ${
+          isSelected ? 'text-indigo-800' : isDimmed ? 'text-slate-600' : 'text-slate-900'
+        }`}
+      >
+        {node.id}
+      </span>
+      <div className="w-full min-w-0">
         <span
-          title={node.id}
-          className={`font-mono text-xs font-semibold truncate ${
-            isSelected ? 'text-indigo-800' : isDimmed ? 'text-slate-600' : 'text-slate-900'
-          }`}
-        >
-          {node.id}
-        </span>
-        <span
-          className={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-semibold leading-tight ${
+          className={`inline-flex max-w-full items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold leading-tight truncate ${
             isDimmed
               ? 'bg-slate-50 text-slate-600 border-slate-300'
               : roleBadgeClass(node.step.role, node.step.isUnionTarget)
@@ -753,17 +724,20 @@ export function SubsetCascadeGraph({
                     width: `${node.width}px`,
                     height: `${node.height}px`,
                   }}
-                  className="absolute flex flex-col justify-center rounded-xl border-2 border-rose-300 bg-white px-3 py-2"
+                  className="absolute flex flex-col justify-between rounded-xl border-2 border-rose-300 bg-white p-3"
                 >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-mono text-xs font-semibold text-slate-900 truncate">
-                      {node.id}
-                    </span>
-                    <span className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800">
+                  <span
+                    title={node.id}
+                    className="block w-full font-mono text-xs font-semibold text-slate-900 truncate"
+                  >
+                    {node.id}
+                  </span>
+                  <div className="w-full min-w-0">
+                    <span className="inline-flex items-center rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold leading-tight text-rose-800">
                       Cycle
                     </span>
                   </div>
-                  <p className="mt-1 text-[11px] text-slate-600 truncate">Cyclic FK dependency</p>
+                  <p className="text-[11px] text-slate-600 truncate">Cyclic FK dependency</p>
                 </div>
               ))}
             </div>
@@ -1026,6 +1000,60 @@ export function SubsetCascadeGraph({
                   />
                 );
               })}
+
+              {/* Foreground Edge-Label Pills Overlay (above node cards) */}
+              <svg
+                aria-hidden="true"
+                data-testid="subset-dag-edge-labels"
+                className="absolute inset-0 h-full w-full pointer-events-none z-30"
+                viewBox={`0 0 ${dagLayout.width} ${dagLayout.height}`}
+                fill="none"
+              >
+                {dagLayout.edges.map((edge) => {
+                  const isConnected = connectedToFocus.edgeIds.has(edge.id);
+                  const isHovered = hoveredEdgeId === edge.id;
+                  const showLabel = isHovered || (activeFocusNodeId !== null && isConnected);
+                  if (!showLabel) return null;
+
+                  const isVirtual = edge.edge.origin === 'virtual';
+                  const labelText = isVirtual ? `Virtual · ${edge.columnLabel}` : edge.columnLabel;
+                  const displayText =
+                    labelText.length > 28 ? `${labelText.slice(0, 27)}…` : labelText;
+                  const pillWidth = estimatePillWidth(displayText);
+                  const maxPillX = Math.max(8, dagLayout.width - pillWidth - 8);
+                  const pillX = Math.min(maxPillX, Math.max(8, edge.labelX - pillWidth / 2));
+                  const maxPillY = Math.max(4, dagLayout.height - 24);
+                  const pillY = Math.min(maxPillY, Math.max(4, edge.labelY - 10));
+
+                  return (
+                    <g key={`label:${edge.id}`} data-testid="subset-dag-edge-label">
+                      <rect
+                        x={pillX}
+                        y={pillY}
+                        width={pillWidth}
+                        height={20}
+                        rx={4}
+                        fill="var(--md-surface-container-lowest)"
+                        stroke={isVirtual ? 'var(--md-accent-border)' : 'var(--md-outline-variant)'}
+                        strokeWidth={1}
+                      />
+                      <text
+                        x={pillX + pillWidth / 2}
+                        y={pillY + 14}
+                        textAnchor="middle"
+                        fontSize={10.5}
+                        fontWeight={500}
+                        fontFamily="var(--font-mono)"
+                        fill={
+                          isVirtual ? 'var(--md-on-accent-container)' : 'var(--md-primary-text)'
+                        }
+                      >
+                        {displayText}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
             </div>
           </div>
         </ScrollableRegion>
