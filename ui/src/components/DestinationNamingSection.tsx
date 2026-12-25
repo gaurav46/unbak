@@ -56,10 +56,15 @@ const MODE_OPTIONS: {
 export interface DestinationNamingSectionProps {
   idPrefix: string;
   sink: SinkRecord | null | undefined;
+  expectedSinkId?: string | null;
+  isSinkLoading?: boolean;
+  sinkError?: unknown;
   tables: readonly SourceTableRef[];
   draft: DestinationNamingDraft;
   onChange: (next: DestinationNamingDraft) => void;
   otherPipelines?: readonly Pipeline[];
+  isPipelinesLoading?: boolean;
+  pipelinesError?: unknown;
   policyTablesByKey?: ReadonlyMap<string, readonly SourceTableRef[]>;
   currentPipelineId?: string;
   isTablesLoading?: boolean;
@@ -74,10 +79,15 @@ export interface DestinationNamingSectionProps {
 export function DestinationNamingSection({
   idPrefix,
   sink,
+  expectedSinkId = null,
+  isSinkLoading = false,
+  sinkError = null,
   tables,
   draft,
   onChange,
   otherPipelines = [],
+  isPipelinesLoading = false,
+  pipelinesError = null,
   policyTablesByKey,
   currentPipelineId,
   isTablesLoading = false,
@@ -89,10 +99,22 @@ export function DestinationNamingSection({
   disabled = false,
 }: DestinationNamingSectionProps) {
   const sinkId = sink?.id ?? null;
+  const effectiveSinkId = sinkId ?? expectedSinkId ?? null;
   const sinkKind = sinkKindFromRecord(sink);
   const defaultNs = sinkDefaultNamespace(sink);
-  const sinkName = sink?.name ?? 'unassigned';
-  const targetColumnLabel = sinkKind === 'iceberg' ? 'Iceberg target' : 'ClickHouse target';
+  const hasSinkError = Boolean(sinkError);
+  const hasPipelinesError = Boolean(pipelinesError);
+  const isSinkMetadataLoading = isSinkLoading && !sink && Boolean(expectedSinkId);
+  const isSinkUnavailable = !sink && Boolean(expectedSinkId) && !isSinkLoading;
+  const sinkName =
+    sink?.name ??
+    (isSinkMetadataLoading ? 'loading…' : isSinkUnavailable ? 'unavailable' : 'unassigned');
+  const targetColumnLabel =
+    sinkKind === 'iceberg'
+      ? 'Iceberg target'
+      : sinkKind === 'clickhouse'
+        ? 'ClickHouse target'
+        : 'Destination target';
 
   const validation = useMemo(
     () => validateDestinationNamingDraft(draft, tables, defaultNs, sinkKind),
@@ -185,12 +207,18 @@ export function DestinationNamingSection({
 
   const hasTablesError = Boolean(tablesError);
   const hasSiblingError = Boolean(siblingTablesError);
-  const isChecking = isTablesLoading || isSiblingTablesLoading;
+  const isChecking =
+    isSinkLoading || isPipelinesLoading || isTablesLoading || isSiblingTablesLoading;
   const hasCollisions =
     collisionReport.crossPipelineCollisions.length > 0 ||
     collisionReport.intraPipelineDuplicates.length > 0;
   const hasIncompleteCheck =
-    hasTablesError || hasSiblingError || collisionReport.uncheckedSiblingCount > 0;
+    hasSinkError ||
+    isSinkUnavailable ||
+    hasPipelinesError ||
+    hasTablesError ||
+    hasSiblingError ||
+    collisionReport.uncheckedSiblingCount > 0;
   const isVerifiedClean =
     Boolean(sinkId) &&
     tables.length > 0 &&
@@ -211,9 +239,22 @@ export function DestinationNamingSection({
         >
           Destination naming
         </h3>
-        <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] text-slate-700">
-          sink: {sinkName}
-        </span>
+        {isSinkUnavailable ? (
+          <span className="inline-flex items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 font-mono text-[11px] font-medium text-amber-900">
+            <AlertTriangle className="h-3 w-3 shrink-0 text-amber-700" aria-hidden="true" />
+            <span>sink: unavailable</span>
+          </span>
+        ) : (
+          <span className="inline-flex items-center gap-1 rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-mono text-[11px] text-slate-700">
+            {isSinkMetadataLoading && (
+              <Loader2
+                className="h-3 w-3 shrink-0 animate-spin text-slate-500"
+                aria-hidden="true"
+              />
+            )}
+            <span>sink: {sinkName}</span>
+          </span>
+        )}
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
@@ -340,9 +381,11 @@ export function DestinationNamingSection({
             <span className="font-medium text-slate-700">Resolved destination preview</span>
             <span className="text-[11px] text-slate-600">
               {previewRows.length === 1 ? '1 table' : `${previewRows.length} tables`}
-              {sinkId && !isChecking && collisionReport.totalSiblingCount > 0
-                ? ` · ${formatSiblingCount(collisionReport.checkedSiblingCount)} checked`
-                : ''}
+              {effectiveSinkId && !isChecking && hasIncompleteCheck
+                ? ' · Unverified'
+                : sinkId && !isChecking && collisionReport.totalSiblingCount > 0
+                  ? ` · ${formatSiblingCount(collisionReport.checkedSiblingCount)} checked`
+                  : ''}
             </span>
           </div>
 
@@ -371,8 +414,11 @@ export function DestinationNamingSection({
                 ) : (
                   visibleRows.map((row, index) => {
                     const fq = !row.error
-                      ? `${row.destinationNamespace}.${row.destinationTable}`
+                      ? row.destinationNamespace
+                        ? `${row.destinationNamespace}.${row.destinationTable}`
+                        : null
                       : null;
+                    const displayTarget = fq ?? row.destinationTable;
                     const rowCrossCollisions = fq ? crossCollisionsByTarget.get(fq) : undefined;
                     const rowIntraDuplicate = fq ? intraDuplicatesByTarget.get(fq) : undefined;
                     const isCollidingRow = Boolean(rowCrossCollisions || rowIntraDuplicate);
@@ -398,10 +444,12 @@ export function DestinationNamingSection({
                                 className={
                                   isCollidingRow
                                     ? 'font-medium text-amber-900'
-                                    : 'font-medium text-emerald-800'
+                                    : fq
+                                      ? 'font-medium text-emerald-800'
+                                      : 'font-medium text-slate-700'
                                 }
                               >
-                                {fq}
+                                {displayTarget}
                               </span>
                               {rowCrossCollisions && rowCrossCollisions.length > 0 && (
                                 <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-100 px-2 py-0.5 font-sans text-[10px] font-medium text-amber-900">
@@ -441,7 +489,7 @@ export function DestinationNamingSection({
             </div>
           )}
 
-          {!sinkId ? (
+          {!effectiveSinkId ? (
             <div className="flex items-center gap-1.5 text-[11px] text-slate-600">
               <Info className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
               <span>Select a policy with an assigned sink to check destination collisions.</span>
@@ -453,9 +501,15 @@ export function DestinationNamingSection({
                 aria-hidden="true"
               />
               <span>
-                {isTablesLoading
-                  ? 'Loading policy tables…'
-                  : `Checking sibling pipelines on sink ${sinkName}…`}
+                {isSinkLoading
+                  ? 'Loading sink metadata…'
+                  : isTablesLoading
+                    ? 'Loading policy tables…'
+                    : isPipelinesLoading
+                      ? sink?.name
+                        ? `Loading sibling pipelines on sink ${sink.name}…`
+                        : 'Loading sibling pipelines…'
+                      : `Checking sibling pipelines on sink ${sinkName}…`}
               </span>
             </div>
           ) : (
@@ -514,7 +568,25 @@ export function DestinationNamingSection({
                       aria-hidden="true"
                     />
                     <span>
-                      {hasTablesError ? (
+                      {isSinkUnavailable ? (
+                        hasPipelinesError ? (
+                          'Sink metadata and sibling pipelines are unavailable. Unable to verify destination collisions.'
+                        ) : (
+                          'Sink metadata unavailable. Unable to load sink details or verify destination collisions.'
+                        )
+                      ) : hasSinkError ? (
+                        <>
+                          Unable to refresh sink metadata for{' '}
+                          <span className="font-mono">{sinkName}</span>. Collision check may be
+                          outdated.
+                        </>
+                      ) : hasPipelinesError ? (
+                        <>
+                          Collision check unavailable on sink{' '}
+                          <span className="font-mono">{sinkName}</span>. Unable to load sibling
+                          pipelines.
+                        </>
+                      ) : hasTablesError ? (
                         <>
                           Unable to load policy tables to check collisions on sink{' '}
                           <span className="font-mono">{sinkName}</span>.

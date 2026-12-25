@@ -3791,7 +3791,7 @@ function ClonePipelineModal({
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
           schedule_enabled: effectiveEnabled,
-          destination_namespace_mode: namingDraft.mode,
+          destination_namespace_mode: namingDraft.mode ?? undefined,
           destination_namespace_format:
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
@@ -4036,6 +4036,9 @@ function ClonePipelineModal({
           <DestinationNamingSection
             idPrefix="clone-pipeline"
             sink={selectedSink}
+            expectedSinkId={effectiveSinkId}
+            isSinkLoading={sinksQuery.isLoading}
+            sinkError={sinksQuery.error}
             tables={policyTables}
             draft={namingDraft}
             onChange={(next) => {
@@ -4043,6 +4046,8 @@ function ClonePipelineModal({
               setError(null);
             }}
             otherPipelines={allPipelines}
+            isPipelinesLoading={pipelinesQuery.isLoading}
+            pipelinesError={pipelinesQuery.error}
             policyTablesByKey={policyTablesByKey}
             isTablesLoading={
               Boolean(policyId) &&
@@ -4052,8 +4057,12 @@ function ClonePipelineModal({
             tablesError={policyVersionQuery.error}
             isSiblingTablesLoading={siblingPolicyTables.isLoading}
             siblingTablesError={siblingPolicyTables.error}
-            onRetry={onNamingRetry}
-            isRetrying={isNamingRetrying}
+            onRetry={() => {
+              if (sinksQuery.error) void sinksQuery.refetch();
+              if (pipelinesQuery.error) void pipelinesQuery.refetch();
+              onNamingRetry();
+            }}
+            isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
             disabled={clonePipeline.isPending}
           />
         </div>
@@ -4214,7 +4223,7 @@ function EditPipelineForm({
           pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
-          destination_namespace_mode: namingDraft.mode,
+          destination_namespace_mode: namingDraft.mode ?? undefined,
           destination_namespace_format:
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
@@ -4330,6 +4339,9 @@ function EditPipelineForm({
           <DestinationNamingSection
             idPrefix={`edit-pipeline-${pipeline.id}`}
             sink={selectedSink}
+            expectedSinkId={pipeline.sink_id}
+            isSinkLoading={sinksQuery.isLoading}
+            sinkError={sinksQuery.error}
             tables={policyTables}
             draft={namingDraft}
             onChange={(next) => {
@@ -4337,14 +4349,20 @@ function EditPipelineForm({
               setError(null);
             }}
             otherPipelines={allPipelines}
+            isPipelinesLoading={pipelinesQuery.isLoading}
+            pipelinesError={pipelinesQuery.error}
             policyTablesByKey={policyTablesByKey}
             currentPipelineId={pipeline.id}
             isTablesLoading={policyVersionQuery.isLoading}
             tablesError={policyVersionQuery.error}
             isSiblingTablesLoading={siblingPolicyTables.isLoading}
             siblingTablesError={siblingPolicyTables.error}
-            onRetry={onNamingRetry}
-            isRetrying={isNamingRetrying}
+            onRetry={() => {
+              if (sinksQuery.error) void sinksQuery.refetch();
+              if (pipelinesQuery.error) void pipelinesQuery.refetch();
+              onNamingRetry();
+            }}
+            isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
             disabled={update.isPending}
           />
         </div>
@@ -4904,7 +4922,8 @@ function CreatePipelineForm({
 
   const missingPolicies = !policiesQuery.isLoading && !policiesQuery.error && policies.length === 0;
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
-  const selectedSink = sinks.find((s) => s.id === policy?.sink_id) ?? null;
+  const expectedSinkId = policy?.sink_id ?? null;
+  const selectedSink = sinks.find((s) => s.id === expectedSinkId) ?? null;
   const defaultDriftPolicy: DriftPolicy =
     policy?.environment === 'lower-env' ? 'block_breaking' : 'warn';
   const effectiveDriftPolicy: DriftPolicy = driftPolicy || defaultDriftPolicy;
@@ -4917,14 +4936,14 @@ function CreatePipelineForm({
       ? selectedVersion
       : (approvedVersions[0]?.version ?? null);
   const activePolicyId = policy?.id ?? null;
-  const selectedSinkId = selectedSink?.id ?? null;
+  const effectiveNamingMode = namingModeOverride ?? defaultNamespaceModeForSink(selectedSink);
   const namingDraft: DestinationNamingDraft = useMemo(
     () => ({
-      mode: namingModeOverride ?? defaultNamespaceModeForSink(selectedSink),
+      mode: effectiveNamingMode,
       format: namingFormat,
       tablePrefix,
     }),
-    [namingModeOverride, selectedSink, namingFormat, tablePrefix],
+    [effectiveNamingMode, namingFormat, tablePrefix],
   );
   const {
     policyVersionQuery,
@@ -4937,7 +4956,7 @@ function CreatePipelineForm({
   } = usePipelineNamingPolicyTables({
     policyId: activePolicyId,
     policyVersion: effectiveVersion,
-    sinkId: selectedSinkId,
+    sinkId: expectedSinkId,
     selectedSink,
     allPipelines,
     namingDraft,
@@ -4997,9 +5016,9 @@ function CreatePipelineForm({
         pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
-        destination_namespace_mode: namingDraft.mode,
+        ...(effectiveNamingMode ? { destination_namespace_mode: effectiveNamingMode } : {}),
         destination_namespace_format:
-          namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
+          effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
         destination_table_prefix: namingDraft.tablePrefix.trim() || null,
         post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
         ...(tagIds.length > 0 ? { tag_ids: tagIds } : {}),
@@ -5250,6 +5269,9 @@ function CreatePipelineForm({
         <DestinationNamingSection
           idPrefix="create-pipeline"
           sink={selectedSink}
+          expectedSinkId={expectedSinkId}
+          isSinkLoading={sinksQuery.isLoading}
+          sinkError={sinksQuery.error}
           tables={policyTables}
           draft={namingDraft}
           onChange={(next) => {
@@ -5259,6 +5281,8 @@ function CreatePipelineForm({
             setError(null);
           }}
           otherPipelines={allPipelines}
+          isPipelinesLoading={pipelinesQuery.isLoading}
+          pipelinesError={pipelinesQuery.error}
           policyTablesByKey={policyTablesByKey}
           isTablesLoading={
             Boolean(activePolicyId) &&
@@ -5268,8 +5292,12 @@ function CreatePipelineForm({
           tablesError={policyVersionQuery.error}
           isSiblingTablesLoading={siblingPolicyTables.isLoading}
           siblingTablesError={siblingPolicyTables.error}
-          onRetry={onNamingRetry}
-          isRetrying={isNamingRetrying}
+          onRetry={() => {
+            if (sinksQuery.error) void sinksQuery.refetch();
+            if (pipelinesQuery.error) void pipelinesQuery.refetch();
+            onNamingRetry();
+          }}
+          isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
           disabled={create.isPending}
         />
       </div>
