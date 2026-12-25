@@ -101,6 +101,7 @@ const SAMPLE_SUMMARY: PolicyPrivacySummaryResponse = {
       ],
     },
   ],
+  similar_column_groups: [],
 };
 
 function renderDrawer(options?: {

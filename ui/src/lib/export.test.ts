@@ -119,6 +119,7 @@ describe('compliance report and lineage exports', () => {
       protected_pct: 33.3,
       not_sensitive_pct: 33.3,
       total_recommendations: 1,
+      similar_column_groups: [],
       tables: [
         {
           schema_name: 'dbo',

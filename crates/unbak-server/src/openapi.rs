@@ -4702,6 +4702,54 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SimilarColumnMember",
+        json!({
+            "type": "object",
+            "required": [
+                "schema_name",
+                "table_name",
+                "table_ref",
+                "column_name",
+                "logical_type",
+                "table_included",
+                "label",
+                "current_action",
+                "detector",
+                "similarity_score",
+                "match_reasons"
+            ],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "table_ref": { "type": "string" },
+                "column_name": { "type": "string" },
+                "logical_type": { "type": "string" },
+                "table_included": { "type": "boolean" },
+                "label": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "current_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "detector": { "type": ["string", "null"] },
+                "similarity_score": { "type": "number", "minimum": 0, "maximum": 1 },
+                "match_reasons": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "SimilarColumnGroup",
+        json!({
+            "type": "object",
+            "required": [
+                "group_id",
+                "match_reason",
+                "members"
+            ],
+            "properties": {
+                "group_id": { "type": "string" },
+                "match_reason": { "type": "string" },
+                "members": { "type": "array", "items": ref_schema("SimilarColumnMember") }
+            }
+        }),
+    );
+    add(
         "PolicyPrivacySummaryResponse",
         json!({
             "type": "object",
@@ -4719,7 +4767,8 @@ fn build_schemas() -> Value {
                 "tables",
                 "columns",
                 "recommendation_groups",
-                "total_recommendations"
+                "total_recommendations",
+                "similar_column_groups"
             ],
             "properties": {
                 "policy_id": { "type": "string", "format": "uuid" },
@@ -4735,7 +4784,8 @@ fn build_schemas() -> Value {
                 "tables": { "type": "array", "items": ref_schema("TablePrivacySummary") },
                 "columns": { "type": "array", "items": ref_schema("ColumnPrivacyStatus") },
                 "recommendation_groups": { "type": "array", "items": ref_schema("SensitivityRecommendationGroup") },
-                "total_recommendations": { "type": "integer", "minimum": 0 }
+                "total_recommendations": { "type": "integer", "minimum": 0 },
+                "similar_column_groups": { "type": "array", "items": ref_schema("SimilarColumnGroup") }
             }
         }),
     );
