@@ -251,7 +251,9 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                 data-testid="table-preview-no-matching-rows"
                 className="px-4 py-8 text-center text-xs text-slate-500"
               >
-                No cached rows match the current filter predicate.
+                <span role="status" aria-live="polite" aria-atomic="true">
+                  No cached rows match the current filter predicate.
+                </span>
               </td>
             </tr>
           ) : (

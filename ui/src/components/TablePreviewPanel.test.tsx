@@ -424,4 +424,123 @@ describe('TablePreviewPanel', () => {
 
     stringifySpy.mockRestore();
   });
+
+  it('exposes polite live regions for row count, persistent policy warnings, and empty filter results', async () => {
+    let returnWarnings = false;
+    let returnEmpty = false;
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () => {
+        const resp: PolicyPreviewResponse = {
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: null,
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          sample_source: 'catalog_masked',
+          total_cached_rows: 25,
+          matched_rows: returnEmpty ? 0 : 25,
+          audit_entry_id: null,
+          columns: [
+            {
+              column: 'first_name',
+              action: 'fake',
+              classification: 'phi.direct',
+              dropped: false,
+              key_name: 'patient-key',
+              logical_type: 'string',
+              sample_source: 'catalog_masked',
+              samples: [],
+              warnings: returnWarnings
+                ? ['link_group "person" should include all direct identifiers']
+                : [],
+            },
+          ],
+          rows: returnEmpty
+            ? []
+            : [
+                {
+                  row_index: 0,
+                  excluded: false,
+                  cells: {
+                    patient_id: { input: '1', output: '1', dropped: false, overridden: false },
+                    first_name: {
+                      input: 'E***',
+                      output: 'Avery',
+                      dropped: false,
+                      overridden: false,
+                    },
+                    last_name: {
+                      input: 'S***',
+                      output: 'Chen',
+                      dropped: false,
+                      overridden: false,
+                    },
+                    zip_code: {
+                      input: '94107',
+                      output: '94107',
+                      dropped: false,
+                      overridden: false,
+                    },
+                  },
+                },
+              ],
+        };
+        return HttpResponse.json(resp);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderTablePreview();
+
+    await screen.findByTestId('table-preview-grid');
+
+    // 1. Row count badge exposes polite live region attributes and stays mounted across updates.
+    const rowCount = screen.getByTestId('table-preview-row-count');
+    expect(rowCount.tagName).toBe('SPAN');
+    expect(rowCount).toHaveAttribute('role', 'status');
+    expect(rowCount).toHaveAttribute('aria-live', 'polite');
+    expect(rowCount).toHaveAttribute('aria-atomic', 'true');
+    expect(rowCount).toHaveTextContent('25 of 25 cached rows');
+
+    // 2. Policy warnings container stays mounted and empty before the first warning arrives.
+    const warningsLiveRegion = screen.getByTestId('table-preview-warnings-live-region');
+    expect(warningsLiveRegion).toHaveAttribute('role', 'status');
+    expect(warningsLiveRegion).toHaveAttribute('aria-live', 'polite');
+    expect(warningsLiveRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(warningsLiveRegion).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('table-preview-warnings')).not.toBeInTheDocument();
+
+    // Trigger a preview refresh that returns both a policy warning and zero matching rows.
+    returnWarnings = true;
+    returnEmpty = true;
+    const filterInput = screen.getByTestId('table-preview-row-filter');
+    await user.type(filterInput, "zip_code = '00000'");
+
+    await waitFor(() => {
+      expect(screen.getByTestId('table-preview-row-count')).toHaveTextContent(
+        '0 of 25 cached rows',
+      );
+    });
+    expect(screen.getByTestId('table-preview-row-count')).toBe(rowCount);
+
+    // Same persistent warnings live region now contains the warnings summary.
+    expect(screen.getByTestId('table-preview-warnings-live-region')).toBe(warningsLiveRegion);
+    const warningsBanner = within(warningsLiveRegion).getByTestId('table-preview-warnings');
+    expect(warningsBanner).toHaveTextContent('1 policy validation warning');
+    expect(warningsBanner).toHaveTextContent(
+      'link_group "person" should include all direct identifiers',
+    );
+
+    // 3. Empty filter cell keeps native <td> semantics and wraps the message in a polite status span.
+    const emptyCell = screen.getByTestId('table-preview-no-matching-rows');
+    expect(emptyCell.tagName).toBe('TD');
+    expect(emptyCell).not.toHaveAttribute('role');
+    expect(emptyCell).not.toHaveAttribute('aria-live');
+
+    const emptyStatus = within(emptyCell).getByRole('status');
+    expect(emptyStatus.tagName).toBe('SPAN');
+    expect(emptyStatus).toHaveAttribute('aria-live', 'polite');
+    expect(emptyStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(emptyStatus).toHaveTextContent('No cached rows match the current filter predicate.');
+  });
 });

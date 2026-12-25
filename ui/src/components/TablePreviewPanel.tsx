@@ -399,6 +399,9 @@ export function TablePreviewPanel({
               )}
               <span
                 data-testid="table-preview-row-count"
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
                 className="whitespace-nowrap rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-medium text-slate-700"
               >
                 {rowCountLabel}
@@ -478,32 +481,39 @@ export function TablePreviewPanel({
         {Boolean(error) && <QueryErrorBanner error={error} onRetry={retry} />}
 
         {/* Policy warnings summary */}
-        {allWarnings.length > 0 && (
-          <div
-            data-testid="table-preview-warnings"
-            className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 space-y-1"
-          >
-            <div className="flex items-center gap-1.5 font-semibold">
-              <AlertTriangle className="h-3.5 w-3.5 text-amber-700" aria-hidden="true" />
-              <span>
-                {allWarnings.length} policy validation{' '}
-                {allWarnings.length === 1 ? 'warning' : 'warnings'}
-              </span>
+        <div
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          data-testid="table-preview-warnings-live-region"
+        >
+          {allWarnings.length > 0 && (
+            <div
+              data-testid="table-preview-warnings"
+              className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 space-y-1"
+            >
+              <div className="flex items-center gap-1.5 font-semibold">
+                <AlertTriangle className="h-3.5 w-3.5 text-amber-700" aria-hidden="true" />
+                <span>
+                  {allWarnings.length} policy validation{' '}
+                  {allWarnings.length === 1 ? 'warning' : 'warnings'}
+                </span>
+              </div>
+              <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
+                {allWarnings.slice(0, 4).map((item, idx) => (
+                  <li key={`${item.column}-${idx}`}>
+                    <code className="font-mono font-semibold">{item.column}</code>: {item.warning}
+                  </li>
+                ))}
+                {allWarnings.length > 4 && (
+                  <li className="list-none -ml-4 text-amber-800">
+                    +{allWarnings.length - 4} more warnings
+                  </li>
+                )}
+              </ul>
             </div>
-            <ul className="list-disc space-y-0.5 pl-4 text-[11px]">
-              {allWarnings.slice(0, 4).map((item, idx) => (
-                <li key={`${item.column}-${idx}`}>
-                  <code className="font-mono font-semibold">{item.column}</code>: {item.warning}
-                </li>
-              ))}
-              {allWarnings.length > 4 && (
-                <li className="list-none -ml-4 text-amber-800">
-                  +{allWarnings.length - 4} more warnings
-                </li>
-              )}
-            </ul>
-          </div>
-        )}
+          )}
+        </div>
 
         {/* Row-aligned multi-column grid */}
         {preview && (
