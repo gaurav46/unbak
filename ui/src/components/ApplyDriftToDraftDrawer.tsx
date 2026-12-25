@@ -387,16 +387,19 @@ function ApplyDriftToDraftDrawerContent({
     return Array.from(rowMap.values());
   }, [previewQuery.data?.rows]);
 
-  const isPreviewLoading = previewQuery.isPending && !previewQuery.isError;
+  const hasPreviewError =
+    previewQuery.isError ||
+    (previewQuery.isPending && previewQuery.errorUpdateCount > 0 && !previewQuery.data);
+  const isPreviewLoading = previewQuery.isPending && !hasPreviewError;
   const canSubmit =
     Boolean(previewQuery.data) &&
     baseVersionNum !== null &&
-    !previewQuery.isError &&
+    !hasPreviewError &&
     !previewQuery.isFetching &&
     !applyMutation.isPending;
 
   const armRetryFocusRestore = useDismissFocusRestore({
-    isVisible: previewQuery.isError,
+    isVisible: hasPreviewError,
     returnFocusRef: closeBtnRef,
   });
 
@@ -601,7 +604,7 @@ function ApplyDriftToDraftDrawerContent({
             />
             <span>Loading authoritative drift preview…</span>
           </LoadingStatus>
-        ) : previewQuery.isError ? (
+        ) : hasPreviewError ? (
           <div
             role="alert"
             data-testid="apply-drift-preview-error"

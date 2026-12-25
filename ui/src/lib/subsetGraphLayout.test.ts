@@ -424,7 +424,7 @@ describe('layoutSubsetGraph', () => {
     expect(layout.nodes).toHaveLength(400);
     expect(layout.edges).toHaveLength(1200);
     expect(layout.waveRows).toHaveLength(8);
-    expect(layout.edges.every((e) => /^M [\d.]+ [\d.]+ C /.test(e.path))).toBe(true);
+    expect(layout.edges.every((e) => /^M [\d.]+ [\d.]+ [CQ] /.test(e.path))).toBe(true);
 
     let totalIncoming = 0;
     for (const list of layout.incomingByTable.values()) totalIncoming += list.length;

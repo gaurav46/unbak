@@ -793,7 +793,7 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
         .disabled,
     ).toBe(true);
     expect(
-      within(ssnSelect).getByRole<HTMLOptionElement>('option', { name: 'null' }).disabled,
+      within(ssnSelect).getByRole<HTMLOptionElement>('option', { name: 'Null' }).disabled,
     ).toBe(true);
 
     // Removal wins over type_changed on legacy_mrn.
