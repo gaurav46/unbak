@@ -118,6 +118,7 @@ import type {
   SecretRef,
   SecretUsageRef,
   SensitivityRecommendationGroup,
+  ClearPipelineRequest,
   StartRunRequest,
   SubsetEstimateProvenance,
   SubsetEstimateRole,
@@ -2144,9 +2145,12 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
   const next = run.partitions.find((p) => p.status !== 'completed');
   if (next) {
     const idx = run.partitions.indexOf(next);
-    const rows = 25_000 + idx * 1_250;
+    const isClearOnly = Boolean(run.clear_only);
+    const rows = isClearOnly ? 0 : 25_000 + idx * 1_250;
+    const rowsOut = isClearOnly ? 0 : rows - 40;
+    const bytesWritten = isClearOnly ? 0 : rows * 96;
     const finishedMs = Date.now();
-    const durationMs = 18_000 + idx * 4_500;
+    const durationMs = isClearOnly ? 1_200 + idx * 400 : 18_000 + idx * 4_500;
     next.status = 'completed';
     next.attempts = Math.max(1, next.attempts);
     next.started_at = next.started_at ?? new Date(finishedMs - durationMs).toISOString();
@@ -2154,24 +2158,29 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
     next.write_manifest = {
       partition_id: next.partition_id,
       rows_in: rows,
-      rows_out: rows - 40,
-      bytes_written: rows * 96,
-      artifact_ids: [`part-${next.partition_id}`],
+      rows_out: rowsOut,
+      bytes_written: bytesWritten,
+      artifact_ids: isClearOnly ? [] : [`part-${next.partition_id}`],
     };
     run.rows_in += rows;
-    run.rows_out += rows - 40;
-    run.bytes_written += rows * 96;
+    run.rows_out += rowsOut;
+    run.bytes_written += bytesWritten;
     run.partitions_total = run.partitions.length;
     run.partitions_completed = run.partitions.filter((p) => p.status === 'completed').length;
     return 'progressed';
   }
   run.status = 'committed';
   run.data_committed = true;
-  run.commit_id = `commit-${run.id.slice(-6)}`;
+  run.commit_id = `${run.clear_only ? 'clear' : 'commit'}-${run.id.slice(-6)}`;
   run.finished_at = new Date().toISOString();
   const pipeline = state.pipelines.find((p) => p.id === run.pipeline_id);
   const pv = state.policyVersions.find((v) => v.id === run.policy_version_id);
-  if (pipeline && run.post_job_results.length === 0 && pipeline.post_job_scripts.length > 0) {
+  if (
+    !run.clear_only &&
+    pipeline &&
+    run.post_job_results.length === 0 &&
+    pipeline.post_job_scripts.length > 0
+  ) {
     const sink = state.sinks.find((s) => s.id === pipeline.sink_id);
     const destinationKind = sink?.kind ?? 'clickhouse';
     const finishedAt = run.finished_at;
@@ -9052,6 +9061,7 @@ export const handlers: HttpHandler[] = [
         destination_targets: destinationTargets,
         ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
         policy_tables_total: policyTablesTotal,
+        clear_only: false,
         partitions,
         rows_in: 0,
         rows_out: 0,
@@ -9085,6 +9095,149 @@ export const handlers: HttpHandler[] = [
         parentId: pipeline.id,
         summary: `${caller.username} started run ${run.id.slice(-8)} on ${pipeline.name}`,
         severity: 'info',
+      });
+      scheduleMockRunProgress(run.id, caller);
+      return run;
+    },
+    { status: 201 },
+  ),
+  route(
+    'post',
+    '/pipelines/{id}/clear',
+    async ({ request, params, caller }) => {
+      requirePermission(caller, 'runs:execute');
+      let body: ClearPipelineRequest = {};
+      const rawText = await request.text();
+      if (rawText.trim().length > 0) {
+        try {
+          body = JSON.parse(rawText) as ClearPipelineRequest;
+        } catch {
+          throw validation('request body contains malformed JSON');
+        }
+      }
+      const rawSelected = body.selected_tables ?? null;
+      const basePipeline = state.pipelines.find((p) => p.id === (params.id ?? ''));
+      if (!basePipeline) throw notFound('pipeline', params.id ?? '');
+      const basePv = findVersion(basePipeline.policy_id, basePipeline.policy_version);
+      if (basePv.state !== 'approved') {
+        throw validation(
+          `cannot clear destination with an unapproved policy version (v${basePv.version} is ${basePv.state})`,
+        );
+      }
+      if (rawSelected !== null) {
+        if (rawSelected.length === 0) {
+          throw badRequest('selected_tables must contain at least one table');
+        }
+        const allowed = new Set(
+          basePv.definition.tables.map((t) => qualifiedTableName(t.schema_name, t.table_name)),
+        );
+        const seen = new Set<string>();
+        for (const tableId of rawSelected) {
+          if (seen.has(tableId)) {
+            throw badRequest(`duplicate table in selected_tables: \`${tableId}\``);
+          }
+          if (!allowed.has(tableId)) {
+            throw badRequest(`unknown table in selected_tables: \`${tableId}\``);
+          }
+          seen.add(tableId);
+        }
+      }
+      const { pipeline, pv, activeTables, specs } = partitionsFor(params.id ?? '', 1, rawSelected);
+      const runId = nextMockId(MOCK_ID_KIND.run);
+      const partitions: RunPartition[] = specs.map((s) => ({
+        id: nextMockId(MOCK_ID_KIND.partition),
+        run_id: runId,
+        partition_id: s.partitionId,
+        table_schema: s.schema,
+        table_name: s.table,
+        spec: { kind: 'clear', ordinal: 0 },
+        status: 'pending',
+        attempts: 0,
+        max_attempts: pipeline.retry_max_attempts,
+        lease_owner: null,
+        lease_expires_at: null,
+        next_attempt_at: null,
+        checkpoint: null,
+        error_kind: null,
+        error_detail: null,
+        write_manifest: null,
+        started_at: null,
+        finished_at: null,
+      }));
+      const sink = state.sinks.find((s) => s.id === pipeline.sink_id);
+      const destinationTargets = activeTables.map((t) => {
+        const resolved = resolveDestinationTarget(
+          { schema_name: t.schema_name, table_name: t.table_name },
+          {
+            mode: pipeline.destination_namespace_mode,
+            format: pipeline.destination_namespace_format ?? '',
+            tablePrefix: pipeline.destination_table_prefix ?? '',
+          },
+          sinkDefaultNamespace(sink),
+          sinkKindFromRecord(sink),
+        );
+        return {
+          source_schema: t.schema_name,
+          source_table: t.table_name,
+          destination_namespace: resolved.destinationNamespace,
+          destination_table: resolved.destinationTable,
+        };
+      });
+      const policyTablesTotal = pv.definition.tables.length;
+      const run: Run = {
+        id: runId,
+        pipeline_id: pipeline.id,
+        pipeline_name: pipeline.name,
+        policy_version_id: pv.id,
+        snapshot_id: null,
+        status: 'planned',
+        read_mode: 'selective',
+        partitions_total: partitions.length,
+        partitions_completed: 0,
+        data_committed: false,
+        post_job_results: [],
+        destination_namespace_mode: pipeline.destination_namespace_mode,
+        destination_namespace_format: pipeline.destination_namespace_format ?? null,
+        destination_table_prefix: pipeline.destination_table_prefix ?? null,
+        destination_targets: destinationTargets,
+        ...(rawSelected !== null ? { selected_tables: [...rawSelected] } : {}),
+        policy_tables_total: policyTablesTotal,
+        clear_only: true,
+        partitions,
+        rows_in: 0,
+        rows_out: 0,
+        bytes_written: 0,
+        key_versions: {},
+        triggered_by: caller.id,
+        started_at: new Date().toISOString(),
+        finished_at: null,
+        commit_id: null,
+        stage_id: `clear-${runId.slice(-6)}`,
+      };
+      state.runs.push(run);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'pipeline.clear',
+        resource_kind: 'run',
+        resource_id: run.id,
+        metadata: {
+          pipeline_id: pipeline.id,
+          policy_version_id: pv.id,
+          partition_count: run.partitions.length,
+          destination_targets: destinationTargets,
+          selected_tables: rawSelected,
+          policy_tables_total: policyTablesTotal,
+          clear_only: true,
+        },
+      });
+      emitMockEvent(caller, {
+        kind: 'run_started',
+        resourceKind: 'run',
+        resourceId: run.id,
+        parentId: pipeline.id,
+        summary: `${caller.username} queued destination clear run ${run.id.slice(-8)} on ${pipeline.name} (${partitions.length} table(s))`,
+        severity: 'warning',
       });
       scheduleMockRunProgress(run.id, caller);
       return run;

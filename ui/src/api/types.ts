@@ -150,6 +150,7 @@ export type PipelineSyncRunPoint = Schemas['PipelineSyncRunPoint'];
 export type PipelineTableFreshness = Schemas['PipelineTableFreshness'];
 export type PipelineSyncSummaryResponse = Schemas['PipelineSyncSummaryResponse'];
 export type StartRunRequest = Schemas['StartRunRequest'];
+export type ClearPipelineRequest = Schemas['ClearPipelineRequest'];
 export type AbortRunRequest = Schemas['AbortRunRequest'];
 export type RetryFailedPartitionsRequest = Schemas['RetryFailedPartitionsRequest'];
 export type Run = Schemas['Run'];

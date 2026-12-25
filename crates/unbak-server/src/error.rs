@@ -167,6 +167,54 @@ where
     }
 }
 
+/// Optional JSON extractor that treats an empty request body as `T::default()`, while still
+/// validating non-empty JSON payloads with structured, value-free [`ErrorEnvelope`] errors.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OptionalApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for OptionalApiJson<T>
+where
+    T: Default + DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> std::result::Result<Self, Self::Rejection> {
+        let bytes = match axum::body::Bytes::from_request(req, state).await {
+            Ok(b) => b,
+            Err(rejection) => {
+                if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    let body = ErrorEnvelope {
+                        error: ErrorBody {
+                            code: "payload_too_large".to_owned(),
+                            message: "request body exceeds maximum allowed size".to_owned(),
+                        },
+                    };
+                    return Err((StatusCode::PAYLOAD_TOO_LARGE, Json(body)).into_response());
+                }
+                return Err(
+                    ServerError::Validation("failed to read JSON request body".to_owned())
+                        .into_response(),
+                );
+            }
+        };
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self(T::default()));
+        }
+        match serde_json::from_slice::<T>(&bytes) {
+            Ok(value) => Ok(Self(value)),
+            Err(err) if err.is_data() => Err(ServerError::Validation(
+                "request body does not match the expected JSON schema".to_owned(),
+            )
+            .into_response()),
+            Err(_) => Err(ServerError::Validation(
+                "request body contains malformed JSON".to_owned(),
+            )
+            .into_response()),
+        }
+    }
+}
+
 fn json_rejection_to_response(rejection: JsonRejection) -> Response {
     match rejection {
         JsonRejection::JsonDataError(_) => ServerError::Validation(

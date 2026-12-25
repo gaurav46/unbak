@@ -4715,6 +4715,9 @@ pub struct Run {
     /// Total number of tables in the approved policy version snapshotted at run start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_tables_total: Option<u32>,
+    /// Whether this run clears destination tables without reading source data.
+    #[serde(default)]
+    pub clear_only: bool,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -4823,6 +4826,14 @@ pub struct StartRunRequest {
     /// Optional partition count override for deterministic planning (default: 4).
     pub partition_count: Option<u32>,
     /// Optional subset of qualified `schema.table` identifiers to process (omit for all policy tables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_tables: Option<Vec<String>>,
+}
+
+/// Request body for `POST /api/pipelines/{id}/clear`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClearPipelineRequest {
+    /// Optional subset of qualified `schema.table` identifiers to clear (omit for all policy tables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_tables: Option<Vec<String>>,
 }

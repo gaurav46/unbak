@@ -56,8 +56,8 @@ use crate::models::{
     AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleError, BulkPipelineScheduleRequest,
     BulkPipelineScheduleResponse, BulkPipelineScheduleSkipped, CatalogResponse, CatalogTableDto,
     ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
-    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    ClassificationSuggestion, ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest,
+    ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
     CompletePartitionRequest, CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
     Connection, ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
@@ -4321,6 +4321,80 @@ impl StoreInner {
         })
     }
 
+    fn plan_and_index_clear_partitions(
+        &mut self,
+        run_id: Uuid,
+        source_kind: &str,
+        pv: &PolicyVersion,
+        max_attempts: u32,
+        selected_tables: Option<&HashSet<String>>,
+    ) -> Result<PlannedRunPartitions> {
+        let mut created_partitions = Vec::new();
+        for table in &pv.definition.tables {
+            if !table_matches_selection(&table.schema_name, &table.table_name, selected_tables) {
+                continue;
+            }
+            let mut col_names: Vec<String> = table
+                .columns
+                .iter()
+                .filter(|c| c.action != ColumnAction::Drop)
+                .map(|c| c.column.clone())
+                .collect();
+            if col_names.is_empty() {
+                col_names.push("*".to_owned());
+            }
+            let table_id = TableId::new(table.schema_name.clone(), table.table_name.clone());
+            let projection = Projection::for_table(&table_id, col_names)
+                .map_err(|e| ServerError::Validation(e.to_string()))?;
+            let selection = Selection::new(table_id, projection);
+            let spec = PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 0,
+            };
+            let pid = PartitionId::compute(source_kind, &selection, &spec).to_hex();
+            let part = RunPartition {
+                id: Uuid::new_v4(),
+                run_id,
+                partition_id: pid,
+                table_schema: table.schema_name.clone(),
+                table_name: table.table_name.clone(),
+                spec: json!({
+                    "kind": "clear",
+                    "ordinal": 0,
+                }),
+                status: PartitionStatus::Pending,
+                lease_owner: None,
+                lease_expires_at: None,
+                next_attempt_at: None,
+                attempts: 0,
+                max_attempts: max_attempts.max(1),
+                checkpoint: None,
+                write_manifest: None,
+                error_kind: None,
+                error_detail: None,
+                started_at: None,
+                finished_at: None,
+            };
+            self.partitions.insert(part.id, part.clone());
+            self.partitions_by_run
+                .entry(run_id)
+                .or_default()
+                .insert((part.partition_id.clone(), part.id));
+            self.record_partition_status_transition(run_id, None, PartitionStatus::Pending);
+            if part.attempts < part.max_attempts {
+                self.index_pending_partition(run_id, part.partition_id.clone(), part.id);
+            }
+            created_partitions.push(part);
+        }
+
+        Ok(PlannedRunPartitions {
+            read_mode: PlannedReadMode::Selective,
+            key_versions: BTreeMap::new(),
+            partitions: created_partitions,
+        })
+    }
+
     fn skip_scheduled_pipeline(
         &mut self,
         pipeline_id: Uuid,
@@ -4498,6 +4572,7 @@ impl StoreInner {
             destination_targets,
             selected_tables: None,
             policy_tables_total: Some(policy_tables_total),
+            clear_only: false,
             partitions: planned.partitions,
         };
         self.insert_run(run.clone());
@@ -6918,6 +6993,7 @@ impl InMemoryStore {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
             partitions: Vec::new(),
         });
 
@@ -15210,6 +15286,7 @@ impl MetadataStore for InMemoryStore {
                     destination_targets: destination_targets.clone(),
                     selected_tables: selected_tables.clone(),
                     policy_tables_total: Some(policy_tables_total),
+                    clear_only: false,
                     partitions: Vec::new(),
                 };
                 guard.insert_run(run.clone());
@@ -15234,6 +15311,105 @@ impl MetadataStore for InMemoryStore {
                 };
                 Ok((run, audit_event))
 }).await
+    }
+
+    async fn clear_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: ClearPipelineRequest,
+    ) -> Result<Run> {
+        self.audited_write(|guard| {
+            let (pipeline, conn_kind, pv) = {
+                let ctx = guard.resolve_pipeline_execution_context(pipeline_id)?;
+                (
+                    ctx.pipeline.clone(),
+                    ctx.connection.kind.clone(),
+                    ctx.policy_version.clone(),
+                )
+            };
+
+            if pv.state != PolicyVersionState::Approved {
+                return Err(ServerError::Validation(
+                    "cannot clear destination with an unapproved policy version".to_owned(),
+                ));
+            }
+
+            let validated_selection = validate_selected_tables(req.selected_tables, &pv)?;
+            let (selected_tables, selected_table_set) = match validated_selection {
+                Some((list, set)) => (Some(list), Some(set)),
+                None => (None, None),
+            };
+
+            let run_id = Uuid::new_v4();
+            let stage_id = format!("clear_{}", run_id.simple());
+            let planned = guard.plan_and_index_clear_partitions(
+                run_id,
+                &conn_kind,
+                &pv,
+                pipeline.retry_max_attempts,
+                selected_table_set.as_ref(),
+            )?;
+
+            let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+            let policy_tables_total = u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
+            let sink = guard.sinks.get(&pipeline.sink_id);
+            let destination_targets =
+                resolve_run_destination_targets(sink, &pipeline, &pv, selected_table_set.as_ref())?;
+            let mut run = Run {
+                id: run_id,
+                pipeline_id: Some(pipeline_id),
+                pipeline_name: Some(pipeline.name.clone()),
+                snapshot_id: None,
+                policy_version_id: pv.id,
+                status: RunStatus::Planned,
+                read_mode: planned.read_mode,
+                stage_id: Some(stage_id),
+                commit_id: None,
+                key_versions: planned.key_versions,
+                rows_in: 0,
+                rows_out: 0,
+                bytes_written: 0,
+                triggered_by: actor.id(),
+                started_at: Timestamp::now(),
+                finished_at: None,
+                partitions_total,
+                partitions_completed: 0,
+                data_committed: false,
+                post_job_results: Vec::new(),
+                destination_namespace_mode: Some(pipeline.destination_namespace_mode),
+                destination_namespace_format: pipeline.destination_namespace_format.clone(),
+                destination_table_prefix: pipeline.destination_table_prefix.clone(),
+                destination_targets: destination_targets.clone(),
+                selected_tables: selected_tables.clone(),
+                policy_tables_total: Some(policy_tables_total),
+                clear_only: true,
+                partitions: Vec::new(),
+            };
+            guard.insert_run(run.clone());
+            run.partitions = planned.partitions;
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline.clear".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: run_id.to_string(),
+                metadata: json!({
+                    "pipeline_id": pipeline_id,
+                    "policy_version_id": pv.id,
+                    "partition_count": run.partitions.len(),
+                    "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
+                    "destination_namespace_format": pipeline.destination_namespace_format,
+                    "destination_table_prefix": pipeline.destination_table_prefix,
+                    "destination_targets": destination_targets,
+                    "selected_tables": selected_tables,
+                    "policy_tables_total": policy_tables_total,
+                    "clear_only": true,
+                }),
+            };
+            Ok((run, audit_event))
+        })
+        .await
     }
 
     async fn list_runs(&self, params: RunListParams) -> Result<RunListResponse> {
@@ -15794,6 +15970,11 @@ impl MetadataStore for InMemoryStore {
                     resource: "run",
                     id: run_id.to_string(),
                 })?;
+                if run.clear_only {
+                    return Err(ServerError::Conflict(
+                        "clear-only runs skip post-job scripts".to_owned(),
+                    ));
+                }
                 if matches!(
                     run.status,
                     RunStatus::Committed | RunStatus::Aborted | RunStatus::Failed
@@ -24050,6 +24231,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
             }
             assert!(guard.partitions.len() >= 10_244);
@@ -25023,6 +25205,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
         };
 
         store
@@ -25395,6 +25578,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
             }
             assert!(
@@ -25590,6 +25774,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
                 expected_newest_first.push(hist_run_id);
             }
@@ -25682,6 +25867,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
                 expected_all_newest_first.push(run_id);
                 if pipe_id == pipeline.id {
@@ -25826,6 +26012,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
             }
         }
@@ -34534,6 +34721,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
         };
 
         // Insert active Planned run on (pipe_a, pv_a, t1).
@@ -35026,6 +35214,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
         };
 
         // Seed terminal runs with even smaller UUIDs to confirm they are ignored.
@@ -37796,6 +37985,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
                 })
@@ -37869,6 +38059,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
                 })
@@ -38522,6 +38713,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
             key_versions: BTreeMap::new(),
             read_mode: PlannedReadMode::Streaming,
         };
@@ -38775,6 +38967,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
             partitions: Vec::new(),
         };
 
@@ -39058,6 +39251,7 @@ mod tests {
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
+                clear_only: false,
                 partitions: Vec::new(),
             });
             guard.partitions.insert(
@@ -39727,6 +39921,7 @@ mod tests {
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
+                clear_only: false,
                 partitions: Vec::new(),
             });
             guard.partitions.insert(
@@ -39794,6 +39989,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                     partitions: Vec::new(),
                 });
             }
@@ -40386,6 +40582,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
         }
     }
 

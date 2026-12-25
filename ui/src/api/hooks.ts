@@ -63,6 +63,7 @@ import type {
   SchemaChangeSeverity,
   SchemaChangeStatus,
   SourceSnapshot,
+  ClearPipelineRequest,
   StartRunRequest,
   TestConnectionRequest,
   TestNotificationChannelDraftRequest,
@@ -1507,6 +1508,22 @@ export function useStartRun() {
   return useMutation({
     mutationFn: ({ pipelineId, body }: { pipelineId: string; body: StartRunRequest }) =>
       apiCall('post', '/pipelines/{id}/runs', { path: { id: pipelineId }, body }),
+    onSuccess: (run) => {
+      queryClient.setQueryData(['runs', run.id], run);
+      void invalidateRunsList(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
+    },
+  });
+}
+
+export function useClearPipeline() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ pipelineId, body }: { pipelineId: string; body?: ClearPipelineRequest }) =>
+      apiCall('post', '/pipelines/{id}/clear', {
+        path: { id: pipelineId },
+        body: body ?? {},
+      }),
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
       void invalidateRunsList(queryClient);

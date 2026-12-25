@@ -27,6 +27,7 @@ import {
   useAuditLog,
   useBulkResolveSchemaChanges,
   useCatalog,
+  useClearPipeline,
   useCreateConnection,
   useCreateKey,
   useCreatePolicy,
@@ -2631,5 +2632,51 @@ describe('pre-save notification test mutations', () => {
       },
     ]);
     expect(invalidateSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe('useClearPipeline', () => {
+  afterEach(() => {
+    setBearerToken(null);
+  });
+
+  it('posts to /pipelines/{id}/clear for all tables or selected tables, rejects unknown tables, and invalidates run/audit/sync-summary caches', async () => {
+    setBearerToken(issueMockSession('riley.operator').accessToken);
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useClearPipeline(), { wrapper });
+
+    const fullClearRun = await result.current.mutateAsync({
+      pipelineId: PIPELINE_CLINICAL,
+      body: {},
+    });
+    expect(fullClearRun.clear_only).toBe(true);
+    expect(fullClearRun.snapshot_id).toBeNull();
+    expect(fullClearRun.partitions.length).toBeGreaterThanOrEqual(2);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipeline-sync-summary'] });
+
+    const scopedRun = await result.current.mutateAsync({
+      pipelineId: PIPELINE_CLINICAL,
+      body: { selected_tables: ['dbo.Patients'] },
+    });
+    expect(scopedRun.clear_only).toBe(true);
+    expect(scopedRun.selected_tables).toEqual(['dbo.Patients']);
+    expect(scopedRun.partitions).toHaveLength(1);
+    expect(scopedRun.partitions[0]?.table_name).toBe('Patients');
+
+    await expect(
+      result.current.mutateAsync({
+        pipelineId: PIPELINE_CLINICAL,
+        body: { selected_tables: ['dbo.DoesNotExist'] },
+      }),
+    ).rejects.toThrow(/unknown table in selected_tables/i);
   });
 });

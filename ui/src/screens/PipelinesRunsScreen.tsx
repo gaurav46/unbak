@@ -20,6 +20,7 @@ import {
   Clock,
   Copy,
   Download,
+  Eraser,
   FileCheck,
   Info,
   KeyRound,
@@ -56,12 +57,14 @@ import {
   isRunActive,
   useAbortRun,
   useBulkUpdatePipelineSchedule,
+  useClearPipeline,
   useClonePipeline,
   useComplianceReport,
   useConnections,
   useCreatePipeline,
   useDeletePipeline,
   useDryRunPipeline,
+  usePipelineSyncSummary,
   usePipelines,
   usePipelineTags,
   usePolicies,
@@ -82,6 +85,7 @@ import {
 } from '../api/hooks';
 import type {
   BulkPipelineScheduleResponse,
+  ClearPipelineRequest,
   ComplianceReport,
   DriftPolicy,
   DryRunResponse,
@@ -270,6 +274,7 @@ export interface PipelinesRunsScreenProps {
 const OPERATOR_ROLES = 'Operator or Admin';
 const DRY_RUN_ROLES = 'Data Steward, Operator, or Admin';
 const DRY_RUN_DISABLED_REASON = `Running a dry-run plan requires the ${DRY_RUN_ROLES} role.`;
+const CLEAR_DESTINATION_DISABLED_REASON = `Clearing destination tables requires the ${OPERATOR_ROLES} role.`;
 
 interface PipelineAccess {
   canCreate: boolean;
@@ -437,6 +442,7 @@ export function PipelinesRunsScreen({
   const connections = useConnections({ enabled: canReadCatalog }).data ?? [];
   const dryRun = useDryRunPipeline();
   const startRun = useStartRun();
+  const clearPipeline = useClearPipeline();
   const deletePipeline = useDeletePipeline();
   const updatePipelineTags = useUpdatePipeline();
   const updateSchedule = useUpdatePipelineSchedule();
@@ -472,6 +478,11 @@ export function PipelinesRunsScreen({
   const [actionError, setActionError] = useState<string | null>(null);
   const [pendingDryRunIds, setPendingDryRunIds] = useState<ReadonlySet<string>>(() => new Set());
   const [pendingStartIds, setPendingStartIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [pendingClearIds, setPendingClearIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [clearTarget, setClearTarget] = useState<{
+    pipeline: Pipeline;
+    initialSelectedTables?: readonly string[];
+  } | null>(null);
   const [pendingScheduleIds, setPendingScheduleIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -837,6 +848,44 @@ export function PipelinesRunsScreen({
     }
   };
 
+  const handleClear = (
+    pipeline: Pipeline,
+    body: ClearPipelineRequest,
+    callbacks?: { onSuccess?: (run: Run) => void; onError?: (message: string) => void },
+  ) => {
+    if (!callbacks?.onError) {
+      setActionError(null);
+    }
+    setPendingClearIds((prev) => new Set(prev).add(pipeline.id));
+    clearPipeline.mutate(
+      { pipelineId: pipeline.id, body },
+      {
+        onSuccess: (run) => {
+          selectNewRun(run.id);
+          const count = run.partitions.length;
+          announce(
+            `Queued destination clear run for ${pipeline.name} (${count} ${count === 1 ? 'table' : 'tables'}).`,
+          );
+          callbacks?.onSuccess?.(run);
+        },
+        onError: (err) => {
+          const message = errorMessage(err);
+          if (callbacks?.onError) {
+            callbacks.onError(message);
+          } else {
+            setActionError(message);
+          }
+        },
+        onSettled: () => {
+          setPendingClearIds((prev) => {
+            const next = new Set(prev);
+            next.delete(pipeline.id);
+            return next;
+          });
+        },
+      },
+    );
+  };
   const handleToggleSchedule = (pipeline: Pipeline) => {
     setActionError(null);
     setPendingScheduleIds((prev) => new Set(prev).add(pipeline.id));
@@ -1711,6 +1760,25 @@ export function PipelinesRunsScreen({
                                 </OutlinedButton>
                               </>
                             )}
+                            <OutlinedButton
+                              tone="danger"
+                              disabled={!canStart || pendingClearIds.has(pipe.id)}
+                              disabledReason={
+                                !canStart
+                                  ? CLEAR_DESTINATION_DISABLED_REASON
+                                  : 'A clear run is already starting for this pipeline.'
+                              }
+                              onClick={() => {
+                                setActionError(null);
+                                setClearTarget({ pipeline: pipe });
+                              }}
+                              aria-label={`Clear destination ${pipe.name}`}
+                              data-testid={`clear-destination-btn-${pipe.id}`}
+                              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
+                            >
+                              <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+                              Clear Destination
+                            </OutlinedButton>
                           </div>
                           {isAutoPaused && (
                             <div
@@ -1771,6 +1839,15 @@ export function PipelinesRunsScreen({
                                 pipelineName={pipe.name}
                                 selectedRunId={activeRunId}
                                 onSelectRun={selectRunFromSummary}
+                                canClear={canStart}
+                                clearDisabledReason={CLEAR_DESTINATION_DISABLED_REASON}
+                                onClearTable={(tableName) => {
+                                  setActionError(null);
+                                  setClearTarget({
+                                    pipeline: pipe,
+                                    initialSelectedTables: [tableName],
+                                  });
+                                }}
                               />
                             </div>
                           )}
@@ -2113,6 +2190,14 @@ export function PipelinesRunsScreen({
                           <td className="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
                             <div className="inline-flex items-center gap-2">
                               <span>{pipelineNameForRun(run)}</span>
+                              {run.clear_only && (
+                                <span
+                                  data-testid={`run-clear-badge-${run.id}`}
+                                  className="inline-flex items-center rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 font-sans text-[11px] font-medium text-rose-700"
+                                >
+                                  Clear only
+                                </span>
+                              )}
                               {(() => {
                                 const scopeLabel = formatRunTableScope(run);
                                 if (!scopeLabel) return null;
@@ -2278,6 +2363,27 @@ export function PipelinesRunsScreen({
           });
         }}
       />
+
+      <ClearDestinationModal
+        key={
+          clearTarget
+            ? `clear-destination-${clearTarget.pipeline.id}-${clearTarget.initialSelectedTables?.join(',') ?? 'all'}`
+            : 'clear-destination-closed'
+        }
+        pipeline={clearTarget?.pipeline ?? null}
+        sinkName={clearTarget ? nameOf(sinks, clearTarget.pipeline.sink_id) : ''}
+        initialSelectedTables={clearTarget?.initialSelectedTables}
+        isSubmitting={clearTarget !== null && pendingClearIds.has(clearTarget.pipeline.id)}
+        onClose={() => setClearTarget(null)}
+        onSubmit={(pipeline, body, onError) => {
+          handleClear(pipeline, body, {
+            onSuccess: () => {
+              setClearTarget(null);
+            },
+            onError,
+          });
+        }}
+      />
     </div>
   );
 }
@@ -2341,6 +2447,311 @@ function formatRunTableScope(run: Run): string | null {
     return `${selected.length} of ${total} tables`;
   }
   return `${selected.length} ${selected.length === 1 ? 'table' : 'tables'}`;
+}
+
+function ClearDestinationModal({
+  pipeline,
+  sinkName,
+  initialSelectedTables,
+  isSubmitting,
+  onClose,
+  onSubmit,
+}: {
+  pipeline: Pipeline | null;
+  sinkName: string;
+  initialSelectedTables?: readonly string[];
+  isSubmitting: boolean;
+  onClose: () => void;
+  onSubmit: (
+    pipeline: Pipeline,
+    body: ClearPipelineRequest,
+    onError: (message: string) => void,
+  ) => void;
+}) {
+  const policyVersionQuery = usePolicyVersion(
+    pipeline?.policy_id ?? null,
+    pipeline?.policy_version ?? null,
+  );
+  const syncSummaryQuery = usePipelineSyncSummary(pipeline?.id ?? null, {
+    enabled: pipeline !== null,
+    limit: 8,
+  });
+
+  const [scope, setScope] = useState<'all' | 'selected'>(() =>
+    initialSelectedTables && initialSelectedTables.length > 0 ? 'selected' : 'all',
+  );
+  const [selectedTablesOverride, setSelectedTablesOverride] = useState<ReadonlySet<string> | null>(
+    () =>
+      initialSelectedTables && initialSelectedTables.length > 0
+        ? new Set(initialSelectedTables)
+        : null,
+  );
+  const [confirmed, setConfirmed] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const policyVersionTables = policyVersionQuery.data?.version.definition.tables;
+  const policyTableNames = useMemo(
+    () =>
+      (policyVersionTables ?? []).map((t) => formatQualifiedTableName(t.schema_name, t.table_name)),
+    [policyVersionTables],
+  );
+
+  const rowsByTable = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const row of syncSummaryQuery.data?.tables ?? []) {
+      map.set(`${row.table_schema}.${row.table_name}`, row.rows_out);
+    }
+    return map;
+  }, [syncSummaryQuery.data?.tables]);
+
+  const effectiveSelectedTables = useMemo(() => {
+    if (selectedTablesOverride === null) {
+      return new Set(policyTableNames);
+    }
+    if (policyTableNames.length === 0) {
+      return new Set(selectedTablesOverride);
+    }
+    const allowed = new Set(policyTableNames);
+    const next = new Set<string>();
+    for (const table of selectedTablesOverride) {
+      if (allowed.has(table)) {
+        next.add(table);
+      }
+    }
+    return next;
+  }, [selectedTablesOverride, policyTableNames]);
+
+  if (!pipeline) return null;
+
+  const totalTableCount = policyTableNames.length;
+  const selectedCount = effectiveSelectedTables.size;
+  const displayTables =
+    policyTableNames.length > 0
+      ? policyTableNames
+      : initialSelectedTables
+        ? [...initialSelectedTables]
+        : [];
+  const noTablesSelected = scope === 'selected' && selectedCount === 0;
+  const submitDisabled =
+    !confirmed ||
+    noTablesSelected ||
+    isSubmitting ||
+    (scope === 'selected' && policyVersionQuery.isLoading && !initialSelectedTables?.length);
+
+  const toggleTable = (tableName: string) => {
+    const next = new Set(effectiveSelectedTables);
+    if (next.has(tableName)) {
+      next.delete(tableName);
+    } else {
+      next.add(tableName);
+    }
+    setSelectedTablesOverride(next);
+    setSubmitError(null);
+  };
+
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (submitDisabled) return;
+    setSubmitError(null);
+
+    const body: ClearPipelineRequest = {};
+    if (scope === 'selected') {
+      const ordered =
+        policyTableNames.length > 0
+          ? policyTableNames.filter((name) => effectiveSelectedTables.has(name))
+          : [...effectiveSelectedTables];
+      body.selected_tables = ordered;
+    }
+
+    onSubmit(pipeline, body, setSubmitError);
+  };
+
+  return (
+    <ModalDialog
+      open={pipeline !== null}
+      onClose={onClose}
+      labelledBy="clear-destination-title"
+      preventClose={isSubmitting}
+      className="w-full max-w-[460px] rounded-2xl border border-slate-200 bg-white shadow-xl overflow-hidden"
+    >
+      <form noValidate onSubmit={handleSubmit} className="text-xs">
+        <div className="px-5 pt-5 pb-3.5 border-b border-slate-100 flex items-start justify-between gap-3">
+          <div>
+            <h2 id="clear-destination-title" className="text-base font-bold text-slate-900">
+              Clear Destination
+            </h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Remove synced destination rows for{' '}
+              <span className="font-medium text-slate-700">{pipeline.name}</span>
+            </p>
+          </div>
+          <button
+            type="button"
+            aria-label="Close Clear Destination dialog"
+            disabled={isSubmitting}
+            onClick={onClose}
+            className="text-slate-400 hover:text-slate-600 p-1 rounded-lg hover:bg-slate-100 disabled:opacity-50"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+
+        <div className="p-5 space-y-4">
+          <div
+            role="note"
+            className="flex items-start gap-2.5 p-3 rounded-xl bg-rose-50 border border-rose-200/80 text-xs text-rose-900"
+          >
+            <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0 mt-0.5" aria-hidden="true" />
+            <p className="leading-relaxed">
+              This empties destination tables in{' '}
+              <span className="font-semibold">
+                {sinkName} ({pipeline.target_mode})
+              </span>{' '}
+              without reading source data or changing the approved policy.
+            </p>
+          </div>
+
+          <fieldset className="space-y-2.5">
+            <legend className="block text-xs font-semibold text-slate-800">Tables to clear</legend>
+            <div className="space-y-2">
+              <label className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="radio"
+                  name="clear_scope"
+                  value="all"
+                  checked={scope === 'all'}
+                  onChange={() => {
+                    setScope('all');
+                    setSubmitError(null);
+                  }}
+                  className="border-slate-300 text-rose-600 focus:ring-rose-500"
+                />
+                <span className={scope === 'all' ? 'font-medium text-slate-900' : undefined}>
+                  All policy tables
+                  {totalTableCount > 0
+                    ? ` (${totalTableCount} ${totalTableCount === 1 ? 'table' : 'tables'})`
+                    : ''}
+                </span>
+              </label>
+              <label className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="radio"
+                  name="clear_scope"
+                  value="selected"
+                  checked={scope === 'selected'}
+                  onChange={() => {
+                    setScope('selected');
+                    setSubmitError(null);
+                  }}
+                  className="border-slate-300 text-rose-600 focus:ring-rose-500"
+                />
+                <span className={scope === 'selected' ? 'font-medium text-slate-900' : undefined}>
+                  Selected tables
+                </span>
+              </label>
+            </div>
+
+            {scope === 'selected' && (
+              <div
+                data-testid="clear-destination-table-list"
+                className="ml-6 rounded-xl border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/70 max-h-48 overflow-y-auto"
+              >
+                {policyVersionQuery.isLoading && displayTables.length === 0 ? (
+                  <p className="px-3 py-2.5 text-xs text-slate-500">Loading policy tables…</p>
+                ) : displayTables.length === 0 ? (
+                  <p className="px-3 py-2.5 text-xs text-slate-500">
+                    No policy tables available for this pipeline.
+                  </p>
+                ) : (
+                  displayTables.map((tableName) => {
+                    const checked = effectiveSelectedTables.has(tableName);
+                    const lastRows = rowsByTable.get(tableName);
+                    return (
+                      <label
+                        key={tableName}
+                        className="flex items-center justify-between px-3 py-2 text-xs cursor-pointer hover:bg-slate-100/60"
+                      >
+                        <span className="flex items-center gap-2.5 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleTable(tableName)}
+                            className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                          />
+                          <span className="font-mono text-[11px] font-medium text-slate-800 truncate">
+                            {tableName}
+                          </span>
+                        </span>
+                        {lastRows !== undefined && (
+                          <span className="text-[11px] text-slate-400 tabular-nums shrink-0 ml-2">
+                            {lastRows.toLocaleString()} rows
+                          </span>
+                        )}
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+            )}
+
+            {noTablesSelected && (
+              <p role="alert" className="ml-6 text-[11px] text-rose-700 font-medium">
+                Select at least one table to clear.
+              </p>
+            )}
+          </fieldset>
+
+          <label className="flex items-start gap-2.5 pt-1 text-xs text-slate-700 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={confirmed}
+              onChange={(e) => {
+                setConfirmed(e.target.checked);
+                setSubmitError(null);
+              }}
+              data-testid="clear-destination-confirm-checkbox"
+              className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+            />
+            <span className="leading-snug">
+              I understand this permanently empties the selected destination tables
+            </span>
+          </label>
+
+          {submitError && (
+            <div
+              role="alert"
+              data-testid="clear-destination-error"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+            >
+              {submitError}
+            </div>
+          )}
+        </div>
+
+        <div className="px-5 py-3.5 bg-slate-50/80 border-t border-slate-100 flex items-center justify-end gap-2.5">
+          <OutlinedButton
+            type="button"
+            disabled={isSubmitting}
+            onClick={onClose}
+            className="rounded-full px-4 py-1.5 text-xs font-medium"
+          >
+            Cancel
+          </OutlinedButton>
+          <ActionButton
+            type="submit"
+            tone="danger"
+            disabled={submitDisabled}
+            pending={isSubmitting}
+            pendingLabel="Clearing…"
+            data-testid="clear-destination-submit"
+            className="rounded-full px-4 py-1.5 text-xs font-semibold"
+          >
+            Clear Destination
+          </ActionButton>
+        </div>
+      </form>
+    </ModalDialog>
+  );
 }
 
 function RunOptionsModal({
@@ -5869,6 +6280,14 @@ function RunDetail({
               {run.id}
             </span>
             <RunStatusBadge status={run.status} />
+            {run.clear_only && (
+              <span
+                data-testid="run-detail-clear-badge"
+                className="inline-flex items-center rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-medium text-rose-700"
+              >
+                Clear only
+              </span>
+            )}
             {(() => {
               const scopeLabel = formatRunTableScope(run);
               if (!scopeLabel) return null;
