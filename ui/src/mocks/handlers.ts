@@ -22,7 +22,12 @@ import {
   validateDestinationNamingDraft,
 } from '../lib/destinationNaming';
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
-import { actionSupportsKeyName, normalizeRowOverride } from '../lib/transformParams';
+import {
+  actionSupportsKeyName,
+  compileRustRegexForJs,
+  inspectRegexPattern,
+  normalizeRowOverride,
+} from '../lib/transformParams';
 import type {
   AbortRunRequest,
   ApiTokenStatus,
@@ -10250,12 +10255,10 @@ function mockTransformSamples(
         let output: string | null = input;
 
         for (const rule of rules) {
-          let re: RegExp;
-          try {
-            re = new RegExp(rule.pattern, replaceAll ? 'gd' : 'd');
-          } catch {
-            continue;
-          }
+          const inspection = inspectRegexPattern(rule.pattern);
+          if (!inspection.valid) continue;
+          const re = compileRustRegexForJs(rule.pattern, replaceAll ? 'gd' : 'd');
+          if (!re) continue;
           const matches: RegExpExecArray[] = [];
           if (replaceAll) {
             let m: RegExpExecArray | null;
@@ -10289,7 +10292,8 @@ function mockTransformSamples(
             }
             let innerCursor = matchStart;
             for (let gIdx = 0; gIdx < rule.groups.length; gIdx += 1) {
-              const span = indices[gIdx + 1];
+              const captureIdx = inspection.topLevelCaptureIndices[gIdx];
+              const span = captureIdx !== undefined ? indices[captureIdx] : undefined;
               if (!span) continue;
               const [gStart, gEnd] = span;
               if (gStart < innerCursor) continue;

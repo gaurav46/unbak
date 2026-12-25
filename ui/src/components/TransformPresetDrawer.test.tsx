@@ -2559,4 +2559,98 @@ describe('TransformPresetDrawer', () => {
     fireEvent.change(patternInput, { target: { value: '(?=foo)([0-9]+)' } });
     expect(within(dialog).getByRole('alert')).toHaveTextContent(/lookahead/i);
   });
+
+  it('supports inline flags, non-capturing and nested groups, lower-env secret defaults, and blocked group actions in regex_mask', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: true,
+      initialColumnRule: {
+        column: 'api_token',
+        action: 'regex_mask',
+        classification: 'secret',
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+
+    // Default groups on a lower-env secret column must not use `redact`.
+    const group0Select = within(dialog).getByLabelText<HTMLSelectElement>('Rule 1 Group 1 action');
+    const group1Select = within(dialog).getByLabelText<HTMLSelectElement>('Rule 1 Group 2 action');
+    expect(group0Select.value).toBe('character_scramble');
+    expect(group1Select.value).toBe('character_scramble');
+
+    // Blocked lower-env secret actions are disabled and labeled.
+    for (const blocked of ['redact', 'keep', 'cast', 'generalize']) {
+      const opt = within(group0Select).getByRole<HTMLOptionElement>('option', {
+        name: `${blocked} (blocked in lower-env)`,
+      });
+      expect(opt.disabled).toBe(true);
+    }
+    const scrambleOpt = within(group0Select).getByRole<HTMLOptionElement>('option', {
+      name: 'character_scramble',
+    });
+    expect(scrambleOpt.disabled).toBe(false);
+
+    // Pattern with inline flag, non-capturing group, and nested capture validates cleanly.
+    const patternInput = within(dialog).getByTestId('regex-pattern-input-0');
+    fireEvent.change(patternInput, {
+      target: { value: '(?i)(?:productid:)?([0-9]{2}([0-9]))-buyerid:([0-9]{3})' },
+    });
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('regex-pattern-capture-summary-0')).toHaveTextContent(
+      /2 top-level capture groups detected/i,
+    );
+
+    // Live preview highlights both top-level captures (`123` and `234`, not nested `3`).
+    await waitFor(() => {
+      const before = within(dialog).getByTestId('regex-preview-before');
+      const spans = Array.from(before.querySelectorAll('span')).map((el) => el.textContent);
+      expect(spans).toEqual(['123', '234']);
+    });
+
+    // Adding a second rule on a lower-env secret column defaults to character_scramble (not redact).
+    await user.click(within(dialog).getByTestId('add-regex-rule-button'));
+    const rule2Group1Select =
+      within(dialog).getByLabelText<HTMLSelectElement>('Rule 2 Group 1 action');
+    expect(rule2Group1Select.value).toBe('character_scramble');
+
+    // Expanding capture groups on Rule 2 also defaults newly added groups to character_scramble.
+    const rule2Pattern = within(dialog).getByTestId('regex-pattern-input-1');
+    fireEvent.change(rule2Pattern, { target: { value: '(?:tok-)?([0-9]{4})-([A-Z]{2})' } });
+    const rule2Group2Select =
+      within(dialog).getByLabelText<HTMLSelectElement>('Rule 2 Group 2 action');
+    expect(rule2Group2Select.value).toBe('character_scramble');
+  });
+
+  it('disables keep/cast/generalize while permitting redact (keep_last <= 4) for lower-env phi.direct regex groups', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'mrn',
+        action: 'regex_mask',
+        classification: 'phi.direct',
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+    const group0Select = within(dialog).getByLabelText<HTMLSelectElement>('Rule 1 Group 1 action');
+
+    for (const blocked of ['keep', 'cast', 'generalize']) {
+      const opt = within(group0Select).getByRole<HTMLOptionElement>('option', {
+        name: `${blocked} (blocked in lower-env)`,
+      });
+      expect(opt.disabled).toBe(true);
+    }
+    const redactOpt = within(group0Select).getByRole<HTMLOptionElement>('option', {
+      name: 'redact',
+    });
+    expect(redactOpt.disabled).toBe(false);
+
+    // Group 2 defaults to redact with keep_last capped at 0–4 in lower-env.
+    const group1Card = within(dialog).getByTestId('regex-rule-0-group-1');
+    expect(within(group1Card).getByLabelText(/keep last \(0–4\)/i)).toBeInTheDocument();
+  });
 });
