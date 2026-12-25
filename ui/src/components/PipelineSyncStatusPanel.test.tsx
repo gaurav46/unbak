@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
@@ -85,27 +85,95 @@ describe('PipelineSyncStatusPanel', () => {
     expect(nonSyncedRect).toBeDefined();
     expect(rects.some((rect) => rect.classList.contains('fill-slate-300'))).toBe(false);
 
-    // Focusing/hovering the streams bar shows a floating tooltip with pointer-events-none and text-primary-container.
+    // Focusing/hovering the streams bar shows a hoverable floating tooltip with text-primary-container.
     fireEvent.mouseEnter(streamsBar);
     const streamsTooltip = await screen.findByTestId(`streams-chart-tooltip-${PIPELINE_ID}`);
-    expect(streamsTooltip).toHaveClass('absolute', 'pointer-events-none');
+    expect(streamsTooltip).toHaveClass('absolute');
+    expect(streamsTooltip).not.toHaveClass('pointer-events-none');
     expect(streamsTooltip).not.toHaveClass('mb-2');
+    expect(streamsBar).toHaveAttribute('aria-describedby', streamsTooltip.id);
     const streamsClickHint = within(streamsTooltip).getByText('Click to open');
     expect(streamsClickHint).toHaveClass('text-primary-container');
     expect(streamsClickHint).not.toHaveClass('text-indigo-300');
 
-    // Focusing the rows bar shows the floating rows tooltip with pointer-events-none and text-primary-container.
+    // Focusing the rows bar shows the hoverable floating rows tooltip with text-primary-container.
     const rowsBar = screen.getByTestId(`rows-bar-${RUN_ID}`);
     fireEvent.focus(rowsBar);
     const rowsTooltip = await screen.findByTestId(`rows-chart-tooltip-${PIPELINE_ID}`);
-    expect(rowsTooltip).toHaveClass('absolute', 'pointer-events-none');
+    expect(rowsTooltip).toHaveClass('absolute');
+    expect(rowsTooltip).not.toHaveClass('pointer-events-none');
     expect(rowsTooltip).not.toHaveClass('mb-2');
+    expect(rowsBar).toHaveAttribute('aria-describedby', rowsTooltip.id);
     const rowsClickHint = within(rowsTooltip).getByText('Click to open');
     expect(rowsClickHint).toHaveClass('text-primary-container');
     expect(rowsClickHint).not.toHaveClass('text-indigo-300');
 
     // Clicking a bar still opens run details.
     fireEvent.click(streamsBar);
+    expect(onSelectRun).toHaveBeenCalledWith(RUN_ID);
+  });
+
+  it('keeps chart tooltips hoverable, dismisses them on Escape without losing focus, and links aria-describedby and Streams duration', async () => {
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+    );
+
+    const onSelectRun = vi.fn();
+    renderPanel(onSelectRun);
+
+    const streamsBar = await screen.findByTestId(`streams-bar-${RUN_ID}`);
+    const rowsBar = screen.getByTestId(`rows-bar-${RUN_ID}`);
+
+    // Streams bar aria-label includes compact run duration matching the tooltip and Rows bar label.
+    expect(streamsBar).toHaveAttribute('aria-label', expect.stringContaining('45s'));
+    expect(rowsBar).toHaveAttribute('aria-label', expect.stringContaining('45s'));
+    expect(streamsBar).not.toHaveAttribute('aria-describedby');
+    expect(rowsBar).not.toHaveAttribute('aria-describedby');
+
+    vi.useFakeTimers();
+    try {
+      // Moving the pointer from the Streams bar onto its tooltip keeps it open past the 150ms grace delay.
+      fireEvent.mouseEnter(streamsBar);
+      const streamsTooltip = screen.getByTestId(`streams-chart-tooltip-${PIPELINE_ID}`);
+      expect(streamsTooltip.id).toBeTruthy();
+      expect(streamsBar).toHaveAttribute('aria-describedby', streamsTooltip.id);
+
+      fireEvent.mouseLeave(streamsBar);
+      fireEvent.mouseEnter(streamsTooltip);
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(screen.getByTestId(`streams-chart-tooltip-${PIPELINE_ID}`)).toBeInTheDocument();
+
+      // Leaving the tooltip closes it after the 150ms grace delay and removes aria-describedby.
+      fireEvent.mouseLeave(streamsTooltip);
+      act(() => {
+        vi.advanceTimersByTime(150);
+      });
+      expect(screen.queryByTestId(`streams-chart-tooltip-${PIPELINE_ID}`)).not.toBeInTheDocument();
+      expect(streamsBar).not.toHaveAttribute('aria-describedby');
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // Focusing the Rows bar links aria-describedby; pressing Escape dismisses the tooltip without moving focus.
+    act(() => {
+      rowsBar.focus();
+    });
+    expect(rowsBar).toHaveFocus();
+    const rowsTooltip = screen.getByTestId(`rows-chart-tooltip-${PIPELINE_ID}`);
+    expect(rowsTooltip.id).toBeTruthy();
+    expect(rowsBar).toHaveAttribute('aria-describedby', rowsTooltip.id);
+
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByTestId(`rows-chart-tooltip-${PIPELINE_ID}`)).not.toBeInTheDocument();
+    expect(rowsBar).toHaveFocus();
+    expect(rowsBar).not.toHaveAttribute('aria-describedby');
+
+    // Enter on the focused bar still selects the run after dismissing the tooltip.
+    fireEvent.keyDown(rowsBar, { key: 'Enter' });
     expect(onSelectRun).toHaveBeenCalledWith(RUN_ID);
   });
 
