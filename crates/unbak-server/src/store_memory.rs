@@ -84,20 +84,21 @@ use crate::models::{
     PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
     PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PlannedReadMode,
     Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
-    PolicyExport, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
-    PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, ProbeStepStatus, PushPartitionLogItem, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition,
-    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
-    TableSyncStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    PolicyExport, PolicyRowRule, PolicyTableRule, PolicyVersion, PolicyVersionState,
+    PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution,
+    PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogItem,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
+    RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SecretUsageRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
+    StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus, TargetMode,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
@@ -10292,6 +10293,141 @@ impl MetadataStore for InMemoryStore {
                     }
                 };
 
+            enum DraftTableColumns {
+                Plain(Vec<PolicyColumnRule>),
+                Indexed {
+                    columns: Vec<Option<PolicyColumnRule>>,
+                    column_index: HashMap<String, usize>,
+                    live_columns: usize,
+                },
+            }
+
+            impl DraftTableColumns {
+                fn ensure_indexed(
+                    &mut self,
+                ) -> (
+                    &mut Vec<Option<PolicyColumnRule>>,
+                    &mut HashMap<String, usize>,
+                    &mut usize,
+                ) {
+                    if let Self::Plain(cols) = self {
+                        let owned = std::mem::take(cols);
+                        let mut columns = Vec::with_capacity(owned.len());
+                        let mut column_index = HashMap::with_capacity(owned.len());
+                        for col in owned {
+                            let idx = columns.len();
+                            column_index.entry(col.column.clone()).or_insert(idx);
+                            columns.push(Some(col));
+                        }
+                        let live_columns = columns.len();
+                        *self = Self::Indexed {
+                            columns,
+                            column_index,
+                            live_columns,
+                        };
+                    }
+                    match self {
+                        Self::Indexed {
+                            columns,
+                            column_index,
+                            live_columns,
+                        } => (columns, column_index, live_columns),
+                        Self::Plain(_) => unreachable!(),
+                    }
+                }
+
+                fn into_vec(self) -> Vec<PolicyColumnRule> {
+                    match self {
+                        Self::Plain(cols) => cols,
+                        Self::Indexed { columns, .. } => columns.into_iter().flatten().collect(),
+                    }
+                }
+            }
+
+            struct IndexedDraftTable {
+                schema_name: String,
+                table_name: String,
+                mode: TableMode,
+                entity_type: Option<String>,
+                entity_key_column: Option<String>,
+                columns: DraftTableColumns,
+                rows: Vec<PolicyRowRule>,
+            }
+
+            impl IndexedDraftTable {
+                fn from_table_rule(table: PolicyTableRule) -> Self {
+                    Self {
+                        schema_name: table.schema_name,
+                        table_name: table.table_name,
+                        mode: table.mode,
+                        entity_type: table.entity_type,
+                        entity_key_column: table.entity_key_column,
+                        columns: DraftTableColumns::Plain(table.columns),
+                        rows: table.rows,
+                    }
+                }
+
+                fn upsert_column(&mut self, col_rule: PolicyColumnRule) {
+                    let (columns, column_index, live_columns) = self.columns.ensure_indexed();
+                    if let Some(&col_idx) = column_index.get(&col_rule.column) {
+                        columns[col_idx] = Some(col_rule);
+                    } else {
+                        let col_idx = columns.len();
+                        column_index.insert(col_rule.column.clone(), col_idx);
+                        columns.push(Some(col_rule));
+                        *live_columns += 1;
+                    }
+                }
+
+                fn remove_column(&mut self, col_name: &str) -> usize {
+                    let (columns, column_index, live_columns) = self.columns.ensure_indexed();
+                    if let Some(col_idx) = column_index.remove(col_name)
+                        && columns[col_idx].take().is_some()
+                    {
+                        *live_columns -= 1;
+                    }
+                    for row in &mut self.rows {
+                        row.column_overrides.remove(col_name);
+                    }
+                    *live_columns
+                }
+
+                fn get_column_mut(&mut self, col_name: &str) -> Option<&mut PolicyColumnRule> {
+                    let (columns, column_index, _) = self.columns.ensure_indexed();
+                    let &col_idx = column_index.get(col_name)?;
+                    columns[col_idx].as_mut()
+                }
+
+                fn into_table_rule(self) -> PolicyTableRule {
+                    PolicyTableRule {
+                        schema_name: self.schema_name,
+                        table_name: self.table_name,
+                        mode: self.mode,
+                        entity_type: self.entity_type,
+                        entity_key_column: self.entity_key_column,
+                        columns: self.columns.into_vec(),
+                        rows: self.rows,
+                    }
+                }
+            }
+
+            let mut indexed_tables: Vec<Option<IndexedDraftTable>> =
+                Vec::with_capacity(definition.tables.len());
+            let mut table_index: HashMap<(String, String), usize> =
+                HashMap::with_capacity(definition.tables.len());
+            for table in std::mem::take(&mut definition.tables) {
+                let idx = indexed_tables.len();
+                table_index
+                    .entry((table.schema_name.clone(), table.table_name.clone()))
+                    .or_insert(idx);
+                indexed_tables.push(Some(IndexedDraftTable::from_table_rule(table)));
+            }
+
+            let mut catalog_tables_by_snapshot: HashMap<
+                Uuid,
+                HashMap<(&str, &str), &CatalogTableDto>,
+            > = HashMap::new();
+
             for change in &changes {
                 match change.change_kind {
                     SchemaChangeKind::ColumnAdded => {
@@ -10313,116 +10449,130 @@ impl MetadataStore for InMemoryStore {
                             col_name,
                             logical_type,
                         );
-                        if let Some(table_rule) = definition.tables.iter_mut().find(|t| {
-                            t.schema_name == change.schema_name && t.table_name == change.table_name
-                        }) {
-                            if let Some(existing) =
-                                table_rule.columns.iter_mut().find(|c| c.column == col_name)
-                            {
-                                *existing = new_rule;
-                            } else {
-                                table_rule.columns.push(new_rule);
-                            }
+                        let table_key = (change.schema_name.clone(), change.table_name.clone());
+                        if let Some(&table_idx) = table_index.get(&table_key)
+                            && let Some(table_rule) = indexed_tables[table_idx].as_mut()
+                        {
+                            table_rule.upsert_column(new_rule);
                         } else {
-                            definition.tables.push(PolicyTableRule {
-                                schema_name: change.schema_name.clone(),
-                                table_name: change.table_name.clone(),
-                                mode: TableMode::DeIdentify,
-                                entity_type: None,
-                                entity_key_column: None,
-                                columns: vec![new_rule],
-                                rows: Vec::new(),
-                            });
+                            let idx = indexed_tables.len();
+                            table_index.insert(table_key, idx);
+                            indexed_tables.push(Some(IndexedDraftTable::from_table_rule(
+                                PolicyTableRule {
+                                    schema_name: change.schema_name.clone(),
+                                    table_name: change.table_name.clone(),
+                                    mode: TableMode::DeIdentify,
+                                    entity_type: None,
+                                    entity_key_column: None,
+                                    columns: vec![new_rule],
+                                    rows: Vec::new(),
+                                },
+                            )));
                         }
                     }
                     SchemaChangeKind::TableAdded => {
-                        let catalog_cols: Vec<(String, String)> = guard
-                            .catalog_tables
-                            .get(&change.snapshot_id)
-                            .and_then(|tables| {
-                                tables.iter().find(|t| {
-                                    t.schema_name == change.schema_name
-                                        && t.table_name == change.table_name
-                                })
-                            })
-                            .map(|t| {
-                                t.columns
-                                    .iter()
-                                    .map(|c| (c.name.clone(), c.logical_type.clone()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if catalog_cols.is_empty() {
+                        let snapshot_tables = catalog_tables_by_snapshot
+                            .entry(change.snapshot_id)
+                            .or_insert_with(|| {
+                                guard
+                                    .catalog_tables
+                                    .get(&change.snapshot_id)
+                                    .map(|tables| {
+                                        let mut by_name = HashMap::with_capacity(tables.len());
+                                        for table in tables.iter() {
+                                            by_name
+                                                .entry((
+                                                    table.schema_name.as_str(),
+                                                    table.table_name.as_str(),
+                                                ))
+                                                .or_insert(table);
+                                        }
+                                        by_name
+                                    })
+                                    .unwrap_or_default()
+                            });
+                        let Some(catalog_table) = snapshot_tables
+                            .get(&(change.schema_name.as_str(), change.table_name.as_str()))
+                            .copied()
+                            .filter(|t| !t.columns.is_empty())
+                        else {
                             return Err(ServerError::Validation(format!(
                                 "table `{}.{}` from schema change `{}` has no catalog columns in snapshot `{}`",
                                 change.schema_name, change.table_name, change.id, change.snapshot_id
                             )));
-                        }
-                        let mut new_cols = Vec::with_capacity(catalog_cols.len());
-                        for (col_name, logical_type) in catalog_cols {
+                        };
+                        let mut new_cols = Vec::with_capacity(catalog_table.columns.len());
+                        for col in &catalog_table.columns {
                             new_cols.push(build_added_column_rule(
                                 change.snapshot_id,
                                 &change.schema_name,
                                 &change.table_name,
-                                &col_name,
-                                &logical_type,
+                                &col.name,
+                                &col.logical_type,
                             ));
                         }
-                        if let Some(table_rule) = definition.tables.iter_mut().find(|t| {
-                            t.schema_name == change.schema_name && t.table_name == change.table_name
-                        }) {
+                        let table_key = (change.schema_name.clone(), change.table_name.clone());
+                        if let Some(&table_idx) = table_index.get(&table_key)
+                            && let Some(table_rule) = indexed_tables[table_idx].as_mut()
+                        {
+                            let (columns, column_index, live_columns) =
+                                table_rule.columns.ensure_indexed();
                             for col_rule in new_cols {
-                                if let Some(existing) = table_rule
-                                    .columns
-                                    .iter_mut()
-                                    .find(|c| c.column == col_rule.column)
-                                {
+                                if let Some(&col_idx) = column_index.get(&col_rule.column) {
                                     let override_key = (
                                         change.schema_name.clone(),
                                         change.table_name.clone(),
                                         col_rule.column.clone(),
                                     );
                                     if overrides_by_col.contains_key(&override_key) {
-                                        *existing = col_rule;
+                                        columns[col_idx] = Some(col_rule);
                                     }
                                 } else {
-                                    table_rule.columns.push(col_rule);
+                                    let col_idx = columns.len();
+                                    column_index.insert(col_rule.column.clone(), col_idx);
+                                    columns.push(Some(col_rule));
+                                    *live_columns += 1;
                                 }
                             }
                         } else {
-                            definition.tables.push(PolicyTableRule {
-                                schema_name: change.schema_name.clone(),
-                                table_name: change.table_name.clone(),
-                                mode: TableMode::DeIdentify,
-                                entity_type: None,
-                                entity_key_column: None,
-                                columns: new_cols,
-                                rows: Vec::new(),
-                            });
+                            let idx = indexed_tables.len();
+                            table_index.insert(table_key, idx);
+                            indexed_tables.push(Some(IndexedDraftTable::from_table_rule(
+                                PolicyTableRule {
+                                    schema_name: change.schema_name.clone(),
+                                    table_name: change.table_name.clone(),
+                                    mode: TableMode::DeIdentify,
+                                    entity_type: None,
+                                    entity_key_column: None,
+                                    columns: new_cols,
+                                    rows: Vec::new(),
+                                },
+                            )));
                         }
                     }
                     SchemaChangeKind::ColumnRemoved => {
-                        if let Some(col_name) = change.column_name.as_deref()
-                            && let Some(table_idx) = definition.tables.iter().position(|t| {
-                                t.schema_name == change.schema_name
-                                    && t.table_name == change.table_name
-                            })
-                        {
-                            let table_rule = &mut definition.tables[table_idx];
-                            table_rule.columns.retain(|c| c.column != col_name);
-                            for row in &mut table_rule.rows {
-                                row.column_overrides.remove(col_name);
-                            }
-                            if table_rule.columns.is_empty() {
-                                definition.tables.remove(table_idx);
+                        if let Some(col_name) = change.column_name.as_deref() {
+                            let table_key = (change.schema_name.clone(), change.table_name.clone());
+                            if let Some(&table_idx) = table_index.get(&table_key) {
+                                let remove_table = if let Some(table_rule) =
+                                    indexed_tables[table_idx].as_mut()
+                                {
+                                    table_rule.remove_column(col_name) == 0
+                                } else {
+                                    false
+                                };
+                                if remove_table {
+                                    indexed_tables[table_idx] = None;
+                                    table_index.remove(&table_key);
+                                }
                             }
                         }
                     }
                     SchemaChangeKind::TableRemoved => {
-                        definition.tables.retain(|t| {
-                            !(t.schema_name == change.schema_name
-                                && t.table_name == change.table_name)
-                        });
+                        let table_key = (change.schema_name.clone(), change.table_name.clone());
+                        if let Some(table_idx) = table_index.remove(&table_key) {
+                            indexed_tables[table_idx] = None;
+                        }
                     }
                     SchemaChangeKind::TypeChanged
                     | SchemaChangeKind::NullabilityChanged
@@ -10433,30 +10583,37 @@ impl MetadataStore for InMemoryStore {
                                 change.table_name.clone(),
                                 col_name.to_owned(),
                             );
-                            if let Some(override_spec) = overrides_by_col.get(&key)
-                                && let Some(table_rule) = definition.tables.iter_mut().find(|t| {
-                                    t.schema_name == change.schema_name
-                                        && t.table_name == change.table_name
-                                })
-                                && let Some(existing) =
-                                    table_rule.columns.iter_mut().find(|c| c.column == col_name)
-                            {
-                                existing.action = override_spec.action;
-                                if let Some(cls) = override_spec.classification {
-                                    existing.classification = Some(cls);
-                                }
-                                if override_spec.key_name.is_some() {
-                                    existing.key_name = override_spec.key_name.clone();
-                                }
-                                if override_spec.transform_params.is_some() {
-                                    existing.transform_params =
-                                        override_spec.transform_params.clone();
+                            if let Some(override_spec) = overrides_by_col.get(&key) {
+                                let table_key =
+                                    (change.schema_name.clone(), change.table_name.clone());
+                                if let Some(&table_idx) = table_index.get(&table_key)
+                                    && let Some(table_rule) = indexed_tables[table_idx].as_mut()
+                                    && let Some(existing) = table_rule.get_column_mut(col_name)
+                                {
+                                    existing.action = override_spec.action;
+                                    if let Some(cls) = override_spec.classification {
+                                        existing.classification = Some(cls);
+                                    }
+                                    if override_spec.key_name.is_some() {
+                                        existing.key_name = override_spec.key_name.clone();
+                                    }
+                                    if override_spec.transform_params.is_some() {
+                                        existing.transform_params =
+                                            override_spec.transform_params.clone();
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+
+            drop(catalog_tables_by_snapshot);
+            definition.tables = indexed_tables
+                .into_iter()
+                .flatten()
+                .map(IndexedDraftTable::into_table_rule)
+                .collect();
 
             match environment {
                 PolicyEnvironment::ProdAnalytics => {
