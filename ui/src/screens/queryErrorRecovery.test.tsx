@@ -175,10 +175,26 @@ describe('Inline query error recovery and automatic retries', () => {
         ),
       );
       const { unmount } = renderAppAs('casey.admin', c.screenId);
-      const alert = await screen.findByRole('alert');
-      expect(alert).toHaveTextContent(c.expectedTitle);
-      expect(alert).toHaveTextContent(`${c.screenId} failed`);
-      expect(within(alert).getByRole('button', { name: 'Retry' })).toBeEnabled();
+      if (c.screenId === 'catalog') {
+        const sidebar = await screen.findByRole('complementary', {
+          name: /schema and table tree/i,
+        });
+        const sidebarAlert = await within(sidebar).findByRole('alert');
+        expect(sidebarAlert).toHaveTextContent(c.expectedTitle);
+        expect(sidebarAlert).toHaveTextContent(`${c.screenId} failed`);
+        expect(within(sidebarAlert).getByRole('button', { name: 'Retry' })).toBeEnabled();
+        const grid = screen.getByTestId('virtualized-column-grid');
+        const gridAlert = within(grid).getByRole('alert');
+        expect(gridAlert).toHaveTextContent(
+          /unable to display columns because the catalog failed to load\./i,
+        );
+        expect(within(gridAlert).getByRole('button', { name: 'Retry' })).toBeEnabled();
+      } else {
+        const alert = await screen.findByRole('alert');
+        expect(alert).toHaveTextContent(c.expectedTitle);
+        expect(alert).toHaveTextContent(`${c.screenId} failed`);
+        expect(within(alert).getByRole('button', { name: 'Retry' })).toBeEnabled();
+      }
       unmount();
       server.resetHandlers();
       window.history.replaceState(null, '', '/');
