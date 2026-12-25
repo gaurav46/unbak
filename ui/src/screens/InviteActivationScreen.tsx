@@ -30,9 +30,14 @@ import { useDocumentTitle } from '../lib/useDocumentTitle';
 export interface InviteActivationScreenProps {
   token: string;
   onBackToSignIn: () => void;
+  onActivated?: () => void;
 }
 
-export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivationScreenProps) {
+export function InviteActivationScreen({
+  token,
+  onBackToSignIn,
+  onActivated,
+}: InviteActivationScreenProps) {
   useDocumentTitle('Activate account');
   const { activateSession } = useSession();
   const inviteQuery = useValidateInvitation(token);
@@ -86,6 +91,7 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
         body: { pqc_encrypted_password: pqcEncryptedPassword },
       });
       window.history.replaceState(null, '', '/');
+      onActivated?.();
       activateSession(loginResponse);
     } catch (err) {
       setSubmitError(errorMessage(err, 'Unable to activate account.'));

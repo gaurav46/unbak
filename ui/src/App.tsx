@@ -1,5 +1,6 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { ActiveSessionConflictDialog } from './components/ActiveSessionConflictDialog';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
 import { LiveAnnouncerProvider, useLiveAnnounce } from './context/LiveAnnouncerContext';
@@ -8,36 +9,19 @@ import { SessionProvider, useSession, type Session } from './context/SessionCont
 import { lazyWithRetry } from './lib/lazyWithRetry';
 import { clearAllPolicyDrafts } from './lib/policyDraftStorage';
 import { queryRetryDelay, shouldRetryQuery } from './lib/queryRetry';
-import { resolveInitialRoute, serializeRoute, type AppRoute } from './lib/router';
+import {
+  parsePublicAuthRoute,
+  resolveInitialRoute,
+  serializeRoute,
+  type AppRoute,
+  type PublicAuthRoute,
+} from './lib/router';
 import { resolveDefaultScreen } from './lib/screenAccess';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import { useDocumentTitle } from './lib/useDocumentTitle';
 import { InviteActivationScreen } from './screens/InviteActivationScreen';
 import { LoginScreen } from './screens/LoginScreen';
 import { PasswordResetScreen } from './screens/PasswordResetScreen';
-
-type PublicAuthRoute =
-  { kind: 'invite'; token: string } | { kind: 'password-reset'; token: string } | null;
-
-function parsePublicAuthRoute(pathname: string): PublicAuthRoute {
-  const inviteMatch = /^\/invite\/([^/]+)\/?$/.exec(pathname);
-  if (inviteMatch?.[1]) {
-    try {
-      return { kind: 'invite', token: decodeURIComponent(inviteMatch[1]) };
-    } catch {
-      return { kind: 'invite', token: inviteMatch[1] };
-    }
-  }
-  const resetMatch = /^\/reset-password\/([^/]+)\/?$/.exec(pathname);
-  if (resetMatch?.[1]) {
-    try {
-      return { kind: 'password-reset', token: decodeURIComponent(resetMatch[1]) };
-    } catch {
-      return { kind: 'password-reset', token: resetMatch[1] };
-    }
-  }
-  return null;
-}
 
 const AuthenticatedWorkspace = lazyWithRetry(
   () => import('./AuthenticatedWorkspace').then((m) => ({ default: m.AuthenticatedWorkspace })),
@@ -79,16 +63,20 @@ export function App({ initialScreen, initialSession }: AppProps) {
 }
 
 function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
-  const { user, sessionEndKind } = useSession();
+  const { user, sessionEndKind, logout } = useSession();
   const announce = useLiveAnnounce();
   const defaultScreen: ScreenId =
     initialScreen ?? (user ? resolveDefaultScreen(user.permissions) : 'connections');
   const [activeScreen, setActiveScreen] = useState<ScreenId>(
     () => resolveInitialRoute(defaultScreen).screen,
   );
+  const [activeRoute, setActiveRoute] = useState<AppRoute>(() =>
+    resolveInitialRoute(defaultScreen),
+  );
   const [publicRoute, setPublicRoute] = useState<PublicAuthRoute>(() =>
     parsePublicAuthRoute(window.location.pathname),
   );
+  const [preservePublicRouteOnSignOut, setPreservePublicRouteOnSignOut] = useState(false);
 
   useEffect(() => {
     const onPopState = () => setPublicRoute(parsePublicAuthRoute(window.location.pathname));
@@ -101,6 +89,24 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
       window.history.replaceState(null, '', '/');
     }
     setPublicRoute(null);
+  };
+
+  const handleInviteActivated = () => {
+    setPublicRoute(null);
+  };
+
+  const handleStaySignedIn = () => {
+    setPublicRoute(null);
+    const restoreUrl = serializeRoute(activeRoute);
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (restoreUrl !== currentUrl) {
+      window.history.replaceState(null, '', restoreUrl);
+    }
+  };
+
+  const handleSignOutAndContinue = () => {
+    setPreservePublicRouteOnSignOut(true);
+    logout();
   };
 
   const nextUserId = user?.id ?? null;
@@ -116,28 +122,42 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     if (leavingSignedInSession && nextUserId === null && sessionEndKind === 'involuntary') {
       setHasSignedOutOrSwitched(false);
       setExpiredSession({ userId: trackedUserId, screen: activeScreen });
+      setPublicRoute(null);
+      setPreservePublicRouteOnSignOut(false);
     } else if (leavingSignedInSession) {
       setHasSignedOutOrSwitched(true);
       setExpiredSession(null);
       setActiveScreen(defaultScreen);
+      setActiveRoute({ screen: defaultScreen, params: {} });
+      if (nextUserId === null && preservePublicRouteOnSignOut) {
+        setPreservePublicRouteOnSignOut(false);
+      } else {
+        setPublicRoute(null);
+        setPreservePublicRouteOnSignOut(false);
+      }
     } else if (nextUserId !== null) {
       if (expiredSession !== null) {
         const sameExpiredUser = expiredSession.userId === nextUserId;
         setHasSignedOutOrSwitched(!sameExpiredUser);
         setExpiredSession(null);
-        setActiveScreen(
-          sameExpiredUser ? resolveInitialRoute(defaultScreen).screen : defaultScreen,
-        );
+        const restoredRoute = sameExpiredUser
+          ? resolveInitialRoute(defaultScreen)
+          : { screen: defaultScreen, params: {} };
+        setActiveScreen(restoredRoute.screen);
+        setActiveRoute(restoredRoute);
       } else {
-        setActiveScreen(
-          hasSignedOutOrSwitched ? defaultScreen : resolveInitialRoute(defaultScreen).screen,
-        );
+        const nextRoute = hasSignedOutOrSwitched
+          ? { screen: defaultScreen, params: {} }
+          : resolveInitialRoute(defaultScreen);
+        setActiveScreen(nextRoute.screen);
+        setActiveRoute(nextRoute);
       }
     }
   }
 
   // Clear previous user's sessionStorage drafts and reset URL on voluntary sign-out or direct user switch.
   // Involuntary expiry keeps the expiring user's drafts and URL intact for same-user re-authentication.
+  // Explicit active-session conflict sign-out preserves the pending public route URL.
   const prevUserIdRef = useRef<string | null>(nextUserId);
   useEffect(() => {
     const prevUserId = prevUserIdRef.current;
@@ -145,32 +165,49 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
       const isInvoluntaryExpiry = nextUserId === null && sessionEndKind === 'involuntary';
       if (!isInvoluntaryExpiry) {
         clearAllPolicyDrafts(prevUserId);
-        const nextUrl =
-          nextUserId === null
-            ? initialScreen
-              ? serializeRoute({ screen: initialScreen, params: {} })
-              : '/'
-            : serializeRoute({ screen: defaultScreen, params: {} } satisfies AppRoute);
-        const currentUrl = `${window.location.pathname}${window.location.search}`;
-        if (nextUrl !== currentUrl) {
-          window.history.replaceState(null, '', nextUrl);
+        const keepPublicRouteUrl = nextUserId === null && publicRoute !== null;
+        if (!keepPublicRouteUrl) {
+          const nextUrl =
+            nextUserId === null
+              ? initialScreen
+                ? serializeRoute({ screen: initialScreen, params: {} })
+                : '/'
+              : serializeRoute({ screen: defaultScreen, params: {} } satisfies AppRoute);
+          const currentUrl = `${window.location.pathname}${window.location.search}`;
+          if (nextUrl !== currentUrl) {
+            window.history.replaceState(null, '', nextUrl);
+          }
         }
       }
     }
     prevUserIdRef.current = nextUserId;
-  }, [nextUserId, initialScreen, defaultScreen, sessionEndKind]);
+  }, [nextUserId, initialScreen, defaultScreen, sessionEndKind, publicRoute]);
 
   const activeNav = getScreenMeta(activeScreen);
   useDocumentTitle(user ? activeNav.label : null);
 
-  const currentView = user ? activeNav.label : 'Sign in';
+  const currentView = user
+    ? activeNav.label
+    : publicRoute?.kind === 'invite'
+      ? 'Activate account'
+      : publicRoute?.kind === 'password-reset'
+        ? 'Reset password'
+        : 'Sign in';
   const prevViewRef = useRef<string | null>(null);
   useEffect(() => {
     if (prevViewRef.current !== null && prevViewRef.current !== currentView) {
-      announce(user ? `Navigated to ${activeNav.label}` : 'Signed out. Sign in to unbak');
+      announce(
+        user
+          ? `Navigated to ${activeNav.label}`
+          : publicRoute?.kind === 'invite'
+            ? 'Signed out. Activate your unbak account'
+            : publicRoute?.kind === 'password-reset'
+              ? 'Signed out. Reset your password'
+              : 'Signed out. Sign in to unbak',
+      );
     }
     prevViewRef.current = currentView;
-  }, [announce, currentView, user, activeNav.label]);
+  }, [announce, currentView, user, activeNav.label, publicRoute]);
 
   useEffect(() => {
     return () => {
@@ -181,7 +218,11 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   if (!user) {
     if (publicRoute?.kind === 'invite') {
       return (
-        <InviteActivationScreen token={publicRoute.token} onBackToSignIn={handleBackToSignIn} />
+        <InviteActivationScreen
+          token={publicRoute.token}
+          onBackToSignIn={handleBackToSignIn}
+          onActivated={handleInviteActivated}
+        />
       );
     }
     if (publicRoute?.kind === 'password-reset') {
@@ -195,22 +236,34 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   }
 
   return (
-    <ErrorBoundary
-      key={user.id}
-      title="Unable to load workspace."
-      description="Your session is still active. Click Try again to reload the console."
-      onReset={() => {
-        AuthenticatedWorkspace.reset();
-      }}
-    >
-      <Suspense fallback={<ScreenLoadingFallback />}>
-        <AuthenticatedWorkspace
-          initialScreen={defaultScreen}
-          resetToDefaultOnMount={hasSignedOutOrSwitched}
-          user={user}
-          onActiveScreenChange={setActiveScreen}
+    <>
+      <ErrorBoundary
+        key={user.id}
+        title="Unable to load workspace."
+        description="Your session is still active. Click Try again to reload the console."
+        onReset={() => {
+          AuthenticatedWorkspace.reset();
+        }}
+      >
+        <Suspense fallback={<ScreenLoadingFallback />}>
+          <AuthenticatedWorkspace
+            initialScreen={defaultScreen}
+            resetToDefaultOnMount={hasSignedOutOrSwitched}
+            user={user}
+            onActiveScreenChange={setActiveScreen}
+            onActiveRouteChange={setActiveRoute}
+          />
+        </Suspense>
+      </ErrorBoundary>
+      {publicRoute !== null && (
+        <ActiveSessionConflictDialog
+          open={true}
+          username={user.username}
+          routeKind={publicRoute.kind}
+          onStaySignedIn={handleStaySignedIn}
+          onSignOutAndContinue={handleSignOutAndContinue}
         />
-      </Suspense>
-    </ErrorBoundary>
+      )}
+    </>
   );
 }
