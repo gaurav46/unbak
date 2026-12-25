@@ -1068,66 +1068,8 @@ fn validate_sink_config(
                 Ok(target) => target,
                 Err(step) => return (step, None),
             };
-            let storage_target = match parse_optional_http_probe_target(
-                obj,
-                "endpoint",
-                "endpoint_url",
-                "Iceberg custom `endpoint` must be a valid http:// or https:// URL",
-                "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints.",
-            ) {
-                Ok(target) => target,
-                Err(step) => return (step, None),
-            };
-            match parse_azure_uri(warehouse) {
-                Ok(Some(parsed)) => {
-                    let config_account = match obj.get("account_name") {
-                        None | Some(serde_json::Value::Null) => None,
-                        Some(serde_json::Value::String(s)) => {
-                            let trimmed = s.trim();
-                            if trimmed.is_empty() {
-                                None
-                            } else {
-                                Some(trimmed)
-                            }
-                        }
-                        Some(_) => {
-                            return (
-                                ProbeStepResult {
-                                    name: "Configuration valid".to_owned(),
-                                    status: ProbeStepStatus::Fatal,
-                                    message: "Iceberg config `account_name` must be a string"
-                                        .to_owned(),
-                                    hint: Some(
-                                        "Provide a valid 3-24 character lowercase alphanumeric Azure `account_name`."
-                                            .to_owned(),
-                                    ),
-                                    latency_ms: Some(0),
-                                },
-                                None,
-                            );
-                        }
-                    };
-                    if let Err(msg) = resolve_azure_account_name(
-                        parsed.uri_account.as_deref(),
-                        config_account,
-                        storage_target.is_some(),
-                    ) {
-                        return (
-                            ProbeStepResult {
-                                name: "Configuration valid".to_owned(),
-                                status: ProbeStepStatus::Fatal,
-                                message: msg,
-                                hint: Some(
-                                    "Provide a valid 3-24 character lowercase alphanumeric `account_name`, embed `@<account>.dfs.core.windows.net` in an `abfss://` URI, or configure a custom `endpoint_url`."
-                                        .to_owned(),
-                                ),
-                                latency_ms: Some(0),
-                            },
-                            None,
-                        );
-                    }
-                }
-                Ok(None) => {}
+            let azure_parsed = match parse_azure_uri(warehouse) {
+                Ok(parsed) => parsed,
                 Err(msg) => {
                     return (
                         ProbeStepResult {
@@ -1136,6 +1078,68 @@ fn validate_sink_config(
                             message: msg,
                             hint: Some(
                                 "Use `az://<container>/<prefix>` with `account_name` or `abfss://<container>@<account>.dfs.core.windows.net/<prefix>`."
+                                    .to_owned(),
+                            ),
+                            latency_ms: Some(0),
+                        },
+                        None,
+                    );
+                }
+            };
+            let storage_target = if azure_parsed.is_some() || catalog_target.is_none() {
+                match parse_optional_http_probe_target(
+                    obj,
+                    "endpoint",
+                    "endpoint_url",
+                    "Iceberg custom `endpoint` must be a valid http:// or https:// URL",
+                    "Specify an endpoint like https://s3.example.com:9000 or leave blank for default cloud endpoints.",
+                ) {
+                    Ok(target) => target,
+                    Err(step) => return (step, None),
+                }
+            } else {
+                None
+            };
+            if let Some(parsed) = azure_parsed {
+                let config_account = match obj.get("account_name") {
+                    None | Some(serde_json::Value::Null) => None,
+                    Some(serde_json::Value::String(s)) => {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty() {
+                            None
+                        } else {
+                            Some(trimmed)
+                        }
+                    }
+                    Some(_) => {
+                        return (
+                            ProbeStepResult {
+                                name: "Configuration valid".to_owned(),
+                                status: ProbeStepStatus::Fatal,
+                                message: "Iceberg config `account_name` must be a string"
+                                    .to_owned(),
+                                hint: Some(
+                                    "Provide a valid 3-24 character lowercase alphanumeric Azure `account_name`."
+                                        .to_owned(),
+                                ),
+                                latency_ms: Some(0),
+                            },
+                            None,
+                        );
+                    }
+                };
+                if let Err(msg) = resolve_azure_account_name(
+                    parsed.uri_account.as_deref(),
+                    config_account,
+                    storage_target.is_some(),
+                ) {
+                    return (
+                        ProbeStepResult {
+                            name: "Configuration valid".to_owned(),
+                            status: ProbeStepStatus::Fatal,
+                            message: msg,
+                            hint: Some(
+                                "Provide a valid 3-24 character lowercase alphanumeric `account_name`, embed `@<account>.dfs.core.windows.net` in an `abfss://` URI, or configure a custom `endpoint_url`."
                                     .to_owned(),
                             ),
                             latency_ms: Some(0),
