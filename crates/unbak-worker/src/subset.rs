@@ -2485,12 +2485,19 @@ fn validate_wave_steps(
     table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
     key_store: &Arc<KeptKeyStore>,
     destination_naming: Option<&DestinationNamingConfig>,
+    clear_only: bool,
+    selected_tables: Option<&std::collections::HashSet<TableId>>,
 ) -> Result<Vec<ValidatedWaveStep>> {
     if let Some(naming) = destination_naming {
         validate_destination_naming_config(naming).map_err(WorkerError::Core)?;
     }
     let mut validated = Vec::with_capacity(wave.tables.len());
     for step in &wave.tables {
+        if let Some(selected) = selected_tables
+            && !selected.contains(&step.table)
+        {
+            continue;
+        }
         let table_plan = plan.tables.get(&step.table).ok_or_else(|| {
             WorkerError::InvalidConfig(format!(
                 "compiled policy plan missing table `{}`",
@@ -2507,7 +2514,7 @@ fn validate_wave_steps(
             destination_naming: destination_naming.cloned(),
         };
 
-        if step.mode == TableMode::Truncate {
+        if clear_only || step.mode == TableMode::Truncate {
             validated.push(ValidatedWaveStep::Truncate {
                 table: step.table.clone(),
                 target_schema,
@@ -3186,6 +3193,83 @@ impl WorkerRunner {
         post_job_scripts: &[PostJobScriptSpec],
         destination_naming: Option<&DestinationNamingConfig>,
     ) -> Result<MultiTableExecutionReport> {
+        Self::run_policy_plan_inner(
+            ctx,
+            worker_count,
+            per_worker_budget_bytes,
+            kept_key_memory_budget_bytes,
+            source,
+            sink,
+            plan,
+            write_mode,
+            table_transforms,
+            post_job_scripts,
+            destination_naming,
+            false,
+            None,
+        )
+        .await
+    }
+
+    /// Execute a destination clear-only run against a compiled [`CompiledPolicyPlan`].
+    ///
+    /// Every targeted table (all policy tables when `selected_tables` is `None`, or only the
+    /// requested subset when `Some`) executes through the [`TableMode::Truncate`] sink path:
+    /// `sink.prepare` followed by a zero-row `sink.commit`. Source planning (`source.plan`),
+    /// source reads (`source.read`), and `post_job_scripts` are skipped unconditionally.
+    ///
+    /// # Errors
+    /// Returns [`WorkerError`] on configuration, naming validation, cancellation, or sink
+    /// prepare/commit failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_policy_plan_clear_only(
+        ctx: &Ctx,
+        worker_count: usize,
+        per_worker_budget_bytes: usize,
+        kept_key_memory_budget_bytes: usize,
+        source: Arc<dyn Source>,
+        sink: Arc<dyn Sink>,
+        plan: &CompiledPolicyPlan,
+        write_mode: WriteMode,
+        table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
+        post_job_scripts: &[PostJobScriptSpec],
+        destination_naming: Option<&DestinationNamingConfig>,
+        selected_tables: Option<&std::collections::HashSet<TableId>>,
+    ) -> Result<MultiTableExecutionReport> {
+        Self::run_policy_plan_inner(
+            ctx,
+            worker_count,
+            per_worker_budget_bytes,
+            kept_key_memory_budget_bytes,
+            source,
+            sink,
+            plan,
+            write_mode,
+            table_transforms,
+            post_job_scripts,
+            destination_naming,
+            true,
+            selected_tables,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn run_policy_plan_inner(
+        ctx: &Ctx,
+        worker_count: usize,
+        per_worker_budget_bytes: usize,
+        kept_key_memory_budget_bytes: usize,
+        source: Arc<dyn Source>,
+        sink: Arc<dyn Sink>,
+        plan: &CompiledPolicyPlan,
+        write_mode: WriteMode,
+        table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
+        post_job_scripts: &[PostJobScriptSpec],
+        destination_naming: Option<&DestinationNamingConfig>,
+        clear_only: bool,
+        selected_tables: Option<&std::collections::HashSet<TableId>>,
+    ) -> Result<MultiTableExecutionReport> {
         if worker_count == 0 {
             return Err(WorkerError::InvalidConfig(
                 "worker_count must be >= 1".to_owned(),
@@ -3204,10 +3288,23 @@ impl WorkerRunner {
                 return Err(WorkerError::Core(Error::Cancelled));
             }
 
-            let wave_tables: Vec<TableId> =
-                wave.tables.iter().map(|step| step.table.clone()).collect();
-            let validated_steps =
-                validate_wave_steps(plan, wave, table_transforms, &key_store, destination_naming)?;
+            let wave_tables: Vec<TableId> = wave
+                .tables
+                .iter()
+                .filter(|step| {
+                    selected_tables.is_none_or(|selected| selected.contains(&step.table))
+                })
+                .map(|step| step.table.clone())
+                .collect();
+            let validated_steps = validate_wave_steps(
+                plan,
+                wave,
+                table_transforms,
+                &key_store,
+                destination_naming,
+                clear_only,
+                selected_tables,
+            )?;
 
             let wave_cancel = ctx.cancel().child_token();
             let wave_ctx = Ctx::new(
@@ -3285,8 +3382,16 @@ impl WorkerRunner {
             .next_back()
             .map(|r| r.commit_info.commit_id.clone())
             .unwrap_or_else(|| format!("subset-{}", ctx.run_id()));
-        let post_job =
-            execute_post_job_scripts(ctx, sink.as_ref(), &commit_id, post_job_scripts).await?;
+        let post_job = if clear_only {
+            PostJobExecutionSummary {
+                commit_id,
+                outcomes: Vec::new(),
+                failed: false,
+                warnings: Vec::new(),
+            }
+        } else {
+            execute_post_job_scripts(ctx, sink.as_ref(), &commit_id, post_job_scripts).await?
+        };
         Ok(MultiTableExecutionReport {
             table_reports,
             wave_order,

@@ -65,12 +65,23 @@ pub enum SemiStructuredLeafAction {
     Generalize,
     /// Type cast.
     Cast,
+    /// Numeric perturbation (`noise`).
+    Noise {
+        /// True when the configured noise scale is non-positive (`<= 0.0`), which acts as a no-op.
+        zero_scale: bool,
+    },
+    /// Fixed constant literal replacement (`constant`).
+    Constant,
     /// Nested `json_mask` (always forbidden inside a semi-structured mask).
     JsonMask,
     /// Nested `xml_mask` (always forbidden inside a semi-structured mask).
     XmlMask,
     /// Nested `regex_mask` (always forbidden inside a semi-structured mask).
     RegexMask,
+    /// Two-pass `categorical` frequency resampling (forbidden inside a semi-structured mask).
+    Categorical,
+    /// Single-pass `custom_categorical` weighted sampling.
+    CustomCategorical,
 }
 
 impl SemiStructuredLeafAction {
@@ -88,9 +99,13 @@ impl SemiStructuredLeafAction {
             Self::DateShift => "date_shift",
             Self::Generalize => "generalize",
             Self::Cast => "cast",
+            Self::Noise { .. } => "noise",
+            Self::Constant => "constant",
             Self::JsonMask => "json_mask",
             Self::XmlMask => "xml_mask",
             Self::RegexMask => "regex_mask",
+            Self::Categorical => "categorical",
+            Self::CustomCategorical => "custom_categorical",
         }
     }
 
@@ -121,9 +136,15 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::DateShift { .. } => Self::DateShift,
             ColumnRule::Generalize { .. } => Self::Generalize,
             ColumnRule::Cast(_) => Self::Cast,
+            ColumnRule::Noise { scale, .. } => Self::Noise {
+                zero_scale: scale.get() <= 0.0,
+            },
+            ColumnRule::Constant { .. } => Self::Constant,
             ColumnRule::JsonMask { .. } => Self::JsonMask,
             ColumnRule::XmlMask { .. } => Self::XmlMask,
             ColumnRule::RegexMask { .. } => Self::RegexMask,
+            ColumnRule::Categorical { .. } => Self::Categorical,
+            ColumnRule::CustomCategorical { .. } => Self::CustomCategorical,
         }
     }
 }
@@ -165,6 +186,13 @@ pub enum SemiStructuredValidationError {
     },
     /// A path sub-rule attempted to nest `regex_mask`.
     NestedRegexMaskForbidden {
+        /// Outer semi-structured format (`Json` or `Xml`).
+        outer_format: SemiStructuredFormat,
+        /// Zero-based index into `path_rules`.
+        index: usize,
+    },
+    /// A path sub-rule attempted to use two-pass `categorical` inside a semi-structured mask.
+    NestedCategoricalForbidden {
         /// Outer semi-structured format (`Json` or `Xml`).
         outer_format: SemiStructuredFormat,
         /// Zero-based index into `path_rules`.
@@ -235,6 +263,16 @@ impl fmt::Display for SemiStructuredValidationError {
                 write!(
                     f,
                     "cannot nest `regex_mask` inside `{}` at path_rules[{index}]",
+                    outer_format.rule_label()
+                )
+            }
+            Self::NestedCategoricalForbidden {
+                outer_format,
+                index,
+            } => {
+                write!(
+                    f,
+                    "cannot use `categorical` inside `{}` at path_rules[{index}]; use `custom_categorical` instead",
                     outer_format.rule_label()
                 )
             }
@@ -330,6 +368,12 @@ pub fn validate_semi_structured_path_entry(
             index,
         });
     }
+    if matches!(action, SemiStructuredLeafAction::Categorical) {
+        return Err(SemiStructuredValidationError::NestedCategoricalForbidden {
+            outer_format: format,
+            index,
+        });
+    }
 
     Ok(())
 }
@@ -410,7 +454,8 @@ pub(crate) const fn is_lower_env_leaf_action_forbidden(
         ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => match action {
             SemiStructuredLeafAction::Keep
             | SemiStructuredLeafAction::Cast
-            | SemiStructuredLeafAction::Generalize => true,
+            | SemiStructuredLeafAction::Generalize
+            | SemiStructuredLeafAction::Noise { zero_scale: true } => true,
             SemiStructuredLeafAction::Redact { keep_last } => {
                 keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
             }
@@ -422,6 +467,7 @@ pub(crate) const fn is_lower_env_leaf_action_forbidden(
                 | SemiStructuredLeafAction::Cast
                 | SemiStructuredLeafAction::Redact { .. }
                 | SemiStructuredLeafAction::Generalize
+                | SemiStructuredLeafAction::Noise { zero_scale: true }
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii
