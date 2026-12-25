@@ -8284,7 +8284,7 @@ describe('PipelinesRunsScreen', () => {
       expect(within(panel).getByText(/rows loaded \(last 8 syncs\)/i)).toBeInTheDocument();
       expect(within(panel).getByText('public.orders')).toBeInTheDocument();
       expect(within(panel).getByText('public.payments')).toBeInTheDocument();
-      expect(within(panel).getByText('transient')).toBeInTheDocument();
+      expect(within(panel).getByText('Transient error')).toBeInTheDocument();
 
       // Rows loaded legend, aria-label status, and hatch pattern for failed runs (WCAG 1.4.1 / 4.1.2).
       const rowsLegend = within(panel).getByTestId(`rows-chart-legend-${PIPELINE_CLINICAL}`);
