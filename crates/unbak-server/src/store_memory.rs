@@ -18988,6 +18988,53 @@ impl MetadataStore for InMemoryStore {
         })
         .await
     }
+
+    async fn validate_smtp_secret_binding(
+        &self,
+        actor: &AuthUser,
+        host: &str,
+        port: u16,
+        secret_id: Option<Uuid>,
+    ) -> Result<()> {
+        let guard = self.read()?;
+        let existing_secret_id = if guard.smtp_settings.configured {
+            guard.smtp_settings.secret_id
+        } else {
+            None
+        };
+        let endpoint_changed = !guard.smtp_settings.configured
+            || guard.smtp_settings.host.as_deref() != Some(host)
+            || guard.smtp_settings.port != Some(port);
+        validate_smtp_secret_reference(
+            &guard,
+            actor,
+            secret_id,
+            existing_secret_id,
+            endpoint_changed,
+        )
+    }
+
+    async fn validate_notification_channel_secret_binding(
+        &self,
+        actor: &AuthUser,
+        channel_id: Option<Uuid>,
+        kind: NotificationChannelKind,
+        url: &str,
+        secret_id: Option<Uuid>,
+    ) -> Result<()> {
+        let guard = self.read()?;
+        let existing = channel_id.and_then(|id| guard.notification_channels.get(&id));
+        let existing_secret_id = existing.and_then(|c| c.secret_id);
+        let url_changed = existing.is_none_or(|c| c.url != url);
+        validate_notification_secret_reference(
+            &guard,
+            actor,
+            kind,
+            secret_id,
+            existing_secret_id,
+            url_changed,
+        )
+    }
 }
 
 /// Scoped approver permissions that an active full administrator holding both `users:manage`

@@ -1822,6 +1822,24 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/notifications/smtp/test",
+        json!({
+            "post": with_429_response(
+                op(
+                    "testWorkspaceSmtpSettings",
+                    "notifications",
+                    "Test a draft or saved workspace SMTP relay configuration via STARTTLS/TLS handshake and optional test email without persisting settings (notifications:manage; keys:manage to attach/change or redirect a bound smtp_credential secret)",
+                    true,
+                    json!([]),
+                    Some(req_body("TestWorkspaceSmtpSettingsRequest")),
+                    "200",
+                    ref_schema("TestWorkspaceSmtpSettingsResponse")
+                ),
+                "Too many concurrent outbound test requests in flight; retry shortly"
+            )
+        }),
+    );
+    add(
         "/api/notifications/channels",
         json!({
             "get": op(
@@ -1843,6 +1861,24 @@ fn build_paths() -> Value {
                 Some(json_content(ref_schema("CreateNotificationChannelRequest"))),
                 "201",
                 ref_schema("NotificationChannel")
+            )
+        }),
+    );
+    add(
+        "/api/notifications/channels/test",
+        json!({
+            "post": with_429_response(
+                op(
+                    "testNotificationChannelDraft",
+                    "notifications",
+                    "Send a synchronous SSRF-checked test alert to a draft Slack, generic HTTPS, or email channel without persisting the channel or writing to notification_deliveries (notifications:manage; keys:manage to bind or redirect a webhook_signing secret)",
+                    true,
+                    json!([]),
+                    Some(req_body("TestNotificationChannelDraftRequest")),
+                    "200",
+                    ref_schema("TestNotificationChannelDraftResponse")
+                ),
+                "Too many concurrent outbound test requests in flight; retry shortly"
             )
         }),
     );
@@ -5603,6 +5639,95 @@ fn build_schemas() -> Value {
                 "from_address": { "type": "string", "format": "email" },
                 "username": { "type": ["string", "null"] },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "SmtpTestMode",
+        json!({
+            "type": "string",
+            "enum": ["connection_check", "test_email"]
+        }),
+    );
+    add(
+        "TestWorkspaceSmtpSettingsRequest",
+        json!({
+            "type": "object",
+            "required": ["host", "port", "tls_mode", "from_address"],
+            "properties": {
+                "host": { "type": "string" },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "tls_mode": ref_schema("SmtpTlsMode"),
+                "from_address": { "type": "string", "format": "email" },
+                "username": { "type": ["string", "null"] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "test_recipient": { "type": ["string", "null"], "format": "email" }
+            }
+        }),
+    );
+    add(
+        "TestWorkspaceSmtpSettingsResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "status",
+                "mode",
+                "tls_mode",
+                "authenticated",
+                "latency_ms",
+                "detail",
+                "tested_at"
+            ],
+            "properties": {
+                "status": ref_schema("NotificationDeliveryStatus"),
+                "mode": ref_schema("SmtpTestMode"),
+                "tls_mode": ref_schema("SmtpTlsMode"),
+                "authenticated": { "type": "boolean" },
+                "latency_ms": { "type": "integer", "minimum": 0 },
+                "smtp_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
+                "detail": { "type": "string" },
+                "response_snippet": { "type": ["string", "null"] },
+                "tested_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "TestNotificationChannelDraftRequest",
+        json!({
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+                "name": { "type": "string", "default": "" },
+                "kind": ref_schema("NotificationChannelKind"),
+                "url": { "type": "string", "format": "uri", "default": "" },
+                "recipients": { "type": "array", "items": { "type": "string", "format": "email" }, "maxItems": 20, "default": [] },
+                "events": { "type": "array", "items": ref_schema("RealtimeEventKind"), "default": [] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "channel_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "TestNotificationChannelDraftResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "status",
+                "channel_kind",
+                "event_kind",
+                "latency_ms",
+                "tested_at"
+            ],
+            "properties": {
+                "status": ref_schema("NotificationDeliveryStatus"),
+                "channel_kind": ref_schema("NotificationChannelKind"),
+                "event_kind": ref_schema("RealtimeEventKind"),
+                "http_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
+                "latency_ms": { "type": "integer", "minimum": 0 },
+                "error_detail": { "type": ["string", "null"] },
+                "request_payload_preview": { "type": ["string", "null"] },
+                "response_body_snippet": { "type": ["string", "null"] },
+                "tested_at": { "type": "string", "format": "date-time" }
             }
         }),
     );

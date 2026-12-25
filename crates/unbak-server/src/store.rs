@@ -51,11 +51,11 @@ use crate::models::{
     FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
     LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
     LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse,
-    LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
-    Pipeline, PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag, Policy,
-    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery, Permission,
+    PermissionOverride, Pipeline, PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag,
+    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
     RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
@@ -69,9 +69,9 @@ use crate::models::{
     UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
     UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
     UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
-    UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
-    WorkerFleetSummary, WorkerFleetTransition, WorkerStatus, WorkspaceSmtpSettings,
+    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile,
+    WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition, WorkerStatus,
+    WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -2971,6 +2971,27 @@ pub trait MetadataStore: Send + Sync {
     /// Clear the workspace-level SMTP relay configuration and append an `ML-DSA-65`-signed audit
     /// entry.
     async fn clear_smtp_settings(&self, actor: &AuthUser) -> Result<WorkspaceSmtpSettings>;
+
+    /// Validate that `actor` is authorized to bind or reuse `secret_id` for a draft SMTP relay
+    /// test targeting `(host, port)` without persisting any changes.
+    async fn validate_smtp_secret_binding(
+        &self,
+        actor: &AuthUser,
+        host: &str,
+        port: u16,
+        secret_id: Option<Uuid>,
+    ) -> Result<()>;
+
+    /// Validate that `actor` is authorized to bind or reuse `secret_id` for a draft notification
+    /// channel test targeting `(kind, url)` without persisting any changes.
+    async fn validate_notification_channel_secret_binding(
+        &self,
+        actor: &AuthUser,
+        channel_id: Option<Uuid>,
+        kind: NotificationChannelKind,
+        url: &str,
+        secret_id: Option<Uuid>,
+    ) -> Result<()>;
 }
 
 /// Validate a local login username (`^[A-Za-z0-9._-]{2,64}$`).

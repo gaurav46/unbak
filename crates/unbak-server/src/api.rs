@@ -68,7 +68,9 @@ use crate::models::{
     RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
     SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse,
     SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SystemStatusResponse,
-    TestConnectionRequest, TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest,
+    TestConnectionRequest, TestNotificationChannelDraftRequest,
+    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
+    TestWorkspaceSmtpSettingsResponse, TransformPresetRecord, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
     UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
@@ -78,7 +80,7 @@ use crate::models::{
 };
 use crate::notifications::{
     NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
-    send_test_notification,
+    send_test_notification, test_notification_channel_draft, test_workspace_smtp_settings,
 };
 use crate::openapi::openapi_json_bytes;
 use crate::probes::{
@@ -737,8 +739,16 @@ pub fn build_router(mut state: AppState) -> Router {
                 .delete(clear_workspace_smtp_settings),
         )
         .route(
+            "/api/notifications/smtp/test",
+            post(test_workspace_smtp_settings_handler),
+        )
+        .route(
             "/api/notifications/channels",
             get(list_notification_channels).post(create_notification_channel),
+        )
+        .route(
+            "/api/notifications/channels/test",
+            post(test_notification_channel_draft_handler),
         )
         .route(
             "/api/notifications/channels/{id}",
@@ -5099,6 +5109,52 @@ async fn clear_workspace_smtp_settings(
     user.require_permission(Permission::NotificationsManage)?;
     let cleared = state.store.clear_smtp_settings(&user).await?;
     Ok(Json(cleared))
+}
+
+async fn test_workspace_smtp_settings_handler(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<TestWorkspaceSmtpSettingsRequest>,
+) -> Result<Json<TestWorkspaceSmtpSettingsResponse>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let _permit = Arc::clone(&state.probe_semaphore)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "too many concurrent outbound test requests in flight; retry shortly".to_owned(),
+            )
+        })?;
+    let result = test_workspace_smtp_settings(
+        state.store.as_ref(),
+        &user,
+        req,
+        NotificationDispatcherConfig::production(state.probe_policy),
+    )
+    .await?;
+    Ok(Json(result))
+}
+
+async fn test_notification_channel_draft_handler(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<TestNotificationChannelDraftRequest>,
+) -> Result<Json<TestNotificationChannelDraftResponse>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    let _permit = Arc::clone(&state.probe_semaphore)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "too many concurrent outbound test requests in flight; retry shortly".to_owned(),
+            )
+        })?;
+    let result = test_notification_channel_draft(
+        state.store.as_ref(),
+        &user,
+        req,
+        NotificationDispatcherConfig::production(state.probe_policy),
+    )
+    .await?;
+    Ok(Json(result))
 }
 
 async fn list_notification_channels(
