@@ -926,7 +926,7 @@ function SecretKeyField({
     const errorId = `${id}-error`;
     const describedBy = [hintId, error ? errorId : undefined].filter(Boolean).join(' ');
     return (
-      <div>
+      <div data-guide-section="permissions">
         <label htmlFor={id} className="block text-xs font-medium text-slate-700">
           {label}
         </label>
@@ -1026,18 +1026,20 @@ function SecretKeyField({
   }
 
   return (
-    <FormField id={id} label={fallbackLabel} error={error} hint={hint}>
-      {(controlProps) => (
-        <TextInput
-          {...controlProps}
-          type="text"
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder="e.g. 00000000-0000-4000-8013-000000000001"
-          className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-        />
-      )}
-    </FormField>
+    <div data-guide-section="permissions">
+      <FormField id={id} label={fallbackLabel} error={error} hint={hint}>
+        {(controlProps) => (
+          <TextInput
+            {...controlProps}
+            type="text"
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+          />
+        )}
+      </FormField>
+    </div>
   );
 }
 
@@ -1070,7 +1072,10 @@ function SshTunnelSection({
   const fingerprintHelperId = `${idPrefix}-ssh-tunnel-fingerprint-helper`;
 
   return (
-    <div className="rounded-lg border border-slate-200 bg-white/80 p-3.5 space-y-3">
+    <div
+      data-guide-section="ssh"
+      className="rounded-lg border border-slate-200 bg-white/80 p-3.5 space-y-3"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <ShieldCheck className="h-3.5 w-3.5 text-indigo-600 shrink-0" aria-hidden="true" />
@@ -1350,7 +1355,10 @@ function PostgresTlsPanel({
       .join(' ') || undefined;
 
   return (
-    <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-white p-3.5 space-y-3">
+    <div
+      data-guide-section="tls"
+      className="sm:col-span-2 rounded-lg border border-slate-200 bg-white p-3.5 space-y-3"
+    >
       <div>
         <div className="flex items-center justify-between gap-2">
           <label htmlFor={caId} className="block text-xs font-medium text-slate-700">
@@ -1707,7 +1715,7 @@ export function ConnectionStructuredFields({
       </div>
 
       {value.kind === 'mssql-bak' ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div data-guide-section="network" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <FormField
             id={`${idPrefix}-uri`}
             label="Backup URI"
@@ -1835,22 +1843,24 @@ export function ConnectionStructuredFields({
               />
             )}
           </FormField>
-          <FormField id={`${idPrefix}-sslmode`} label="SSL Mode">
-            {(controlProps) => (
-              <Select
-                {...controlProps}
-                value={value.sslMode}
-                onChange={(e) => onChange({ ...value, sslMode: e.target.value })}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              >
-                {PG_SSL_MODES.map((mode) => (
-                  <option key={mode} value={mode}>
-                    {mode}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </FormField>
+          <div data-guide-section="tls">
+            <FormField id={`${idPrefix}-sslmode`} label="SSL Mode">
+              {(controlProps) => (
+                <Select
+                  {...controlProps}
+                  value={value.sslMode}
+                  onChange={(e) => onChange({ ...value, sslMode: e.target.value })}
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                >
+                  {PG_SSL_MODES.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {mode}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </FormField>
+          </div>
           {isPgTlsEnabledSslMode(value.sslMode) ? (
             <PostgresTlsPanel
               idPrefix={idPrefix}
@@ -1975,7 +1985,7 @@ export function SinkStructuredFields({
       </div>
 
       {value.kind === 'clickhouse' ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div data-guide-section="prerequisites" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             {value.aliasConflicts?.endpoint && (
               <UrlAliasConflictNotice
@@ -2030,7 +2040,7 @@ export function SinkStructuredFields({
           </FormField>
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div data-guide-section="network" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <FormField
             id={`${idPrefix}-object-store-url`}
             label="Object Store URL"
