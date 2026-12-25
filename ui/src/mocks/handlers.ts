@@ -2158,10 +2158,48 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
     const bytesWritten = isClearOnly ? 0 : rows * 96;
     const finishedMs = Date.now();
     const durationMs = isClearOnly ? 1_200 + idx * 400 : 18_000 + idx * 4_500;
+    const startedMs = next.started_at ? Date.parse(next.started_at) : finishedMs - durationMs;
+    const workerId = idx % 2 === 0 ? 'worker-prod-east-1' : 'worker-prod-east-2';
     next.status = 'completed';
-    next.attempts = Math.max(1, next.attempts);
-    next.started_at = next.started_at ?? new Date(finishedMs - durationMs).toISOString();
+    next.lease_owner = workerId;
+    next.started_at = new Date(startedMs).toISOString();
     next.finished_at = new Date(finishedMs).toISOString();
+    if (idx === 1 && run.partitions.length >= 2 && (next.attempt_history ?? []).length === 0) {
+      const failEndMs = startedMs + Math.round(durationMs * 0.3);
+      const retryStartMs = startedMs + Math.round(durationMs * 0.42);
+      next.attempts = 2;
+      next.attempt_history = [
+        {
+          attempt: 1,
+          worker_id: 'worker-prod-east-1',
+          started_at: new Date(startedMs).toISOString(),
+          finished_at: new Date(failEndMs).toISOString(),
+          outcome: 'failed',
+          error_kind: 'transient_connection_reset',
+        },
+        {
+          attempt: 2,
+          worker_id: workerId,
+          started_at: new Date(retryStartMs).toISOString(),
+          finished_at: new Date(finishedMs).toISOString(),
+          outcome: 'completed',
+          error_kind: null,
+        },
+      ];
+    } else {
+      next.attempts = Math.max(1, next.attempts);
+      next.attempt_history = [
+        ...(next.attempt_history ?? []),
+        {
+          attempt: next.attempts,
+          worker_id: workerId,
+          started_at: next.started_at,
+          finished_at: next.finished_at,
+          outcome: 'completed',
+          error_kind: null,
+        },
+      ];
+    }
     next.write_manifest = {
       partition_id: next.partition_id,
       rows_in: rows,
@@ -2176,10 +2214,18 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
     run.partitions_completed = run.partitions.filter((p) => p.status === 'completed').length;
     return 'progressed';
   }
+  const commitEndMs = Date.now();
+  const lastPartEndMs = run.partitions.reduce((max, p) => {
+    const ts = p.finished_at ? Date.parse(p.finished_at) : 0;
+    return ts > max ? ts : max;
+  }, Date.parse(run.started_at));
+  const commitStartMs = Math.min(commitEndMs, Math.max(lastPartEndMs, commitEndMs - 4_000));
   run.status = 'committed';
   run.data_committed = true;
   run.commit_id = `${run.clear_only ? 'clear' : 'commit'}-${run.id.slice(-6)}`;
-  run.finished_at = new Date().toISOString();
+  run.commit_started_at = run.commit_started_at ?? new Date(commitStartMs).toISOString();
+  run.commit_finished_at = new Date(commitEndMs).toISOString();
+  let runEndMs = commitEndMs;
   const pipeline = state.pipelines.find((p) => p.id === run.pipeline_id);
   const pv = state.policyVersions.find((v) => v.id === run.policy_version_id);
   if (
@@ -2190,22 +2236,31 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
   ) {
     const sink = state.sinks.find((s) => s.id === pipeline.sink_id);
     const destinationKind = sink?.kind ?? 'clickhouse';
-    const finishedAt = run.finished_at;
-    run.post_job_results = pipeline.post_job_scripts.map((script, idx): PostJobScriptExecution => ({
-      script_id: script.id,
-      script_name: script.name,
-      destination_kind: destinationKind,
-      status: script.enabled ? 'succeeded' : 'skipped',
-      on_failure: script.on_failure,
-      duration_ms: script.enabled ? 180 + idx * 95 : 0,
-      output_summary: script.enabled
-        ? `Executed ${Math.max(1, script.sql.split(';').filter((s) => s.trim()).length)} statement(s) cleanly.`
-        : 'Script disabled; skipped.',
-      error_summary: null,
-      started_at: finishedAt,
-      finished_at: finishedAt,
-    }));
+    run.post_job_started_at = new Date(commitEndMs).toISOString();
+    let cursorMs = commitEndMs;
+    run.post_job_results = pipeline.post_job_scripts.map((script, idx): PostJobScriptExecution => {
+      const durMs = script.enabled ? 1_200 + idx * 950 : 0;
+      const scriptStartMs = cursorMs;
+      const scriptEndMs = scriptStartMs + durMs;
+      cursorMs = scriptEndMs;
+      return {
+        script_id: script.id,
+        script_name: script.name,
+        destination_kind: destinationKind,
+        status: script.enabled ? 'succeeded' : 'skipped',
+        on_failure: script.on_failure,
+        duration_ms: durMs,
+        output_summary: script.enabled
+          ? `Executed ${Math.max(1, script.sql.split(';').filter((s) => s.trim()).length)} statement(s) cleanly.`
+          : 'Script disabled; skipped.',
+        error_summary: null,
+        started_at: new Date(scriptStartMs).toISOString(),
+        finished_at: new Date(scriptEndMs).toISOString(),
+      };
+    });
+    runEndMs = cursorMs;
   }
+  run.finished_at = new Date(runEndMs).toISOString();
   if (!pipeline || !pv) return 'committed';
   const report: ComplianceReport = {
     id: nextMockId(MOCK_ID_KIND.report),
@@ -9401,6 +9456,21 @@ export const handlers: HttpHandler[] = [
         }
       }
       const runId = nextMockId(MOCK_ID_KIND.run);
+      const uniqueTableKeys = activeTables.map((t) => `${t.schema_name}.${t.table_name}`);
+      const splitIdx =
+        uniqueTableKeys.length >= 2
+          ? Math.ceil(uniqueTableKeys.length / 2)
+          : uniqueTableKeys.length;
+      const waveOrder: string[][] =
+        uniqueTableKeys.length >= 2
+          ? [uniqueTableKeys.slice(0, splitIdx), uniqueTableKeys.slice(splitIdx)]
+          : uniqueTableKeys.length > 0
+            ? [uniqueTableKeys]
+            : [];
+      const tableWaveMap = new Map<string, number>();
+      waveOrder.forEach((tables, wIdx) => {
+        for (const tKey of tables) tableWaveMap.set(tKey, wIdx);
+      });
       const partitions: RunPartition[] = specs.map((s) => ({
         id: nextMockId(MOCK_ID_KIND.partition),
         run_id: runId,
@@ -9420,6 +9490,8 @@ export const handlers: HttpHandler[] = [
         write_manifest: null,
         started_at: null,
         finished_at: null,
+        wave_index: tableWaveMap.get(`${s.schema}.${s.table}`) ?? 0,
+        attempt_history: [],
       }));
       const keyNames = new Set(
         activeTables.flatMap((t) => t.columns.map((c) => c.key_name).filter(Boolean)),
@@ -9471,6 +9543,10 @@ export const handlers: HttpHandler[] = [
         triggered_by: caller.id,
         started_at: new Date().toISOString(),
         finished_at: null,
+        commit_started_at: null,
+        commit_finished_at: null,
+        post_job_started_at: null,
+        wave_order: waveOrder,
         commit_id: null,
         stage_id: `stage-${runId.slice(-6)}`,
       };

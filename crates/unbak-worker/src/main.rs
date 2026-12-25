@@ -303,6 +303,8 @@ mod tests {
             error_detail: None,
             started_at: None,
             finished_at: None,
+            wave_index: None,
+            attempt_history: Vec::new(),
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
@@ -467,6 +469,8 @@ mod tests {
             error_detail: None,
             started_at: None,
             finished_at: None,
+            wave_index: None,
+            attempt_history: Vec::new(),
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;

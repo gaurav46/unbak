@@ -2188,6 +2188,8 @@ mod tests {
             error_detail: None,
             started_at: None,
             finished_at: None,
+            wave_index: None,
+            attempt_history: Vec::new(),
         }
     }
 

@@ -78,27 +78,28 @@ use crate::models::{
     InvitationDeliveryStatus, InvitationStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest,
     LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
     LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse,
-    MAX_INVITATION_EXPIRY_HOURS, MAX_PIPELINE_TAG_NAME_LEN, MAX_POST_JOB_SCRIPT_SQL_BYTES,
-    MAX_POST_JOB_SCRIPT_TIMEOUT_SECS, MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
-    MAX_PRE_RUN_FRESHNESS_LIMIT_SECS, MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS,
-    MAX_RETRY_MAX_ATTEMPTS, MAX_RETRY_MAX_DELAY_SECS, MAX_TAGS_PER_PIPELINE,
-    MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS,
-    MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery,
-    PASSWORD_RESET_EXPIRY_SECS, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
-    Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PipelineSyncRunPoint,
-    PipelineSyncSummaryResponse, PipelineTableFreshness, PipelineTag, PlannedReadMode, Policy,
-    PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
-    PolicyRowRule, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
-    PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
-    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogItem,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
+    MAX_INVITATION_EXPIRY_HOURS, MAX_PARTITION_ATTEMPT_HISTORY, MAX_PIPELINE_TAG_NAME_LEN,
+    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
+    MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
+    MAX_RETRY_MAX_DELAY_SECS, MAX_TAGS_PER_PIPELINE, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS,
+    MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS,
+    NotificationChannel, NotificationChannelKind, NotificationDelivery, PASSWORD_RESET_EXPIRY_SECS,
+    PartitionAttemptInterval, PartitionAttemptOutcome, PartitionStatus, Permission,
+    PermissionEffect, PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
+    PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PipelineTag,
+    PlannedReadMode, Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition,
+    PolicyEnvironment, PolicyExport, PolicyRowRule, PolicyTableRule, PolicyVersion,
+    PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
+    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse,
+    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
+    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
     RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
     SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
     SecretUsageRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
@@ -2864,7 +2865,34 @@ struct PipelineExecutionContext<'a> {
 struct PlannedRunPartitions {
     read_mode: PlannedReadMode,
     key_versions: BTreeMap<String, u32>,
+    wave_order: Vec<Vec<String>>,
     partitions: Vec<RunPartition>,
+}
+
+fn push_bounded_attempt_interval(
+    history: &mut Vec<PartitionAttemptInterval>,
+    entry: PartitionAttemptInterval,
+) {
+    history.push(entry);
+    if history.len() > MAX_PARTITION_ATTEMPT_HISTORY {
+        let overflow = history.len() - MAX_PARTITION_ATTEMPT_HISTORY;
+        history.drain(..overflow);
+    }
+}
+
+fn close_active_attempt_interval(
+    history: &mut [PartitionAttemptInterval],
+    finished_at: Timestamp,
+    outcome: PartitionAttemptOutcome,
+    error_kind: Option<String>,
+) {
+    if let Some(last) = history.iter_mut().rev().find(|entry| {
+        entry.outcome == PartitionAttemptOutcome::Running && entry.finished_at.is_none()
+    }) {
+        last.finished_at = Some(finished_at);
+        last.outcome = outcome;
+        last.error_kind = error_kind;
+    }
 }
 
 const fn default_pre_run_freshness_enabled_for_drift(drift_policy: DriftPolicy) -> bool {
@@ -4399,9 +4427,12 @@ impl StoreInner {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan_and_index_run_partitions(
         &mut self,
         run_id: Uuid,
+        connection_id: Uuid,
+        snapshot_id: Option<Uuid>,
         source_kind: &str,
         pv: &PolicyVersion,
         partition_count: u32,
@@ -4410,6 +4441,35 @@ impl StoreInner {
     ) -> Result<PlannedRunPartitions> {
         let (read_mode, planned) =
             plan_deterministic_partitions(source_kind, pv, partition_count, selected_tables)?;
+
+        let effective_snapshot_id =
+            snapshot_id.or_else(|| self.latest_snapshot_id_for_connection(connection_id));
+        let catalog_tables: Vec<CatalogTableDto> = effective_snapshot_id
+            .and_then(|sid| self.catalog_tables.get(&sid))
+            .map(|arc| arc.as_ref().clone())
+            .unwrap_or_default();
+        let environment = self
+            .policies
+            .get(&pv.policy_id)
+            .map_or(PolicyEnvironment::LowerEnv, |p| p.environment);
+        let wave_input = crate::subset_estimate::PolicySubsetEstimateInput {
+            policy_id: pv.policy_id,
+            policy_version: pv.version,
+            snapshot_id: effective_snapshot_id,
+            environment,
+            definition: &pv.definition,
+            catalog_tables: &catalog_tables,
+            run_calibration: None,
+        };
+        let wave_order =
+            crate::subset_estimate::compute_table_wave_order(&wave_input, selected_tables);
+        let mut wave_by_table: HashMap<String, u32> = HashMap::new();
+        for (wave_idx, tables) in wave_order.iter().enumerate() {
+            let idx_u32 = u32::try_from(wave_idx).unwrap_or(u32::MAX);
+            for table_ref in tables {
+                wave_by_table.insert(table_ref.to_ascii_lowercase(), idx_u32);
+            }
+        }
 
         // Collect referenced key versions (IDs/versions only, never key material).
         let mut key_versions = BTreeMap::new();
@@ -4432,6 +4492,9 @@ impl StoreInner {
 
         let mut created_partitions = Vec::with_capacity(planned.len());
         for planned_part in planned {
+            let table_key = format!("{}.{}", planned_part.schema_name, planned_part.table_name)
+                .to_ascii_lowercase();
+            let wave_index = wave_by_table.get(&table_key).copied().or(Some(0));
             let part = RunPartition {
                 id: Uuid::new_v4(),
                 run_id,
@@ -4451,6 +4514,8 @@ impl StoreInner {
                 error_detail: None,
                 started_at: None,
                 finished_at: None,
+                wave_index,
+                attempt_history: Vec::new(),
             };
             self.partitions.insert(part.id, part.clone());
             self.partitions_by_run
@@ -4467,6 +4532,7 @@ impl StoreInner {
         Ok(PlannedRunPartitions {
             read_mode,
             key_versions,
+            wave_order,
             partitions: created_partitions,
         })
     }
@@ -4525,6 +4591,8 @@ impl StoreInner {
                 error_detail: None,
                 started_at: None,
                 finished_at: None,
+                wave_index: None,
+                attempt_history: Vec::new(),
             };
             self.partitions.insert(part.id, part.clone());
             self.partitions_by_run
@@ -4542,6 +4610,7 @@ impl StoreInner {
             read_mode: PlannedReadMode::Selective,
             key_versions: BTreeMap::new(),
             partitions: created_partitions,
+            wave_order: Vec::new(),
         })
     }
 
@@ -4683,6 +4752,8 @@ impl StoreInner {
         let stage_id = format!("stage_{}", run_id.simple());
         let planned = self.plan_and_index_run_partitions(
             run_id,
+            pipeline_snapshot.connection_id,
+            snapshot_id,
             &conn.kind,
             pv,
             4,
@@ -4712,6 +4783,10 @@ impl StoreInner {
             triggered_by: pipeline_snapshot.created_by,
             started_at: now,
             finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: planned.wave_order,
             partitions_total,
             partitions_completed: 0,
             data_committed: false,
@@ -5361,6 +5436,14 @@ impl StoreInner {
             let old_exp = part.lease_expires_at;
             let old_next_attempt = part.next_attempt_at;
             let new_exp = now + SignedDuration::from_secs(ttl_secs);
+            if old_status == PartitionStatus::Leased {
+                close_active_attempt_interval(
+                    &mut part.attempt_history,
+                    old_exp.unwrap_or(now).min(now),
+                    PartitionAttemptOutcome::LeaseExpired,
+                    Some("lease_expired".to_owned()),
+                );
+            }
             part.status = PartitionStatus::Leased;
             part.lease_owner = Some(worker_id.to_owned());
             part.lease_expires_at = Some(new_exp);
@@ -5368,6 +5451,17 @@ impl StoreInner {
             part.attempts = part.attempts.saturating_add(1);
             part.started_at.get_or_insert(now);
             part.finished_at = None;
+            push_bounded_attempt_interval(
+                &mut part.attempt_history,
+                PartitionAttemptInterval {
+                    attempt: part.attempts,
+                    worker_id: worker_id.to_owned(),
+                    started_at: now,
+                    finished_at: None,
+                    outcome: PartitionAttemptOutcome::Running,
+                    error_kind: None,
+                },
+            );
             let can_reclaim = part.attempts < part.max_attempts;
             (
                 old_status,
@@ -7134,6 +7228,8 @@ impl InMemoryStore {
         let planned = guard
             .plan_and_index_run_partitions(
                 run_id,
+                target_conn_id,
+                None,
                 "mssql-bak",
                 &pv,
                 run_partitions,
@@ -7159,6 +7255,10 @@ impl InMemoryStore {
             triggered_by: actor_id,
             started_at: now,
             finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: planned.wave_order,
             partitions_total,
             partitions_completed: 0,
             data_committed: false,
@@ -15583,6 +15683,8 @@ impl MetadataStore for InMemoryStore {
                 let stage_id = format!("stage_{}", run_id.simple());
                 let planned = guard.plan_and_index_run_partitions(
                     run_id,
+                    pipeline.connection_id,
+                    req.snapshot_id,
                     &conn_kind,
                     &pv,
                     req.partition_count.unwrap_or(4),
@@ -15617,6 +15719,10 @@ impl MetadataStore for InMemoryStore {
                     triggered_by: actor.id(),
                     started_at: Timestamp::now(),
                     finished_at: None,
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: planned.wave_order,
                     partitions_total,
                     partitions_completed: 0,
                     data_committed: false,
@@ -15725,6 +15831,10 @@ impl MetadataStore for InMemoryStore {
                 selected_tables: selected_tables.clone(),
                 policy_tables_total: Some(policy_tables_total),
                 clear_only: true,
+                commit_started_at: None,
+                commit_finished_at: None,
+                post_job_started_at: None,
+                wave_order: planned.wave_order,
                 partitions: Vec::new(),
             };
             guard.insert_run(run.clone());
@@ -16076,6 +16186,12 @@ impl MetadataStore for InMemoryStore {
                 Err(audit_rx)
             } else {
                 let mut post_job_audit_events = Vec::new();
+                let now = Timestamp::now();
+                let latest_partition_finished_at = guard
+                    .run_partitions_iter(run_id)
+                    .filter_map(|p| p.finished_at)
+                    .max()
+                    .map(|ts| ts.min(now));
                 let (
                     pipeline_id,
                     policy_version_id,
@@ -16089,7 +16205,6 @@ impl MetadataStore for InMemoryStore {
                         resource: "run",
                         id: run_id.to_string(),
                     })?;
-                    let now = Timestamp::now();
                     for item in &req.post_job_results {
                         let execution = build_post_job_execution(item, now);
                         post_job_audit_events.push(post_job_execution_audit_event(
@@ -16110,6 +16225,18 @@ impl MetadataStore for InMemoryStore {
                         RunStatus::Committed
                     };
                     run.commit_id = Some(req.commit_id.clone());
+                    let commit_start_fallback = latest_partition_finished_at.unwrap_or(now);
+                    run.commit_started_at.get_or_insert(commit_start_fallback);
+                    run.commit_finished_at.get_or_insert(now);
+                    if !run.post_job_results.is_empty() && run.post_job_started_at.is_none() {
+                        let earliest_post_job = run
+                            .post_job_results
+                            .iter()
+                            .filter_map(|r| r.started_at)
+                            .min()
+                            .or(run.commit_finished_at);
+                        run.post_job_started_at = earliest_post_job;
+                    }
                     run.finished_at = Some(now);
                     (
                         run.pipeline_id,
@@ -16306,6 +16433,12 @@ impl MetadataStore for InMemoryStore {
                     ));
                 }
             }
+            let now = Timestamp::now();
+            let latest_partition_finished_at = guard
+                .run_partitions_iter(run_id)
+                .filter_map(|p| p.finished_at)
+                .max()
+                .map(|ts| ts.min(now));
             let (pipeline_id, mut final_run) = {
                 let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
                     resource: "run",
@@ -16326,6 +16459,10 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
                 run.commit_id = Some(req.commit_id.clone());
+                let commit_start_fallback = latest_partition_finished_at.unwrap_or(now);
+                run.commit_started_at.get_or_insert(commit_start_fallback);
+                run.commit_finished_at.get_or_insert(now);
+                run.post_job_started_at.get_or_insert(now);
                 (run.pipeline_id, run.clone())
             };
             final_run.partitions = guard.run_partitions_for(run_id);
@@ -16363,6 +16500,12 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         self.audited_write(|guard| {
+            let now = Timestamp::now();
+            let latest_partition_finished_at = guard
+                .run_partitions_iter(run_id)
+                .filter_map(|p| p.finished_at)
+                .max()
+                .map(|ts| ts.min(now));
             let (pipeline_id, execution, mut final_run, entered_post_job) = {
                 let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
                     resource: "run",
@@ -16375,7 +16518,14 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
                 let entered_post_job = run.status != RunStatus::PostJob;
-                let execution = build_post_job_execution(&req, Timestamp::now());
+                let execution = build_post_job_execution(&req, now);
+                if entered_post_job {
+                    let commit_start_fallback = latest_partition_finished_at.unwrap_or(now);
+                    run.commit_started_at.get_or_insert(commit_start_fallback);
+                    run.commit_finished_at.get_or_insert(now);
+                    run.post_job_started_at
+                        .get_or_insert(execution.started_at.unwrap_or(now));
+                }
                 upsert_post_job_execution(&mut run.post_job_results, execution.clone());
                 (run.pipeline_id, execution, run.clone(), entered_post_job)
             };
@@ -16400,6 +16550,7 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         self.audited_write(|guard| {
+            let now = Timestamp::now();
             {
                 let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
                     resource: "run",
@@ -16413,7 +16564,7 @@ impl MetadataStore for InMemoryStore {
                         "cannot abort a run whose data snapshot is already committed".to_owned(),
                     ));
                 }
-                run.finished_at = Some(Timestamp::now());
+                run.finished_at = Some(now);
             }
             guard.set_run_status(run_id, RunStatus::Aborted);
             guard.deactivate_run_indexes(run_id);
@@ -16424,6 +16575,12 @@ impl MetadataStore for InMemoryStore {
                         if let Some(part) = inner.partitions.get_mut(part_row_id)
                             && part.status != PartitionStatus::Completed
                         {
+                            close_active_attempt_interval(
+                                &mut part.attempt_history,
+                                now,
+                                PartitionAttemptOutcome::Failed,
+                                Some("aborted".to_owned()),
+                            );
                             part.lease_owner = None;
                             part.lease_expires_at = None;
                         }
@@ -16971,6 +17128,12 @@ impl MetadataStore for InMemoryStore {
             part.lease_expires_at = None;
             part.next_attempt_at = scheduled_next_attempt;
             let safe_kind = crate::store::sanitize_error_detail(&req.error_kind);
+            close_active_attempt_interval(
+                &mut part.attempt_history,
+                now,
+                PartitionAttemptOutcome::Failed,
+                Some(safe_kind.clone()),
+            );
             part.error_kind = Some(req.error_kind);
             part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
             if !can_retry {
@@ -20677,6 +20840,12 @@ impl InMemoryStore {
             part.lease_owner = None;
             part.lease_expires_at = None;
             part.finished_at.get_or_insert(now);
+            close_active_attempt_interval(
+                &mut part.attempt_history,
+                now,
+                PartitionAttemptOutcome::Completed,
+                None,
+            );
             (old_exp, part.clone())
         };
         guard.record_partition_status_transition(
@@ -25274,6 +25443,8 @@ mod tests {
                             error_detail: None,
                             started_at: None,
                             finished_at: None,
+                            wave_index: None,
+                            attempt_history: Vec::new(),
                         },
                     );
                 }
@@ -25295,6 +25466,10 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: t0,
                     finished_at: Some(t0),
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
                     partitions_total: 1024,
                     partitions_completed: 1024,
                     data_committed: true,
@@ -26269,6 +26444,10 @@ mod tests {
             triggered_by: op.id(),
             started_at: base_ts + jiff::SignedDuration::from_secs(offset_secs),
             finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
             partitions_total: 0,
             partitions_completed: 0,
             data_committed: false,
@@ -26616,6 +26795,8 @@ mod tests {
                     error_detail: None,
                     started_at: None,
                     finished_at: None,
+                    wave_index: None,
+                    attempt_history: Vec::new(),
                 };
                 guard.partitions.insert(part_id, part.clone());
                 guard
@@ -26642,6 +26823,10 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: ts,
                     finished_at: None,
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
                     partitions_total: 1,
                     partitions_completed: 1,
                     data_committed: false,
@@ -26814,6 +26999,8 @@ mod tests {
                         error_detail: None,
                         started_at: None,
                         finished_at: None,
+                        wave_index: None,
+                        attempt_history: Vec::new(),
                     };
                     by_run.insert((partition_id, part_id));
                     guard.partitions.insert(part_id, part.clone());
@@ -26838,6 +27025,10 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: ts,
                     finished_at: Some(ts),
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
                     partitions_total: 1_024,
                     partitions_completed: 1_024,
                     data_committed: true,
@@ -26931,6 +27122,10 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: ts,
                     finished_at: Some(ts),
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
                     partitions_total: 0,
                     partitions_completed: 0,
                     data_committed: false,
@@ -27076,6 +27271,10 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: ts,
                     finished_at: Some(ts),
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
                     partitions_total: 0,
                     partitions_completed: 0,
                     data_committed: false,
@@ -35785,6 +35984,10 @@ mod tests {
             triggered_by: actor_id,
             started_at,
             finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
             partitions_total: 0,
             partitions_completed: 0,
             data_committed: false,
@@ -36278,6 +36481,10 @@ mod tests {
             triggered_by: op.id(),
             started_at: t0,
             finished_at: (status == RunStatus::Committed).then_some(t0),
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
             partitions_total: 0,
             partitions_completed: 0,
             data_committed: false,
@@ -39034,6 +39241,10 @@ mod tests {
                     bytes_written: 128,
                     started_at: Timestamp::now(),
                     finished_at: None,
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
                     triggered_by: author.id(),
                     partitions_total: 1,
                     partitions_completed: 1,
@@ -39056,6 +39267,8 @@ mod tests {
                         error_detail: None,
                         started_at: Some(Timestamp::now()),
                         finished_at: Some(Timestamp::now()),
+                        wave_index: None,
+                        attempt_history: Vec::new(),
                     }],
                     post_job_results: Vec::new(),
                     destination_namespace_mode: None,
@@ -39108,6 +39321,10 @@ mod tests {
                     bytes_written: 0,
                     started_at: Timestamp::now(),
                     finished_at: Some(Timestamp::now()),
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
                     triggered_by: author.id(),
                     partitions_total: 1,
                     partitions_completed: 0,
@@ -39130,6 +39347,8 @@ mod tests {
                         error_detail: Some("synthetic failure".to_owned()),
                         started_at: Some(Timestamp::now()),
                         finished_at: Some(Timestamp::now()),
+                        wave_index: None,
+                        attempt_history: Vec::new(),
                     }],
                     post_job_results: Vec::new(),
                     destination_namespace_mode: None,
@@ -39761,6 +39980,10 @@ mod tests {
             bytes_written: 64,
             started_at: Timestamp::now(),
             finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
             triggered_by: op.id(),
             partitions_total: 1,
             partitions_completed: u32::from(part_status == PartitionStatus::Completed),
@@ -39784,6 +40007,8 @@ mod tests {
                 error_detail: (part_status == PartitionStatus::Failed).then(|| "failed".to_owned()),
                 started_at: Some(Timestamp::now()),
                 finished_at: Some(Timestamp::now()),
+                wave_index: None,
+                attempt_history: Vec::new(),
             }],
             post_job_results: Vec::new(),
             destination_namespace_mode: None,
@@ -40036,6 +40261,10 @@ mod tests {
             triggered_by: actor_id,
             started_at,
             finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
             partitions_total: 0,
             partitions_completed: 0,
             data_committed,
@@ -40320,6 +40549,10 @@ mod tests {
                 triggered_by: operator.id(),
                 started_at,
                 finished_at: Some(started_at),
+                commit_started_at: None,
+                commit_finished_at: None,
+                post_job_started_at: None,
+                wave_order: Vec::new(),
                 partitions_total: 1,
                 partitions_completed: 1,
                 data_committed,
@@ -40360,6 +40593,8 @@ mod tests {
                     error_detail: None,
                     started_at: Some(started_at),
                     finished_at: Some(started_at),
+                    wave_index: None,
+                    attempt_history: Vec::new(),
                 },
             );
             guard
@@ -40990,6 +41225,10 @@ mod tests {
                 triggered_by: operator.id(),
                 started_at: base_ts,
                 finished_at: Some(base_ts),
+                commit_started_at: None,
+                commit_finished_at: None,
+                post_job_started_at: None,
+                wave_order: Vec::new(),
                 partitions_total: 1,
                 partitions_completed: 1,
                 data_committed: true,
@@ -41030,6 +41269,8 @@ mod tests {
                     error_detail: None,
                     started_at: Some(base_ts),
                     finished_at: Some(base_ts),
+                    wave_index: None,
+                    attempt_history: Vec::new(),
                 },
             );
             guard
@@ -41058,6 +41299,10 @@ mod tests {
                     triggered_by: operator.id(),
                     started_at: ts,
                     finished_at: Some(ts),
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
                     partitions_total: 0,
                     partitions_completed: 0,
                     data_committed: true,
@@ -41650,6 +41895,10 @@ mod tests {
             triggered_by: actor_id,
             started_at,
             finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
             partitions_total: 0,
             partitions_completed: 0,
             data_committed: matches!(status, RunStatus::Committed | RunStatus::PostJob),
@@ -42822,6 +43071,8 @@ mod tests {
             error_detail: error_kind.map(|k| format!("synthetic {k} error")),
             started_at: Some(t0),
             finished_at,
+            wave_index: None,
+            attempt_history: Vec::new(),
         };
 
         let make_run = |id: Uuid,
@@ -42851,6 +43102,10 @@ mod tests {
             triggered_by: op.id(),
             started_at,
             finished_at,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
             partitions_total,
             partitions_completed,
             data_committed,
@@ -43236,6 +43491,8 @@ mod tests {
                                 },
                                 started_at: Some(started_at),
                                 finished_at: Some(finished_at),
+                                wave_index: None,
+                                attempt_history: Vec::new(),
                             },
                         );
                     }
@@ -43268,6 +43525,10 @@ mod tests {
                     triggered_by: op.id(),
                     started_at,
                     finished_at: Some(finished_at),
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
                     partitions_total: u32::try_from(parts_per_run).unwrap(),
                     partitions_completed: u32::try_from(if is_last {
                         parts_per_run - 1
@@ -43378,6 +43639,8 @@ mod tests {
                     error_detail: None,
                     started_at: Some(now),
                     finished_at: Some(now),
+                    wave_index: None,
+                    attempt_history: Vec::new(),
                 },
             );
             guard.partitions.insert(
@@ -43401,6 +43664,8 @@ mod tests {
                     error_detail: None,
                     started_at: None,
                     finished_at: None,
+                    wave_index: None,
+                    attempt_history: Vec::new(),
                 },
             );
             let mut by_run = BTreeSet::new();
@@ -43431,6 +43696,10 @@ mod tests {
                     triggered_by: op.id(),
                     started_at: now,
                     finished_at: None,
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
                     partitions_total: 2,
                     partitions_completed: 1,
                     data_committed: false,
@@ -44182,5 +44451,441 @@ mod tests {
                 "unexpected error: {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn run_stage_timeline_records_waves_attempts_and_commit_timestamps() {
+        use crate::models::{
+            CatalogColumnDto, CatalogFkDto, LookupTableMode, PartitionWriteManifest,
+            PolicySubsetTarget, PolicySubsettingConfig,
+        };
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "timeline-admin", vec![Role::Admin]).await;
+        let approver = mk_fast_user(&store, "timeline-approver", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "timeline-src".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "app"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+
+        let sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "timeline-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"url": "http://localhost:8123", "database": "analytics"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let snap = store
+            .register_snapshot(
+                conn.id,
+                "snap-timeline-1".to_owned(),
+                Some("app".to_owned()),
+                None,
+                vec![
+                    CatalogTableDto {
+                        id: Uuid::new_v4(),
+                        schema_name: "public".to_owned(),
+                        table_name: "customers".to_owned(),
+                        primary_key: vec!["id".to_owned()],
+                        foreign_keys: Vec::new(),
+                        estimated_rows: Some(1_000),
+                        estimated_bytes: Some(64_000),
+                        description: None,
+                        columns: vec![CatalogColumnDto {
+                            id: Uuid::new_v4(),
+                            name: "id".to_owned(),
+                            logical_type: "int64".to_owned(),
+                            native_type: "bigint".to_owned(),
+                            nullable: false,
+                            is_primary_key: true,
+                            ordinal: 1,
+                            unsupported_reason: None,
+                            description: None,
+                            classification_label: None,
+                        }],
+                    },
+                    CatalogTableDto {
+                        id: Uuid::new_v4(),
+                        schema_name: "public".to_owned(),
+                        table_name: "orders".to_owned(),
+                        primary_key: vec!["id".to_owned()],
+                        foreign_keys: vec![CatalogFkDto {
+                            constraint_name: "fk_orders_customer".to_owned(),
+                            columns: vec!["customer_id".to_owned()],
+                            referenced_schema: "public".to_owned(),
+                            referenced_table: "customers".to_owned(),
+                            referenced_columns: vec!["id".to_owned()],
+                        }],
+                        estimated_rows: Some(5_000),
+                        estimated_bytes: Some(256_000),
+                        description: None,
+                        columns: vec![
+                            CatalogColumnDto {
+                                id: Uuid::new_v4(),
+                                name: "id".to_owned(),
+                                logical_type: "int64".to_owned(),
+                                native_type: "bigint".to_owned(),
+                                nullable: false,
+                                is_primary_key: true,
+                                ordinal: 1,
+                                unsupported_reason: None,
+                                description: None,
+                                classification_label: None,
+                            },
+                            CatalogColumnDto {
+                                id: Uuid::new_v4(),
+                                name: "customer_id".to_owned(),
+                                logical_type: "int64".to_owned(),
+                                native_type: "bigint".to_owned(),
+                                nullable: false,
+                                is_primary_key: false,
+                                ordinal: 2,
+                                unsupported_reason: None,
+                                description: None,
+                                classification_label: None,
+                            },
+                        ],
+                    },
+                ],
+            )
+            .await
+            .expect("register snapshot");
+
+        let policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "timeline-policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                    description: "timeline test policy".to_owned(),
+                },
+            )
+            .await
+            .expect("create policy");
+
+        let pv = store
+            .create_policy_version(
+                &admin,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: vec![
+                            PolicyTableRule {
+                                schema_name: "public".to_owned(),
+                                table_name: "customers".to_owned(),
+                                entity_type: None,
+                                entity_key_column: None,
+                                columns: vec![PolicyColumnRule {
+                                    column: "id".to_owned(),
+                                    action: ColumnAction::Keep,
+                                    classification: Some(ClassificationLabel::Public),
+                                    key_name: None,
+                                    entity_type: None,
+                                    transform_params: None,
+                                    preset_id: None,
+                                    comment: None,
+                                }],
+                                rows: Vec::new(),
+                                mode: TableMode::DeIdentify,
+                            },
+                            PolicyTableRule {
+                                schema_name: "public".to_owned(),
+                                table_name: "orders".to_owned(),
+                                entity_type: None,
+                                entity_key_column: None,
+                                columns: vec![
+                                    PolicyColumnRule {
+                                        column: "id".to_owned(),
+                                        action: ColumnAction::Keep,
+                                        classification: Some(ClassificationLabel::Public),
+                                        key_name: None,
+                                        entity_type: None,
+                                        transform_params: None,
+                                        preset_id: None,
+                                        comment: None,
+                                    },
+                                    PolicyColumnRule {
+                                        column: "customer_id".to_owned(),
+                                        action: ColumnAction::Keep,
+                                        classification: Some(ClassificationLabel::Public),
+                                        key_name: None,
+                                        entity_type: None,
+                                        transform_params: None,
+                                        preset_id: None,
+                                        comment: None,
+                                    },
+                                ],
+                                rows: Vec::new(),
+                                mode: TableMode::DeIdentify,
+                            },
+                        ],
+                        subsetting: Some(PolicySubsettingConfig {
+                            targets: vec![PolicySubsetTarget {
+                                target_schema: "public".to_owned(),
+                                target_table: "customers".to_owned(),
+                                sample_percent: 25,
+                                root_predicate: None,
+                            }],
+                            seed_ref: "timeline-seed-v1".to_owned(),
+                            lookup_mode: LookupTableMode::Full,
+                            cycle_break_edges: Vec::new(),
+                            virtual_foreign_keys: Vec::new(),
+                        }),
+                    },
+                },
+            )
+            .await
+            .expect("create policy version");
+
+        store
+            .submit_policy_version(&admin, policy.id, pv.version)
+            .await
+            .expect("submit policy");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved for timeline test".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy");
+
+        let pipeline = store
+            .create_pipeline(
+                &admin,
+                CreatePipelineRequest {
+                    name: "timeline-pipeline".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: Some(false),
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: Some(4),
+                    retry_initial_delay_secs: Some(1),
+                    retry_max_delay_secs: Some(2),
+                    retry_backoff_multiplier: Some(1.0),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("create pipeline");
+
+        let run = store
+            .start_run(
+                &admin,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: Some(snap.id),
+                    partition_count: Some(1),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start run");
+
+        // Multi-table FK subsetting produces 2 waves: customers (wave 0) -> orders (wave 1).
+        assert_eq!(run.wave_order.len(), 2);
+        assert_eq!(run.wave_order[0], vec!["public.customers".to_owned()]);
+        assert_eq!(run.wave_order[1], vec!["public.orders".to_owned()]);
+        let cust_part = run
+            .partitions
+            .iter()
+            .find(|p| p.table_name == "customers")
+            .expect("customers partition");
+        let ord_part = run
+            .partitions
+            .iter()
+            .find(|p| p.table_name == "orders")
+            .expect("orders partition");
+        assert_eq!(cust_part.wave_index, Some(0));
+        assert_eq!(ord_part.wave_index, Some(1));
+
+        // Lease first partition, fail once (retryable), re-lease, and complete.
+        let t0 = Timestamp::now();
+        let leased1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-a".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease 1")
+            .expect("partition 1");
+        assert_eq!(leased1.attempt_history.len(), 1);
+        assert_eq!(leased1.attempt_history[0].attempt, 1);
+        assert_eq!(leased1.attempt_history[0].worker_id, "worker-a");
+        assert_eq!(
+            leased1.attempt_history[0].outcome,
+            PartitionAttemptOutcome::Running
+        );
+
+        let t1 = t0 + SignedDuration::from_secs(5);
+        let failed = store
+            .fail_partition_at(
+                leased1.id,
+                FailPartitionRequest {
+                    worker_id: "worker-a".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "connection reset".to_owned(),
+                    retryable: true,
+                    log_entries: Vec::new(),
+                },
+                t1,
+            )
+            .await
+            .expect("fail 1")
+            .partition;
+        assert_eq!(failed.attempt_history.len(), 1);
+        assert_eq!(
+            failed.attempt_history[0].outcome,
+            PartitionAttemptOutcome::Failed
+        );
+        assert_eq!(failed.attempt_history[0].finished_at, Some(t1));
+        assert_eq!(
+            failed.attempt_history[0].error_kind.as_deref(),
+            Some("transient")
+        );
+
+        // Lease both remaining partitions after backoff elapses and complete them.
+        let t2 = t1 + SignedDuration::from_secs(10);
+        let mut completed_count = 0;
+        while let Some(p) = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-b".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t2,
+            )
+            .await
+            .expect("lease next")
+        {
+            let done = store
+                .complete_partition_at(
+                    p.id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-b".to_owned(),
+                        write_manifest: PartitionWriteManifest {
+                            partition_id: p.partition_id.clone(),
+                            rows_in: 500,
+                            rows_out: 500,
+                            bytes_written: 4096,
+                            artifact_ids: vec!["art-1".to_owned()],
+                        },
+                        lineage_edges: Vec::new(),
+                        log_entries: Vec::new(),
+                    },
+                    t2 + SignedDuration::from_secs(4),
+                )
+                .await
+                .expect("complete partition");
+            if done.id == leased1.id {
+                assert_eq!(done.attempt_history.len(), 2);
+                assert_eq!(
+                    done.attempt_history[0].outcome,
+                    PartitionAttemptOutcome::Failed
+                );
+                assert_eq!(
+                    done.attempt_history[1].outcome,
+                    PartitionAttemptOutcome::Completed
+                );
+                assert_eq!(done.attempt_history[1].worker_id, "worker-b");
+            }
+            completed_count += 1;
+        }
+        assert_eq!(completed_count, 2);
+
+        // Enter post-job stage and verify commit + post-job timestamps are recorded.
+        let post_job_run = store
+            .start_run_post_job(
+                &admin,
+                run.id,
+                StartPostJobRequest {
+                    commit_id: "commit-timeline-1".to_owned(),
+                },
+            )
+            .await
+            .expect("start post job");
+        assert!(post_job_run.commit_started_at.is_some());
+        assert!(post_job_run.commit_finished_at.is_some());
+        assert!(post_job_run.post_job_started_at.is_some());
+
+        let committed = store
+            .commit_run(
+                &admin,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-timeline-1".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
+                },
+            )
+            .await
+            .expect("commit run");
+        assert_eq!(committed.commit_started_at, post_job_run.commit_started_at);
+        assert_eq!(
+            committed.commit_finished_at,
+            post_job_run.commit_finished_at
+        );
+        assert_eq!(
+            committed.post_job_started_at,
+            post_job_run.post_job_started_at
+        );
+
+        // Verify attempt_history bound is enforced.
+        let mut bounded_history = Vec::new();
+        for i in 1..=(MAX_PARTITION_ATTEMPT_HISTORY as u32 + 5) {
+            push_bounded_attempt_interval(
+                &mut bounded_history,
+                PartitionAttemptInterval {
+                    attempt: i,
+                    worker_id: "w".to_owned(),
+                    started_at: t0,
+                    finished_at: Some(t1),
+                    outcome: PartitionAttemptOutcome::Failed,
+                    error_kind: Some("transient".to_owned()),
+                },
+            );
+        }
+        assert_eq!(bounded_history.len(), MAX_PARTITION_ATTEMPT_HISTORY);
+        assert_eq!(bounded_history[0].attempt, 6);
     }
 }

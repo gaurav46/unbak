@@ -541,6 +541,8 @@ fn mk_run_partition(pid: &str) -> RunPartition {
         error_detail: None,
         started_at: None,
         finished_at: None,
+        wave_index: None,
+        attempt_history: Vec::new(),
     }
 }
 

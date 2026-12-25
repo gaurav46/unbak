@@ -5307,6 +5307,25 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PartitionAttemptOutcome",
+        json!({ "type": "string", "enum": ["running", "completed", "failed", "lease_expired"] }),
+    );
+    add(
+        "PartitionAttemptInterval",
+        json!({
+            "type": "object",
+            "required": ["attempt", "worker_id", "started_at", "outcome"],
+            "properties": {
+                "attempt": { "type": "integer", "minimum": 1 },
+                "worker_id": { "type": "string" },
+                "started_at": { "type": "string", "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "outcome": ref_schema("PartitionAttemptOutcome"),
+                "error_kind": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "RunPartition",
         json!({
             "type": "object",
@@ -5329,7 +5348,9 @@ fn build_schemas() -> Value {
                 "error_kind": { "type": ["string", "null"] },
                 "error_detail": { "type": ["string", "null"] },
                 "started_at": { "type": ["string", "null"], "format": "date-time" },
-                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+                "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "wave_index": { "type": ["integer", "null"], "minimum": 0 },
+                "attempt_history": { "type": "array", "items": ref_schema("PartitionAttemptInterval") }
             }
         }),
     );
@@ -5355,6 +5376,10 @@ fn build_schemas() -> Value {
                 "triggered_by": { "type": "string", "format": "uuid" },
                 "started_at": { "type": "string", "format": "date-time" },
                 "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "commit_started_at": { "type": ["string", "null"], "format": "date-time" },
+                "commit_finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "post_job_started_at": { "type": ["string", "null"], "format": "date-time" },
+                "wave_order": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
                 "partitions_total": { "type": "integer", "minimum": 0 },
                 "partitions_completed": { "type": "integer", "minimum": 0 },
                 "data_committed": { "type": "boolean" },
