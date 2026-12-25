@@ -145,7 +145,7 @@ describe('PolicyEditorScreen', () => {
     await screen.findByText('v3');
     // Wait for catalog tables to load.
     const tableList = screen.getByRole('region', { name: /table allow-list/i });
-    const wideCheckbox = await within(tableList).findByRole('checkbox', {
+    const wideCheckbox = await within(tableList).findByRole('switch', {
       name: /include table registry\.WideClinicalRegistry/i,
     });
 
@@ -344,7 +344,7 @@ describe('PolicyEditorScreen', () => {
 
     await screen.findByText('v3');
     const tableList = screen.getByRole('region', { name: /table allow-list/i });
-    const wideCheckbox = await within(tableList).findByRole('checkbox', {
+    const wideCheckbox = await within(tableList).findByRole('switch', {
       name: /include table registry\.WideClinicalRegistry/i,
     });
     await user.click(wideCheckbox);
@@ -740,11 +740,11 @@ describe('PolicyEditorScreen', () => {
     await screen.findByRole('heading', { name: 'Analytics Prod Export' });
 
     const tableList = screen.getByRole('region', { name: /table allow-list/i });
-    const patientsCheckbox = await within(tableList).findByRole('checkbox', {
+    const patientsSwitch = await within(tableList).findByRole('switch', {
       name: /include table dbo\.Patients/i,
     });
-    if (!(patientsCheckbox as HTMLInputElement).checked) {
-      await user.click(patientsCheckbox);
+    if (patientsSwitch.getAttribute('aria-checked') !== 'true') {
+      await user.click(patientsSwitch);
     }
 
     const lastNameCheckbox = await screen.findByRole('checkbox', {
@@ -2305,7 +2305,7 @@ describe('PolicyEditorScreen', () => {
 
     await screen.findByText('v3');
     const tableList = screen.getByRole('region', { name: /table allow-list/i });
-    await within(tableList).findByRole('checkbox', {
+    await within(tableList).findByRole('switch', {
       name: /include table registry\.WideClinicalRegistry/i,
     });
 
@@ -2317,7 +2317,7 @@ describe('PolicyEditorScreen', () => {
     await user.type(tableSearch, 'REGISTRY');
     expect(matchCount).toHaveTextContent(/showing 1 of 4 tables/i);
     expect(
-      within(tableList).getByRole('checkbox', {
+      within(tableList).getByRole('switch', {
         name: /include table registry\.WideClinicalRegistry/i,
       }),
     ).toBeInTheDocument();
@@ -2329,7 +2329,7 @@ describe('PolicyEditorScreen', () => {
     await user.clear(tableSearch);
     await user.type(tableSearch, 'patients');
     expect(matchCount).toHaveTextContent(/showing 1 of 4 tables/i);
-    const patientsCb = within(tableList).getByRole('checkbox', {
+    const patientsCb = within(tableList).getByRole('switch', {
       name: /include table dbo\.Patients/i,
     });
     expect(patientsCb).toBeChecked();
@@ -2367,7 +2367,7 @@ describe('PolicyEditorScreen', () => {
     renderAppAs('alex.steward', 'policies');
     await screen.findByText('v3');
     const tableList = screen.getByRole('region', { name: /table allow-list/i });
-    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+    await within(tableList).findByRole('switch', { name: /include table dbo\.Encounters/i });
 
     // Switch to All Columns mode.
     const allColumnsBtn = within(tableList).getByRole('button', { name: /^all columns$/i });
@@ -2473,7 +2473,7 @@ describe('PolicyEditorScreen', () => {
 
     await screen.findByText('v3');
     const tableList = screen.getByRole('region', { name: /table allow-list/i });
-    const featureKeysCb = await within(tableList).findByRole('checkbox', {
+    const featureKeysCb = await within(tableList).findByRole('switch', {
       name: /include table dbo\.FeatureKeys/i,
     });
     expect(featureKeysCb).not.toBeChecked();
@@ -2774,7 +2774,7 @@ describe('PolicyEditorScreen', () => {
     renderAppAs('alex.steward', 'policies');
     await screen.findByText('v3');
     const tableList = screen.getByRole('region', { name: /table allow-list/i });
-    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+    await within(tableList).findByRole('switch', { name: /include table dbo\.Encounters/i });
 
     // Switch to All Columns mode.
     await user.click(within(tableList).getByRole('button', { name: /^all columns$/i }));
@@ -2849,7 +2849,7 @@ describe('PolicyEditorScreen', () => {
 
     await screen.findByText('v3');
     const tableList = screen.getByRole('region', { name: /table allow-list/i });
-    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+    await within(tableList).findByRole('switch', { name: /include table dbo\.Encounters/i });
 
     // Switch to All Columns mode while dbo.Patients is still the active table in sidebar.
     await user.click(within(tableList).getByRole('button', { name: /^all columns$/i }));
@@ -3397,7 +3397,7 @@ describe('PolicyEditorScreen', () => {
 
     // Switch to All Columns mode and verify Enter and Space on Clear filters.
     const tableList = screen.getByRole('region', { name: /table allow-list/i });
-    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+    await within(tableList).findByRole('switch', { name: /include table dbo\.Encounters/i });
     await user.click(within(tableList).getByRole('button', { name: /^all columns$/i }));
 
     const allColsFilterInput = screen.getByLabelText(/^filter columns$/i);
@@ -4315,7 +4315,7 @@ describe('PolicyEditorScreen', () => {
     await screen.findByText('v3');
 
     const tableList = screen.getByRole('region', { name: /table allow-list/i });
-    await within(tableList).findByRole('checkbox', { name: /include table dbo\.Encounters/i });
+    await within(tableList).findByRole('switch', { name: /include table dbo\.Encounters/i });
 
     // Switch dbo.Patients to preserve_destination mode.
     const modeSelect = screen.getByRole('combobox', { name: /table mode for dbo\.patients/i });
@@ -4613,5 +4613,202 @@ describe('PolicyEditorScreen', () => {
     expect(
       within(presetSelect).getByRole('option', { name: 'PHI Redact (keep last 4)' }),
     ).toBeInTheDocument();
+  });
+
+  it('groups sidebar tables by schema with collapse toggles, tri-state selection, and Shift-click range selection', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('button', { name: 'registry.WideClinicalRegistry' });
+
+    // Schema headers sorted alphabetically with matching table counts.
+    const dboCollapseBtn = within(tableList).getByRole('button', { name: /collapse schema dbo/i });
+    const registryCollapseBtn = within(tableList).getByRole('button', {
+      name: /collapse schema registry/i,
+    });
+    expect(dboCollapseBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(registryCollapseBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(within(tableList).getByText('3 tables')).toBeInTheDocument();
+    expect(within(tableList).getByText('1 table')).toBeInTheDocument();
+
+    // Collapse dbo schema hides its rows while keeping registry visible.
+    await user.click(dboCollapseBtn);
+    expect(within(tableList).getByRole('button', { name: /expand schema dbo/i })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
+    expect(
+      within(tableList).queryByRole('button', { name: 'dbo.Patients' }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(tableList).getByRole('button', { name: 'registry.WideClinicalRegistry' }),
+    ).toBeInTheDocument();
+
+    // Expand dbo schema again.
+    await user.click(within(tableList).getByRole('button', { name: /expand schema dbo/i }));
+    expect(within(tableList).getByRole('button', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    // Tri-state schema checkbox: selecting one row marks schema indeterminate, schema click selects all, second click clears all.
+    const dboSchemaCb = within(tableList).getByRole<HTMLInputElement>('checkbox', {
+      name: /select all tables in schema dbo/i,
+    });
+    const patientsCb = within(tableList).getByRole('checkbox', {
+      name: /select table dbo\.Patients/i,
+    });
+    const featureKeysCb = within(tableList).getByRole('checkbox', {
+      name: /select table dbo\.FeatureKeys/i,
+    });
+    const encountersCb = within(tableList).getByRole('checkbox', {
+      name: /select table dbo\.Encounters/i,
+    });
+
+    await user.click(patientsCb);
+    expect(dboSchemaCb.checked).toBe(false);
+    expect(dboSchemaCb.indeterminate).toBe(true);
+
+    // Shift-click from dbo.Patients to dbo.FeatureKeys selects the contiguous range (including dbo.Encounters).
+    fireEvent.click(featureKeysCb, { shiftKey: true });
+    expect(patientsCb).toBeChecked();
+    expect(encountersCb).toBeChecked();
+    expect(featureKeysCb).toBeChecked();
+    expect(dboSchemaCb.checked).toBe(true);
+    expect(dboSchemaCb.indeterminate).toBe(false);
+
+    // Clicking schema checkbox clears all tables in dbo.
+    await user.click(dboSchemaCb);
+    expect(patientsCb).not.toBeChecked();
+    expect(encountersCb).not.toBeChecked();
+    expect(featureKeysCb).not.toBeChecked();
+  });
+
+  it('filters tables by mode chips, applies bulk mode edits with excluded-table guardrail, preserves rules, and supports one-click undo', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('button', { name: 'registry.WideClinicalRegistry' });
+
+    const matchCount = within(tableList).getByTestId('policy-table-match-count');
+    const filterGroup = within(tableList).getByRole('group', { name: /table mode filters/i });
+    const bulkBar = within(tableList).getByRole('region', { name: /bulk table actions/i });
+    const rowsList = within(tableList).getByRole('list');
+
+    // Initial mode pills: dbo.Patients and dbo.Encounters show De-ID; dbo.FeatureKeys and WideClinicalRegistry show Excluded.
+    expect(within(rowsList).getAllByText('De-ID')).toHaveLength(2);
+    expect(within(rowsList).getAllByText('Excluded')).toHaveLength(2);
+
+    // Filter by Excluded chip updates count and visible rows.
+    await user.click(within(filterGroup).getByRole('button', { name: /^excluded$/i }));
+    expect(matchCount).toHaveTextContent(/showing 2 of 4 tables/i);
+    expect(
+      within(tableList).queryByRole('button', { name: 'dbo.Patients' }),
+    ).not.toBeInTheDocument();
+    expect(within(tableList).getByRole('button', { name: 'dbo.FeatureKeys' })).toBeInTheDocument();
+
+    // Switch back to All.
+    await user.click(within(filterGroup).getByRole('button', { name: /^all$/i }));
+    expect(matchCount).toHaveTextContent(/showing 4 of 4 tables/i);
+
+    // Select entire dbo schema (2 included + 1 excluded).
+    await user.click(
+      within(tableList).getByRole('checkbox', { name: /select all tables in schema dbo/i }),
+    );
+    expect(within(bulkBar).getByText('3 selected')).toBeInTheDocument();
+
+    // Excluded table guardrail note appears when Auto-include is unchecked.
+    expect(within(tableList).getByTestId('bulk-table-excluded-guardrail-note')).toHaveTextContent(
+      /1 selected table is excluded and will be skipped/i,
+    );
+
+    // Apply Truncate without Auto-include: updates dbo.Patients and dbo.Encounters, skips dbo.FeatureKeys.
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk table mode/i), 'truncate');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    expect(within(rowsList).getAllByText('Truncate')).toHaveLength(2);
+    expect(
+      within(tableList).getByRole('switch', { name: /include table dbo\.FeatureKeys/i }),
+    ).toHaveAttribute('aria-checked', 'false');
+
+    // Undo banner appears and restores prior draft state in one click.
+    const undoBanner = screen.getByTestId('policy-undo-banner');
+    expect(undoBanner).toHaveTextContent(/set 2 tables to truncate/i);
+    await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(within(rowsList).getAllByText('De-ID')).toHaveLength(2);
+    expect(within(rowsList).queryByText('Truncate')).not.toBeInTheDocument();
+
+    // Enable Auto-include excluded tables and apply Preserve destination: all 3 dbo tables become Preserved.
+    await user.click(within(bulkBar).getByLabelText(/auto-include excluded tables/i));
+    expect(
+      within(tableList).queryByTestId('bulk-table-excluded-guardrail-note'),
+    ).not.toBeInTheDocument();
+    await user.selectOptions(
+      within(bulkBar).getByLabelText(/bulk table mode/i),
+      'preserve_destination',
+    );
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    expect(within(rowsList).getAllByText('Preserved')).toHaveLength(3);
+    expect(
+      within(tableList).getByRole('switch', { name: /include table dbo\.FeatureKeys/i }),
+    ).toHaveAttribute('aria-checked', 'true');
+
+    // Saved column rules on dbo.Patients remain intact after switching to Preserve destination.
+    expect(screen.getByTestId('preserve-destination-notice')).toBeInTheDocument();
+    expect(screen.getByText(/column allow-list \(4 of 9 allowed\)/i)).toBeInTheDocument();
+
+    // Filter by Preserved and No rules chips.
+    await user.click(within(filterGroup).getByRole('button', { name: /^preserved$/i }));
+    expect(matchCount).toHaveTextContent(/showing 3 of 4 tables/i);
+
+    await user.click(within(filterGroup).getByRole('button', { name: /^no rules$/i }));
+    expect(matchCount).toHaveTextContent(/showing 1 of 4 tables/i);
+    expect(within(tableList).getByRole('button', { name: 'dbo.FeatureKeys' })).toBeInTheDocument();
+
+    // Bulk Exclude removes selected dbo.FeatureKeys from allow-list and exposes Undo.
+    await user.click(within(bulkBar).getByRole('button', { name: /^exclude$/i }));
+    expect(matchCount).toHaveTextContent(/showing 0 of 4 tables/i);
+    expect(screen.getByTestId('policy-undo-banner')).toHaveTextContent(/excluded 1 table/i);
+  });
+
+  it('disables bulk mutation controls on read-only policies while keeping schema collapse and mode filters usable', async () => {
+    const user = userEvent.setup();
+    renderAppAs('pat.viewer', 'policies');
+
+    await screen.findByText('v3');
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('button', { name: 'dbo.Patients' });
+
+    const bulkBar = within(tableList).getByRole('region', { name: /bulk table actions/i });
+    expect(within(bulkBar).getByRole('button', { name: /^include$/i })).toBeDisabled();
+    expect(within(bulkBar).getByRole('button', { name: /^exclude$/i })).toBeDisabled();
+    expect(within(bulkBar).getByLabelText(/bulk table mode/i)).toBeDisabled();
+    expect(within(bulkBar).getByLabelText(/auto-include excluded tables/i)).toBeDisabled();
+    expect(within(bulkBar).getByRole('button', { name: /^apply$/i })).toBeDisabled();
+    expect(
+      within(tableList).getByRole('checkbox', { name: /select all tables in schema dbo/i }),
+    ).toBeDisabled();
+    expect(
+      within(tableList).getByRole('checkbox', { name: /select table dbo\.Patients/i }),
+    ).toBeDisabled();
+    expect(
+      within(tableList).getByRole('switch', { name: /include table dbo\.Patients/i }),
+    ).toBeDisabled();
+
+    // Schema collapse and mode filter chips remain interactive in read-only mode.
+    const dboCollapseBtn = within(tableList).getByRole('button', { name: /collapse schema dbo/i });
+    expect(dboCollapseBtn).toBeEnabled();
+    await user.click(dboCollapseBtn);
+    expect(
+      within(tableList).queryByRole('button', { name: 'dbo.Patients' }),
+    ).not.toBeInTheDocument();
+
+    const filterGroup = within(tableList).getByRole('group', { name: /table mode filters/i });
+    await user.click(within(filterGroup).getByRole('button', { name: /^excluded$/i }));
+    expect(within(tableList).getByTestId('policy-table-match-count')).toHaveTextContent(
+      /showing 2 of 4 tables/i,
+    );
   });
 });

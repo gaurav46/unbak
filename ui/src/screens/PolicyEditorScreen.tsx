@@ -15,6 +15,8 @@ import {
   Archive,
   ArchiveRestore,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Download,
   GitCompare,
@@ -194,7 +196,51 @@ const UNDO_WINDOW_MS = 10_000;
 const WHOLE_POLICY_UNDO_WINDOW_MS = 15_000;
 export const POLICY_DRAFT_SAVE_DEBOUNCE_MS = 300;
 
-type PendingUndoKind = 'discard' | 'row-rule' | 'restore' | 'import' | 'reload' | 'bulk-columns';
+type PendingUndoKind =
+  'discard' | 'row-rule' | 'restore' | 'import' | 'reload' | 'bulk-columns' | 'bulk-tables';
+
+type TableModeFilter =
+  'all' | 'de_identify' | 'truncate' | 'preserve_destination' | 'excluded' | 'no_rules';
+
+const TABLE_MODE_FILTER_OPTIONS: readonly { value: TableModeFilter; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'de_identify', label: 'De-identify' },
+  { value: 'truncate', label: 'Truncate' },
+  { value: 'preserve_destination', label: 'Preserved' },
+  { value: 'excluded', label: 'Excluded' },
+  { value: 'no_rules', label: 'No rules' },
+];
+
+const EMPTY_STRING_SET: ReadonlySet<string> = new Set();
+
+function formatTableModeLabel(mode: TableMode): string {
+  switch (mode) {
+    case 'de_identify':
+      return 'De-identify';
+    case 'truncate':
+      return 'Truncate';
+    case 'preserve_destination':
+      return 'Preserve destination';
+  }
+}
+
+function parseTableKey(key: string): { schemaName: string; tableName: string } {
+  const dotIdx = key.indexOf('.');
+  if (dotIdx < 0) {
+    return { schemaName: '', tableName: key };
+  }
+  return {
+    schemaName: key.slice(0, dotIdx),
+    tableName: key.slice(dotIdx + 1),
+  };
+}
+
+function encodeNoRulesTablesKey(tables: readonly PolicyTableRule[]): string {
+  return tables
+    .filter((t) => t.columns.length === 0)
+    .map((t) => tableKey(t))
+    .join('\0');
+}
 
 interface PendingUndoState {
   kind: PendingUndoKind;
@@ -826,10 +872,23 @@ function CreatePolicyForm({
 const TABLE_SIDEBAR_ROW_ESTIMATE_PX = 36;
 const TABLE_SIDEBAR_ROW_GAP_PX = 4;
 const TABLE_SIDEBAR_INITIAL_RECT = { width: 320, height: 480 } as const;
-const TABLE_SIDEBAR_ITEM_CLASS_NAME =
-  'flex items-center gap-2 rounded-md px-2 py-1 hover:bg-slate-50';
 
-const getTableSidebarItemKey = (key: string): string => key;
+type SidebarVirtualItem =
+  | {
+      kind: 'schema';
+      schemaName: string;
+      tableKeys: readonly string[];
+      collapsed: boolean;
+    }
+  | {
+      kind: 'table';
+      schemaName: string;
+      tableName: string;
+      tableKey: string;
+    };
+
+const getTableSidebarItemKey = (item: SidebarVirtualItem): string =>
+  item.kind === 'schema' ? `schema:${item.schemaName}` : `table:${item.tableKey}`;
 
 const measureTableSidebarRow = (element: HTMLLIElement): number => {
   const height = element.getBoundingClientRect().height;
@@ -846,33 +905,199 @@ interface TablePrivacySummary {
   atRiskColumns: ReadonlySet<string>;
 }
 
+interface BulkTableActionBarProps {
+  editable: boolean;
+  selectedCount: number;
+  selectedIncludedCount: number;
+  selectedExcludedCount: number;
+  bulkMode: TableMode;
+  onChangeBulkMode: (value: TableMode) => void;
+  autoIncludeExcluded: boolean;
+  onChangeAutoIncludeExcluded: (checked: boolean) => void;
+  onBulkInclude: () => void;
+  onBulkExclude: () => void;
+  onBulkApplyMode: () => void;
+}
+
+function BulkTableActionBar({
+  editable,
+  selectedCount,
+  selectedIncludedCount,
+  selectedExcludedCount,
+  bulkMode,
+  onChangeBulkMode,
+  autoIncludeExcluded,
+  onChangeAutoIncludeExcluded,
+  onBulkInclude,
+  onBulkExclude,
+  onBulkApplyMode,
+}: BulkTableActionBarProps) {
+  const canApplyMode =
+    editable && selectedCount > 0 && (selectedIncludedCount > 0 || autoIncludeExcluded);
+
+  return (
+    <div className="space-y-1.5">
+      <div
+        role="region"
+        aria-label="Bulk table actions"
+        className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 flex flex-wrap items-center gap-2"
+      >
+        <span className="text-xs font-semibold text-indigo-900 tabular-nums">
+          {formatNumber(selectedCount)} selected
+        </span>
+        <OutlinedButton
+          disabled={!editable || selectedCount === 0}
+          onClick={onBulkInclude}
+          className="rounded-md px-2.5 py-1 text-xs font-medium"
+        >
+          Include
+        </OutlinedButton>
+        <OutlinedButton
+          disabled={!editable || selectedCount === 0}
+          onClick={onBulkExclude}
+          className="rounded-md px-2.5 py-1 text-xs font-medium"
+        >
+          Exclude
+        </OutlinedButton>
+        <div className="hidden sm:block h-4 w-px bg-indigo-200" aria-hidden="true" />
+        <Select
+          aria-label="Bulk table mode"
+          disabled={!editable || selectedCount === 0}
+          value={bulkMode}
+          onChange={(e) => onChangeBulkMode(e.target.value as TableMode)}
+          className="min-w-0 max-w-full rounded-md px-2 py-1 text-xs"
+        >
+          <option value="de_identify">De-identify (full)</option>
+          <option value="truncate">Truncate (schema only, 0 rows)</option>
+          <option value="preserve_destination">Preserve destination (skip read &amp; write)</option>
+        </Select>
+        <label className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-950 cursor-pointer whitespace-nowrap ml-auto">
+          <Checkbox
+            disabled={!editable}
+            checked={autoIncludeExcluded}
+            onChange={(e) => onChangeAutoIncludeExcluded(e.target.checked)}
+          />
+          Auto-include excluded tables
+        </label>
+        <button
+          type="button"
+          disabled={!canApplyMode}
+          onClick={onBulkApplyMode}
+          className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+        >
+          Apply
+        </button>
+      </div>
+      {selectedExcludedCount > 0 && !autoIncludeExcluded && (
+        <p className="text-[11px] text-amber-800" data-testid="bulk-table-excluded-guardrail-note">
+          {formatNumber(selectedExcludedCount)} selected{' '}
+          {selectedExcludedCount === 1 ? 'table is' : 'tables are'} excluded and will be skipped
+          unless &ldquo;Auto-include excluded tables&rdquo; is enabled.
+        </p>
+      )}
+    </div>
+  );
+}
+
+interface PolicyTableSchemaHeaderRowProps {
+  schemaName: string;
+  tableCount: number;
+  collapsed: boolean;
+  allSelected: boolean;
+  someSelected: boolean;
+  editable: boolean;
+  onToggleCollapse: (schemaName: string) => void;
+  onToggleSelectSchema: (schemaName: string, select: boolean) => void;
+}
+
+const PolicyTableSchemaHeaderRow = memo(function PolicyTableSchemaHeaderRow({
+  schemaName,
+  tableCount,
+  collapsed,
+  allSelected,
+  someSelected,
+  editable,
+  onToggleCollapse,
+  onToggleSelectSchema,
+}: PolicyTableSchemaHeaderRowProps) {
+  const displaySchema = schemaName || '(default)';
+  const setCheckboxRef = useCallback(
+    (node: HTMLInputElement | null) => {
+      if (node) {
+        node.indeterminate = someSelected && !allSelected;
+      }
+    },
+    [someSelected, allSelected],
+  );
+
+  return (
+    <>
+      <button
+        type="button"
+        aria-expanded={!collapsed}
+        aria-label={`${collapsed ? 'Expand' : 'Collapse'} schema ${displaySchema}`}
+        onClick={() => onToggleCollapse(schemaName)}
+        className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded text-slate-500 hover:bg-slate-100 hover:text-slate-700"
+      >
+        {collapsed ? (
+          <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+        ) : (
+          <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+        )}
+      </button>
+      <Checkbox
+        ref={setCheckboxRef}
+        aria-label={`Select all tables in schema ${displaySchema}`}
+        checked={allSelected}
+        disabled={!editable}
+        onChange={(e) => onToggleSelectSchema(schemaName, e.target.checked)}
+      />
+      <button
+        type="button"
+        onClick={() => onToggleCollapse(schemaName)}
+        className="min-w-0 flex-1 truncate text-left text-xs font-bold text-slate-800"
+      >
+        {displaySchema}
+      </button>
+      <span className="shrink-0 text-[11px] font-medium text-slate-500 tabular-nums">
+        {formatNumber(tableCount)} {tableCount === 1 ? 'table' : 'tables'}
+      </span>
+    </>
+  );
+});
+
 interface PolicyTableSidebarRowProps {
   tableKey: string;
+  tableName: string;
   included: boolean;
-  isTruncate: boolean;
-  isPreserved: boolean;
+  tableMode: TableMode | undefined;
+  selected: boolean;
   atRiskCount: number;
   driftCount: number;
   hasBreakingDrift: boolean;
   isActiveTable: boolean;
   editable: boolean;
+  onToggleSelectTable: (key: string, selected: boolean, shiftKey: boolean) => void;
   onToggleTable: (key: string, include: boolean) => void;
   onSelectTable: (key: string) => void;
 }
 
 const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
   tableKey: key,
+  tableName,
   included,
-  isTruncate,
-  isPreserved,
+  tableMode,
+  selected,
   atRiskCount,
   driftCount,
   hasBreakingDrift,
   isActiveTable,
   editable,
+  onToggleSelectTable,
   onToggleTable,
   onSelectTable,
 }: PolicyTableSidebarRowProps) {
+  const pendingShiftKeyRef = useRef(false);
   const driftSuffix =
     driftCount > 0
       ? `unresolved schema ${driftCount === 1 ? 'change' : 'changes'}${
@@ -883,29 +1108,50 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
   return (
     <>
       <Checkbox
-        aria-label={`Include table ${key}`}
-        checked={included}
+        aria-label={`Select table ${key}`}
+        checked={selected}
         disabled={!editable}
-        onChange={(e) => onToggleTable(key, e.target.checked)}
+        onClick={(e) => {
+          pendingShiftKeyRef.current = e.shiftKey;
+        }}
+        onChange={(e) => {
+          const shiftKey = pendingShiftKeyRef.current;
+          pendingShiftKeyRef.current = false;
+          onToggleSelectTable(key, e.target.checked, shiftKey);
+        }}
       />
       <button
         type="button"
+        aria-label={key}
         aria-pressed={isActiveTable}
         onClick={() => onSelectTable(key)}
         className={`min-w-0 flex-1 wrap-break-word text-left font-mono text-xs ${
-          isActiveTable ? 'font-bold text-indigo-800' : 'text-slate-700'
+          isActiveTable
+            ? 'font-bold text-indigo-800'
+            : included
+              ? 'text-slate-800'
+              : 'text-slate-600'
         }`}
       >
-        {key}
+        {tableName}
       </button>
-      {isTruncate && (
-        <span className="shrink-0 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
-          Truncate
-        </span>
-      )}
-      {isPreserved && (
-        <span className="shrink-0 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900">
-          Preserved
+      {included ? (
+        tableMode === 'truncate' ? (
+          <span className="shrink-0 rounded-full border border-amber-200 bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-900">
+            Truncate
+          </span>
+        ) : tableMode === 'preserve_destination' ? (
+          <span className="shrink-0 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900">
+            Preserved
+          </span>
+        ) : (
+          <span className="shrink-0 rounded-full border border-indigo-200 bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-900">
+            De-ID
+          </span>
+        )
+      ) : (
+        <span className="shrink-0 rounded-full border border-slate-200 bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+          Excluded
         </span>
       )}
       {atRiskCount > 0 && (
@@ -937,6 +1183,13 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
           <span className="sr-only">{driftSuffix}</span>
         </span>
       )}
+      <Switch
+        size="sm"
+        checked={included}
+        disabled={!editable}
+        aria-label={`Include table ${key}`}
+        onClick={() => onToggleTable(key, !included)}
+      />
     </>
   );
 });
@@ -946,11 +1199,14 @@ export interface PolicyTableSidebarListProps {
   filteredTableKeys: readonly string[];
   tableSearch: string;
   atRiskOnly: boolean;
+  tableModeFilter?: TableModeFilter;
   includedTableModeByKey: ReadonlyMap<string, TableMode>;
   unresolvedDriftSummaryByTable: ReadonlyMap<string, TableDriftSummary>;
   tablePrivacyByRef: ReadonlyMap<string, TablePrivacySummary>;
   activeTableKey: string | null;
   editable: boolean;
+  selectedTableKeys?: ReadonlySet<string>;
+  onSelectedTableKeysChange?: (updater: (prev: ReadonlySet<string>) => ReadonlySet<string>) => void;
   onToggleTable: (key: string, include: boolean) => void;
   onSelectTable: (key: string) => void;
 }
@@ -960,18 +1216,159 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
   filteredTableKeys,
   tableSearch,
   atRiskOnly,
+  tableModeFilter = 'all',
   includedTableModeByKey,
   unresolvedDriftSummaryByTable,
   tablePrivacyByRef,
   activeTableKey,
   editable,
+  selectedTableKeys = EMPTY_STRING_SET,
+  onSelectedTableKeysChange,
   onToggleTable,
   onSelectTable,
 }: PolicyTableSidebarListProps) {
   const listRef = useRef<VirtualizedListHandle | null>(null);
-  const prevFilterRef = useRef({ tableSearch, atRiskOnly });
+  const prevFilterRef = useRef({ tableSearch, atRiskOnly, tableModeFilter });
   const lastInternalSelectedKeyRef = useRef<string | null>(null);
   const lastScrolledExternalKeyRef = useRef<string | null>(null);
+  const lastRangeAnchorKeyRef = useRef<string | null>(null);
+  const [collapsedSchemas, setCollapsedSchemas] = useState<ReadonlySet<string>>(
+    () => new Set<string>(),
+  );
+
+  const schemaGroups = useMemo(() => {
+    const bySchema = new Map<string, { tableKey: string; tableName: string }[]>();
+    for (const key of filteredTableKeys) {
+      const { schemaName, tableName } = parseTableKey(key);
+      const list = bySchema.get(schemaName);
+      if (list) {
+        list.push({ tableKey: key, tableName });
+      } else {
+        bySchema.set(schemaName, [{ tableKey: key, tableName }]);
+      }
+    }
+    return [...bySchema.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([schemaName, rows]) => ({
+        schemaName,
+        rows,
+        tableKeys: rows.map((r) => r.tableKey),
+      }));
+  }, [filteredTableKeys]);
+
+  const schemaTableKeysMap = useMemo(() => {
+    const map = new Map<string, readonly string[]>();
+    for (const group of schemaGroups) {
+      map.set(group.schemaName, group.tableKeys);
+    }
+    return map;
+  }, [schemaGroups]);
+
+  const virtualItems = useMemo<SidebarVirtualItem[]>(() => {
+    const items: SidebarVirtualItem[] = [];
+    for (const group of schemaGroups) {
+      const collapsed = collapsedSchemas.has(group.schemaName);
+      items.push({
+        kind: 'schema',
+        schemaName: group.schemaName,
+        tableKeys: group.tableKeys,
+        collapsed,
+      });
+      if (!collapsed) {
+        for (const row of group.rows) {
+          items.push({
+            kind: 'table',
+            schemaName: group.schemaName,
+            tableName: row.tableName,
+            tableKey: row.tableKey,
+          });
+        }
+      }
+    }
+    return items;
+  }, [schemaGroups, collapsedSchemas]);
+
+  const visibleTableRowKeys = useMemo(
+    () =>
+      virtualItems
+        .filter(
+          (item): item is Extract<SidebarVirtualItem, { kind: 'table' }> => item.kind === 'table',
+        )
+        .map((item) => item.tableKey),
+    [virtualItems],
+  );
+
+  const handleToggleCollapse = useCallback((schemaName: string) => {
+    setCollapsedSchemas((prev) => {
+      const next = new Set(prev);
+      if (next.has(schemaName)) {
+        next.delete(schemaName);
+      } else {
+        next.add(schemaName);
+      }
+      return next;
+    });
+  }, []);
+
+  const handleToggleSelectSchema = useCallback(
+    (schemaName: string, select: boolean) => {
+      if (!onSelectedTableKeysChange) return;
+      const keysInSchema = schemaTableKeysMap.get(schemaName) ?? [];
+      lastRangeAnchorKeyRef.current = null;
+      onSelectedTableKeysChange((prev) => {
+        const next = new Set(prev);
+        for (const k of keysInSchema) {
+          if (select) {
+            next.add(k);
+          } else {
+            next.delete(k);
+          }
+        }
+        return next;
+      });
+    },
+    [onSelectedTableKeysChange, schemaTableKeysMap],
+  );
+
+  const handleToggleSelectTable = useCallback(
+    (key: string, select: boolean, shiftKey: boolean) => {
+      if (!onSelectedTableKeysChange) return;
+      const anchorKey = lastRangeAnchorKeyRef.current;
+      if (shiftKey && anchorKey) {
+        const anchorIdx = visibleTableRowKeys.indexOf(anchorKey);
+        const targetIdx = visibleTableRowKeys.indexOf(key);
+        if (anchorIdx >= 0 && targetIdx >= 0) {
+          const start = Math.min(anchorIdx, targetIdx);
+          const end = Math.max(anchorIdx, targetIdx);
+          const rangeKeys = visibleTableRowKeys.slice(start, end + 1);
+          lastRangeAnchorKeyRef.current = key;
+          onSelectedTableKeysChange((prev) => {
+            const next = new Set(prev);
+            for (const k of rangeKeys) {
+              if (select) {
+                next.add(k);
+              } else {
+                next.delete(k);
+              }
+            }
+            return next;
+          });
+          return;
+        }
+      }
+      lastRangeAnchorKeyRef.current = key;
+      onSelectedTableKeysChange((prev) => {
+        const next = new Set(prev);
+        if (select) {
+          next.add(key);
+        } else {
+          next.delete(key);
+        }
+        return next;
+      });
+    },
+    [onSelectedTableKeysChange, visibleTableRowKeys],
+  );
 
   const handleRowSelect = useCallback(
     (key: string) => {
@@ -991,11 +1388,15 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
 
   useEffect(() => {
     const prev = prevFilterRef.current;
-    if (prev.tableSearch !== tableSearch || prev.atRiskOnly !== atRiskOnly) {
-      prevFilterRef.current = { tableSearch, atRiskOnly };
+    if (
+      prev.tableSearch !== tableSearch ||
+      prev.atRiskOnly !== atRiskOnly ||
+      prev.tableModeFilter !== tableModeFilter
+    ) {
+      prevFilterRef.current = { tableSearch, atRiskOnly, tableModeFilter };
       listRef.current?.scrollToOffset(0);
     }
-  }, [tableSearch, atRiskOnly]);
+  }, [tableSearch, atRiskOnly, tableModeFilter]);
 
   useEffect(() => {
     if (!activeTableKey) {
@@ -1011,17 +1412,34 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
     if (lastScrolledExternalKeyRef.current === activeTableKey) {
       return;
     }
-    const idx = filteredTableKeys.indexOf(activeTableKey);
+    const idx = virtualItems.findIndex(
+      (item) => item.kind === 'table' && item.tableKey === activeTableKey,
+    );
     if (idx >= 0) {
       lastScrolledExternalKeyRef.current = activeTableKey;
       listRef.current?.scrollToIndex(idx, { align: 'auto' });
     }
-  }, [activeTableKey, filteredTableKeys]);
+  }, [activeTableKey, virtualItems]);
+
+  const resolveItemClassName = useCallback(
+    (item: SidebarVirtualItem) => {
+      if (item.kind === 'schema') {
+        return 'flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-slate-50';
+      }
+      return `flex items-center gap-2 rounded-md pl-6 pr-2 py-1 ${
+        activeTableKey === item.tableKey ? 'bg-indigo-50/50' : 'hover:bg-slate-50'
+      }`;
+    },
+    [activeTableKey],
+  );
 
   if (filteredTableKeys.length === 0) {
+    const trimmedSearch = tableSearch.trim();
     return (
       <div className="px-4 py-4 text-xs text-slate-500">
-        No tables match &ldquo;{tableSearch.trim()}&rdquo;.
+        {trimmedSearch
+          ? `No tables match “${trimmedSearch}”.`
+          : 'No tables match the current filter.'}
       </div>
     );
   }
@@ -1029,7 +1447,7 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
   return (
     <VirtualizedList
       ref={listRef}
-      items={filteredTableKeys}
+      items={virtualItems}
       estimateSize={TABLE_SIDEBAR_ROW_ESTIMATE_PX}
       gap={TABLE_SIDEBAR_ROW_GAP_PX}
       overscan={8}
@@ -1039,26 +1457,48 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
       axis="y"
       ariaLabel="Filtered tables"
       className="max-h-[480px] p-2"
-      itemClassName={TABLE_SIDEBAR_ITEM_CLASS_NAME}
-      renderItem={(key) => {
+      itemClassName={resolveItemClassName}
+      renderItem={(item) => {
+        if (item.kind === 'schema') {
+          let selectedInSchema = 0;
+          for (const k of item.tableKeys) {
+            if (selectedTableKeys.has(k)) selectedInSchema += 1;
+          }
+          const allSelected =
+            item.tableKeys.length > 0 && selectedInSchema === item.tableKeys.length;
+          const someSelected = selectedInSchema > 0;
+          return (
+            <PolicyTableSchemaHeaderRow
+              schemaName={item.schemaName}
+              tableCount={item.tableKeys.length}
+              collapsed={item.collapsed}
+              allSelected={allSelected}
+              someSelected={someSelected}
+              editable={editable}
+              onToggleCollapse={handleToggleCollapse}
+              onToggleSelectSchema={handleToggleSelectSchema}
+            />
+          );
+        }
+        const key = item.tableKey;
         const tableMode = includedTableModeByKey.get(key);
         const included = tableMode !== undefined;
-        const isTruncate = tableMode === 'truncate';
-        const isPreserved = tableMode === 'preserve_destination';
         const driftSummary = unresolvedDriftSummaryByTable.get(key);
         const atRiskCount = tablePrivacyByRef.get(key)?.atRisk ?? 0;
         const isActiveTable = activeTableKey === key;
         return (
           <PolicyTableSidebarRow
             tableKey={key}
+            tableName={item.tableName}
             included={included}
-            isTruncate={isTruncate}
-            isPreserved={isPreserved}
+            tableMode={tableMode}
+            selected={selectedTableKeys.has(key)}
             atRiskCount={atRiskCount}
             driftCount={driftSummary?.count ?? 0}
             hasBreakingDrift={driftSummary?.hasBreaking ?? false}
             isActiveTable={isActiveTable}
             editable={editable}
+            onToggleSelectTable={handleToggleSelectTable}
             onToggleTable={handleRowToggle}
             onSelectTable={handleRowSelect}
           />
@@ -1220,6 +1660,12 @@ function PolicyVersionEditor({
   );
   const [localSelectedTable, setLocalSelectedTable] = useState<string | null>(null);
   const [tableSearch, setTableSearch] = useState('');
+  const [tableModeFilter, setTableModeFilter] = useState<TableModeFilter>('all');
+  const [selectedTableKeys, setSelectedTableKeys] = useState<ReadonlySet<string>>(
+    () => EMPTY_STRING_SET,
+  );
+  const [bulkTableMode, setBulkTableMode] = useState<TableMode>('truncate');
+  const [autoIncludeExcludedTables, setAutoIncludeExcludedTables] = useState(false);
   const [editorViewMode, setEditorViewMode] = useState<'table' | 'all-columns'>('table');
   const [showConflictDiff, setShowConflictDiff] = useState(false);
   const [showBaselineDiff, setShowBaselineDiff] = useState(false);
@@ -1633,6 +2079,15 @@ function PolicyVersionEditor({
     return map;
   }, [subsettingTables]);
 
+  const noRulesTablesKey = useMemo(
+    () => encodeNoRulesTablesKey(displayedDefinition.tables),
+    [displayedDefinition.tables],
+  );
+  const tablesWithNoRules = useMemo(
+    () => (noRulesTablesKey ? new Set(noRulesTablesKey.split('\0')) : EMPTY_STRING_SET),
+    [noRulesTablesKey],
+  );
+
   const allTableKeys = useMemo(() => {
     const keys = new Set(catalogTableByKey.keys());
     for (const k of includedTableModeByKey.keys()) keys.add(k);
@@ -1647,9 +2102,38 @@ function PolicyVersionEditor({
   );
   const filteredTableKeys = useMemo(() => {
     const term = tableSearch.trim().toLowerCase();
-    if (!term) return visibleTableKeys;
-    return visibleTableKeys.filter((key) => key.toLowerCase().includes(term));
-  }, [visibleTableKeys, tableSearch]);
+    return visibleTableKeys.filter((key) => {
+      if (term && !key.toLowerCase().includes(term)) return false;
+      if (tableModeFilter === 'all') return true;
+      const mode = includedTableModeByKey.get(key);
+      if (tableModeFilter === 'excluded') return mode === undefined;
+      if (tableModeFilter === 'no_rules') return mode !== undefined && tablesWithNoRules.has(key);
+      return mode === tableModeFilter;
+    });
+  }, [visibleTableKeys, tableSearch, tableModeFilter, includedTableModeByKey, tablesWithNoRules]);
+
+  const effectiveSelectedTableKeys = useMemo(() => {
+    if (selectedTableKeys.size === 0) return EMPTY_STRING_SET;
+    const filteredSet = new Set(filteredTableKeys);
+    const next = new Set<string>();
+    for (const key of selectedTableKeys) {
+      if (filteredSet.has(key)) next.add(key);
+    }
+    return next.size === 0 ? EMPTY_STRING_SET : next;
+  }, [selectedTableKeys, filteredTableKeys]);
+
+  const { selectedIncludedCount, selectedExcludedCount } = useMemo(() => {
+    let includedCount = 0;
+    let excludedCount = 0;
+    for (const key of effectiveSelectedTableKeys) {
+      if (includedTableModeByKey.has(key)) {
+        includedCount += 1;
+      } else {
+        excludedCount += 1;
+      }
+    }
+    return { selectedIncludedCount: includedCount, selectedExcludedCount: excludedCount };
+  }, [effectiveSelectedTableKeys, includedTableModeByKey]);
   const firstIncluded = displayedDefinition.tables[0];
   const selectedTable = onSelectTable ? routeTable : localSelectedTable;
   const baseActiveKey =
@@ -1745,6 +2229,106 @@ function PolicyVersionEditor({
       setPendingUndo(null);
     }
   };
+
+  const updateBulkTables = useCallback(
+    (mutator: (tables: PolicyTableRule[]) => PolicyTableRule[], undoMessage: string | null) => {
+      const snapshot = undoMessage
+        ? dirty && editState
+          ? structuredClone(editState)
+          : null
+        : null;
+      updateDraftState((current) => ({ ...current, tables: mutator(current.tables) }));
+      setMessage(null);
+      if (undoMessage) {
+        setPendingUndo({
+          kind: 'bulk-tables',
+          message: undoMessage,
+          snapshot,
+        });
+      } else {
+        setPendingUndo(null);
+      }
+    },
+    [dirty, editState, updateDraftState, setMessage],
+  );
+
+  const handleBulkIncludeTables = useCallback(() => {
+    if (!editable || effectiveSelectedTableKeys.size === 0) return;
+    const toAdd = [...effectiveSelectedTableKeys].filter((k) => !includedTableModeByKey.has(k));
+    if (toAdd.length === 0) return;
+    const undoText = `Included ${formatNumber(toAdd.length)} ${toAdd.length === 1 ? 'table' : 'tables'} in the policy allow-list.`;
+    updateBulkTables((tables) => {
+      const existing = new Set(tables.map(tableKey));
+      const additions: PolicyTableRule[] = [];
+      for (const key of toAdd) {
+        if (existing.has(key)) continue;
+        const { schemaName, tableName } = parseTableKey(key);
+        additions.push({ schema_name: schemaName, table_name: tableName, columns: [], rows: [] });
+      }
+      return additions.length > 0 ? [...tables, ...additions] : tables;
+    }, undoText);
+    announce(undoText);
+  }, [editable, effectiveSelectedTableKeys, includedTableModeByKey, updateBulkTables, announce]);
+
+  const handleBulkExcludeTables = useCallback(() => {
+    if (!editable || effectiveSelectedTableKeys.size === 0) return;
+    const toRemove = new Set(
+      [...effectiveSelectedTableKeys].filter((k) => includedTableModeByKey.has(k)),
+    );
+    if (toRemove.size === 0) return;
+    const undoText = `Excluded ${formatNumber(toRemove.size)} ${toRemove.size === 1 ? 'table' : 'tables'} from the policy allow-list.`;
+    updateBulkTables((tables) => tables.filter((t) => !toRemove.has(tableKey(t))), undoText);
+    announce(undoText);
+  }, [editable, effectiveSelectedTableKeys, includedTableModeByKey, updateBulkTables, announce]);
+
+  const handleBulkApplyTableMode = useCallback(() => {
+    if (!editable || effectiveSelectedTableKeys.size === 0) return;
+    const includedTargets = new Set<string>();
+    const excludedTargets: string[] = [];
+    for (const key of effectiveSelectedTableKeys) {
+      if (includedTableModeByKey.has(key)) {
+        includedTargets.add(key);
+      } else if (autoIncludeExcludedTables) {
+        excludedTargets.push(key);
+      }
+    }
+    const totalAffected = includedTargets.size + excludedTargets.length;
+    if (totalAffected === 0) return;
+    const modeLabel = formatTableModeLabel(bulkTableMode);
+    const undoText =
+      excludedTargets.length > 0
+        ? `Set ${formatNumber(totalAffected)} ${totalAffected === 1 ? 'table' : 'tables'} to ${modeLabel} (including ${formatNumber(excludedTargets.length)} previously excluded).`
+        : `Set ${formatNumber(totalAffected)} ${totalAffected === 1 ? 'table' : 'tables'} to ${modeLabel}.`;
+    updateBulkTables((tables) => {
+      const next = tables.map((t) =>
+        includedTargets.has(tableKey(t)) ? { ...t, mode: bulkTableMode } : t,
+      );
+      if (excludedTargets.length > 0) {
+        const existing = new Set(next.map(tableKey));
+        for (const key of excludedTargets) {
+          if (existing.has(key)) continue;
+          const { schemaName, tableName } = parseTableKey(key);
+          next.push({
+            schema_name: schemaName,
+            table_name: tableName,
+            mode: bulkTableMode,
+            columns: [],
+            rows: [],
+          });
+        }
+      }
+      return next;
+    }, undoText);
+    announce(undoText);
+  }, [
+    editable,
+    effectiveSelectedTableKeys,
+    includedTableModeByKey,
+    autoIncludeExcludedTables,
+    bulkTableMode,
+    updateBulkTables,
+    announce,
+  ]);
 
   const deleteRowRule = (
     tableKeyToUpdate: string,
@@ -1887,9 +2471,11 @@ function PolicyVersionEditor({
         ? 'Row rule restored.'
         : kind === 'bulk-columns'
           ? 'Cross-table bulk changes undone.'
-          : kind === 'restore' || kind === 'import' || kind === 'reload'
-            ? 'Previous unsaved draft restored.'
-            : 'Unsaved draft restored.';
+          : kind === 'bulk-tables'
+            ? 'Bulk table changes undone.'
+            : kind === 'restore' || kind === 'import' || kind === 'reload'
+              ? 'Previous unsaved draft restored.'
+              : 'Unsaved draft restored.';
     setMessage({
       tone: 'ok',
       text: statusText,
@@ -3324,7 +3910,7 @@ function PolicyVersionEditor({
               )}
             </div>
             {allTableKeys.length > 0 && (
-              <div className="space-y-1">
+              <div className="space-y-2">
                 <div className="relative">
                   <Search
                     className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400"
@@ -3339,11 +3925,53 @@ function PolicyVersionEditor({
                     className="w-full rounded-md pl-8 pr-2.5 py-1 text-xs"
                   />
                 </div>
-                <div data-testid="policy-table-match-count" className="text-[11px] text-slate-500">
-                  Showing {formatNumber(filteredTableKeys.length)} of{' '}
-                  {formatNumber(allTableKeys.length)}{' '}
-                  {allTableKeys.length === 1 ? 'table' : 'tables'}
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div
+                    role="group"
+                    aria-label="Table mode filters"
+                    className="flex flex-wrap items-center gap-1.5"
+                  >
+                    {TABLE_MODE_FILTER_OPTIONS.map((option) => {
+                      const active = tableModeFilter === option.value;
+                      return (
+                        <button
+                          key={option.value}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setTableModeFilter(option.value)}
+                          className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer ${
+                            active
+                              ? 'border-indigo-200 bg-indigo-100 font-semibold text-indigo-900'
+                              : 'border-transparent bg-slate-100 font-medium text-slate-700 hover:bg-slate-200/70'
+                          }`}
+                        >
+                          {option.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <div
+                    data-testid="policy-table-match-count"
+                    className="text-[11px] text-slate-500 tabular-nums"
+                  >
+                    Showing {formatNumber(filteredTableKeys.length)} of{' '}
+                    {formatNumber(allTableKeys.length)}{' '}
+                    {allTableKeys.length === 1 ? 'table' : 'tables'}
+                  </div>
                 </div>
+                <BulkTableActionBar
+                  editable={editable}
+                  selectedCount={effectiveSelectedTableKeys.size}
+                  selectedIncludedCount={selectedIncludedCount}
+                  selectedExcludedCount={selectedExcludedCount}
+                  bulkMode={bulkTableMode}
+                  onChangeBulkMode={setBulkTableMode}
+                  autoIncludeExcluded={autoIncludeExcludedTables}
+                  onChangeAutoIncludeExcluded={setAutoIncludeExcludedTables}
+                  onBulkInclude={handleBulkIncludeTables}
+                  onBulkExclude={handleBulkExcludeTables}
+                  onBulkApplyMode={handleBulkApplyTableMode}
+                />
               </div>
             )}
           </div>
@@ -3391,11 +4019,14 @@ function PolicyVersionEditor({
               filteredTableKeys={filteredTableKeys}
               tableSearch={tableSearch}
               atRiskOnly={atRiskOnly}
+              tableModeFilter={tableModeFilter}
               includedTableModeByKey={includedTableModeByKey}
               unresolvedDriftSummaryByTable={unresolvedDriftSummaryByTable}
               tablePrivacyByRef={tablePrivacyByRef}
               activeTableKey={editorViewMode === 'table' ? activeKey : null}
               editable={editable}
+              selectedTableKeys={effectiveSelectedTableKeys}
+              onSelectedTableKeysChange={setSelectedTableKeys}
               onToggleTable={toggleTable}
               onSelectTable={handleSelectTable}
             />
