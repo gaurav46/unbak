@@ -4153,12 +4153,16 @@ function TableRuleEditor({
       return;
     }
     setRuleError(null);
+    const rowColumnContext = {
+      environment,
+      classification: rule.columns.find((c) => c.column === effectiveRuleColumn)?.classification,
+    };
     const initialOverride: RowColumnOverride =
       ruleAction === 'json_mask' || ruleAction === 'xml_mask'
         ? {
             action: ruleAction,
             transform_params: {
-              path_rules: defaultPathRulesForAction(ruleAction),
+              path_rules: defaultPathRulesForAction(ruleAction, rowColumnContext),
               on_parse_error: 'null',
             },
           }
@@ -4166,11 +4170,7 @@ function TableRuleEditor({
           ? {
               action: ruleAction,
               transform_params: {
-                regex_rules: defaultRegexRules({
-                  environment,
-                  classification: rule.columns.find((c) => c.column === effectiveRuleColumn)
-                    ?.classification,
-                }),
+                regex_rules: defaultRegexRules(rowColumnContext),
                 replace_all: true,
                 on_no_match: 'null',
               },
