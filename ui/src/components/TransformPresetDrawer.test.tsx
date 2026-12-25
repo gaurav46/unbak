@@ -2559,4 +2559,76 @@ describe('TransformPresetDrawer', () => {
     fireEvent.change(patternInput, { target: { value: '(?=foo)([0-9]+)' } });
     expect(within(dialog).getByRole('alert')).toHaveTextContent(/lookahead/i);
   });
+
+  it.each([
+    {
+      action: 'json_mask' as const,
+      label: /JSONPath expression/i,
+      validPath: '$.patient.ssn',
+      invalidPath: 'patient.ssn',
+      invalidMessage: /JSONPath must start with `\$/i,
+    },
+    {
+      action: 'xml_mask' as const,
+      label: /XPath expression/i,
+      validPath: '/record/patient/ssn',
+      invalidPath: 'record/patient/ssn',
+      invalidMessage: /XPath must start with `\//i,
+    },
+  ])(
+    'wires aria-invalid and aria-describedby on $action path inputs only when syntax is invalid',
+    async ({ action, label, validPath, invalidPath, invalidMessage }) => {
+      const user = userEvent.setup();
+      renderHarness({
+        canPreview: false,
+        initialColumnRule: {
+          column: 'clinical_payload',
+          action,
+          classification: 'phi.direct',
+          transform_params: {
+            path_rules: [
+              {
+                path: validPath,
+                action: 'redact',
+                transform_params: { mask_char: '*', keep_last: 4 },
+              },
+            ],
+            on_parse_error: 'null',
+          },
+        },
+      });
+
+      await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+      const dialog = screen.getByRole('dialog');
+      const card = within(dialog).getByTestId('path-rule-0');
+      const pathInput = within(card).getByLabelText(label);
+
+      // Valid path omits aria-invalid and aria-describedby.
+      expect(pathInput).not.toHaveAttribute('aria-invalid');
+      expect(pathInput).not.toHaveAttribute('aria-describedby');
+
+      // Clearing the path sets aria-invalid="true" and links aria-describedby to the error element.
+      await user.clear(pathInput);
+      expect(pathInput).toHaveAttribute('aria-invalid', 'true');
+      const requiredDescribedBy = pathInput.getAttribute('aria-describedby');
+      expect(requiredDescribedBy).toBeTruthy();
+      const requiredErrorEl = document.getElementById(requiredDescribedBy ?? '');
+      expect(requiredErrorEl).not.toBeNull();
+      expect(requiredErrorEl).toHaveAttribute('aria-live', 'polite');
+      expect(requiredErrorEl).toHaveTextContent(/Path expression is required\./i);
+
+      // Invalid syntax prefix keeps aria-invalid="true" and updates the linked error message.
+      await user.paste(invalidPath);
+      expect(pathInput).toHaveAttribute('aria-invalid', 'true');
+      const syntaxDescribedBy = pathInput.getAttribute('aria-describedby');
+      expect(syntaxDescribedBy).toBe(requiredDescribedBy);
+      expect(document.getElementById(syntaxDescribedBy ?? '')).toHaveTextContent(invalidMessage);
+
+      // Restoring a valid path clears aria-invalid and omits aria-describedby.
+      await user.clear(pathInput);
+      await user.paste(validPath);
+      expect(pathInput).not.toHaveAttribute('aria-invalid');
+      expect(pathInput).not.toHaveAttribute('aria-describedby');
+    },
+  );
 });

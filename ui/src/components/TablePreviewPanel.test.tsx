@@ -543,4 +543,35 @@ describe('TablePreviewPanel', () => {
     expect(emptyStatus).toHaveAttribute('aria-atomic', 'true');
     expect(emptyStatus).toHaveTextContent('No cached rows match the current filter predicate.');
   });
+
+  it('wires aria-invalid and aria-describedby on the row filter input only when a filter error is active', async () => {
+    const user = userEvent.setup();
+    renderTablePreview();
+
+    await screen.findByTestId('table-preview-grid');
+    const filterInput = screen.getByTestId('table-preview-row-filter');
+
+    // Valid initial state: no aria-describedby and aria-invalid is cleared.
+    expect(filterInput).toHaveAttribute('aria-invalid', 'false');
+    expect(filterInput).not.toHaveAttribute('aria-describedby');
+
+    // Enter an invalid RowPredicate expression — input links to the error paragraph by ID.
+    await user.click(filterInput);
+    await user.paste("zip_code = '94107");
+
+    const errorEl = await screen.findByTestId('table-preview-filter-error');
+    expect(errorEl.id).toBeTruthy();
+    expect(filterInput).toHaveAttribute('aria-invalid', 'true');
+    expect(filterInput).toHaveAttribute('aria-describedby', errorEl.id);
+
+    // Fixing the predicate removes the error alert, omits aria-describedby, and clears aria-invalid.
+    await user.clear(filterInput);
+    await user.paste("zip_code = '94107'");
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('table-preview-filter-error')).not.toBeInTheDocument();
+    });
+    expect(filterInput).toHaveAttribute('aria-invalid', 'false');
+    expect(filterInput).not.toHaveAttribute('aria-describedby');
+  });
 });

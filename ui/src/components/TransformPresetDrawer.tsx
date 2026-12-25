@@ -284,6 +284,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const keyInputId = useId();
   const linkGroupInputId = useId();
   const linkGroupDatalistId = useId();
+  const pathRuleIdPrefix = useId();
 
   const [draftPredicate, setDraftPredicate] = useState(conditionalOverride?.predicate ?? '');
   const [draftOverride, setDraftOverride] = useState<RowColumnOverrideSpec>(
@@ -2069,12 +2070,21 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     )}
                   </div>
 
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-slate-700">
-                      {effectiveRule.action === 'json_mask'
+                  <FormField
+                    id={`${pathRuleIdPrefix}-${idx}`}
+                    label={
+                      effectiveRule.action === 'json_mask'
                         ? 'JSONPath expression'
-                        : 'XPath expression'}
+                        : 'XPath expression'
+                    }
+                    labelClassName="text-[11px]"
+                    error={pathSyntaxHint}
+                    errorLive="polite"
+                    className="space-y-1"
+                  >
+                    {(controlProps) => (
                       <TextInput
+                        {...controlProps}
                         disabled={!editable}
                         value={sub.path}
                         placeholder={
@@ -2083,15 +2093,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                             : '/record/patient/ssn'
                         }
                         onChange={(e) => handleUpdatePathRule(idx, { path: e.target.value })}
-                        className="mt-1 w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+                        className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
                       />
-                    </label>
-                    {pathSyntaxHint && (
-                      <p role="alert" className="text-[11px] text-rose-700">
-                        {pathSyntaxHint}
-                      </p>
                     )}
-                  </div>
+                  </FormField>
 
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <label className="block text-[11px] font-medium text-slate-700">
