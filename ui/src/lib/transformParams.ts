@@ -1,9 +1,11 @@
 import type {
   ClassificationLabel,
   ColumnAction,
+  CustomCategoryValue,
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
+  NoiseMode,
   NoMatchFallback,
   ParseErrorFallback,
   PathRuleParam,
@@ -50,7 +52,12 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'generalize',
   'cast',
   'character_scramble',
+  'noise',
+  'constant',
+  'custom_categorical',
 ];
+
+export const NOISE_MODES: readonly NoiseMode[] = ['additive', 'multiplicative'];
 
 export const PARSE_ERROR_FALLBACKS: readonly ParseErrorFallback[] = [
   'null',
@@ -192,6 +199,14 @@ export function defaultRegexCaptureGroup(context?: PolicyColumnContext): RegexCa
     action: 'redact',
     transform_params: { mask_char: '*', keep_last: 0 },
   };
+}
+
+export function defaultCustomCategories(): CustomCategoryValue[] {
+  return [
+    { value: 'Gold', weight: 60 },
+    { value: 'Silver', weight: 30 },
+    { value: 'Bronze', weight: 10 },
+  ];
 }
 
 export function defaultRegexRules(context?: PolicyColumnContext): RegexRuleParam[] {
@@ -506,6 +521,13 @@ export const FAKE_KINDS: readonly FakeKind[] = [
   'mrn',
   'city',
   'company',
+  'ssn',
+  'credit_card',
+  'ip_address',
+  'uuid',
+  'state',
+  'zip',
+  'country',
 ];
 
 export const SIMPLE_CAST_TYPES: readonly Extract<LogicalTypeParam, string>[] = [
@@ -535,7 +557,12 @@ export function actionSupportsKeyName(
   if (action === 'tokenize' || action === 'fake' || action === 'date_shift') {
     return true;
   }
-  if (action === 'character_scramble') {
+  if (
+    action === 'character_scramble' ||
+    action === 'noise' ||
+    action === 'categorical' ||
+    action === 'custom_categorical'
+  ) {
     return params?.consistent === true;
   }
   return false;
@@ -561,6 +588,20 @@ export function formatFakeKind(kind: FakeKind): string {
       return 'City';
     case 'company':
       return 'Company';
+    case 'ssn':
+      return 'SSN';
+    case 'credit_card':
+      return 'Credit card';
+    case 'ip_address':
+      return 'IP address';
+    case 'uuid':
+      return 'UUID';
+    case 'state':
+      return 'State';
+    case 'zip':
+      return 'ZIP code';
+    case 'country':
+      return 'Country';
   }
 }
 
@@ -635,7 +676,10 @@ export function sanitizeTransformParamsForAction(
       if (Array.isArray(params.path_rules)) {
         clean.path_rules = params.path_rules.map((sub) => {
           const leafAction: ColumnAction =
-            sub.action === 'json_mask' || sub.action === 'xml_mask' || sub.action === 'regex_mask'
+            sub.action === 'json_mask' ||
+            sub.action === 'xml_mask' ||
+            sub.action === 'regex_mask' ||
+            sub.action === 'categorical'
               ? 'null'
               : sub.action;
           const subParams = sanitizeTransformParamsForAction(leafAction, sub.transform_params);
@@ -665,13 +709,44 @@ export function sanitizeTransformParamsForAction(
         clean.consistent = params.consistent;
       }
       break;
+    case 'noise':
+      if (params.noise_mode !== undefined && params.noise_mode !== null) {
+        clean.noise_mode = params.noise_mode;
+      }
+      if (params.scale !== undefined && params.scale !== null) {
+        clean.scale = params.scale;
+      }
+      if (params.min !== undefined && params.min !== null) {
+        clean.min = params.min;
+      }
+      if (params.max !== undefined && params.max !== null) {
+        clean.max = params.max;
+      }
+      if (params.consistent !== undefined && params.consistent !== null) {
+        clean.consistent = params.consistent;
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
+    case 'constant':
+      if (params.value !== undefined && params.value !== null) {
+        clean.value = params.value;
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
     case 'regex_mask': {
       if (Array.isArray(params.regex_rules)) {
         clean.regex_rules = params.regex_rules.map((rule) => ({
           pattern: rule.pattern,
           groups: rule.groups.map((grp) => {
             const leafAction: ColumnAction =
-              grp.action === 'json_mask' || grp.action === 'xml_mask' || grp.action === 'regex_mask'
+              grp.action === 'json_mask' ||
+              grp.action === 'xml_mask' ||
+              grp.action === 'regex_mask' ||
+              grp.action === 'categorical'
                 ? 'null'
                 : grp.action;
             const subParams = sanitizeTransformParamsForAction(leafAction, grp.transform_params);
@@ -696,6 +771,25 @@ export function sanitizeTransformParamsForAction(
       }
       break;
     }
+    case 'categorical':
+      if (params.consistent !== undefined && params.consistent !== null) {
+        clean.consistent = params.consistent;
+      }
+      if (params.max_categories !== undefined && params.max_categories !== null) {
+        clean.max_categories = params.max_categories;
+      }
+      break;
+    case 'custom_categorical':
+      if (Array.isArray(params.values)) {
+        clean.values = params.values.map((entry) => ({
+          value: entry.value,
+          ...(entry.weight !== undefined && entry.weight !== null ? { weight: entry.weight } : {}),
+        }));
+      }
+      if (params.consistent !== undefined && params.consistent !== null) {
+        clean.consistent = params.consistent;
+      }
+      break;
     case 'keep':
     case 'drop':
     case 'null':
@@ -749,7 +843,36 @@ export function applyRuleActionChange(
             replace_all: sanitized?.replace_all ?? true,
             on_no_match: sanitized?.on_no_match ?? 'null',
           }
-        : sanitized;
+        : nextAction === 'noise' && (sanitized?.scale === undefined || sanitized.scale === null)
+          ? {
+              noise_mode: sanitized?.noise_mode ?? 'additive',
+              scale: 1,
+              preserve_nulls: sanitized?.preserve_nulls ?? true,
+              ...(sanitized?.min !== undefined && sanitized.min !== null
+                ? { min: sanitized.min }
+                : {}),
+              ...(sanitized?.max !== undefined && sanitized.max !== null
+                ? { max: sanitized.max }
+                : {}),
+              ...(sanitized?.consistent !== undefined && sanitized.consistent !== null
+                ? { consistent: sanitized.consistent }
+                : {}),
+            }
+          : nextAction === 'constant' &&
+              (sanitized?.value === undefined || sanitized.value === null)
+            ? {
+                value: '',
+                preserve_nulls: sanitized?.preserve_nulls ?? true,
+              }
+            : nextAction === 'custom_categorical' &&
+                (!sanitized?.values || sanitized.values.length === 0)
+              ? {
+                  values: defaultCustomCategories(),
+                  ...(sanitized?.consistent !== undefined
+                    ? { consistent: sanitized.consistent }
+                    : {}),
+                }
+              : sanitized;
   const nextKeyName = actionSupportsKeyName(nextAction, nextTransformParams)
     ? options?.keyName !== undefined
       ? options.keyName?.trim() || null
@@ -843,6 +966,58 @@ export function summarizeColumnParams(
       const ruleLabel = `${count} ${count === 1 ? 'rule' : 'rules'}`;
       return `${ruleLabel} · fallback: ${fallback}`;
     }
+    case 'noise': {
+      const mode = params?.noise_mode ?? 'additive';
+      const scale = params?.scale;
+      const parts: string[] = [];
+      if (scale !== undefined && scale !== null) {
+        if (mode === 'multiplicative') {
+          const pct = Number((scale * 100).toFixed(4));
+          parts.push(`±${pct}%`);
+        } else {
+          parts.push(`±${scale}`);
+        }
+      } else {
+        parts.push(mode === 'multiplicative' ? 'Multiplicative' : 'Additive');
+      }
+      const hasMin = params?.min !== undefined && params.min !== null;
+      const hasMax = params?.max !== undefined && params.max !== null;
+      if (hasMin && hasMax) {
+        parts.push(`[${params.min}, ${params.max}]`);
+      } else if (hasMin) {
+        parts.push(`≥ ${params.min}`);
+      } else if (hasMax) {
+        parts.push(`≤ ${params.max}`);
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.join(' · ');
+    }
+    case 'constant': {
+      const val = params?.value ?? '';
+      const nullLabel = params?.preserve_nulls === false ? 'overwrite nulls' : 'keep nulls';
+      return `${JSON.stringify(val)} · ${nullLabel}`;
+    }
+    case 'categorical': {
+      const parts: string[] = [];
+      if (params?.consistent && col.key_name) {
+        parts.push(col.key_name);
+      }
+      parts.push(params?.consistent ? 'Consistent' : 'Observed');
+      if (params?.max_categories !== undefined && params?.max_categories !== null) {
+        parts.push(`max ${params.max_categories}`);
+      }
+      return parts.join(' · ');
+    }
+    case 'custom_categorical': {
+      const count = params?.values?.length ?? 0;
+      const parts: string[] = [`${count} ${count === 1 ? 'value' : 'values'}`];
+      if (params?.consistent) {
+        parts.push(col.key_name ? `${col.key_name} · Consistent` : 'Consistent');
+      }
+      return parts.join(' · ');
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -933,6 +1108,36 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.on_no_match !== undefined && params.on_no_match !== null) {
     parts.push(`on_no_match=${params.on_no_match}`);
+  }
+  if (params.noise_mode !== undefined && params.noise_mode !== null) {
+    parts.push(`noise_mode=${params.noise_mode}`);
+  }
+  if (params.scale !== undefined && params.scale !== null) {
+    parts.push(`scale=${params.scale}`);
+  }
+  if (params.min !== undefined && params.min !== null) {
+    parts.push(`min=${params.min}`);
+  }
+  if (params.max !== undefined && params.max !== null) {
+    parts.push(`max=${params.max}`);
+  }
+  if (params.value !== undefined && params.value !== null) {
+    parts.push(`value=${JSON.stringify(params.value)}`);
+  }
+  if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+    parts.push(`preserve_nulls=${params.preserve_nulls}`);
+  }
+  if (params.values && params.values.length > 0) {
+    parts.push(
+      `values=[${params.values
+        .map((v) =>
+          v.weight !== undefined && v.weight !== null ? `${v.value}:${v.weight}` : v.value,
+        )
+        .join(', ')}]`,
+    );
+  }
+  if (params.max_categories !== undefined && params.max_categories !== null) {
+    parts.push(`max_categories=${params.max_categories}`);
   }
   return parts;
 }

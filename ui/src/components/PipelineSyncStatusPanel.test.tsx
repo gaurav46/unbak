@@ -223,4 +223,53 @@ describe('PipelineSyncStatusPanel', () => {
     });
     expect(fetchCount).toBe(settledCount + 1);
   });
+
+  it('renders per-table Clear button when onClearTable is provided and disables with role tooltip when unauthorized', async () => {
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+    );
+
+    const onClearTable = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <PipelineSyncStatusPanel
+          pipelineId={PIPELINE_ID}
+          pipelineName="clinical-warehouse-sync"
+          selectedRunId={null}
+          onSelectRun={vi.fn()}
+          canClear={true}
+          onClearTable={onClearTable}
+        />
+      </QueryClientProvider>,
+    );
+
+    const clearBtn = await screen.findByTestId('clear-table-btn-dbo.Patients');
+    expect(clearBtn).toBeEnabled();
+    fireEvent.click(clearBtn);
+    expect(onClearTable).toHaveBeenCalledWith('dbo.Patients');
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <PipelineSyncStatusPanel
+          pipelineId={PIPELINE_ID}
+          pipelineName="clinical-warehouse-sync"
+          selectedRunId={null}
+          onSelectRun={vi.fn()}
+          canClear={false}
+          clearDisabledReason="Requires Operator or Admin role"
+          onClearTable={onClearTable}
+        />
+      </QueryClientProvider>,
+    );
+
+    const disabledBtn = screen.getByTestId('clear-table-btn-dbo.Patients');
+    expect(disabledBtn).toBeDisabled();
+    expect(disabledBtn).toHaveAttribute('title', 'Requires Operator or Admin role');
+  });
 });

@@ -24,6 +24,10 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   xml_mask: 'XML Mask',
   character_scramble: 'Character Scramble',
   regex_mask: 'Regex Mask',
+  noise: 'Noise',
+  constant: 'Constant',
+  categorical: 'Categorical',
+  custom_categorical: 'Custom Categorical',
 };
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {
