@@ -108,6 +108,13 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   metadata addresses), and confines local `file://` backup and warehouse
   probes to `--allowed-backup-dir` (collapsing confinement and I/O failures into
   `UNIFORM_LOCAL_PROBE_ERROR` to prevent filesystem existence oracles).
+- **Connection credential secret formats (`connection_credential`):** `ProbeCredentials::from_secret_bytes`
+  accepts either a structured JSON object (produced automatically by the UI's `ConnectionCredentialFields`
+  subform before browser `ML-KEM-768` sealing) or a plain-text string for single-token / legacy secrets:
+  - **AWS / S3 Access Keys** (`s3://`, `s3a://`): `{"access_key_id": "...", "secret_access_key": "...", "session_token": "...", "region": "..."}` (`session_token` and `region` optional; aliases `aws_access_key_id`, `aws_secret_access_key`, `aws_session_token`, `aws_region` are also recognized).
+  - **Azure Blob SAS / Token** (`az://`, `abfs://`, `abfss://`): `{"sas_token": "sv=...&sig=..."}` (leading `?` trimmed; alias `sas`) or `{"token": "..."}` for Entra ID / OAuth bearer tokens (aliases `bearer_token`, `access_token`).
+  - **Database Credentials** (`postgres`, `clickhouse`): `{"username": "...", "password": "..."}` (`username` optional — PostgreSQL defaults to `postgres` and ClickHouse omits `X-ClickHouse-User` when absent; aliases `user`, `pass`, `key`).
+  - **Raw Token / Password**: plain UTF-8 secret string (used directly as password or bearer token for single-token connectors and backward-compatible legacy secrets).
 - **Pure-Rust SSH bastion tunneling (`ssh.rs`):** `crates/unbak-worker/src/ssh.rs` (`russh` +
   `aws-lc-rs`, zero OpenSSL) provides bastion tunneling for `postgres` sources and `clickhouse`
   sinks: `SshTunnelCredentials` wraps zeroizing PEM private-key, passphrase, and password buffers

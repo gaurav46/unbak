@@ -2523,7 +2523,16 @@ async fn probe_object_store_list(
                 status.as_u16()
             ));
         }
-        return Err(object_store_http_error("S3", status.as_u16()));
+        let code = status.as_u16();
+        if matches!(code, 401 | 403)
+            && let Some(hint) = s3_credential_format_hint(creds)
+        {
+            return Err((
+                format!("S3 authentication/authorization failed (HTTP {code})"),
+                hint,
+            ));
+        }
+        return Err(object_store_http_error("S3", code));
     }
 
     if let Some(rest) = uri
@@ -2647,7 +2656,16 @@ async fn probe_object_store_list(
                 status.as_u16()
             ));
         }
-        return Err(object_store_http_error("Azure Blob", status.as_u16()));
+        let code = status.as_u16();
+        if matches!(code, 400 | 401 | 403)
+            && let Some(hint) = azure_credential_format_hint(creds)
+        {
+            return Err((
+                format!("Azure Blob authentication/authorization failed (HTTP {code})"),
+                hint,
+            ));
+        }
+        return Err(object_store_http_error("Azure Blob", code));
     }
 
     Err((
@@ -2657,6 +2675,54 @@ async fn probe_object_store_list(
         ),
         "Use `s3://`, `gs://`, `az://`, or a confined `file://` path.".to_owned(),
     ))
+}
+
+fn s3_credential_format_hint(creds: Option<&ProbeCredentials>) -> Option<String> {
+    let c = creds?;
+    if c.access_key_id.is_some() && c.secret_access_key.is_some() {
+        return None;
+    }
+    Some(
+        "The attached secret is missing `access_key_id` and `secret_access_key` required for AWS SigV4 signing. Save it using the AWS / S3 Access Keys format (`{\"access_key_id\": \"...\", \"secret_access_key\": \"...\"}`, optional `session_token` and `region`)."
+            .to_owned(),
+    )
+}
+
+fn is_raw_azure_sas_query(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_start_matches('?');
+    let mut has_sig = false;
+    let mut has_sas_param = false;
+    for pair in trimmed.split('&') {
+        let Some((key, val)) = pair.split_once('=') else {
+            continue;
+        };
+        if val.is_empty() {
+            continue;
+        }
+        match key {
+            "sig" => has_sig = true,
+            "sv" | "se" | "sp" | "sr" | "ss" | "srt" | "st" => has_sas_param = true,
+            _ => {}
+        }
+        if has_sig && has_sas_param {
+            return true;
+        }
+    }
+    false
+}
+
+fn azure_credential_format_hint(creds: Option<&ProbeCredentials>) -> Option<String> {
+    let c = creds?;
+    if c.sas_token.is_some() {
+        return None;
+    }
+    if c.effective_token().is_some_and(is_raw_azure_sas_query) {
+        return Some(
+            "The attached secret appears to contain a raw Azure SAS query string without the `sas_token` JSON key, so it was sent as a Bearer token. Save it using the Azure Blob SAS / Token format (`{\"sas_token\": \"...\"}`)."
+                .to_owned(),
+        );
+    }
+    None
 }
 
 fn object_store_http_error(provider: &str, status: u16) -> (String, String) {
@@ -3321,17 +3387,21 @@ async fn probe_iceberg_warehouse_write(
     match put_req.send().await {
         Ok(resp) if resp.status().is_success() => {}
         Ok(resp) => {
+            let code = resp.status().as_u16();
+            let hint = if sign_s3_path.is_some() && matches!(code, 401 | 403) {
+                s3_credential_format_hint(creds).unwrap_or_else(|| {
+                    "Grant PutObject/DeleteObject permissions on the Iceberg warehouse prefix."
+                        .to_owned()
+                })
+            } else {
+                "Grant PutObject/DeleteObject permissions on the Iceberg warehouse prefix."
+                    .to_owned()
+            };
             return fatal_step(
                 "Warehouse Write Access",
                 started,
-                format!(
-                    "Iceberg warehouse PUT marker failed (HTTP {})",
-                    resp.status().as_u16()
-                ),
-                Some(
-                    "Grant PutObject/DeleteObject permissions on the Iceberg warehouse prefix."
-                        .to_owned(),
-                ),
+                format!("Iceberg warehouse PUT marker failed (HTTP {code})"),
+                Some(hint),
             );
         }
         Err(err) => {
@@ -3385,15 +3455,22 @@ async fn probe_iceberg_warehouse_write(
                 latency_ms: Some(elapsed_ms(started)),
             }
         }
-        Ok(resp) => fatal_step(
-            "Warehouse Write Access",
-            started,
-            format!(
-                "Iceberg warehouse DELETE marker cleanup failed (HTTP {})",
-                resp.status().as_u16()
-            ),
-            Some("Grant DeleteObject permission on the Iceberg warehouse prefix.".to_owned()),
-        ),
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let hint = if sign_s3_path.is_some() && matches!(code, 401 | 403) {
+                s3_credential_format_hint(creds).unwrap_or_else(|| {
+                    "Grant DeleteObject permission on the Iceberg warehouse prefix.".to_owned()
+                })
+            } else {
+                "Grant DeleteObject permission on the Iceberg warehouse prefix.".to_owned()
+            };
+            fatal_step(
+                "Warehouse Write Access",
+                started,
+                format!("Iceberg warehouse DELETE marker cleanup failed (HTTP {code})"),
+                Some(hint),
+            )
+        }
         Err(err) => fatal_step(
             "Warehouse Write Access",
             started,
@@ -3663,17 +3740,21 @@ async fn probe_azure_iceberg_warehouse_write(
     match put_req.send().await {
         Ok(resp) if resp.status().is_success() => {}
         Ok(resp) => {
+            let code = resp.status().as_u16();
+            let hint = if matches!(code, 400 | 401 | 403) {
+                azure_credential_format_hint(creds).unwrap_or_else(|| {
+                    "Grant Azure Blob write and delete permissions on the Iceberg warehouse container/prefix."
+                        .to_owned()
+                })
+            } else {
+                "Grant Azure Blob write and delete permissions on the Iceberg warehouse container/prefix."
+                    .to_owned()
+            };
             return fatal_step(
                 "Warehouse Write Access",
                 started,
-                format!(
-                    "Azure Blob Iceberg warehouse marker upload failed (HTTP {})",
-                    resp.status().as_u16()
-                ),
-                Some(
-                    "Grant Azure Blob write and delete permissions on the Iceberg warehouse container/prefix."
-                        .to_owned(),
-                ),
+                format!("Azure Blob Iceberg warehouse marker upload failed (HTTP {code})"),
+                Some(hint),
             );
         }
         Err(err) => {
@@ -3712,18 +3793,24 @@ async fn probe_azure_iceberg_warehouse_write(
                 latency_ms: Some(elapsed_ms(started)),
             }
         }
-        Ok(resp) => fatal_step(
-            "Warehouse Write Access",
-            started,
-            format!(
-                "Azure Blob Iceberg warehouse marker delete cleanup failed (HTTP {})",
-                resp.status().as_u16()
-            ),
-            Some(
+        Ok(resp) => {
+            let code = resp.status().as_u16();
+            let hint = if matches!(code, 400 | 401 | 403) {
+                azure_credential_format_hint(creds).unwrap_or_else(|| {
+                    "Grant Azure Blob delete permission on the Iceberg warehouse container/prefix."
+                        .to_owned()
+                })
+            } else {
                 "Grant Azure Blob delete permission on the Iceberg warehouse container/prefix."
-                    .to_owned(),
-            ),
-        ),
+                    .to_owned()
+            };
+            fatal_step(
+                "Warehouse Write Access",
+                started,
+                format!("Azure Blob Iceberg warehouse marker delete cleanup failed (HTTP {code})"),
+                Some(hint),
+            )
+        }
         Err(err) => fatal_step(
             "Warehouse Write Access",
             started,
@@ -4602,5 +4689,154 @@ mod tests {
                 err_step.message
             );
         }
+    }
+
+    async fn spawn_http_status_server(status_line: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback test server");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = tokio::io::AsyncReadExt::read(&mut socket, &mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = tokio::io::AsyncWriteExt::write_all(&mut socket, resp.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn s3_probe_plain_secret_returns_format_hint_without_leaking_value() {
+        let endpoint = spawn_http_status_server("403 Forbidden").await;
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+        let config = serde_json::json!({ "endpoint_url": endpoint });
+        let plain_bytes = SecretBytes::new(b"plain-unformatted-s3-value".to_vec());
+        let creds = ProbeCredentials::from_secret_bytes(&plain_bytes).expect("parse creds");
+
+        let (msg, hint) = probe_object_store_list(
+            "s3://clinical-backups/prod/",
+            &config,
+            Some(&creds),
+            &runtime,
+        )
+        .await
+        .expect_err("unsigned S3 request should fail with 403");
+
+        assert!(msg.contains("403"), "unexpected message: {msg}");
+        assert!(
+            hint.contains("access_key_id") && hint.contains("secret_access_key"),
+            "expected S3 format hint naming JSON keys, got: {hint}"
+        );
+        assert!(
+            !msg.contains("plain-unformatted") && !hint.contains("plain-unformatted"),
+            "secret plaintext must never appear in probe error or hint"
+        );
+    }
+
+    #[tokio::test]
+    async fn azure_probe_raw_sas_secret_returns_format_hint_without_leaking_value() {
+        let endpoint = spawn_http_status_server("401 Unauthorized").await;
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+        let config = serde_json::json!({ "endpoint_url": endpoint });
+        let raw_sas =
+            SecretBytes::new(b"?sv=2022-11-02&ss=b&srt=co&sp=rl&sig=syntheticSigValue123".to_vec());
+        let creds = ProbeCredentials::from_secret_bytes(&raw_sas).expect("parse creds");
+
+        let (msg, hint) = probe_object_store_list(
+            "az://clinical-container/backups/",
+            &config,
+            Some(&creds),
+            &runtime,
+        )
+        .await
+        .expect_err("raw SAS sent as Bearer should fail with 401");
+
+        assert!(msg.contains("401"), "unexpected message: {msg}");
+        assert!(
+            hint.contains("sas_token"),
+            "expected Azure SAS format hint naming sas_token, got: {hint}"
+        );
+        assert!(
+            !msg.contains("syntheticSigValue123") && !hint.contains("syntheticSigValue123"),
+            "SAS signature must never appear in probe error or hint"
+        );
+    }
+
+    #[tokio::test]
+    async fn iceberg_s3_and_azure_probes_return_format_hints_on_misformatted_secrets() {
+        let s3_ep = spawn_http_status_server("403 Forbidden").await;
+        let az_ep = spawn_http_status_server("403 Forbidden").await;
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+
+        let plain_s3 = SecretBytes::new(b"legacy-plain-key".to_vec());
+        let s3_creds = ProbeCredentials::from_secret_bytes(&plain_s3).expect("parse s3 creds");
+        let s3_cfg = serde_json::json!({
+            "object_store_url": "s3://lakehouse/warehouse",
+            "endpoint_url": s3_ep,
+        });
+        let s3_step = probe_iceberg_warehouse_write(
+            Some("s3://lakehouse/warehouse"),
+            &s3_cfg,
+            Some(&s3_creds),
+            &runtime,
+        )
+        .await;
+        assert_eq!(s3_step.status, ProbeStepStatus::Fatal);
+        let s3_hint = s3_step.hint.expect("expected S3 Iceberg format hint");
+        assert!(
+            s3_hint.contains("access_key_id") && s3_hint.contains("secret_access_key"),
+            "got: {s3_hint}"
+        );
+
+        let raw_az =
+            SecretBytes::new(b"sv=2022-11-02&sp=rwl&sr=c&sig=syntheticIcebergSig".to_vec());
+        let az_creds = ProbeCredentials::from_secret_bytes(&raw_az).expect("parse az creds");
+        let az_cfg = serde_json::json!({
+            "object_store_url": "az://lakehouse/warehouse",
+            "endpoint_url": az_ep,
+        });
+        let az_step = probe_iceberg_warehouse_write(
+            Some("az://lakehouse/warehouse"),
+            &az_cfg,
+            Some(&az_creds),
+            &runtime,
+        )
+        .await;
+        assert_eq!(az_step.status, ProbeStepStatus::Fatal);
+        let az_hint = az_step.hint.expect("expected Azure Iceberg format hint");
+        assert!(az_hint.contains("sas_token"), "got: {az_hint}");
+        assert!(!az_hint.contains("syntheticIcebergSig"));
+    }
+
+    #[test]
+    fn credential_format_hint_helpers_ignore_valid_json_and_non_sas_tokens() {
+        let valid_s3 = SecretBytes::new(
+            br#"{"access_key_id":"AKIAEXAMPLE","secret_access_key":"example-sk"}"#.to_vec(),
+        );
+        let s3_creds = ProbeCredentials::from_secret_bytes(&valid_s3).expect("parse valid s3");
+        assert!(s3_credential_format_hint(Some(&s3_creds)).is_none());
+        assert!(s3_credential_format_hint(None).is_none());
+
+        let valid_az_sas =
+            SecretBytes::new(br#"{"sas_token":"sv=2022-11-02&sp=r&sig=valid"}"#.to_vec());
+        let az_sas_creds =
+            ProbeCredentials::from_secret_bytes(&valid_az_sas).expect("parse valid az sas");
+        assert!(azure_credential_format_hint(Some(&az_sas_creds)).is_none());
+
+        let oauth_bearer =
+            SecretBytes::new(b"eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjMifQ.sig".to_vec());
+        let bearer_creds =
+            ProbeCredentials::from_secret_bytes(&oauth_bearer).expect("parse bearer");
+        assert!(azure_credential_format_hint(Some(&bearer_creds)).is_none());
     }
 }

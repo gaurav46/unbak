@@ -613,4 +613,89 @@ describe('EditSecretDialog', () => {
       false,
     );
   });
+
+  it('renders all four credential formats for connection_credential, allows rename-only save with empty fields, and rotates structured AWS JSON', async () => {
+    const user = userEvent.setup();
+    const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpdate');
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const onUpdated = vi.fn();
+
+    server.use(
+      http.patch(`${API_BASE}/keys/:id`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json({
+          ...CONNECTION_CRED_SECRET,
+          name: typeof body.name === 'string' ? body.name : CONNECTION_CRED_SECRET.name,
+          version: body.pqc_encrypted_secret ? 2 : 1,
+        });
+      }),
+    );
+
+    render(<EditSecretHarness initialSecret={CONNECTION_CRED_SECRET} onUpdated={onUpdated} />);
+    const dialog = screen.getByRole('dialog');
+
+    // All four credential formats are selectable; Raw Token is active by default.
+    const awsBtn = within(dialog).getByRole('button', { name: /aws \/ s3 access keys/i });
+    const azureBtn = within(dialog).getByRole('button', { name: /azure blob sas \/ token/i });
+    const dbBtn = within(dialog).getByRole('button', { name: /database credentials/i });
+    const rawBtn = within(dialog).getByRole('button', { name: /raw token/i });
+    expect(rawBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(awsBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(azureBtn).toHaveAttribute('aria-pressed', 'false');
+    expect(dbBtn).toHaveAttribute('aria-pressed', 'false');
+
+    // Switch to AWS / S3 Access Keys and perform a rename-only update with all fields empty.
+    await user.click(awsBtn);
+    expect(awsBtn).toHaveAttribute('aria-pressed', 'true');
+
+    const nameInput = within(dialog).getByLabelText(/secret name/i);
+    await user.clear(nameInput);
+    await user.paste('s3-clinical-backups-cred-v2');
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Rename S3 backup secret');
+    await user.click(within(dialog).getByRole('button', { name: /save & encrypt/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(sealSpy).not.toHaveBeenCalled();
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]).toMatchObject({
+      name: 's3-clinical-backups-cred-v2',
+      pqc_encrypted_secret: null,
+      reason: 'Rename S3 backup secret',
+    });
+
+    // Reopen and rotate with structured AWS / S3 keys, verifying partial validation focuses missing field.
+    await user.click(screen.getByRole('button', { name: /reopen edit modal/i }));
+    const reopened = screen.getByRole('dialog');
+    await user.click(within(reopened).getByRole('button', { name: /aws \/ s3 access keys/i }));
+
+    const accessKeyInput = within(reopened).getByLabelText(/access key id/i);
+    const secretKeyInput = within(reopened).getByLabelText(/new secret access key \(write-only\)/i);
+    await user.click(accessKeyInput);
+    await user.paste('AKIAROTATEDEXAMPLE');
+    await user.click(within(reopened).getByLabelText(/update reason/i));
+    await user.paste('Quarterly S3 key rotation');
+    await user.click(within(reopened).getByRole('button', { name: /save & encrypt/i }));
+
+    expect(within(reopened).getByRole('alert')).toHaveTextContent(
+      /enter an aws secret access key/i,
+    );
+    expect(secretKeyInput).toHaveFocus();
+    expect(sealSpy).not.toHaveBeenCalled();
+
+    await user.paste('rotated-secret-access-key');
+    await user.click(within(reopened).getByRole('button', { name: /save & encrypt/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(sealSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(sealSpy.mock.calls[0]![4])).toEqual({
+      access_key_id: 'AKIAROTATEDEXAMPLE',
+      secret_access_key: 'rotated-secret-access-key',
+    });
+  });
 });
