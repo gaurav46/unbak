@@ -301,15 +301,8 @@ pub fn sanitize_sql_error(raw: &str) -> String {
         return trimmed.to_owned();
     }
 
-    let mut cut = 0usize;
     let max_prefix = MAX_SANITIZED_SQL_ERROR_LEN.saturating_sub(3);
-    for (idx, ch) in trimmed.char_indices() {
-        let next_end = idx.saturating_add(ch.len_utf8());
-        if next_end > max_prefix {
-            break;
-        }
-        cut = next_end;
-    }
+    let cut = trimmed.floor_char_boundary(max_prefix);
     let prefix = trimmed.get(..cut).unwrap_or("");
     format!("{prefix}...")
 }
@@ -1319,6 +1312,34 @@ mod tests {
         let truncated = sanitize_sql_error(&long);
         assert!(truncated.len() <= MAX_SANITIZED_SQL_ERROR_LEN);
         assert!(truncated.ends_with("..."));
+
+        // Multi-byte UTF-8 characters straddling byte 253 (MAX_SANITIZED_SQL_ERROR_LEN - 3)
+        // must step back to the preceding character boundary without splitting or panicking.
+        let max_prefix = MAX_SANITIZED_SQL_ERROR_LEN - 3;
+
+        // 2-byte character 'é' starting at byte 252 (spans bytes 252..254).
+        let two_byte_straddle = format!("{}ézzzz", "a".repeat(max_prefix - 1));
+        let clean_two = sanitize_sql_error(&two_byte_straddle);
+        assert_eq!(clean_two, format!("{}...", "a".repeat(max_prefix - 1)));
+        assert!(clean_two.len() <= MAX_SANITIZED_SQL_ERROR_LEN);
+
+        // 3-byte character '漢' starting at byte 252 (spans bytes 252..255).
+        let three_byte_straddle = format!("{}漢zzzz", "a".repeat(max_prefix - 1));
+        let clean_three = sanitize_sql_error(&three_byte_straddle);
+        assert_eq!(clean_three, format!("{}...", "a".repeat(max_prefix - 1)));
+        assert!(clean_three.len() <= MAX_SANITIZED_SQL_ERROR_LEN);
+
+        // 4-byte character '😀' starting at byte 251 (spans bytes 251..255).
+        let four_byte_straddle = format!("{}😀zzzz", "a".repeat(max_prefix - 2));
+        let clean_four = sanitize_sql_error(&four_byte_straddle);
+        assert_eq!(clean_four, format!("{}...", "a".repeat(max_prefix - 2)));
+        assert!(clean_four.len() <= MAX_SANITIZED_SQL_ERROR_LEN);
+
+        // 4-byte character '😀' ending exactly at byte 253 (bytes 249..253) is preserved.
+        let exact_boundary = format!("{}😀zzzz", "a".repeat(max_prefix - 4));
+        let clean_exact = sanitize_sql_error(&exact_boundary);
+        assert_eq!(clean_exact, format!("{}😀...", "a".repeat(max_prefix - 4)));
+        assert_eq!(clean_exact.len(), MAX_SANITIZED_SQL_ERROR_LEN);
 
         assert_eq!(sanitize_sql_error("   \n\t  "), "SQL execution failed");
     }
