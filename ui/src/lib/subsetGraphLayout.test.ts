@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { CatalogTable, PolicySubsettingConfig, PolicyTableRule } from '../api/types';
-import { buildSubsetGraphPreview } from './subsetGraph';
+import { buildSubsetGraphPreview, type SubsetGraphPreview } from './subsetGraph';
 import { layoutCyclicSubgraph, layoutSubsetGraph } from './subsetGraphLayout';
 
 function makeCatalogTable(
@@ -416,6 +416,294 @@ describe('layoutSubsetGraph', () => {
     // Parallel skip-wave edges on the same side must stagger into distinct lane X and label Y positions.
     expect(Math.abs(skipEdges[0]!.labelX - skipEdges[1]!.labelX)).toBeGreaterThanOrEqual(24);
     expect(Math.abs(skipEdges[0]!.labelY - skipEdges[1]!.labelY)).toBeGreaterThanOrEqual(20);
+  });
+
+  it('preserves barycenter ordering, orphan Infinity tie-breaking, port spread, and parallel edge label staggering', () => {
+    const multiWavePreview: SubsetGraphPreview = {
+      valid: true,
+      error: null,
+      cycle: null,
+      cycleEdgeCandidates: [],
+      orphanedVirtualFks: [],
+      waves: [
+        {
+          index: 0,
+          steps: [
+            {
+              table: 'dbo.c_parent',
+              mode: 'de_identify',
+              role: 'root',
+              waveIndex: 0,
+              samplePercent: 10,
+              incomingEdges: [],
+            },
+            {
+              table: 'dbo.a_parent',
+              mode: 'de_identify',
+              role: 'root',
+              waveIndex: 0,
+              samplePercent: 10,
+              incomingEdges: [],
+            },
+            {
+              table: 'dbo.b_parent',
+              mode: 'de_identify',
+              role: 'root',
+              waveIndex: 0,
+              samplePercent: 10,
+              incomingEdges: [],
+            },
+          ],
+        },
+        {
+          index: 1,
+          steps: [
+            {
+              table: 'dbo.orphan_z',
+              mode: 'truncate',
+              role: 'truncate',
+              waveIndex: 1,
+              incomingEdges: [],
+            },
+            {
+              table: 'dbo.child_right',
+              mode: 'de_identify',
+              role: 'downstream',
+              waveIndex: 1,
+              incomingEdges: [
+                {
+                  fromTable: 'dbo.c_parent',
+                  toTable: 'dbo.child_right',
+                  constraintName: 'fk_right_c',
+                  columns: ['c_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'physical',
+                },
+              ],
+            },
+            {
+              table: 'dbo.child_mid',
+              mode: 'de_identify',
+              role: 'downstream',
+              waveIndex: 1,
+              incomingEdges: [
+                {
+                  fromTable: 'dbo.a_parent',
+                  toTable: 'dbo.child_mid',
+                  constraintName: 'fk_mid_a_primary',
+                  columns: ['a_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'physical',
+                },
+                {
+                  fromTable: 'dbo.a_parent',
+                  toTable: 'dbo.child_mid',
+                  constraintName: 'vfk_mid_a_secondary',
+                  columns: ['alt_a_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'virtual',
+                },
+                {
+                  fromTable: 'dbo.c_parent',
+                  toTable: 'dbo.child_mid',
+                  constraintName: 'fk_mid_c',
+                  columns: ['c_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'physical',
+                },
+              ],
+            },
+            {
+              table: 'dbo.orphan_a',
+              mode: 'truncate',
+              role: 'truncate',
+              waveIndex: 1,
+              incomingEdges: [],
+            },
+            {
+              table: 'dbo.child_left',
+              mode: 'de_identify',
+              role: 'downstream',
+              waveIndex: 1,
+              incomingEdges: [
+                {
+                  fromTable: 'dbo.a_parent',
+                  toTable: 'dbo.child_left',
+                  constraintName: 'fk_left_a',
+                  columns: ['a_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'physical',
+                },
+              ],
+            },
+          ],
+        },
+        {
+          index: 2,
+          steps: [
+            {
+              table: 'dbo.grandchild',
+              mode: 'de_identify',
+              role: 'downstream',
+              waveIndex: 2,
+              incomingEdges: [
+                {
+                  fromTable: 'dbo.child_right',
+                  toTable: 'dbo.grandchild',
+                  constraintName: 'fk_grandchild_right',
+                  columns: ['right_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'physical',
+                },
+                {
+                  fromTable: 'dbo.child_left',
+                  toTable: 'dbo.grandchild',
+                  constraintName: 'fk_grandchild_left',
+                  columns: ['left_id'],
+                  referencedColumns: ['id'],
+                  direction: 'parent_to_child',
+                  origin: 'physical',
+                },
+              ],
+            },
+          ],
+        },
+      ],
+    };
+
+    const layout = layoutSubsetGraph(multiWavePreview);
+    const wave0Ids = layout.nodes.filter((n) => n.waveIndex === 0).map((n) => n.id);
+    const wave1Ids = layout.nodes.filter((n) => n.waveIndex === 1).map((n) => n.id);
+    const wave2Ids = layout.nodes.filter((n) => n.waveIndex === 2).map((n) => n.id);
+
+    // Wave 0 sorts alphabetically; Wave 1 sorts by precomputed barycenter with orphans last (alphabetically).
+    expect(wave0Ids).toEqual(['dbo.a_parent', 'dbo.b_parent', 'dbo.c_parent']);
+    expect(wave1Ids).toEqual([
+      'dbo.child_left',
+      'dbo.child_mid',
+      'dbo.child_right',
+      'dbo.orphan_a',
+      'dbo.orphan_z',
+    ]);
+    expect(wave2Ids).toEqual(['dbo.grandchild']);
+
+    // Parallel edges between (dbo.a_parent -> dbo.child_mid) are staggered vertically by 24px.
+    const parallelEdges = layout.edges.filter(
+      (e) => e.fromId === 'dbo.a_parent' && e.toId === 'dbo.child_mid',
+    );
+    expect(parallelEdges).toHaveLength(2);
+    expect(parallelEdges[1]!.labelY - parallelEdges[0]!.labelY).toBe(24);
+
+    // Outgoing ports from dbo.a_parent spread left-to-right matching target X order.
+    const fromAParent = layout.edges.filter((e) => e.fromId === 'dbo.a_parent');
+    const leftEdge = fromAParent.find((e) => e.toId === 'dbo.child_left')!;
+    const midEdge = fromAParent.find((e) => e.edge.constraintName === 'fk_mid_a_primary')!;
+    const startXOf = (path: string) => Number(path.split(' ')[1]);
+    expect(startXOf(leftEdge.path)).toBeLessThan(startXOf(midEdge.path));
+
+    // Deterministic coordinates and paths across repeated runs.
+    const layoutAgain = layoutSubsetGraph(multiWavePreview);
+    expect(layoutAgain.nodes.map((n) => ({ id: n.id, x: n.x, y: n.y }))).toEqual(
+      layout.nodes.map((n) => ({ id: n.id, x: n.x, y: n.y })),
+    );
+    expect(
+      layoutAgain.edges.map((e) => ({
+        id: e.id,
+        path: e.path,
+        labelX: e.labelX,
+        labelY: e.labelY,
+      })),
+    ).toEqual(
+      layout.edges.map((e) => ({
+        id: e.id,
+        path: e.path,
+        labelX: e.labelX,
+        labelY: e.labelY,
+      })),
+    );
+  });
+
+  it('scales cleanly on a synthetic 400-table, 1200-edge multi-wave DAG', () => {
+    const tableCount = 400;
+    const targetEdgeCount = 1200;
+    const waveCount = 8;
+    const perWave = tableCount / waveCount;
+    let createdEdges = 0;
+
+    const waves: SubsetGraphPreview['waves'] = [];
+    for (let w = 0; w < waveCount; w += 1) {
+      const steps: SubsetGraphPreview['waves'][number]['steps'] = [];
+      for (let i = 0; i < perWave; i += 1) {
+        const idx = w * perWave + i;
+        const table = `dbo.t_${String(idx).padStart(4, '0')}`;
+        const incomingEdges: SubsetGraphPreview['waves'][number]['steps'][number]['incomingEdges'] =
+          [];
+        if (w > 0) {
+          const edgesForNode = Math.min(
+            4,
+            Math.ceil((targetEdgeCount - createdEdges) / Math.max(1, tableCount - idx)),
+          );
+          for (let e = 0; e < edgesForNode && createdEdges < targetEdgeCount; e += 1) {
+            const parentWave = (w - 1 - (e % w) + w) % w;
+            const parentIdx = parentWave * perWave + ((i * 7 + e * 13) % perWave);
+            const fromTable = `dbo.t_${String(parentIdx).padStart(4, '0')}`;
+            incomingEdges.push({
+              fromTable,
+              toTable: table,
+              constraintName: `fk_${idx}_${parentIdx}_${e}`,
+              columns: [`col_${e}`],
+              referencedColumns: ['id'],
+              direction: 'parent_to_child',
+              origin: e % 5 === 0 ? 'virtual' : 'physical',
+            });
+            createdEdges += 1;
+          }
+        }
+        steps.push({
+          table,
+          mode: 'de_identify',
+          role: w === 0 ? 'root' : 'downstream',
+          waveIndex: w,
+          samplePercent: w === 0 ? 10 : undefined,
+          incomingEdges,
+        });
+      }
+      waves.push({ index: w, steps });
+    }
+
+    const largePreview: SubsetGraphPreview = {
+      valid: true,
+      error: null,
+      cycle: null,
+      cycleEdgeCandidates: [],
+      orphanedVirtualFks: [],
+      waves,
+    };
+
+    const startMs = performance.now();
+    const layout = layoutSubsetGraph(largePreview);
+    const elapsedMs = performance.now() - startMs;
+
+    expect(layout.nodes).toHaveLength(400);
+    expect(layout.edges).toHaveLength(1200);
+    expect(layout.waveRows).toHaveLength(8);
+    expect(layout.edges.every((e) => /^M [\d.]+ [\d.]+ [CQ] /.test(e.path))).toBe(true);
+
+    let totalIncoming = 0;
+    for (const list of layout.incomingByTable.values()) totalIncoming += list.length;
+    let totalOutgoing = 0;
+    for (const list of layout.outgoingByTable.values()) totalOutgoing += list.length;
+    expect(totalIncoming).toBe(1200);
+    expect(totalOutgoing).toBe(1200);
+
+    // Linear-time layout should complete well under 500ms even on contended CI runners.
+    expect(elapsedMs).toBeLessThan(500);
   });
 });
 

@@ -252,16 +252,22 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
   for (const wave of preview.waves) {
     const steps = [...wave.steps];
     if (wave.index > 0) {
+      const barycenterByTable = new Map<string, number>();
+      for (const step of steps) {
+        let sum = 0;
+        let count = 0;
+        for (const edge of step.incomingEdges) {
+          const pos = xOrderByTable.get(edge.fromTable);
+          if (pos !== undefined) {
+            sum += pos;
+            count += 1;
+          }
+        }
+        barycenterByTable.set(step.table, count === 0 ? Number.POSITIVE_INFINITY : sum / count);
+      }
       steps.sort((a, b) => {
-        const scoreFor = (step: SubsetPreviewStep): number => {
-          const parentPositions = step.incomingEdges
-            .map((e) => xOrderByTable.get(e.fromTable))
-            .filter((pos): pos is number => pos !== undefined);
-          if (parentPositions.length === 0) return Number.POSITIVE_INFINITY;
-          return parentPositions.reduce((acc, p) => acc + p, 0) / parentPositions.length;
-        };
-        const sa = scoreFor(a);
-        const sb = scoreFor(b);
+        const sa = barycenterByTable.get(a.table) ?? Number.POSITIVE_INFINITY;
+        const sb = barycenterByTable.get(b.table) ?? Number.POSITIVE_INFINITY;
         if (sa !== sb) return sa - sb;
         return a.table.localeCompare(b.table);
       });
@@ -284,6 +290,9 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
 
   const nodes: DagLayoutNode[] = [];
   const nodesById = new Map<string, DagLayoutNode>();
+  const nodesByWave: DagLayoutNode[][] = [];
+  const waveMinX: number[] = [];
+  const waveMaxRight: number[] = [];
   const waveRows: DagWaveRow[] = [];
 
   const availableContentWidth = width - WAVE_LABEL_GUTTER - PADDING_X * 2;
@@ -296,6 +305,7 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
     const startX =
       WAVE_LABEL_GUTTER + PADDING_X + Math.max(0, (availableContentWidth - rowWidth) / 2);
 
+    const waveNodes: DagLayoutNode[] = [];
     steps.forEach((step, idx) => {
       const x = Math.round(startX + idx * (NODE_WIDTH + NODE_GAP_X));
       const layoutNode: DagLayoutNode = {
@@ -309,47 +319,88 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
         height: NODE_HEIGHT,
       };
       nodes.push(layoutNode);
+      waveNodes.push(layoutNode);
       nodesById.set(step.table, layoutNode);
     });
+    nodesByWave.push(waveNodes);
+    if (waveNodes.length > 0) {
+      waveMinX.push(waveNodes[0]!.x);
+      const last = waveNodes[waveNodes.length - 1]!;
+      waveMaxRight.push(last.x + last.width);
+    } else {
+      waveMinX.push(Number.POSITIVE_INFINITY);
+      waveMaxRight.push(Number.NEGATIVE_INFINITY);
+    }
   });
 
   // Sort outgoing/incoming edges per node by the opposite endpoint's X coordinate so
   // port offsets never cross unnecessarily at the node boundary.
-  const sortedOutIds = new Map<string, string[]>();
-  const sortedInIds = new Map<string, string[]>();
-
   interface RawEdge {
     id: string;
     edge: SubsetPreviewEdge;
     from: DagLayoutNode;
     to: DagLayoutNode;
+    outPortIndex: number;
+    outPortTotal: number;
+    inPortIndex: number;
+    inPortTotal: number;
   }
 
   const rawEdges: RawEdge[] = [];
+  const outEdgesByNode = new Map<string, RawEdge[]>();
+  const inEdgesByNode = new Map<string, RawEdge[]>();
+
   for (const node of nodes) {
     node.step.incomingEdges.forEach((edge, idx) => {
       const from = nodesById.get(edge.fromTable);
       if (!from) return;
       const id = `${edge.origin}:${edge.fromTable}->${edge.toTable}:${edge.constraintName}:${idx}`;
-      rawEdges.push({ id, edge, from, to: node });
+      const rawEdge: RawEdge = {
+        id,
+        edge,
+        from,
+        to: node,
+        outPortIndex: 0,
+        outPortTotal: 1,
+        inPortIndex: 0,
+        inPortTotal: 1,
+      };
+      rawEdges.push(rawEdge);
+
+      const outBucket = outEdgesByNode.get(from.id);
+      if (outBucket) {
+        outBucket.push(rawEdge);
+      } else {
+        outEdgesByNode.set(from.id, [rawEdge]);
+      }
+
+      const inBucket = inEdgesByNode.get(node.id);
+      if (inBucket) {
+        inBucket.push(rawEdge);
+      } else {
+        inEdgesByNode.set(node.id, [rawEdge]);
+      }
     });
   }
 
-  for (const node of nodes) {
-    const outs = rawEdges
-      .filter((r) => r.from.id === node.id)
-      .sort((a, b) => a.to.x - b.to.x || a.id.localeCompare(b.id));
-    sortedOutIds.set(
-      node.id,
-      outs.map((r) => r.id),
-    );
-    const ins = rawEdges
-      .filter((r) => r.to.id === node.id)
-      .sort((a, b) => a.from.x - b.from.x || a.id.localeCompare(b.id));
-    sortedInIds.set(
-      node.id,
-      ins.map((r) => r.id),
-    );
+  for (const outs of outEdgesByNode.values()) {
+    outs.sort((a, b) => a.to.x - b.to.x || a.id.localeCompare(b.id));
+    const total = outs.length;
+    for (let i = 0; i < total; i += 1) {
+      const rawEdge = outs[i]!;
+      rawEdge.outPortIndex = i;
+      rawEdge.outPortTotal = total;
+    }
+  }
+
+  for (const ins of inEdgesByNode.values()) {
+    ins.sort((a, b) => a.from.x - b.from.x || a.id.localeCompare(b.id));
+    const total = ins.length;
+    for (let i = 0; i < total; i += 1) {
+      const rawEdge = ins[i]!;
+      rawEdge.inPortIndex = i;
+      rawEdge.inPortTotal = total;
+    }
   }
 
   // Detect skip-wave edges whose direct cubic Bézier curve intersects any intermediate node,
@@ -369,18 +420,15 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
   }
 
   const computeDirectCubic = (raw: RawEdge) => {
-    const outList = sortedOutIds.get(raw.from.id) ?? [raw.id];
-    const inList = sortedInIds.get(raw.to.id) ?? [raw.id];
-    const outIdx = Math.max(0, outList.indexOf(raw.id));
-    const inIdx = Math.max(0, inList.indexOf(raw.id));
-
     const startX =
       raw.from.x +
       raw.from.width / 2 +
-      spreadPortOffset(outIdx, outList.length, raw.from.width * 0.55);
+      spreadPortOffset(raw.outPortIndex, raw.outPortTotal, raw.from.width * 0.55);
     const startY = raw.from.y + raw.from.height;
     const endX =
-      raw.to.x + raw.to.width / 2 + spreadPortOffset(inIdx, inList.length, raw.to.width * 0.55);
+      raw.to.x +
+      raw.to.width / 2 +
+      spreadPortOffset(raw.inPortIndex, raw.inPortTotal, raw.to.width * 0.55);
     const endY = raw.to.y;
 
     const dy = Math.max(32, Math.abs(endY - startY) * 0.5);
@@ -399,30 +447,53 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
   const skipCandidates: SkipCandidate[] = [];
   for (const raw of rawEdges) {
     if (raw.to.waveIndex - raw.from.waveIndex <= 1) continue;
-    const intermediateNodes = nodes.filter(
-      (n) => n.waveIndex > raw.from.waveIndex && n.waveIndex < raw.to.waveIndex,
-    );
-    if (intermediateNodes.length === 0) continue;
 
     const direct = computeDirectCubic(raw);
-    const collides = intermediateNodes.some((n) =>
-      cubicIntersectsNode(
-        direct.startX,
-        direct.startY,
-        direct.cx1,
-        direct.cy1,
-        direct.cx2,
-        direct.cy2,
-        direct.endX,
-        direct.endY,
-        n,
-        OBSTACLE_CLEARANCE,
-      ),
-    );
-    if (!collides) continue;
+    const curveMinX = Math.min(direct.startX, direct.endX);
+    const curveMaxX = Math.max(direct.startX, direct.endX);
 
-    const interMinX = Math.min(...intermediateNodes.map((n) => n.x));
-    const interMaxRight = Math.max(...intermediateNodes.map((n) => n.x + n.width));
+    let collides = false;
+    let interMinX = Number.POSITIVE_INFINITY;
+    let interMaxRight = Number.NEGATIVE_INFINITY;
+    let hasIntermediateNodes = false;
+
+    for (let w = raw.from.waveIndex + 1; w < raw.to.waveIndex; w += 1) {
+      const waveNodes = nodesByWave[w];
+      if (!waveNodes || waveNodes.length === 0) continue;
+      hasIntermediateNodes = true;
+      const wMin = waveMinX[w]!;
+      const wMax = waveMaxRight[w]!;
+      if (wMin < interMinX) interMinX = wMin;
+      if (wMax > interMaxRight) interMaxRight = wMax;
+      if (collides) continue;
+      if (curveMaxX < wMin - OBSTACLE_CLEARANCE || curveMinX > wMax + OBSTACLE_CLEARANCE) {
+        continue;
+      }
+      for (const n of waveNodes) {
+        if (n.x - OBSTACLE_CLEARANCE > curveMaxX) break;
+        if (n.x + n.width + OBSTACLE_CLEARANCE < curveMinX) continue;
+        if (
+          cubicIntersectsNode(
+            direct.startX,
+            direct.startY,
+            direct.cx1,
+            direct.cy1,
+            direct.cx2,
+            direct.cy2,
+            direct.endX,
+            direct.endY,
+            n,
+            OBSTACLE_CLEARANCE,
+          )
+        ) {
+          collides = true;
+          break;
+        }
+      }
+    }
+
+    if (!hasIntermediateNodes || !collides) continue;
+
     const fromCenterX = raw.from.x + raw.from.width / 2;
     const toCenterX = raw.to.x + raw.to.width / 2;
     const leftCost = fromCenterX - interMinX + (toCenterX - interMinX);
@@ -502,26 +573,29 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
   // same side of a card do not overlap at the node boundary.
   const sideOutByNode = new Map<string, string[]>();
   const sideInByNode = new Map<string, string[]>();
-  for (const [edgeId, assign] of skipAssignments) {
-    const raw = rawEdges.find((r) => r.id === edgeId);
-    if (!raw) continue;
-    const outKey = `${raw.from.id}:${assign.side}`;
-    const inKey = `${raw.to.id}:${assign.side}`;
-    const outs = sideOutByNode.get(outKey) ?? [];
-    outs.push(edgeId);
-    sideOutByNode.set(outKey, outs);
-    const ins = sideInByNode.get(inKey) ?? [];
-    ins.push(edgeId);
-    sideInByNode.set(inKey, ins);
+  for (const candidate of [...leftCandidates, ...rightCandidates]) {
+    const { raw, side } = candidate;
+    const outKey = `${raw.from.id}:${side}`;
+    const inKey = `${raw.to.id}:${side}`;
+    const outs = sideOutByNode.get(outKey);
+    if (outs) {
+      outs.push(raw.id);
+    } else {
+      sideOutByNode.set(outKey, [raw.id]);
+    }
+    const ins = sideInByNode.get(inKey);
+    if (ins) {
+      ins.push(raw.id);
+    } else {
+      sideInByNode.set(inKey, [raw.id]);
+    }
   }
 
-  const hasSiblingOnSide = (node: DagLayoutNode, side: 'left' | 'right'): boolean =>
-    nodes.some(
-      (other) =>
-        other.waveIndex === node.waveIndex &&
-        other.id !== node.id &&
-        (side === 'left' ? other.x < node.x : other.x > node.x),
-    );
+  const hasSiblingOnSide = (node: DagLayoutNode, side: 'left' | 'right'): boolean => {
+    const waveNodes = nodesByWave[node.waveIndex];
+    if (!waveNodes) return false;
+    return side === 'left' ? node.orderInWave > 0 : node.orderInWave < waveNodes.length - 1;
+  };
 
   // Count parallel direct edges between the same (from, to) pair so their labels stagger vertically.
   const pairTotals = new Map<string, number>();
