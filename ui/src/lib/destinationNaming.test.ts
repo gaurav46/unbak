@@ -14,6 +14,40 @@ describe('destinationNaming', () => {
       'destination_defined',
     );
     expect(defaultNamespaceModeForSink({ kind: 'iceberg' } as never)).toBe('source_defined');
+    expect(defaultNamespaceModeForSink(null)).toBeNull();
+    expect(defaultNamespaceModeForSink(undefined)).toBeNull();
+  });
+
+  it('does not apply ClickHouse defaults or schema flattening when sink metadata is unavailable', () => {
+    const row = resolveDestinationTarget(
+      { schema_name: 'public', table_name: 'orders' },
+      { mode: null, format: '', tablePrefix: 'stg_' },
+      'default',
+      null,
+    );
+    expect(row.error).toBeNull();
+    expect(row.destinationNamespace).toBe('');
+    expect(row.destinationTable).toBe('stg_orders');
+
+    const validation = validateDestinationNamingDraft(
+      { mode: null, format: '', tablePrefix: 'stg_' },
+      [{ schema_name: 'public', table_name: 'orders' }],
+      'default',
+      null,
+    );
+    expect(validation.isValid).toBe(true);
+    expect(validation.formatError).toBeNull();
+    expect(validation.prefixError).toBeNull();
+    expect(validation.rowErrors).toEqual([]);
+
+    const invalidPrefix = validateDestinationNamingDraft(
+      { mode: null, format: '', tablePrefix: '../bad' },
+      [{ schema_name: 'public', table_name: 'orders' }],
+      'default',
+      null,
+    );
+    expect(invalidPrefix.isValid).toBe(false);
+    expect(invalidPrefix.prefixError).toMatch(/forbidden/i);
   });
 
   it('resolves custom template with ${SOURCE_NAMESPACE} and table prefix', () => {

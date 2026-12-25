@@ -9463,4 +9463,230 @@ describe('PipelinesRunsScreen', () => {
     const snapshotSelect = within(fallbackDialog).getByLabelText(/source snapshot/i);
     expect(snapshotSelect).toHaveValue(snapshotId);
   });
+
+  it('shows degraded unverified warning with Retry when GET /pipelines fails in Create, Edit, and Clone forms without blocking submission', async () => {
+    const user = userEvent.setup();
+    let failUnfilteredPipelines = true;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, ({ request }) => {
+        const url = new URL(request.url);
+        if (failUnfilteredPipelines && !url.searchParams.has('q')) {
+          return HttpResponse.json({ error: 'pipelines outage' }, { status: 400 });
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    // 1. CreatePipelineForm: unfiltered /pipelines fails -> amber warning, no green badge, Create enabled, Retry recovers.
+    await user.click(await screen.findByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+
+    expect(
+      await within(createForm).findByText(/Unable to load sibling pipelines/i),
+    ).toBeInTheDocument();
+    expect(within(createForm).queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+    expect(within(createForm).getByRole('button', { name: /^create pipeline$/i })).toBeEnabled();
+
+    failUnfilteredPipelines = false;
+    await user.click(within(createForm).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(
+        within(createForm).queryByText(/Unable to load sibling pipelines/i),
+      ).not.toBeInTheDocument();
+    });
+
+    // Filter pipeline list so Edit and Clone cards remain mounted while unfiltered /pipelines fails again.
+    const searchInput = screen.getByLabelText(/search pipelines/i);
+    await user.click(searchInput);
+    await user.paste('clinical');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    failUnfilteredPipelines = true;
+    act(() => {
+      publishMockRealtimePacket({
+        event: {
+          id: '00000000-0000-4000-800e-000000009901',
+          seq: 201,
+          kind: 'pipeline_updated',
+          resource_id: PIPELINE_CLINICAL,
+          resource_kind: 'pipeline',
+          screen: 'pipelines',
+          severity: 'info',
+          actor_id: null,
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          summary: 'Pipeline updated',
+          occurred_at: '2026-12-25T10:00:00Z',
+        },
+      });
+    });
+
+    // 2. EditPipelineForm: degraded unverified warning, no green badge, Save Changes enabled, Retry recovers.
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(
+      await within(editForm).findByText(/Unable to load sibling pipelines/i),
+    ).toBeInTheDocument();
+    expect(within(editForm).queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+    expect(within(editForm).getByRole('button', { name: /save changes/i })).toBeEnabled();
+
+    // 3. ClonePipelineModal: degraded unverified warning, no green badge, Clone Pipeline enabled, Retry recovers.
+    await user.click(
+      screen.getByRole('button', { name: /clone clinical-lowerenv-to-clickhouse/i }),
+    );
+    const cloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    expect(
+      await within(cloneDialog).findByText(/Unable to load sibling pipelines/i),
+    ).toBeInTheDocument();
+    expect(within(cloneDialog).queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+    expect(within(cloneDialog).getByRole('button', { name: /^clone pipeline$/i })).toBeEnabled();
+
+    failUnfilteredPipelines = false;
+    await user.click(within(cloneDialog).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(
+        within(cloneDialog).queryByText(/Unable to load sibling pipelines/i),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(editForm).queryByText(/Unable to load sibling pipelines/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows unavailable sink state without locking Iceberg policies to ClickHouse defaults when GET /sinks fails and recovers via Retry', async () => {
+    const user = userEvent.setup();
+    let failSinks = true;
+    const createdPayloads: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.get(`${API_BASE}/sinks`, () => {
+        if (failSinks) {
+          return HttpResponse.json({ error: 'sinks outage' }, { status: 400 });
+        }
+        return undefined;
+      }),
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        createdPayloads.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8007-000000009999',
+            name: body.name,
+            connection_id: body.connection_id,
+            policy_id: body.policy_id,
+            policy_version: body.policy_version,
+            sink_id: body.sink_id,
+            target_mode: body.target_mode,
+            drift_policy: body.drift_policy ?? 'warn',
+            destination_namespace_mode: body.destination_namespace_mode ?? 'source_defined',
+            destination_namespace_format: body.destination_namespace_format ?? null,
+            destination_table_prefix: body.destination_table_prefix ?? null,
+            pre_run_freshness_check_enabled: false,
+            pre_run_freshness_limit_secs: 900,
+            pending_freshness_discovery_job_id: null,
+            pending_freshness_scheduled_for: null,
+            pending_freshness_snapshot_at: null,
+            schedule_cron: null,
+            schedule_timezone: null,
+            schedule_enabled: false,
+            next_run_at: null,
+            last_scheduled_at: null,
+            consecutive_failures: 0,
+            first_failure_at: null,
+            failure_warning_sent_at: null,
+            auto_disabled_at: null,
+            auto_disable_reason: null,
+            failure_warning_count: 20,
+            failure_warning_window_hours: 96,
+            failure_auto_disable_count: 30,
+            failure_auto_disable_window_hours: 168,
+            post_job_scripts: [],
+            retry_max_attempts: 5,
+            retry_initial_delay_secs: 10,
+            retry_max_delay_secs: 300,
+            retry_backoff_multiplier: 2,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-25T10:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    // 1. EditPipelineForm shows sink: unavailable + Destination target while keeping Save Changes enabled.
+    await user.click(screen.getByRole('button', { name: /edit claims-to-iceberg-lake/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline claims-to-iceberg-lake/i,
+    });
+    expect(await within(editForm).findByText('sink: unavailable')).toBeInTheDocument();
+    expect(within(editForm).getByText('Destination target')).toBeInTheDocument();
+    expect(within(editForm).queryByText('ClickHouse target')).not.toBeInTheDocument();
+    expect(within(editForm).getByText(/Sink metadata unavailable/i)).toBeInTheDocument();
+    expect(within(editForm).getByRole('button', { name: /save changes/i })).toBeEnabled();
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 2. ClonePipelineModal shows sink: unavailable + Destination target while keeping Clone enabled.
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+    const cloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    expect(await within(cloneDialog).findByText('sink: unavailable')).toBeInTheDocument();
+    expect(within(cloneDialog).getByText('Destination target')).toBeInTheDocument();
+    expect(within(cloneDialog).getByText(/Sink metadata unavailable/i)).toBeInTheDocument();
+    expect(within(cloneDialog).getByRole('button', { name: /^clone pipeline$/i })).toBeEnabled();
+    await user.click(within(cloneDialog).getByRole('button', { name: /^cancel$/i }));
+
+    // 3. CreatePipelineForm on an Iceberg policy: shows sink: unavailable + Destination target,
+    // does NOT lock into ClickHouse destination_defined, and Retry recovers to Iceberg defaults.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    const claimsOption = await within(createForm).findByRole('option', { name: /claims/i });
+    await user.selectOptions(
+      within(createForm).getByLabelText(/^policy$/i),
+      claimsOption.getAttribute('value') ?? '',
+    );
+
+    expect(await within(createForm).findByText('sink: unavailable')).toBeInTheDocument();
+    expect(within(createForm).getByText('Destination target')).toBeInTheDocument();
+    expect(within(createForm).queryByText('ClickHouse target')).not.toBeInTheDocument();
+    expect(within(createForm).getByText(/Sink metadata unavailable/i)).toBeInTheDocument();
+    expect(within(createForm).getByRole('radio', { name: 'Sink default' })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+    expect(within(createForm).queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+
+    // Submit while sinks are degraded: payload must omit destination_namespace_mode instead of forcing destination_defined.
+    const nameInput = within(createForm).getByLabelText(/pipeline name/i);
+    await user.click(nameInput);
+    await user.paste('iceberg-during-outage');
+    await user.click(within(createForm).getByRole('button', { name: /^create pipeline$/i }));
+    await waitFor(() => expect(createdPayloads).toHaveLength(1));
+    expect(createdPayloads[0]?.destination_namespace_mode).toBeUndefined();
+
+    // Reopen CreatePipelineForm, recover /sinks via Retry -> transitions to Iceberg target & Mirror source schema.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm2 = screen.getByRole('form', { name: /create pipeline/i });
+    const claimsOption2 = await within(createForm2).findByRole('option', { name: /claims/i });
+    await user.selectOptions(
+      within(createForm2).getByLabelText(/^policy$/i),
+      claimsOption2.getAttribute('value') ?? '',
+    );
+    expect(await within(createForm2).findByText('sink: unavailable')).toBeInTheDocument();
+
+    failSinks = false;
+    await user.click(within(createForm2).getByRole('button', { name: /^retry$/i }));
+    expect(await within(createForm2).findByText('Iceberg target')).toBeInTheDocument();
+    expect(
+      within(createForm2).getByRole('radio', { name: 'Mirror source schema' }),
+    ).toHaveAttribute('aria-checked', 'true');
+  });
 });

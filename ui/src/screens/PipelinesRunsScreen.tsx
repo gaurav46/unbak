@@ -3144,7 +3144,7 @@ function ClonePipelineModal({
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
           schedule_enabled: effectiveEnabled,
-          destination_namespace_mode: namingDraft.mode,
+          destination_namespace_mode: namingDraft.mode ?? undefined,
           destination_namespace_format:
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
@@ -3388,6 +3388,9 @@ function ClonePipelineModal({
           <DestinationNamingSection
             idPrefix="clone-pipeline"
             sink={selectedSink}
+            expectedSinkId={effectiveSinkId}
+            isSinkLoading={sinksQuery.isLoading}
+            sinkError={sinksQuery.error}
             tables={policyTables}
             draft={namingDraft}
             onChange={(next) => {
@@ -3395,6 +3398,8 @@ function ClonePipelineModal({
               setError(null);
             }}
             otherPipelines={allPipelines}
+            isPipelinesLoading={pipelinesQuery.isLoading}
+            pipelinesError={pipelinesQuery.error}
             policyTablesByKey={policyTablesByKey}
             isTablesLoading={
               Boolean(policyId) &&
@@ -3405,10 +3410,17 @@ function ClonePipelineModal({
             isSiblingTablesLoading={siblingPolicyTables.isLoading}
             siblingTablesError={siblingPolicyTables.error}
             onRetry={() => {
+              if (sinksQuery.error) void sinksQuery.refetch();
+              if (pipelinesQuery.error) void pipelinesQuery.refetch();
               if (policyVersionQuery.error) void policyVersionQuery.refetch();
               if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
             }}
-            isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
+            isRetrying={
+              sinksQuery.isFetching ||
+              pipelinesQuery.isFetching ||
+              policyVersionQuery.isFetching ||
+              siblingPolicyTables.isFetching
+            }
             disabled={clonePipeline.isPending}
           />
         </div>
@@ -3583,7 +3595,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
-          destination_namespace_mode: namingDraft.mode,
+          destination_namespace_mode: namingDraft.mode ?? undefined,
           destination_namespace_format:
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
@@ -3698,6 +3710,9 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
           <DestinationNamingSection
             idPrefix={`edit-pipeline-${pipeline.id}`}
             sink={selectedSink}
+            expectedSinkId={pipeline.sink_id}
+            isSinkLoading={sinksQuery.isLoading}
+            sinkError={sinksQuery.error}
             tables={policyTables}
             draft={namingDraft}
             onChange={(next) => {
@@ -3705,6 +3720,8 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
               setError(null);
             }}
             otherPipelines={allPipelines}
+            isPipelinesLoading={pipelinesQuery.isLoading}
+            pipelinesError={pipelinesQuery.error}
             policyTablesByKey={policyTablesByKey}
             currentPipelineId={pipeline.id}
             isTablesLoading={policyVersionQuery.isLoading}
@@ -3712,10 +3729,17 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             isSiblingTablesLoading={siblingPolicyTables.isLoading}
             siblingTablesError={siblingPolicyTables.error}
             onRetry={() => {
+              if (sinksQuery.error) void sinksQuery.refetch();
+              if (pipelinesQuery.error) void pipelinesQuery.refetch();
               if (policyVersionQuery.error) void policyVersionQuery.refetch();
               if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
             }}
-            isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
+            isRetrying={
+              sinksQuery.isFetching ||
+              pipelinesQuery.isFetching ||
+              policyVersionQuery.isFetching ||
+              siblingPolicyTables.isFetching
+            }
             disabled={update.isPending}
           />
         </div>
@@ -4260,7 +4284,8 @@ function CreatePipelineForm({
 
   const missingPolicies = !policiesQuery.isLoading && !policiesQuery.error && policies.length === 0;
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
-  const selectedSink = sinks.find((s) => s.id === policy?.sink_id) ?? null;
+  const expectedSinkId = policy?.sink_id ?? null;
+  const selectedSink = sinks.find((s) => s.id === expectedSinkId) ?? null;
   const defaultDriftPolicy: DriftPolicy =
     policy?.environment === 'lower-env' ? 'block_breaking' : 'warn';
   const effectiveDriftPolicy: DriftPolicy = driftPolicy || defaultDriftPolicy;
@@ -4273,8 +4298,7 @@ function CreatePipelineForm({
       ? selectedVersion
       : (approvedVersions[0]?.version ?? null);
   const policyVersionQuery = usePolicyVersion(policy?.id ?? null, effectiveVersion);
-  const selectedSinkId = selectedSink?.id ?? null;
-  const siblingPolicyTables = useSiblingPolicyTables(selectedSinkId, allPipelines);
+  const siblingPolicyTables = useSiblingPolicyTables(expectedSinkId, allPipelines);
   const policyTables: SourceTableRef[] = useMemo(
     () =>
       (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
@@ -4298,13 +4322,14 @@ function CreatePipelineForm({
     activePolicyTablesLoaded,
     policyTables,
   ]);
+  const effectiveNamingMode = namingModeOverride ?? defaultNamespaceModeForSink(selectedSink);
   const namingDraft: DestinationNamingDraft = useMemo(
     () => ({
-      mode: namingModeOverride ?? defaultNamespaceModeForSink(selectedSink),
+      mode: effectiveNamingMode,
       format: namingFormat,
       tablePrefix,
     }),
-    [namingModeOverride, selectedSink, namingFormat, tablePrefix],
+    [effectiveNamingMode, namingFormat, tablePrefix],
   );
   const namingValidation = useMemo(
     () =>
@@ -4389,9 +4414,9 @@ function CreatePipelineForm({
         pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
-        destination_namespace_mode: namingDraft.mode,
+        ...(effectiveNamingMode ? { destination_namespace_mode: effectiveNamingMode } : {}),
         destination_namespace_format:
-          namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
+          effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
         destination_table_prefix: namingDraft.tablePrefix.trim() || null,
         post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
       },
@@ -4641,6 +4666,9 @@ function CreatePipelineForm({
         <DestinationNamingSection
           idPrefix="create-pipeline"
           sink={selectedSink}
+          expectedSinkId={expectedSinkId}
+          isSinkLoading={sinksQuery.isLoading}
+          sinkError={sinksQuery.error}
           tables={policyTables}
           draft={namingDraft}
           onChange={(next) => {
@@ -4650,6 +4678,8 @@ function CreatePipelineForm({
             setError(null);
           }}
           otherPipelines={allPipelines}
+          isPipelinesLoading={pipelinesQuery.isLoading}
+          pipelinesError={pipelinesQuery.error}
           policyTablesByKey={policyTablesByKey}
           isTablesLoading={
             Boolean(activePolicyId) &&
@@ -4660,10 +4690,17 @@ function CreatePipelineForm({
           isSiblingTablesLoading={siblingPolicyTables.isLoading}
           siblingTablesError={siblingPolicyTables.error}
           onRetry={() => {
+            if (sinksQuery.error) void sinksQuery.refetch();
+            if (pipelinesQuery.error) void pipelinesQuery.refetch();
             if (policyVersionQuery.error) void policyVersionQuery.refetch();
             if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
           }}
-          isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
+          isRetrying={
+            sinksQuery.isFetching ||
+            pipelinesQuery.isFetching ||
+            policyVersionQuery.isFetching ||
+            siblingPolicyTables.isFetching
+          }
           disabled={create.isPending}
         />
       </div>
