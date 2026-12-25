@@ -14,10 +14,11 @@ use std::sync::Arc;
 use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
-use regex::{CaptureLocations, Regex};
+use regex::{CaptureLocations, Regex, RegexSet, RegexSetBuilder};
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{
-    EntityType, NoMatchFallback, PolicyError, RegexMaskRule, compile_and_inspect_regex_pattern,
+    EntityType, MAX_REGEX_COMPILED_SIZE_BYTES, NoMatchFallback, PolicyError, RegexMaskRule,
+    compile_and_inspect_regex_pattern,
 };
 use zeroize::{Zeroize, Zeroizing};
 
@@ -45,12 +46,14 @@ struct CompiledRegexRule {
 /// paired with pre-keyed [`CompiledLeafRule`] sub-generators.
 pub(crate) struct CompiledRegexMaskPlan {
     rules: Vec<CompiledRegexRule>,
+    prefilter: Option<RegexSet>,
 }
 
 impl fmt::Debug for CompiledRegexMaskPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CompiledRegexMaskPlan")
             .field("rule_count", &self.rules.len())
+            .field("has_prefilter", &self.prefilter.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -90,7 +93,20 @@ impl CompiledRegexMaskPlan {
             }
             compiled.push(CompiledRegexRule { regex, groups });
         }
-        Ok(Self { rules: compiled })
+        let prefilter = if regex_rules.len() > 1 {
+            let limit = MAX_REGEX_COMPILED_SIZE_BYTES.saturating_mul(regex_rules.len());
+            RegexSetBuilder::new(regex_rules.iter().map(|rr| rr.pattern.as_str()))
+                .size_limit(limit)
+                .dfa_size_limit(limit)
+                .build()
+                .ok()
+        } else {
+            None
+        };
+        Ok(Self {
+            rules: compiled,
+            prefilter,
+        })
     }
 }
 
@@ -337,106 +353,129 @@ fn apply_ordered_regex_rules<'a>(
     ctx: &mut RowTransformCtx<'a, '_>,
     out: &mut String,
 ) -> Result<bool> {
-    for (rule, locs) in compiled.rules.iter().zip(capture_locs.iter_mut()) {
-        let Some(mut full_match) = rule.regex.captures_read_at(locs, raw, 0) else {
-            continue;
+    if let Some(prefilter) = &compiled.prefilter {
+        let Some(idx) = prefilter.matches(raw).iter().next() else {
+            return Ok(false);
         };
-        out.reserve(raw.len());
-        let mut cursor = 0_usize;
-        loop {
-            if full_match.start() >= cursor {
-                if let Some(prefix) = raw.get(cursor..full_match.start()) {
-                    out.push_str(prefix);
-                }
+        let (Some(rule), Some(locs)) = (compiled.rules.get(idx), capture_locs.get_mut(idx)) else {
+            return Ok(false);
+        };
+        return apply_single_regex_rule(raw, rule, replace_all, locs, ctx, out);
+    }
 
-                let mut inner_cursor = full_match.start();
-                for (group_idx, leaf_rule) in &rule.groups {
-                    let Some((start, end)) = locs.get(*group_idx) else {
-                        continue;
-                    };
-                    if start < inner_cursor {
-                        continue;
-                    }
-                    let Some(captured) = raw.get(start..end) else {
-                        continue;
-                    };
-                    if let Some(gap) = raw.get(inner_cursor..start) {
-                        out.push_str(gap);
-                    }
-                    match apply_leaf_rule(captured, leaf_rule, ctx)? {
-                        LeafActionResult::Keep => out.push_str(captured),
-                        LeafActionResult::Remove | LeafActionResult::Null => {}
-                        LeafActionResult::ReplaceOutBuf => {
-                            out.push_str(ctx.scratch.out_buf.as_str());
-                            ctx.scratch.out_buf.zeroize();
-                        }
-                        LeafActionResult::ReplaceFpeBuf => {
-                            out.push_str(ctx.scratch.fpe.out.as_str());
-                        }
-                        LeafActionResult::ReplaceScrambleBuf => {
-                            out.push_str(ctx.scratch.scramble.as_str());
-                            ctx.scratch.scramble.clear_output_and_zeroize();
-                        }
-                        LeafActionResult::ReplaceStr(s) => out.push_str(s),
-                    }
-                    inner_cursor = end;
-                }
-
-                if let Some(tail_in_match) = raw.get(inner_cursor..full_match.end()) {
-                    out.push_str(tail_in_match);
-                }
-                cursor = full_match.end();
-            }
-
-            if !replace_all {
-                break;
-            }
-
-            let prev_end = full_match.end();
-            let prev_was_non_empty = full_match.start() < full_match.end();
-            let mut next_start = if prev_was_non_empty {
-                prev_end
-            } else {
-                let Some(rest) = raw.get(prev_end..) else {
-                    break;
-                };
-                let Some(ch) = rest.chars().next() else {
-                    break;
-                };
-                prev_end + ch.len_utf8()
-            };
-
-            let next_match = loop {
-                if next_start > raw.len() {
-                    break None;
-                }
-                let Some(m) = rule.regex.captures_read_at(locs, raw, next_start) else {
-                    break None;
-                };
-                if prev_was_non_empty && m.start() == m.end() && m.end() == prev_end {
-                    let Some(rest) = raw.get(m.end()..) else {
-                        break None;
-                    };
-                    let Some(ch) = rest.chars().next() else {
-                        break None;
-                    };
-                    next_start = m.end() + ch.len_utf8();
-                    continue;
-                }
-                break Some(m);
-            };
-            let Some(next_match) = next_match else {
-                break;
-            };
-            full_match = next_match;
+    for (rule, locs) in compiled.rules.iter().zip(capture_locs.iter_mut()) {
+        if apply_single_regex_rule(raw, rule, replace_all, locs, ctx, out)? {
+            return Ok(true);
         }
-        if let Some(rest) = raw.get(cursor..) {
-            out.push_str(rest);
-        }
-        return Ok(true);
     }
 
     Ok(false)
+}
+
+fn apply_single_regex_rule<'a>(
+    raw: &str,
+    rule: &'a CompiledRegexRule,
+    replace_all: bool,
+    locs: &mut CaptureLocations,
+    ctx: &mut RowTransformCtx<'a, '_>,
+    out: &mut String,
+) -> Result<bool> {
+    let Some(mut full_match) = rule.regex.captures_read_at(locs, raw, 0) else {
+        return Ok(false);
+    };
+    out.reserve(raw.len());
+    let mut cursor = 0_usize;
+    loop {
+        if full_match.start() >= cursor {
+            if let Some(prefix) = raw.get(cursor..full_match.start()) {
+                out.push_str(prefix);
+            }
+
+            let mut inner_cursor = full_match.start();
+            for (group_idx, leaf_rule) in &rule.groups {
+                let Some((start, end)) = locs.get(*group_idx) else {
+                    continue;
+                };
+                if start < inner_cursor {
+                    continue;
+                }
+                let Some(captured) = raw.get(start..end) else {
+                    continue;
+                };
+                if let Some(gap) = raw.get(inner_cursor..start) {
+                    out.push_str(gap);
+                }
+                match apply_leaf_rule(captured, leaf_rule, ctx)? {
+                    LeafActionResult::Keep => out.push_str(captured),
+                    LeafActionResult::Remove | LeafActionResult::Null => {}
+                    LeafActionResult::ReplaceOutBuf => {
+                        out.push_str(ctx.scratch.out_buf.as_str());
+                        ctx.scratch.out_buf.zeroize();
+                    }
+                    LeafActionResult::ReplaceFpeBuf => {
+                        out.push_str(ctx.scratch.fpe.out.as_str());
+                    }
+                    LeafActionResult::ReplaceScrambleBuf => {
+                        out.push_str(ctx.scratch.scramble.as_str());
+                        ctx.scratch.scramble.clear_output_and_zeroize();
+                    }
+                    LeafActionResult::ReplaceStr(s) => out.push_str(s),
+                }
+                inner_cursor = end;
+            }
+
+            if let Some(tail_in_match) = raw.get(inner_cursor..full_match.end()) {
+                out.push_str(tail_in_match);
+            }
+            cursor = full_match.end();
+        }
+
+        if !replace_all {
+            break;
+        }
+
+        let prev_end = full_match.end();
+        let prev_was_non_empty = full_match.start() < full_match.end();
+        let mut next_start = if prev_was_non_empty {
+            prev_end
+        } else {
+            let Some(rest) = raw.get(prev_end..) else {
+                break;
+            };
+            let Some(ch) = rest.chars().next() else {
+                break;
+            };
+            prev_end + ch.len_utf8()
+        };
+
+        let next_match = loop {
+            if next_start > raw.len() {
+                break None;
+            }
+            let Some(m) = rule.regex.captures_read_at(locs, raw, next_start) else {
+                break None;
+            };
+            if prev_was_non_empty && m.start() == m.end() && m.end() == prev_end {
+                let Some(rest) = raw.get(m.end()..) else {
+                    break None;
+                };
+                let Some(ch) = rest.chars().next() else {
+                    break None;
+                };
+                next_start = m.end() + ch.len_utf8();
+                continue;
+            }
+            break Some(m);
+        };
+        let Some(next_match) = next_match else {
+            break;
+        };
+        full_match = next_match;
+    }
+    if let Some(rest) = raw.get(cursor..) {
+        out.push_str(rest);
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -927,5 +966,242 @@ mod tests {
         // out_buf capacity and allocation pointer remained unchanged across repeated calls.
         assert_eq!(ctx.scratch.out_buf.capacity(), initial_cap);
         assert_eq!(ctx.scratch.out_buf.as_ptr(), initial_ptr);
+    }
+
+    #[test]
+    fn regex_mask_single_and_empty_plans_skip_prefilter() {
+        let keys = BTreeMap::new();
+
+        let empty_plan = CompiledRegexMaskPlan::compile("notes", &[], &EntityType::Patient, &keys)
+            .expect("compile empty plan");
+        assert!(empty_plan.prefilter.is_none());
+
+        let single_rules = vec![RegexMaskRule {
+            pattern: r"ID:([0-9]{4})".to_owned(),
+            group_rules: vec![ColumnRule::Redact {
+                mask_char: '#',
+                keep_last: 0,
+            }],
+        }];
+        let single_plan =
+            CompiledRegexMaskPlan::compile("notes", &single_rules, &EntityType::Patient, &keys)
+                .expect("compile single plan");
+        assert!(single_plan.prefilter.is_none());
+
+        let single_arr = StringArray::from(vec![Some("ID:1234"), Some("plain")]);
+        let single_out = regex_mask_array(
+            "notes",
+            &single_arr,
+            &single_rules,
+            true,
+            NoMatchFallback::Keep,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("single-rule mask");
+        let single_out = single_out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(single_out.value(0), "ID:####");
+        assert_eq!(single_out.value(1), "plain");
+    }
+
+    #[test]
+    fn regex_mask_multi_rule_prefilter_priority_late_match_and_fallbacks() {
+        let keys = BTreeMap::new();
+        let redact = |mask_char, keep_last| {
+            vec![ColumnRule::Redact {
+                mask_char,
+                keep_last,
+            }]
+        };
+        let rules = vec![
+            RegexMaskRule {
+                pattern: r"MRN:([0-9]{4})".to_owned(),
+                group_rules: redact('M', 0),
+            },
+            RegexMaskRule {
+                pattern: r"SSN:([0-9]{3}-[0-9]{2}-[0-9]{4})".to_owned(),
+                group_rules: redact('S', 4),
+            },
+            RegexMaskRule {
+                pattern: r"([A-Z]{3}:[0-9]{4})".to_owned(),
+                group_rules: redact('G', 0),
+            },
+            RegexMaskRule {
+                pattern: r"TAIL-([a-z]{4})".to_owned(),
+                group_rules: redact('T', 0),
+            },
+        ];
+        let multi_plan =
+            CompiledRegexMaskPlan::compile("notes", &rules, &EntityType::Patient, &keys)
+                .expect("compile multi plan");
+        assert!(multi_plan.prefilter.is_some());
+
+        let arr = StringArray::from(vec![
+            // Matches rule 0 AND rule 2 (overlapping) AND rule 3; rule 0 must win.
+            Some("MRN:1234 MRN:5678 TAIL-abcd"),
+            // Matches only the last rule (index 3).
+            Some("note TAIL-wxyz and TAIL-qrst"),
+            // Matches no rule.
+            Some("unmatched-text-99"),
+            None,
+        ]);
+
+        let run = |replace_all, fallback| {
+            regex_mask_array(
+                "notes",
+                &arr,
+                &rules,
+                replace_all,
+                fallback,
+                &EntityType::Patient,
+                None,
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+        };
+
+        let all_null = run(true, NoMatchFallback::Null).expect("replace_all true");
+        let all_null = all_null
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(all_null.value(0), "MRN:MMMM MRN:MMMM TAIL-abcd");
+        assert_eq!(all_null.value(1), "note TAIL-TTTT and TAIL-TTTT");
+        assert!(all_null.is_null(2));
+        assert!(all_null.is_null(3));
+
+        let first_keep = run(false, NoMatchFallback::Keep).expect("replace_all false");
+        let first_keep = first_keep
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(first_keep.value(0), "MRN:MMMM MRN:5678 TAIL-abcd");
+        assert_eq!(first_keep.value(1), "note TAIL-TTTT and TAIL-qrst");
+        assert_eq!(first_keep.value(2), "unmatched-text-99");
+        assert!(first_keep.is_null(3));
+
+        let all_redact = run(true, NoMatchFallback::Redact).expect("redact fallback");
+        let all_redact = all_redact
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(all_redact.value(2), "*********-****-**");
+
+        let fail_err = run(true, NoMatchFallback::FailRun);
+        assert!(matches!(
+            fail_err,
+            Err(DeidError::RegexNoMatch { row_index: 2, .. })
+        ));
+    }
+
+    #[test]
+    fn regex_mask_prefilter_matches_sequential_fallback_identically() {
+        let mut keys = BTreeMap::new();
+        keys.insert("k1".to_owned(), random_test_key());
+
+        let rules = vec![
+            RegexMaskRule {
+                pattern: r"SSN:([0-9]{3}-[0-9]{2}-[0-9]{4})".to_owned(),
+                group_rules: vec![ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                }],
+            },
+            RegexMaskRule {
+                pattern: r"ID:([0-9]{3})(?:-EXT:([0-9]{2}))?".to_owned(),
+                group_rules: vec![
+                    ColumnRule::Tokenize {
+                        key_ref: "k1".to_owned(),
+                        format_preserving: false,
+                    },
+                    ColumnRule::Redact {
+                        mask_char: '#',
+                        keep_last: 0,
+                    },
+                ],
+            },
+            RegexMaskRule {
+                pattern: r"([A-Z]{2,3}:[0-9]{3})".to_owned(),
+                group_rules: vec![ColumnRule::Redact {
+                    mask_char: 'X',
+                    keep_last: 0,
+                }],
+            },
+            RegexMaskRule {
+                pattern: r"NOTE-([a-z0-9]{4})".to_owned(),
+                group_rules: vec![ColumnRule::CharacterScramble {
+                    preserve_case: true,
+                    consistent: true,
+                    key_ref: Some("k1".to_owned()),
+                }],
+            },
+        ];
+
+        let with_prefilter =
+            CompiledRegexMaskPlan::compile("notes", &rules, &EntityType::Patient, &keys)
+                .expect("compile plan with prefilter");
+        assert!(with_prefilter.prefilter.is_some());
+
+        let mut without_prefilter =
+            CompiledRegexMaskPlan::compile("notes", &rules, &EntityType::Patient, &keys)
+                .expect("compile plan without prefilter");
+        without_prefilter.prefilter = None;
+
+        let values = vec![
+            Some("SSN:123-45-6789 and ID:999-EXT:12"),
+            Some("café ID:123 日本語 ID:456-EXT:78"),
+            Some("AB:999 overlaps generic rule 2"),
+            Some("late match NOTE-a1b2 and NOTE-c3d4"),
+            Some("no match at all — résumé 2025"),
+            Some(""),
+            None,
+        ];
+        let utf8 = StringArray::from(values.clone());
+        let large = LargeStringArray::from(values);
+        let date_ref = DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS);
+
+        let run_compiled = |arr: &dyn Array, plan, replace_all, fallback| {
+            regex_mask_array_compiled(
+                "notes",
+                arr,
+                plan,
+                replace_all,
+                fallback,
+                None,
+                None,
+                None,
+                arr.len(),
+                date_ref,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("regex_mask_array_compiled")
+        };
+
+        for replace_all in [true, false] {
+            for fallback in [
+                NoMatchFallback::Null,
+                NoMatchFallback::Keep,
+                NoMatchFallback::Redact,
+            ] {
+                let out_pre = run_compiled(&utf8, &with_prefilter, replace_all, fallback);
+                let out_seq = run_compiled(&utf8, &without_prefilter, replace_all, fallback);
+                assert_eq!(out_pre.as_ref(), out_seq.as_ref());
+
+                let large_pre = run_compiled(&large, &with_prefilter, replace_all, fallback);
+                let large_seq = run_compiled(&large, &without_prefilter, replace_all, fallback);
+                assert_eq!(large_pre.as_ref(), large_seq.as_ref());
+            }
+        }
     }
 }
