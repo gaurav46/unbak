@@ -61,50 +61,51 @@ use crate::models::{
     CompletePartitionRequest, CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
     Connection, ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
-    DEFAULT_FAILURE_AUTO_DISABLE_COUNT, DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
-    DEFAULT_FAILURE_WARNING_COUNT, DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
-    DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS, DEFAULT_RETRY_BACKOFF_MULTIPLIER,
-    DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_RETRY_MAX_DELAY_SECS,
-    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    CreatePipelineRequest, CreatePipelineTagRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    CreateTransformPresetRequest, DEFAULT_FAILURE_AUTO_DISABLE_COUNT,
+    DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS, DEFAULT_FAILURE_WARNING_COUNT,
+    DEFAULT_FAILURE_WARNING_WINDOW_HOURS, DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
+    DEFAULT_RETRY_BACKOFF_MULTIPLIER, DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS,
+    DEFAULT_RETRY_MAX_DELAY_SECS, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
+    DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
     DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType,
     FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
     GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
     LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
     LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse, LogoutResponse,
-    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+    MAX_PIPELINE_TAG_NAME_LEN, MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
     MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
     MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
-    MAX_RETRY_MAX_DELAY_SECS, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
-    MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
-    NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
-    PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
-    PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PlannedReadMode,
-    Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
-    PolicyExport, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
-    PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, ProbeStepStatus, PushPartitionLogItem, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition,
-    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
-    TableSyncStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    MAX_RETRY_MAX_DELAY_SECS, MAX_TAGS_PER_PIPELINE, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS,
+    MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS,
+    NotificationChannel, NotificationChannelKind, NotificationDelivery, PartitionStatus,
+    Permission, PermissionEffect, PermissionOverride, Pipeline, PipelineFailureAlert,
+    PipelineScheduleStatus, PipelineSyncRunPoint, PipelineSyncSummaryResponse,
+    PipelineTableFreshness, PipelineTag, PlannedReadMode, Policy, PolicyColumnRule,
+    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyTableRule,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
+    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
+    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
+    RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SecretUsageRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
+    StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus, TargetMode,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
-    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
-    WorkspaceSmtpSettings,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
+    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
@@ -2469,6 +2470,79 @@ impl std::fmt::Debug for StoredTableSampleRows {
     }
 }
 
+fn validate_pipeline_tag_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "pipeline tag name must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_PIPELINE_TAG_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "pipeline tag name must be at most {MAX_PIPELINE_TAG_NAME_LEN} characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn validate_and_resolve_pipeline_tags(
+    guard: &StoreInner,
+    tag_ids: &[Uuid],
+) -> Result<(BTreeSet<Uuid>, Vec<PipelineTag>)> {
+    let unique_ids: BTreeSet<Uuid> = tag_ids.iter().copied().collect();
+    if unique_ids.len() > MAX_TAGS_PER_PIPELINE {
+        return Err(ServerError::Validation(format!(
+            "a pipeline may have at most {MAX_TAGS_PER_PIPELINE} assigned tags"
+        )));
+    }
+    let mut resolved = Vec::with_capacity(unique_ids.len());
+    for tag_id in &unique_ids {
+        let tag =
+            guard
+                .pipeline_tags
+                .get(tag_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "pipeline_tag",
+                    id: tag_id.to_string(),
+                })?;
+        resolved.push(tag);
+    }
+    resolved.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok((unique_ids, resolved))
+}
+
+fn sync_pipelines_for_tag(guard: &mut StoreInner, tag_id: Uuid) {
+    let affected_pipeline_ids: Vec<Uuid> = guard
+        .pipeline_tag_assignments
+        .iter()
+        .filter_map(|(pipeline_id, assigned)| assigned.contains(&tag_id).then_some(*pipeline_id))
+        .collect();
+    for pipeline_id in affected_pipeline_ids {
+        let mut resolved: Vec<PipelineTag> = guard
+            .pipeline_tag_assignments
+            .get(&pipeline_id)
+            .into_iter()
+            .flat_map(|set| set.iter())
+            .filter_map(|tid| guard.pipeline_tags.get(tid).cloned())
+            .collect();
+        resolved.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if let Some(pipeline) = guard.pipelines.get_mut(&pipeline_id) {
+            pipeline.tags = resolved;
+        }
+    }
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
@@ -2520,6 +2594,8 @@ struct StoreInner {
     policies_by_key_name: HashMap<String, BTreeMap<Uuid, usize>>,
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
     pipelines: BTreeMap<Uuid, Pipeline>,
+    pipeline_tags: BTreeMap<Uuid, PipelineTag>,
+    pipeline_tag_assignments: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pipelines_by_policy: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pipelines_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
     scheduled_pipelines_by_next_run: BTreeSet<(Timestamp, Uuid)>,
@@ -2833,6 +2909,8 @@ impl StoreInner {
             policies_by_key_name: HashMap::new(),
             approvals: BTreeMap::new(),
             pipelines: BTreeMap::new(),
+            pipeline_tags: BTreeMap::new(),
+            pipeline_tag_assignments: BTreeMap::new(),
             pipelines_by_policy: BTreeMap::new(),
             pipelines_by_connection: BTreeMap::new(),
             scheduled_pipelines_by_next_run: BTreeSet::new(),
@@ -6784,6 +6862,7 @@ impl InMemoryStore {
                 destination_namespace_mode: DestinationNamespaceMode::DestinationDefined,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                tags: Vec::new(),
                 created_by: actor_id,
                 created_at: now,
             };
@@ -12810,6 +12889,167 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
+    async fn list_pipeline_tags(&self) -> Result<Vec<PipelineTag>> {
+        let guard = self.read()?;
+        let mut tags: Vec<PipelineTag> = guard.pipeline_tags.values().cloned().collect();
+        tags.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(tags)
+    }
+
+    async fn create_pipeline_tag(
+        &self,
+        actor: &AuthUser,
+        req: CreatePipelineTagRequest,
+    ) -> Result<PipelineTag> {
+        let trimmed_name = validate_pipeline_tag_name(&req.name)?;
+        let normalized_lower = trimmed_name.to_lowercase();
+        let now = Timestamp::now();
+        self.audited_write(|guard| {
+            if guard
+                .pipeline_tags
+                .values()
+                .any(|existing| existing.name.to_lowercase() == normalized_lower)
+            {
+                return Err(ServerError::Conflict(format!(
+                    "pipeline tag `{trimmed_name}` already exists"
+                )));
+            }
+            let tag = PipelineTag {
+                id: Uuid::new_v4(),
+                name: trimmed_name.clone(),
+                color: req.color,
+                created_by: actor.id(),
+                created_at: now,
+            };
+            guard.pipeline_tags.insert(tag.id, tag.clone());
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline_tag.create".to_owned(),
+                resource_kind: "pipeline_tag".to_owned(),
+                resource_id: tag.id.to_string(),
+                metadata: json!({
+                    "name": tag.name,
+                    "color": tag.color.as_str(),
+                }),
+            };
+            Ok((tag, audit_event))
+        })
+        .await
+    }
+
+    async fn update_pipeline_tag(
+        &self,
+        actor: &AuthUser,
+        tag_id: Uuid,
+        req: UpdatePipelineTagRequest,
+    ) -> Result<PipelineTag> {
+        let validated_name = match req.name {
+            Some(ref name) => Some(validate_pipeline_tag_name(name)?),
+            None => None,
+        };
+        self.audited_write(|guard| {
+            let existing =
+                guard
+                    .pipeline_tags
+                    .get(&tag_id)
+                    .cloned()
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "pipeline_tag",
+                        id: tag_id.to_string(),
+                    })?;
+            let next_name = match validated_name {
+                Some(ref name) => {
+                    let normalized_lower = name.to_lowercase();
+                    if guard.pipeline_tags.values().any(|other| {
+                        other.id != tag_id && other.name.to_lowercase() == normalized_lower
+                    }) {
+                        return Err(ServerError::Conflict(format!(
+                            "pipeline tag `{name}` already exists"
+                        )));
+                    }
+                    name.clone()
+                }
+                None => existing.name.clone(),
+            };
+            let next_color = req.color.unwrap_or(existing.color);
+            let updated = PipelineTag {
+                id: existing.id,
+                name: next_name,
+                color: next_color,
+                created_by: existing.created_by,
+                created_at: existing.created_at,
+            };
+            guard.pipeline_tags.insert(tag_id, updated.clone());
+            sync_pipelines_for_tag(guard, tag_id);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline_tag.update".to_owned(),
+                resource_kind: "pipeline_tag".to_owned(),
+                resource_id: tag_id.to_string(),
+                metadata: json!({
+                    "name": updated.name,
+                    "color": updated.color.as_str(),
+                }),
+            };
+            Ok((updated, audit_event))
+        })
+        .await
+    }
+
+    async fn delete_pipeline_tag(
+        &self,
+        actor: &AuthUser,
+        tag_id: Uuid,
+    ) -> Result<DeletePipelineTagResponse> {
+        self.audited_write(|guard| {
+            let existing =
+                guard
+                    .pipeline_tags
+                    .remove(&tag_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "pipeline_tag",
+                        id: tag_id.to_string(),
+                    })?;
+            let mut affected_pipeline_ids = Vec::new();
+            for (pipeline_id, assigned) in &mut guard.pipeline_tag_assignments {
+                if assigned.remove(&tag_id) {
+                    affected_pipeline_ids.push(*pipeline_id);
+                }
+            }
+            for pipeline_id in affected_pipeline_ids {
+                if let Some(pipeline) = guard.pipelines.get_mut(&pipeline_id) {
+                    pipeline.tags.retain(|t| t.id != tag_id);
+                }
+            }
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline_tag.delete".to_owned(),
+                resource_kind: "pipeline_tag".to_owned(),
+                resource_id: tag_id.to_string(),
+                metadata: json!({
+                    "name": existing.name,
+                    "color": existing.color.as_str(),
+                }),
+            };
+            Ok((
+                DeletePipelineTagResponse {
+                    tag_id,
+                    deleted: true,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {
         self.list_pipelines_filtered(PipelineListParams::default())
             .await
@@ -12822,6 +13062,7 @@ impl MetadataStore for InMemoryStore {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(str::to_lowercase);
+        let required_tag_ids: BTreeSet<Uuid> = params.tag_ids.into_iter().collect();
         let guard = self.read()?;
         Ok(guard
             .pipelines
@@ -12831,6 +13072,14 @@ impl MetadataStore for InMemoryStore {
                     && !p.name.to_lowercase().contains(needle)
                 {
                     return false;
+                }
+                if !required_tag_ids.is_empty() {
+                    let Some(assigned) = guard.pipeline_tag_assignments.get(&p.id) else {
+                        return false;
+                    };
+                    if !required_tag_ids.iter().all(|tid| assigned.contains(tid)) {
+                        return false;
+                    }
                 }
                 match params.schedule_status {
                     None => true,
@@ -12935,6 +13184,8 @@ impl MetadataStore for InMemoryStore {
                     req.destination_namespace_format,
                     req.destination_table_prefix,
                 )?;
+                let (assigned_tag_ids, resolved_tags) =
+                    validate_and_resolve_pipeline_tags(guard, &req.tag_ids)?;
 
                 let pipeline = Pipeline {
                     id: Uuid::new_v4(),
@@ -12972,10 +13223,16 @@ impl MetadataStore for InMemoryStore {
                     destination_namespace_format: naming.namespace_format,
                     destination_table_prefix: naming.table_prefix,
                     post_job_scripts: post_job_scripts.clone(),
+                    tags: resolved_tags,
                     created_by: actor.id(),
                     created_at: now,
                 };
                 guard.index_pipeline(&pipeline);
+                if !assigned_tag_ids.is_empty() {
+                    guard
+                        .pipeline_tag_assignments
+                        .insert(pipeline.id, assigned_tag_ids);
+                }
                 guard.pipelines.insert(pipeline.id, pipeline.clone());
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
@@ -13126,6 +13383,12 @@ impl MetadataStore for InMemoryStore {
                 true,
                 now,
             )?;
+            let next_tag_ids: Vec<Uuid> = match req.tag_ids {
+                Some(ref ids) => ids.clone(),
+                None => source.tags.iter().map(|t| t.id).collect(),
+            };
+            let (assigned_tag_ids, resolved_tags) =
+                validate_and_resolve_pipeline_tags(guard, &next_tag_ids)?;
 
             let pipeline = Pipeline {
                 id: Uuid::new_v4(),
@@ -13163,10 +13426,16 @@ impl MetadataStore for InMemoryStore {
                 destination_namespace_mode: naming.namespace_mode,
                 destination_namespace_format: naming.namespace_format,
                 destination_table_prefix: naming.table_prefix,
+                tags: resolved_tags,
                 created_by: actor.id(),
                 created_at: now,
             };
             guard.index_pipeline(&pipeline);
+            if !assigned_tag_ids.is_empty() {
+                guard
+                    .pipeline_tag_assignments
+                    .insert(pipeline.id, assigned_tag_ids);
+            }
             guard.pipelines.insert(pipeline.id, pipeline.clone());
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -13352,6 +13621,14 @@ impl MetadataStore for InMemoryStore {
                     Vec::new()
                 };
 
+                let (next_assigned_tag_ids, next_tags) = match req.tag_ids {
+                    Some(ref ids) => {
+                        let (set, tags) = validate_and_resolve_pipeline_tags(guard, ids)?;
+                        (Some(set), tags)
+                    }
+                    None => (None, existing.tags.clone()),
+                };
+
                 let cleared_to_manual = resolved_schedule.cron.is_none();
                 let clear_pending_freshness = cleared_to_manual
                     || !resolved_schedule.enabled
@@ -13412,9 +13689,17 @@ impl MetadataStore for InMemoryStore {
                     destination_namespace_format: naming.namespace_format,
                     destination_table_prefix: naming.table_prefix,
                     post_job_scripts: next_post_job_scripts,
+                    tags: next_tags,
                     created_by: existing.created_by,
                     created_at: existing.created_at,
                 };
+                if let Some(tag_set) = next_assigned_tag_ids {
+                    if tag_set.is_empty() {
+                        guard.pipeline_tag_assignments.remove(&updated.id);
+                    } else {
+                        guard.pipeline_tag_assignments.insert(updated.id, tag_set);
+                    }
+                }
                 guard.replace_pipeline(updated.clone());
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
@@ -13474,6 +13759,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             guard.pipelines.remove(&pipeline_id);
+            guard.pipeline_tag_assignments.remove(&pipeline_id);
             guard.unindex_pipeline(&existing);
             // Mirror SQL `ON DELETE SET NULL`: clear `pipeline_id` on historical runs and
             // drop the pipeline's secondary-index bucket while preserving the snapshotted
@@ -19170,6 +19456,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -20947,6 +21234,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -21024,6 +21312,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -22174,6 +22463,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -27189,6 +27479,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -29935,6 +30226,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -34851,6 +35143,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -34890,6 +35183,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: None,
                 },
             )
             .await
@@ -34979,6 +35273,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: None,
                 },
             )
             .await;
@@ -35192,6 +35487,7 @@ mod tests {
                             timeout_secs: 60,
                             on_failure: PostJobFailurePolicy::FailRun,
                         }],
+                        tag_ids: Vec::new(),
                     },
                 )
                 .await
@@ -35230,6 +35526,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     post_job_scripts: Vec::new(),
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -36142,6 +36439,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        tag_ids: Vec::new(),
                     },
                 )
                 .await
@@ -36265,6 +36563,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -36527,6 +36826,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -36554,6 +36854,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -38453,6 +38754,7 @@ mod tests {
                         timeout_secs: 30,
                         on_failure: PostJobFailurePolicy::FailRun,
                     }],
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -38791,6 +39093,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     post_job_scripts: Vec::new(),
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -40177,6 +40480,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -40237,6 +40541,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: None,
                 },
             )
             .await

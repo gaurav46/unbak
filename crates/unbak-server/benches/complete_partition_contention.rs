@@ -162,6 +162,7 @@ async fn setup_multi_table_pipeline(
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                tag_ids: Vec::new(),
             },
         )
         .await

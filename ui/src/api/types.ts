@@ -120,6 +120,10 @@ export type PolicySubsetEstimateResponse = Schemas['PolicySubsetEstimateResponse
 export type ApprovalRecord = Schemas['ApprovalRecord'];
 export type ApprovalDecisionRequest = Schemas['ApprovalDecisionRequest'];
 
+export type PipelineTagColor = Schemas['PipelineTagColor'];
+export type PipelineTag = Schemas['PipelineTag'];
+export type CreatePipelineTagRequest = Schemas['CreatePipelineTagRequest'];
+export type UpdatePipelineTagRequest = Schemas['UpdatePipelineTagRequest'];
 export type Pipeline = Schemas['Pipeline'];
 export type DestinationNamespaceMode = Schemas['DestinationNamespaceMode'];
 export type RunDestinationTarget = Schemas['RunDestinationTarget'];

@@ -41,6 +41,14 @@ import {
   X,
 } from 'lucide-react';
 import { ApiClientError, apiCall, errorMessage } from '../api/client';
+import {
+  computePipelineTagUsageCounts,
+  InlinePipelineTagPicker,
+  ManagePipelineTagsModal,
+  PipelineTagPill,
+  PipelineTagSelector,
+  PipelineTagsFilterPopover,
+} from '../components/PipelineTagControls';
 import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { VirtualizedList } from '../components/VirtualizedList';
@@ -55,6 +63,7 @@ import {
   useDeletePipeline,
   useDryRunPipeline,
   usePipelines,
+  usePipelineTags,
   usePolicies,
   usePolicyVersion,
   usePolicyVersionSummaries,
@@ -340,6 +349,11 @@ export function PipelinesRunsScreen({
   const [pipelineScheduleFilter, setPipelineScheduleFilter] = useState<PipelineScheduleStatus | ''>(
     '',
   );
+  const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
+  const [manageTagsOpen, setManageTagsOpen] = useState(false);
+  const [pendingTagPipelineIds, setPendingTagPipelineIds] = useState<ReadonlySet<string>>(
+    () => new Set(),
+  );
   const [selectedPipelineIds, setSelectedPipelineIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -356,17 +370,28 @@ export function PipelinesRunsScreen({
   } | null>(null);
 
   const allPipelinesQuery = usePipelines(canReadCatalog);
-  const pipelines = allPipelinesQuery.data ?? [];
+  const pipelines = useMemo(() => allPipelinesQuery.data ?? [], [allPipelinesQuery.data]);
+  const pipelineTagsQuery = usePipelineTags(canReadCatalog);
+  const workspaceTags = useMemo(() => pipelineTagsQuery.data ?? [], [pipelineTagsQuery.data]);
+  const effectiveSelectedTagIds = useMemo(() => {
+    if (!pipelineTagsQuery.isSuccess || selectedTagIds.length === 0) return selectedTagIds;
+    const validIds = new Set(workspaceTags.map((t) => t.id));
+    return selectedTagIds.filter((id) => validIds.has(id));
+  }, [pipelineTagsQuery.isSuccess, selectedTagIds, workspaceTags]);
+  const tagUsageCounts = useMemo(() => computePipelineTagUsageCounts(pipelines), [pipelines]);
   const filteredPipelinesQuery = usePipelines({
     enabled: canReadCatalog,
     q: debouncedPipelineSearch || undefined,
     schedule_status: pipelineScheduleFilter || undefined,
+    tag_ids: effectiveSelectedTagIds.length > 0 ? effectiveSelectedTagIds : undefined,
   });
   const filteredPipelines = useMemo(
     () => filteredPipelinesQuery.data ?? [],
     [filteredPipelinesQuery.data],
   );
-  const hasPipelineFilters = Boolean(trimmedPipelineSearch || pipelineScheduleFilter);
+  const hasPipelineFilters = Boolean(
+    trimmedPipelineSearch || pipelineScheduleFilter || effectiveSelectedTagIds.length > 0,
+  );
   const visiblePipelineIds = useMemo(
     () => new Set(filteredPipelines.map((pipe) => pipe.id)),
     [filteredPipelines],
@@ -413,6 +438,7 @@ export function PipelinesRunsScreen({
   const dryRun = useDryRunPipeline();
   const startRun = useStartRun();
   const deletePipeline = useDeletePipeline();
+  const updatePipelineTags = useUpdatePipeline();
   const updateSchedule = useUpdatePipelineSchedule();
   const bulkSchedule = useBulkUpdatePipelineSchedule();
   const announce = useLiveAnnounce();
@@ -789,6 +815,28 @@ export function PipelinesRunsScreen({
     );
   };
 
+  const handleToggleTagFilter = (tagId: string) => {
+    setSelectedTagIds((prev) =>
+      prev.includes(tagId) ? prev.filter((id) => id !== tagId) : [...prev, tagId],
+    );
+  };
+
+  const handleSavePipelineTags = async (pipelineId: string, nextTagIds: string[]) => {
+    setPendingTagPipelineIds((prev) => new Set(prev).add(pipelineId));
+    try {
+      await updatePipelineTags.mutateAsync({
+        pipelineId,
+        body: { tag_ids: nextTagIds },
+      });
+    } finally {
+      setPendingTagPipelineIds((prev) => {
+        const next = new Set(prev);
+        next.delete(pipelineId);
+        return next;
+      });
+    }
+  };
+
   const handleToggleSchedule = (pipeline: Pipeline) => {
     setActionError(null);
     setPendingScheduleIds((prev) => new Set(prev).add(pipeline.id));
@@ -1019,6 +1067,15 @@ export function PipelinesRunsScreen({
                     <option value="paused">Paused schedules</option>
                     <option value="manual">Manual schedules</option>
                   </Select>
+                  <PipelineTagsFilterPopover
+                    tags={workspaceTags}
+                    selectedTagIds={effectiveSelectedTagIds}
+                    usageCounts={tagUsageCounts}
+                    canManage={canCreate}
+                    onToggleTag={handleToggleTagFilter}
+                    onClear={() => setSelectedTagIds([])}
+                    onOpenManage={() => setManageTagsOpen(true)}
+                  />
                   <ActionButton
                     {...triggerProps}
                     disabled={!canCreate}
@@ -1090,6 +1147,8 @@ export function PipelinesRunsScreen({
                   <CreatePipelineForm
                     initialPolicyId={selectedPolicyId}
                     hasApprover={governanceReadiness.hasApprover}
+                    workspaceTags={workspaceTags}
+                    onOpenManageTags={canCreate ? () => setManageTagsOpen(true) : undefined}
                     onNavigate={onNavigate}
                     onSelectScreen={onSelectScreen}
                     onDone={() => setShowCreate(false)}
@@ -1200,13 +1259,14 @@ export function PipelinesRunsScreen({
               <EmptyState
                 icon={Search}
                 title="No matching pipelines"
-                description="No pipelines match the current search text or schedule status filter."
+                description="No pipelines match the current search text, schedule status, or tag filters."
                 action={{
                   label: 'Clear Filters',
                   onClick: () => {
                     armFilterClearFocus();
                     setPipelineSearch('');
                     setPipelineScheduleFilter('');
+                    setSelectedTagIds([]);
                   },
                   variant: 'outlined',
                 }}
@@ -1480,6 +1540,26 @@ export function PipelinesRunsScreen({
                                     </>
                                   )}
                                 </div>
+                                <div
+                                  data-testid={`pipeline-tags-row-${pipe.id}`}
+                                  className="flex flex-wrap items-center gap-1.5 pt-0.5"
+                                >
+                                  {(pipe.tags ?? []).map((tag) => (
+                                    <PipelineTagPill key={tag.id} tag={tag} />
+                                  ))}
+                                  <InlinePipelineTagPicker
+                                    pipelineId={pipe.id}
+                                    pipelineName={pipe.name}
+                                    assignedTags={pipe.tags ?? []}
+                                    workspaceTags={workspaceTags}
+                                    canManage={canCreate}
+                                    isUpdating={pendingTagPipelineIds.has(pipe.id)}
+                                    onSaveTagIds={(nextTagIds) =>
+                                      handleSavePipelineTags(pipe.id, nextTagIds)
+                                    }
+                                    onOpenManage={() => setManageTagsOpen(true)}
+                                  />
+                                </div>
                                 {pipe.pending_freshness_discovery_job_id && (
                                   <PendingFreshnessBanner
                                     pipelineId={pipe.id}
@@ -1667,6 +1747,10 @@ export function PipelinesRunsScreen({
                               <EditPipelineForm
                                 key={pipe.id}
                                 pipeline={pipe}
+                                workspaceTags={workspaceTags}
+                                onOpenManageTags={
+                                  canCreate ? () => setManageTagsOpen(true) : undefined
+                                }
                                 onDone={() => setEditingPipelineId(null)}
                               />
                             </div>
@@ -2156,11 +2240,20 @@ export function PipelinesRunsScreen({
       <ClonePipelineModal
         key={cloneSource ? `clone-${cloneSource.id}` : 'clone-closed'}
         source={cloneSource}
+        workspaceTags={workspaceTags}
+        onOpenManageTags={canCreate ? () => setManageTagsOpen(true) : undefined}
         onClose={() => setCloneSource(null)}
         onCloned={(created) => {
           setCloneSource(null);
           announce(`Cloned pipeline "${created.name}".`);
         }}
+      />
+
+      <ManagePipelineTagsModal
+        open={manageTagsOpen}
+        tags={workspaceTags}
+        usageCounts={tagUsageCounts}
+        onClose={() => setManageTagsOpen(false)}
       />
 
       <RunOptionsModal
@@ -2996,10 +3089,14 @@ function ScheduleEditorFields({
 
 function ClonePipelineModal({
   source,
+  workspaceTags,
+  onOpenManageTags,
   onClose,
   onCloned,
 }: {
   source: Pipeline | null;
+  workspaceTags: readonly Pipeline['tags'][number][];
+  onOpenManageTags?: () => void;
   onClose: () => void;
   onCloned: (created: Pipeline) => void;
 }) {
@@ -3036,6 +3133,7 @@ function ClonePipelineModal({
     format: source?.destination_namespace_format ?? '',
     tablePrefix: source?.destination_table_prefix ?? '',
   }));
+  const [tagIds, setTagIds] = useState<string[]>(() => (source?.tags ?? []).map((t) => t.id));
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -3148,6 +3246,7 @@ function ClonePipelineModal({
           destination_namespace_format:
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
+          tag_ids: tagIds,
         },
       },
       {
@@ -3413,6 +3512,17 @@ function ClonePipelineModal({
           />
         </div>
 
+        <div className="sm:col-span-2">
+          <PipelineTagSelector
+            idPrefix="clone-pipeline"
+            tags={workspaceTags}
+            selectedTagIds={tagIds}
+            onChange={setTagIds}
+            onOpenManage={onOpenManageTags}
+            disabled={clonePipeline.isPending}
+          />
+        </div>
+
         <div className="flex items-start gap-2 sm:col-span-2">
           <input
             id="clone-pipeline-schedule-enabled"
@@ -3436,7 +3546,17 @@ function ClonePipelineModal({
   );
 }
 
-function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: () => void }) {
+function EditPipelineForm({
+  pipeline,
+  workspaceTags,
+  onOpenManageTags,
+  onDone,
+}: {
+  pipeline: Pipeline;
+  workspaceTags: readonly Pipeline['tags'][number][];
+  onOpenManageTags?: () => void;
+  onDone: () => void;
+}) {
   const update = useUpdatePipeline();
   const approvedVersionsQuery = usePolicyVersionSummaries(pipeline.policy_id, 'approved');
   const approvedVersions = approvedVersionsQuery.data ?? [];
@@ -3467,6 +3587,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>(() =>
     postJobScriptsToDrafts(pipeline.post_job_scripts ?? []),
   );
+  const [tagIds, setTagIds] = useState<string[]>(() => (pipeline.tags ?? []).map((t) => t.id));
   const [postJobValidation, setPostJobValidation] = useState<PostJobScriptsValidationResult | null>(
     null,
   );
@@ -3588,6 +3709,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
+          tag_ids: tagIds,
         },
       },
       {
@@ -3732,6 +3854,16 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
             disabled={update.isPending}
             validation={postJobValidation}
             focusRequest={postJobFocusRequest}
+          />
+        </div>
+        <div className="sm:col-span-2">
+          <PipelineTagSelector
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            tags={workspaceTags}
+            selectedTagIds={tagIds}
+            onChange={setTagIds}
+            onOpenManage={onOpenManageTags}
+            disabled={update.isPending}
           />
         </div>
       </div>
@@ -4200,12 +4332,16 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
 function CreatePipelineForm({
   initialPolicyId = null,
   hasApprover,
+  workspaceTags,
+  onOpenManageTags,
   onNavigate,
   onSelectScreen,
   onDone,
 }: {
   initialPolicyId?: string | null;
   hasApprover?: boolean;
+  workspaceTags: readonly Pipeline['tags'][number][];
+  onOpenManageTags?: () => void;
   onNavigate?: (route: AppRoute) => boolean;
   onSelectScreen?: (screen: ScreenId) => void;
   onDone: () => void;
@@ -4249,6 +4385,7 @@ function CreatePipelineForm({
   const [namingFormat, setNamingFormat] = useState('');
   const [tablePrefix, setTablePrefix] = useState('');
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>([]);
+  const [tagIds, setTagIds] = useState<string[]>([]);
   const [postJobValidation, setPostJobValidation] = useState<PostJobScriptsValidationResult | null>(
     null,
   );
@@ -4394,6 +4531,7 @@ function CreatePipelineForm({
           namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
         destination_table_prefix: namingDraft.tablePrefix.trim() || null,
         post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
+        ...(tagIds.length > 0 ? { tag_ids: tagIds } : {}),
       },
       { onSuccess: onDone, onError: (err) => setError(errorMessage(err)) },
     );
@@ -4680,6 +4818,16 @@ function CreatePipelineForm({
           disabled={create.isPending}
           validation={postJobValidation}
           focusRequest={postJobFocusRequest}
+        />
+      </div>
+      <div className="sm:col-span-2">
+        <PipelineTagSelector
+          idPrefix="create-pipeline"
+          tags={workspaceTags}
+          selectedTagIds={tagIds}
+          onChange={setTagIds}
+          onOpenManage={onOpenManageTags}
+          disabled={create.isPending}
         />
       </div>
       <p className="sm:col-span-2 text-slate-500">

@@ -50,6 +50,7 @@ import type {
   CreateConnectionRequest,
   CreateNotificationChannelRequest,
   CreatePipelineRequest,
+  CreatePipelineTagRequest,
   CreatePolicyRequest,
   CreatePolicyVersionRequest,
   CreateRoleRequest,
@@ -70,6 +71,8 @@ import type {
   PipelineSyncRunPoint,
   PipelineSyncSummaryResponse,
   PipelineTableFreshness,
+  PipelineTag,
+  PipelineTagColor,
   PolicyColumnRule,
   TableSyncStatus,
   PolicyDefinition,
@@ -128,6 +131,7 @@ import type {
   UpdateNotificationChannelRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
+  UpdatePipelineTagRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
   UpdateSecretRequest,
@@ -734,6 +738,25 @@ function validateMockRulePack(
       throw badRequest(`rule \`${id}\`: invalid regex pattern: ${msg}`);
     }
   }
+}
+
+function resolveMockPipelineTags(mockState: MockState, tagIds: readonly string[]): PipelineTag[] {
+  const uniqueIds = Array.from(new Set(tagIds));
+  if (uniqueIds.length > 10) {
+    throw validation('a pipeline can have at most 10 tags');
+  }
+  const resolved: PipelineTag[] = [];
+  for (const id of uniqueIds) {
+    const found = mockState.pipelineTags.find((t) => t.id === id);
+    if (!found) {
+      throw notFound('pipeline_tag', id);
+    }
+    resolved.push({ ...found });
+  }
+  resolved.sort(
+    (a, b) => a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.id.localeCompare(b.id),
+  );
+  return resolved;
 }
 
 function filterMockAuditEntries(url: URL) {
@@ -7379,13 +7402,161 @@ export const handlers: HttpHandler[] = [
   ),
 
   // --- pipelines and runs ---------------------------------------------------------------------
+  route('get', '/pipeline-tags', ({ caller }) => {
+    requirePermission(caller, 'catalog:read');
+    return [...state.pipelineTags].sort(
+      (a, b) =>
+        a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.id.localeCompare(b.id),
+    );
+  }),
+  route(
+    'post',
+    '/pipeline-tags',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'pipelines:manage');
+      const body = await jsonBody<CreatePipelineTagRequest>(request);
+      const trimmedName = body.name?.trim() ?? '';
+      if (!trimmedName) throw validation('pipeline tag name must be non-empty');
+      if (trimmedName.length > 40) {
+        throw validation('pipeline tag name must be at most 40 characters');
+      }
+      const allowedColors: readonly PipelineTagColor[] = [
+        'blue',
+        'purple',
+        'emerald',
+        'amber',
+        'rose',
+        'slate',
+      ];
+      if (!allowedColors.includes(body.color)) {
+        throw validation('invalid pipeline tag color');
+      }
+      const lower = trimmedName.toLowerCase();
+      if (state.pipelineTags.some((t) => t.name.toLowerCase() === lower)) {
+        throw conflict(`pipeline tag \`${trimmedName}\` already exists`);
+      }
+      const created: PipelineTag = {
+        id: nextMockId(MOCK_ID_KIND.pipelineTag),
+        name: trimmedName,
+        color: body.color,
+        created_by: caller.id,
+        created_at: new Date().toISOString(),
+      };
+      state.pipelineTags.push(created);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'pipeline_tag.create',
+        resource_kind: 'pipeline_tag',
+        resource_id: created.id,
+        metadata: { name: created.name, color: created.color },
+      });
+      emitMockEvent(caller, {
+        kind: 'pipeline_updated',
+        resourceKind: 'pipeline_tag',
+        resourceId: created.id,
+        summary: `${caller.username} created pipeline tag "${created.name}"`,
+        severity: 'success',
+      });
+      return created;
+    },
+    { status: 201 },
+  ),
+  route('patch', '/pipeline-tags/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const tagId = params.id ?? '';
+    const existing = state.pipelineTags.find((t) => t.id === tagId);
+    if (!existing) throw notFound('pipeline_tag', tagId);
+    const body = await jsonBody<UpdatePipelineTagRequest>(request);
+    if (body.name !== undefined) {
+      const trimmed = body.name.trim();
+      if (!trimmed) throw validation('pipeline tag name must be non-empty');
+      if (trimmed.length > 40) {
+        throw validation('pipeline tag name must be at most 40 characters');
+      }
+      const lower = trimmed.toLowerCase();
+      if (state.pipelineTags.some((t) => t.id !== tagId && t.name.toLowerCase() === lower)) {
+        throw conflict(`pipeline tag \`${trimmed}\` already exists`);
+      }
+      existing.name = trimmed;
+    }
+    if (body.color !== undefined) {
+      existing.color = body.color;
+    }
+    for (const pipe of state.pipelines) {
+      if (pipe.tags.some((t) => t.id === tagId)) {
+        pipe.tags = pipe.tags
+          .map((t) => (t.id === tagId ? { ...existing } : t))
+          .sort(
+            (a, b) =>
+              a.name.toLowerCase().localeCompare(b.name.toLowerCase()) || a.id.localeCompare(b.id),
+          );
+      }
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline_tag.update',
+      resource_kind: 'pipeline_tag',
+      resource_id: existing.id,
+      metadata: { name: existing.name, color: existing.color },
+    });
+    emitMockEvent(caller, {
+      kind: 'pipeline_updated',
+      resourceKind: 'pipeline_tag',
+      resourceId: existing.id,
+      summary: `${caller.username} updated pipeline tag "${existing.name}"`,
+      severity: 'info',
+    });
+    return { ...existing };
+  }),
+  route('delete', '/pipeline-tags/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const tagId = params.id ?? '';
+    const idx = state.pipelineTags.findIndex((t) => t.id === tagId);
+    const removed = idx === -1 ? undefined : state.pipelineTags[idx];
+    if (!removed) throw notFound('pipeline_tag', tagId);
+    state.pipelineTags.splice(idx, 1);
+    for (const pipe of state.pipelines) {
+      pipe.tags = pipe.tags.filter((t) => t.id !== tagId);
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline_tag.delete',
+      resource_kind: 'pipeline_tag',
+      resource_id: tagId,
+      metadata: { name: removed.name, color: removed.color },
+    });
+    emitMockEvent(caller, {
+      kind: 'pipeline_updated',
+      resourceKind: 'pipeline_tag',
+      resourceId: tagId,
+      summary: `${caller.username} deleted pipeline tag "${removed.name}"`,
+      severity: 'warning',
+    });
+    return { tag_id: tagId, deleted: true };
+  }),
   route('get', '/pipelines', ({ request, caller }) => {
     requirePermission(caller, 'catalog:read');
     const url = new URL(request.url);
     const q = url.searchParams.get('q')?.trim().toLowerCase() ?? '';
     const scheduleStatus = url.searchParams.get('schedule_status') as PipelineScheduleStatus | null;
+    const rawTagIds = url.searchParams.get('tag_ids') ?? '';
+    const requiredTagIds = Array.from(
+      new Set(
+        rawTagIds
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean),
+      ),
+    );
     return state.pipelines.filter((p) => {
       if (q && !p.name.toLowerCase().includes(q)) return false;
+      if (requiredTagIds.length > 0) {
+        const assigned = new Set(p.tags.map((t) => t.id));
+        if (!requiredTagIds.every((id) => assigned.has(id))) return false;
+      }
       if (scheduleStatus === 'active') return Boolean(p.schedule_cron && p.schedule_enabled);
       if (scheduleStatus === 'paused') return Boolean(p.schedule_cron && !p.schedule_enabled);
       if (scheduleStatus === 'manual') return !p.schedule_cron;
@@ -7673,6 +7844,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,
+        tags: resolveMockPipelineTags(state, body.tag_ids ?? source.tags.map((t) => t.id)),
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -7831,6 +8003,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_mode: destMode,
         destination_namespace_format: destFormat,
         destination_table_prefix: destPrefix,
+        tags: resolveMockPipelineTags(state, body.tag_ids ?? []),
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -8049,6 +8222,9 @@ export const handlers: HttpHandler[] = [
     existing.destination_namespace_mode = nextDestMode;
     existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
     existing.destination_table_prefix = nextDestPrefix;
+    if (body.tag_ids !== undefined) {
+      existing.tags = resolveMockPipelineTags(state, body.tag_ids);
+    }
 
     await appendMockAuditEntry(state, {
       actor_id: caller.id,

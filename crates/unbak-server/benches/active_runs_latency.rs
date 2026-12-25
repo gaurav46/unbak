@@ -140,6 +140,7 @@ async fn run_benchmark() {
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                tag_ids: Vec::new(),
             },
         )
         .await
@@ -326,6 +327,7 @@ async fn run_benchmark() {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        tag_ids: None,
                     },
                 )
                 .await
