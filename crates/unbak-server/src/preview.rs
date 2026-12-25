@@ -1013,7 +1013,8 @@ fn resolve_source_table_rows<'a>(
             let capped_len = rows_ref.len().min(MAX_PREVIEW_ROWS);
             let slice = &rows_ref[..capped_len];
             let skip_remask = use_unmasked && cached.source == PreviewSampleSource::CatalogUnmasked;
-            if skip_remask || !table_rows_need_masking(cols_ref, slice, &ctx.catalog_classifications)
+            if skip_remask
+                || !table_rows_need_masking(cols_ref, slice, &ctx.catalog_classifications)
             {
                 return ResolvedSourceRows::Borrowed {
                     source: cached.source,
@@ -4818,7 +4819,7 @@ mod tests {
             row_aligned_ctx
                 .table_rows
                 .as_ref()
-                .is_some_and(|t| !t.rows.expose_secret().is_empty()),
+                .is_some_and(|t| !t.rows().is_empty()),
             "row_aligned_ctx must route through execute_row_aligned_preview"
         );
 
@@ -4855,9 +4856,9 @@ mod tests {
             PreviewSampleSource::CatalogMasked,
             Arc::new(StoredTableSampleRows {
                 columns: vec![column.to_owned()],
-            rows: Sensitive::new(Zeroizing::new(
-                values.iter().map(|v| vec![Some((*v).to_owned())]).collect(),
-            )),
+                rows: Sensitive::new(Zeroizing::new(
+                    values.iter().map(|v| vec![Some((*v).to_owned())]).collect(),
+                )),
             }),
         ));
         ctx
@@ -5343,13 +5344,13 @@ mod tests {
             PreviewSampleSource::CatalogMasked,
             Arc::new(StoredTableSampleRows {
                 columns: vec![
-                "patient_id".to_owned(),
-                "custom_note".to_owned(),
-                "unflagged_note".to_owned(),
-                "api_credential".to_owned(),
-                "clinical_note".to_owned(),
-            ],
-            rows: Sensitive::new(Zeroizing::new(raw_rows)),
+                    "patient_id".to_owned(),
+                    "custom_note".to_owned(),
+                    "unflagged_note".to_owned(),
+                    "api_credential".to_owned(),
+                    "clinical_note".to_owned(),
+                ],
+                rows: Sensitive::new(Zeroizing::new(raw_rows)),
             }),
         ));
 
@@ -5447,6 +5448,7 @@ mod tests {
                 );
             }
         }
+    }
 
     #[test]
     fn validate_preview_request_distinguishes_row_filter_errors_from_rule_validation() {
@@ -5557,9 +5559,9 @@ mod tests {
         let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
         let columns: Vec<String> = (0..64).map(|c| format!("col_{c:02}")).collect();
         let rows: Vec<Vec<Option<String>>> = (0..(MAX_PREVIEW_ROWS + 5))
-            .map(|r| {
+            .map(|_| {
                 (0..64)
-                    .map(|c| Some("<redacted:12 chars>".to_owned()))
+                    .map(|_| Some("<redacted:12 chars>".to_owned()))
                     .collect()
             })
             .collect();

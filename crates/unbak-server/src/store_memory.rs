@@ -41782,13 +41782,13 @@ mod tests {
             let mut guard = store.write().expect("write store");
             guard.table_masked_samples.insert(
                 (snap.id, "dbo.patients".to_owned()),
-                Arc::new(StoredTableSampleRows {
+                Arc::new(crate::preview::StoredTableSampleRows {
                     columns: vec!["id".to_owned(), "custom_note".to_owned()],
                     rows: Sensitive::new(Zeroizing::new(vec![vec![
                         Some("1001".to_owned()),
                         Some("SYNTH-PHI-001".to_owned()),
                     ]])),
-                })
+                }),
             );
         }
 
@@ -42146,7 +42146,11 @@ mod tests {
         assert_eq!(unmasked_cached.source, PreviewSampleSource::CatalogUnmasked);
         assert_eq!(
             unmasked_cached.columns(),
-            &["patient_id".to_owned(), "ssn".to_owned(), "state".to_owned()],
+            &[
+                "patient_id".to_owned(),
+                "ssn".to_owned(),
+                "state".to_owned()
+            ],
             "unmasked preview must project strictly to all accessed columns (including row_filter)"
         );
         let _ = stored_unmasked;
