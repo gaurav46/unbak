@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import email.message
+import io
 import sys
 import unittest
 import urllib.error
@@ -255,7 +257,7 @@ class PruneMainCachesTest(unittest.TestCase):
                 )
             return 204
 
-        plan, deleted_ids, warnings = prune_main_caches.prune_main_caches(
+        plan, deleted_ids, warnings, errors = prune_main_caches.prune_main_caches(
             repo="gaurav46/unbak",
             token="tok",
             fetcher=fake_fetch,
@@ -265,6 +267,159 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertEqual(set(deleted_ids), {1, 20})
         self.assertEqual(len(delete_calls), 3)
         self.assertTrue(any("404" in w for w in warnings))
+        self.assertEqual(errors, [])
+
+    def test_main_fails_on_non_404_http_errors_and_continues_deleting(self) -> None:
+        for status_code, reason in ((403, "Forbidden"), (429, "Too Many Requests"), (500, "Internal Server Error")):
+            with self.subTest(status_code=status_code):
+                delete_calls: list[str] = []
+
+                def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+                    if "/actions/caches?" in url:
+                        return {
+                            "total_count": 4,
+                            "actions_caches": [
+                                _make_cache(1, "v0-rust-rust-workspace-1", "2026-12-23T10:00:00Z"),
+                                _make_cache(2, "v0-rust-rust-workspace-2", "2026-12-23T11:00:00Z"),
+                                _make_cache(3, "v0-rust-rust-workspace-3", "2026-12-23T12:00:00Z"),
+                                _make_cache(4, "v0-rust-rust-workspace-4", "2026-12-23T13:00:00Z"),
+                            ],
+                        }
+                    raise AssertionError(f"unexpected GET {url}")
+
+                def fake_delete(
+                    url: str,
+                    _token: str,
+                    _timeout: int,
+                    code: int = status_code,
+                    msg: str = reason,
+                ) -> int:
+                    delete_calls.append(url)
+                    if url.endswith("/2"):
+                        raise urllib.error.HTTPError(
+                            url, code, msg, email.message.Message(), None
+                        )
+                    return 204
+
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc = prune_main_caches.main(
+                        [],
+                        env={
+                            "GITHUB_REPOSITORY": "gaurav46/unbak",
+                            "GITHUB_TOKEN": "tok",
+                        },
+                        fetcher=fake_fetch,
+                        deleter=fake_delete,
+                    )
+
+                output = stdout.getvalue()
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(delete_calls), 2)
+                self.assertTrue(any(u.endswith("/1") for u in delete_calls))
+                self.assertTrue(any(u.endswith("/2") for u in delete_calls))
+                self.assertIn(
+                    f"::error::Failed to delete cache id=2 (v0-rust-rust-workspace-2): HTTP {status_code}.",
+                    output,
+                )
+                self.assertIn("deleted=1 failed=1", output)
+
+    def test_main_fails_on_url_error_and_timeout_and_continues_deleting(self) -> None:
+        cases: list[tuple[str, Exception, str]] = [
+            ("URLError", urllib.error.URLError("connection reset"), "connection reset"),
+            ("TimeoutError", TimeoutError("timed out"), "timed out"),
+        ]
+        for label, exc, expected_snippet in cases:
+            with self.subTest(error=label):
+                delete_calls: list[str] = []
+
+                def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+                    if "/actions/caches?" in url:
+                        return {
+                            "total_count": 4,
+                            "actions_caches": [
+                                _make_cache(1, "v0-rust-rust-workspace-1", "2026-12-23T10:00:00Z"),
+                                _make_cache(2, "v0-rust-rust-workspace-2", "2026-12-23T11:00:00Z"),
+                                _make_cache(3, "v0-rust-rust-workspace-3", "2026-12-23T12:00:00Z"),
+                                _make_cache(4, "v0-rust-rust-workspace-4", "2026-12-23T13:00:00Z"),
+                            ],
+                        }
+                    raise AssertionError(f"unexpected GET {url}")
+
+                def fake_delete(
+                    url: str,
+                    _token: str,
+                    _timeout: int,
+                    err: Exception = exc,
+                ) -> int:
+                    delete_calls.append(url)
+                    if url.endswith("/2"):
+                        raise err
+                    return 204
+
+                stdout = io.StringIO()
+                with contextlib.redirect_stdout(stdout):
+                    rc = prune_main_caches.main(
+                        [],
+                        env={
+                            "GITHUB_REPOSITORY": "gaurav46/unbak",
+                            "GITHUB_TOKEN": "tok",
+                        },
+                        fetcher=fake_fetch,
+                        deleter=fake_delete,
+                    )
+
+                output = stdout.getvalue()
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(delete_calls), 2)
+                self.assertTrue(any(u.endswith("/1") for u in delete_calls))
+                self.assertTrue(any(u.endswith("/2") for u in delete_calls))
+                self.assertIn("::error::Failed to delete cache id=2 (v0-rust-rust-workspace-2):", output)
+                self.assertIn(expected_snippet, output)
+                self.assertIn("deleted=1 failed=1", output)
+
+    def test_main_returns_zero_on_http_404_during_delete(self) -> None:
+        delete_calls: list[str] = []
+
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            if "/actions/caches?" in url:
+                return {
+                    "total_count": 4,
+                    "actions_caches": [
+                        _make_cache(1, "v0-rust-rust-workspace-1", "2026-12-23T10:00:00Z"),
+                        _make_cache(2, "v0-rust-rust-workspace-2", "2026-12-23T11:00:00Z"),
+                        _make_cache(3, "v0-rust-rust-workspace-3", "2026-12-23T12:00:00Z"),
+                        _make_cache(4, "v0-rust-rust-workspace-4", "2026-12-23T13:00:00Z"),
+                    ],
+                }
+            raise AssertionError(f"unexpected GET {url}")
+
+        def fake_delete(url: str, _token: str, _timeout: int) -> int:
+            delete_calls.append(url)
+            if url.endswith("/2"):
+                raise urllib.error.HTTPError(
+                    url, 404, "Not Found", email.message.Message(), None
+                )
+            return 204
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc = prune_main_caches.main(
+                [],
+                env={
+                    "GITHUB_REPOSITORY": "gaurav46/unbak",
+                    "GITHUB_TOKEN": "tok",
+                },
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+
+        output = stdout.getvalue()
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(delete_calls), 2)
+        self.assertIn("::warning::Cache id=2 (v0-rust-rust-workspace-2) already deleted (HTTP 404).", output)
+        self.assertNotIn("::error::", output)
+        self.assertIn("deleted=1 failed=0", output)
 
 
 class CachePruneWorkflowContractTest(unittest.TestCase):
