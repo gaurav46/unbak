@@ -57,6 +57,7 @@ services:
       - ../migrations/0022_pipeline_pre_run_freshness.up.sql:/docker-entrypoint-initdb.d/0022_pipeline_pre_run_freshness.up.sql:ro
       - ../migrations/0023_pipeline_destination_naming.up.sql:/docker-entrypoint-initdb.d/0023_pipeline_destination_naming.up.sql:ro
       - ../migrations/0024_pipeline_tags.up.sql:/docker-entrypoint-initdb.d/0024_pipeline_tags.up.sql:ro
+      - ../migrations/0025_run_stage_timeline.up.sql:/docker-entrypoint-initdb.d/0025_run_stage_timeline.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s

@@ -254,6 +254,14 @@ pub const MIGRATION_0024_UP: &str = include_str!("../../../migrations/0024_pipel
 pub const MIGRATION_0024_DOWN: &str =
     include_str!("../../../migrations/0024_pipeline_tags.down.sql");
 
+/// Embedded SQL for `migrations/0025_run_stage_timeline.up.sql`.
+pub const MIGRATION_0025_UP: &str =
+    include_str!("../../../migrations/0025_run_stage_timeline.up.sql");
+
+/// Embedded SQL for `migrations/0025_run_stage_timeline.down.sql`.
+pub const MIGRATION_0025_DOWN: &str =
+    include_str!("../../../migrations/0025_run_stage_timeline.down.sql");
+
 /// List all workspace-managed pipeline tags in deterministic case-insensitive name order.
 pub const LIST_PIPELINE_TAGS_SQL: &str = r#"
 SELECT id, name, color, created_by, created_at
@@ -1263,6 +1271,18 @@ mod tests {
         assert!(MIGRATION_0024_UP.contains("ON DELETE CASCADE"));
         assert!(MIGRATION_0024_DOWN.contains("DROP TABLE IF EXISTS pipeline_tag_assignments;"));
         assert!(MIGRATION_0024_DOWN.contains("DROP TABLE IF EXISTS pipeline_tags;"));
+
+        // Migration 0025: stage timeline timestamps, wave order, and bounded attempt history.
+        assert!(MIGRATION_0025_UP.contains("ADD COLUMN IF NOT EXISTS commit_started_at"));
+        assert!(MIGRATION_0025_UP.contains("ADD COLUMN IF NOT EXISTS commit_finished_at"));
+        assert!(MIGRATION_0025_UP.contains("ADD COLUMN IF NOT EXISTS post_job_started_at"));
+        assert!(MIGRATION_0025_UP.contains("ADD COLUMN IF NOT EXISTS wave_order"));
+        assert!(MIGRATION_0025_UP.contains("ADD COLUMN IF NOT EXISTS wave_index"));
+        assert!(MIGRATION_0025_UP.contains("ADD COLUMN IF NOT EXISTS attempt_history"));
+        assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS attempt_history"));
+        assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS wave_index"));
+        assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS wave_order"));
+        assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS commit_started_at"));
     }
 
     #[test]
