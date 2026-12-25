@@ -42,8 +42,10 @@ use unbak_server::probes::{
     validate_tunneled_target_host_classified,
 };
 use unbak_server::store::{
-    ParsedSshTunnelConfig, connector_supports_ssh_tunnel, is_allowed_ssh_tunnel_secret_purpose,
-    is_valid_object_store_bucket, parse_ssh_tunnel_config,
+    ParsedAzureUri, ParsedSshTunnelConfig, connector_supports_ssh_tunnel,
+    is_allowed_ssh_tunnel_secret_purpose, is_azure_object_store_scheme,
+    is_valid_object_store_bucket, parse_azure_uri, parse_ssh_tunnel_config,
+    resolve_azure_account_name,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -2579,22 +2581,58 @@ async fn probe_object_store_list(
         return Err(object_store_http_error("GCS", status.as_u16()));
     }
 
-    if let Some(rest) = uri
-        .strip_prefix("az://")
-        .or_else(|| uri.strip_prefix("abfs://"))
-        .or_else(|| uri.strip_prefix("abfss://"))
+    if uri
+        .split_once("://")
+        .is_some_and(|(s, _)| is_azure_object_store_scheme(s))
     {
-        let (container, prefix) = split_bucket_prefix(rest)
-            .map_err(|msg| (msg, "Use `az://<container>/<prefix>`.".to_owned()))?;
-        let account = config
+        let parsed = parse_azure_uri(uri)
+            .map_err(|msg| {
+                (
+                    msg,
+                    "Use `az://<container>/<prefix>` with `account_name` or `abfss://<container>@<account>.dfs.core.windows.net/<prefix>`."
+                        .to_owned(),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    "Invalid Azure storage URI.".to_owned(),
+                    "Use `az://<container>/<prefix>` or `abfss://<container>@<account>.dfs.core.windows.net/<prefix>`."
+                        .to_owned(),
+                )
+            })?;
+        let container = parsed.container;
+        let prefix = parsed.prefix;
+        let config_account = config
             .get("account_name")
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("storageaccount");
-        let base_url = custom_endpoint
-            .map(|e| e.trim_end_matches('/').to_owned())
-            .unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
+            .filter(|s| !s.is_empty());
+        let resolved_account = resolve_azure_account_name(
+            parsed.uri_account.as_deref(),
+            config_account,
+            custom_endpoint.is_some(),
+        )
+        .map_err(|msg| {
+            (
+                msg,
+                "Provide a valid 3-24 character lowercase alphanumeric `account_name`, embed `@<account>.dfs.core.windows.net` in an `abfss://` URI, or configure a custom `endpoint_url`."
+                    .to_owned(),
+            )
+        })?;
+        let base_url = match custom_endpoint {
+            Some(e) => e.trim_end_matches('/').to_owned(),
+            None => {
+                let account = resolved_account.ok_or_else(|| {
+                    (
+                        "Azure storage URI requires `account_name` unless a custom `endpoint_url` is configured."
+                            .to_owned(),
+                        "Provide a valid 3-24 character lowercase alphanumeric `account_name` or configure a custom `endpoint_url`."
+                            .to_owned(),
+                    )
+                })?;
+                format!("https://{account}.blob.core.windows.net")
+            }
+        };
         let encoded_prefix = if prefix.is_empty() {
             None
         } else {
@@ -3268,13 +3306,12 @@ async fn probe_iceberg_warehouse_write(
         .await;
     }
 
-    if let Some(rest) = warehouse
-        .strip_prefix("az://")
-        .or_else(|| warehouse.strip_prefix("abfs://"))
-        .or_else(|| warehouse.strip_prefix("abfss://"))
+    if warehouse
+        .split_once("://")
+        .is_some_and(|(s, _)| is_azure_object_store_scheme(s))
     {
         return probe_azure_iceberg_warehouse_write(
-            rest,
+            warehouse,
             custom_endpoint,
             config,
             &marker_name,
@@ -3496,10 +3533,6 @@ fn has_dot_path_segment(prefix: &str) -> bool {
     prefix.split('/').any(|seg| seg == "." || seg == "..")
 }
 
-fn is_valid_azure_account_name(account: &str) -> bool {
-    (3..=24).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_alphanumeric())
-}
-
 async fn probe_gcs_iceberg_warehouse_write(
     rest: &str,
     custom_endpoint: Option<&str>,
@@ -3630,7 +3663,7 @@ async fn probe_gcs_iceberg_warehouse_write(
 }
 
 async fn probe_azure_iceberg_warehouse_write(
-    rest: &str,
+    warehouse: &str,
     custom_endpoint: Option<&str>,
     config: &serde_json::Value,
     marker_name: &str,
@@ -3638,14 +3671,33 @@ async fn probe_azure_iceberg_warehouse_write(
     runtime: &WorkerProbeRuntime,
     started: Instant,
 ) -> ProbeStepResult {
-    let (container, prefix) = match split_bucket_prefix(rest) {
-        Ok(parts) => parts,
+    let ParsedAzureUri {
+        container,
+        uri_account,
+        prefix,
+        ..
+    } = match parse_azure_uri(warehouse) {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => {
+            return fatal_step(
+                "Warehouse Write Access",
+                started,
+                "Invalid Azure storage URI.".to_owned(),
+                Some(
+                    "Use `az://<container>/<prefix>` with `account_name` or `abfss://<container>@<account>.dfs.core.windows.net/<prefix>`."
+                        .to_owned(),
+                ),
+            );
+        }
         Err(msg) => {
             return fatal_step(
                 "Warehouse Write Access",
                 started,
                 msg,
-                Some("Use `az://<container>/<prefix>`.".to_owned()),
+                Some(
+                    "Use `az://<container>/<prefix>` with `account_name` or `abfss://<container>@<account>.dfs.core.windows.net/<prefix>`."
+                        .to_owned(),
+                ),
             );
         }
     };
@@ -3657,28 +3709,47 @@ async fn probe_azure_iceberg_warehouse_write(
             Some("Use a normalized `az://<container>/<prefix>` path.".to_owned()),
         );
     }
-    let account = config
+    let config_account = config
         .get("account_name")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("storageaccount");
-    if custom_endpoint.is_none() && !is_valid_azure_account_name(account) {
-        return fatal_step(
-            "Warehouse Write Access",
-            started,
-            "Invalid Azure storage account name.".to_owned(),
-            Some("Provide a valid 3-24 character alphanumeric Azure `account_name`.".to_owned()),
-        );
-    }
-    let base_url = custom_endpoint
-        .map(|e| e.trim_end_matches('/').to_owned())
-        .unwrap_or_else(|| {
-            format!(
-                "https://{}.blob.core.windows.net",
-                account.to_ascii_lowercase()
-            )
-        });
+        .filter(|s| !s.is_empty());
+    let resolved_account = match resolve_azure_account_name(
+        uri_account.as_deref(),
+        config_account,
+        custom_endpoint.is_some(),
+    ) {
+        Ok(acct) => acct,
+        Err(msg) => {
+            return fatal_step(
+                "Warehouse Write Access",
+                started,
+                msg,
+                Some(
+                    "Provide a valid 3-24 character lowercase alphanumeric Azure `account_name`, embed `@<account>.dfs.core.windows.net` in an `abfss://` URI, or configure a custom `endpoint_url`."
+                        .to_owned(),
+                ),
+            );
+        }
+    };
+    let base_url = match custom_endpoint {
+        Some(e) => e.trim_end_matches('/').to_owned(),
+        None => {
+            let Some(account) = resolved_account else {
+                return fatal_step(
+                    "Warehouse Write Access",
+                    started,
+                    "Azure storage URI requires `account_name` unless a custom `endpoint_url` is configured."
+                        .to_owned(),
+                    Some(
+                        "Provide a valid 3-24 character lowercase alphanumeric Azure `account_name` or configure a custom `endpoint_url`."
+                            .to_owned(),
+                    ),
+                );
+            };
+            format!("https://{account}.blob.core.windows.net")
+        }
+    };
     let obj_key = build_warehouse_marker_key(prefix, marker_name);
     let encoded_key = url_encode_path_segments(&obj_key);
     let sas_trimmed = creds

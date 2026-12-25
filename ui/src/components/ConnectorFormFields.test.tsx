@@ -1633,3 +1633,219 @@ describe('UrlAliasConflictNotice focus restoration', () => {
     expect(kindSelect).toHaveFocus();
   });
 });
+
+describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () => {
+  it('validates Azure Storage Account Name for mssql-bak sources', () => {
+    const missing = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('mssql-bak'),
+        name: 'az-missing',
+        uri: 'az://backups/sql/',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(missing.fieldErrors?.accountName).toMatch(/storage account name is required/i);
+
+    const invalidFormat = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('mssql-bak'),
+        name: 'az-bad-acct',
+        uri: 'az://backups/sql/',
+        accountName: 'Bad_Acct',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(invalidFormat.fieldErrors?.accountName).toMatch(/3 to 24 lowercase/i);
+
+    const conflicting = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('mssql-bak'),
+        name: 'az-conflict',
+        uri: 'abfss://backups@prodstorage01.dfs.core.windows.net/sql/',
+        accountName: 'otheracct02',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(conflicting.fieldErrors?.accountName).toMatch(/does not match uri authority/i);
+
+    const fromAuthority = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('mssql-bak'),
+        name: 'az-authority',
+        uri: 'abfss://backups@prodstorage01.dfs.core.windows.net/sql/',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(fromAuthority.error).toBeUndefined();
+    expect(fromAuthority.config.uri).toBe(
+      'abfss://backups@prodstorage01.dfs.core.windows.net/sql/',
+    );
+
+    const withCustomEndpoint = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('mssql-bak'),
+        name: 'azurite',
+        uri: 'az://backups/sql/',
+        endpointUrl: 'http://127.0.0.1:10000/devstoreaccount1',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(withCustomEndpoint.error).toBeUndefined();
+
+    const validExplicit = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('mssql-bak'),
+        name: 'az-explicit',
+        uri: 'az://backups/sql/',
+        accountName: 'prodstorage01',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(validExplicit.error).toBeUndefined();
+    expect(validExplicit.config.account_name).toBe('prodstorage01');
+  });
+
+  it('validates Azure Storage Account Name and persists S3 region for iceberg sinks', () => {
+    const missing = validateAndBuildSinkPayload(
+      {
+        ...emptySinkForm('iceberg'),
+        name: 'ice-az-missing',
+        objectStoreUrl: 'az://warehouse/iceberg/',
+        namespace: 'clinical',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(missing.fieldErrors?.accountName).toMatch(/storage account name is required/i);
+
+    const validAzure = validateAndBuildSinkPayload(
+      {
+        ...emptySinkForm('iceberg'),
+        name: 'ice-az-ok',
+        objectStoreUrl: 'az://warehouse/iceberg/',
+        accountName: 'prodstorage01',
+        namespace: 'clinical',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(validAzure.error).toBeUndefined();
+    expect(validAzure.config.account_name).toBe('prodstorage01');
+
+    const validS3Region = validateAndBuildSinkPayload(
+      {
+        ...emptySinkForm('iceberg'),
+        name: 'ice-s3-eu',
+        objectStoreUrl: 's3://eu-warehouse/iceberg/',
+        namespace: 'clinical',
+        region: 'eu-west-1',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(validS3Region.error).toBeUndefined();
+    expect(validS3Region.config.region).toBe('eu-west-1');
+  });
+
+  it('hydrates account_name and region without leaking them into advancedJson', () => {
+    const connForm = connectionToForm({
+      id: '00000000-0000-4000-8000-000000000001',
+      name: 'az-bak',
+      kind: 'mssql-bak',
+      config: {
+        uri: 'az://backups/sql/',
+        account_name: 'prodstorage01',
+      },
+      secret_id: null,
+      ssh_tunnel_secret_id: null,
+      created_at: '2026-11-01T00:00:00Z',
+    });
+    expect(connForm.accountName).toBe('prodstorage01');
+    expect(connForm.advancedJson).toBe('');
+
+    const sinkForm = sinkToForm({
+      id: '00000000-0000-4000-8000-000000000002',
+      name: 'ice-s3',
+      kind: 'iceberg',
+      object_store_url: 's3://eu-warehouse/iceberg/',
+      config: {
+        namespace: 'clinical',
+        region: 'eu-west-1',
+        account_name: 'prodstorage01',
+      },
+      secret_id: null,
+      ssh_tunnel_secret_id: null,
+      created_at: '2026-11-01T00:00:00Z',
+    });
+    expect(sinkForm.region).toBe('eu-west-1');
+    expect(sinkForm.accountName).toBe('prodstorage01');
+    expect(sinkForm.advancedJson).toBe('');
+  });
+
+  it('reveals Storage Account Name with inline authority detection on Azure Backup URI', async () => {
+    const user = userEvent.setup();
+    function Harness() {
+      const [form, setForm] = useState(() => emptyConnectionForm('mssql-bak'));
+      return (
+        <ConnectionStructuredFields
+          idPrefix="test-az-conn"
+          value={form}
+          onChange={setForm}
+          canReadKeys={false}
+          canManageKeys={false}
+          keys={[]}
+        />
+      );
+    }
+    render(
+      <LiveAnnouncerProvider>
+        <Harness />
+      </LiveAnnouncerProvider>,
+    );
+
+    expect(screen.queryByLabelText('Storage Account Name')).not.toBeInTheDocument();
+
+    const uriInput = screen.getByLabelText('Backup URI');
+    await user.click(uriInput);
+    await user.paste('abfss://backups@prodstorage01.dfs.core.windows.net/sql/');
+
+    expect(screen.getByText(/Detected Azure storage account:/i)).toBeInTheDocument();
+    const acctInput = screen.getByLabelText('Storage Account Name');
+    expect(acctInput).toHaveValue('prodstorage01');
+  });
+
+  it('reveals Storage Account Name for Azure and Region (optional) for S3 in iceberg sink form', async () => {
+    const user = userEvent.setup();
+    function Harness() {
+      const [form, setForm] = useState(() => emptySinkForm('iceberg'));
+      return (
+        <SinkStructuredFields
+          idPrefix="test-ice-sink"
+          value={form}
+          onChange={setForm}
+          canReadKeys={false}
+          canManageKeys={false}
+          keys={[]}
+        />
+      );
+    }
+    render(
+      <LiveAnnouncerProvider>
+        <Harness />
+      </LiveAnnouncerProvider>,
+    );
+
+    expect(screen.queryByLabelText('Storage Account Name')).not.toBeInTheDocument();
+    expect(screen.queryByLabelText('Region (optional)')).not.toBeInTheDocument();
+
+    const urlInput = screen.getByLabelText('Object Store URL');
+    await user.click(urlInput);
+    await user.paste('s3://eu-warehouse/iceberg/');
+
+    expect(screen.getByLabelText('Region (optional)')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Storage Account Name')).not.toBeInTheDocument();
+
+    await user.clear(urlInput);
+    await user.paste('az://warehouse/iceberg/');
+
+    expect(screen.getByLabelText('Storage Account Name')).toBeInTheDocument();
+    expect(screen.queryByLabelText('Region (optional)')).not.toBeInTheDocument();
+  });
+});
