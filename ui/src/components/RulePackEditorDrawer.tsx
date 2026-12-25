@@ -1,5 +1,5 @@
-import { useId, useRef, useState, type SubmitEvent } from 'react';
-import { Plus, Trash2, X } from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
+import { AlertTriangle, Plus, Trash2, X } from 'lucide-react';
 import type {
   ClassificationLabel,
   ClassificationRulePackRecord,
@@ -63,8 +63,16 @@ export interface RulePackEditorDrawerProps {
   open: boolean;
   mode: 'create' | 'edit';
   initialPack: ClassificationRulePackRecord | null;
+  /**
+   * Live record from the rule packs query when editing:
+   * - `undefined`: conflict detection is not wired (e.g. create mode)
+   * - `null`: the pack was deleted on the server while open
+   * - `ClassificationRulePackRecord`: the latest server snapshot
+   */
+  latestPack?: ClassificationRulePackRecord | null;
   saving: boolean;
   serverError: string | null;
+  onClearServerError?: () => void;
   onClose: () => void;
   onSubmit: (payload: RulePackFormSubmission) => void;
 }
@@ -103,25 +111,84 @@ function ruleToDraft(rule: ColumnRule): RuleDraft {
   };
 }
 
+function buildInitialDrafts(pack: ClassificationRulePackRecord | null): RuleDraft[] {
+  return pack && pack.rules.length > 0 ? pack.rules.map(ruleToDraft) : [emptyRuleDraft()];
+}
+
+function serializeDraftSnapshot(
+  name: string,
+  version: string,
+  description: string,
+  enabled: boolean,
+  rules: readonly RuleDraft[],
+): string {
+  return JSON.stringify({
+    name,
+    version,
+    description,
+    enabled,
+    rules: rules.map((r) => ({
+      id: r.id,
+      description: r.description,
+      label: r.label,
+      name_pattern: r.name_pattern,
+      preferred_types: [...r.preferred_types].sort(),
+      required_types: [...r.required_types].sort(),
+      base_score: r.base_score,
+      type_match_bonus: r.type_match_bonus,
+    })),
+  });
+}
+
+function extractRegexErrorReason(err: unknown): string | null {
+  if (!(err instanceof Error) || !err.message) return null;
+  const separatorIdx = err.message.lastIndexOf(': ');
+  const raw = (separatorIdx >= 0 ? err.message.slice(separatorIdx + 2) : err.message)
+    .trim()
+    .replace(/\.$/, '');
+  if (!raw) return null;
+  const lower = raw.toLowerCase();
+  if (lower.includes('unterminated group')) return 'missing closing parenthesis';
+  if (lower.includes('unterminated character class')) return 'unclosed bracket';
+  if (lower.includes("unmatched ')'")) return 'unmatched closing parenthesis';
+  return raw.charAt(0).toLowerCase() + raw.slice(1);
+}
+
+function validateRegexPattern(pattern: string): string | null {
+  try {
+    new RegExp(pattern);
+    return null;
+  } catch (err: unknown) {
+    const reason = extractRegexErrorReason(err);
+    return reason
+      ? `Invalid regular expression: ${reason}.`
+      : 'Invalid regular expression. Check for unclosed brackets or parentheses.';
+  }
+}
+
 export function RulePackEditorDrawer({
   open,
   mode,
   initialPack,
+  latestPack,
   saving,
   serverError,
+  onClearServerError,
   onClose,
   onSubmit,
 }: RulePackEditorDrawerProps) {
   if (!open) return null;
 
-  const instanceKey = `${mode}:${initialPack?.id ?? 'new'}:${initialPack?.updated_at ?? ''}`;
+  const instanceKey = `${mode}:${initialPack?.id ?? 'new'}`;
   return (
     <RulePackEditorDrawerContent
       key={instanceKey}
       mode={mode}
       initialPack={initialPack}
+      latestPack={latestPack}
       saving={saving}
       serverError={serverError}
+      onClearServerError={onClearServerError}
       onClose={onClose}
       onSubmit={onSubmit}
     />
@@ -131,8 +198,10 @@ export function RulePackEditorDrawer({
 function RulePackEditorDrawerContent({
   mode,
   initialPack,
+  latestPack,
   saving,
   serverError,
+  onClearServerError,
   onClose,
   onSubmit,
 }: Omit<RulePackEditorDrawerProps, 'open'>) {
@@ -140,18 +209,105 @@ function RulePackEditorDrawerContent({
   const baseId = useId();
   const nameInputRef = useRef<HTMLInputElement | null>(null);
   const addRuleBtnRef = useRef<HTMLButtonElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+  const keepEditingButtonRef = useRef<HTMLButtonElement | null>(null);
+  const shouldRestoreCancelFocusRef = useRef(false);
 
+  const [initialRules] = useState<RuleDraft[]>(() => buildInitialDrafts(initialPack));
   const [name, setName] = useState(initialPack?.name ?? '');
   const [version, setVersion] = useState(initialPack?.version ?? '1.0.0');
   const [description, setDescription] = useState(initialPack?.description ?? '');
   const [enabled, setEnabled] = useState(initialPack?.enabled ?? true);
-  const [rules, setRules] = useState<RuleDraft[]>(() =>
-    initialPack && initialPack.rules.length > 0
-      ? initialPack.rules.map(ruleToDraft)
-      : [emptyRuleDraft()],
+  const [rules, setRules] = useState<RuleDraft[]>(initialRules);
+  const [baselineSnapshot, setBaselineSnapshot] = useState(() =>
+    serializeDraftSnapshot(
+      initialPack?.name ?? '',
+      initialPack?.version ?? '1.0.0',
+      initialPack?.description ?? '',
+      initialPack?.enabled ?? true,
+      initialRules,
+    ),
   );
+  const [baselineUpdatedAt, setBaselineUpdatedAt] = useState<string | null>(
+    initialPack?.updated_at ?? null,
+  );
+  const [loadedPackName, setLoadedPackName] = useState<string | null>(initialPack?.name ?? null);
+  const [dismissedStaleToken, setDismissedStaleToken] = useState<string | null>(null);
+  const [dismissedServerError, setDismissedServerError] = useState<string | null>(null);
+  const [isConfirmingDiscard, setIsConfirmingDiscard] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [localError, setLocalError] = useState<string | null>(null);
+
+  const isDirty = useMemo(
+    () => serializeDraftSnapshot(name, version, description, enabled, rules) !== baselineSnapshot,
+    [name, version, description, enabled, rules, baselineSnapshot],
+  );
+
+  const effectiveConfirmingDiscard = isConfirmingDiscard && isDirty && !saving;
+
+  const isPackDeleted = mode === 'edit' && initialPack !== null && latestPack === null;
+  const isPackUpdated =
+    mode === 'edit' &&
+    initialPack !== null &&
+    latestPack !== undefined &&
+    latestPack !== null &&
+    latestPack.updated_at !== baselineUpdatedAt;
+  const staleToken = isPackDeleted
+    ? 'deleted'
+    : isPackUpdated && latestPack
+      ? latestPack.updated_at
+      : null;
+  const showStaleBanner = !saving && staleToken !== null && dismissedStaleToken !== staleToken;
+
+  useEffect(() => {
+    if (effectiveConfirmingDiscard) {
+      keepEditingButtonRef.current?.focus();
+      return;
+    }
+    if (shouldRestoreCancelFocusRef.current) {
+      shouldRestoreCancelFocusRef.current = false;
+      (cancelButtonRef.current ?? closeButtonRef.current)?.focus();
+    }
+  }, [effectiveConfirmingDiscard]);
+
+  useEffect(() => {
+    if (!effectiveConfirmingDiscard) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      event.preventDefault();
+      event.stopPropagation();
+      shouldRestoreCancelFocusRef.current = true;
+      setIsConfirmingDiscard(false);
+    };
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => document.removeEventListener('keydown', handleKeyDown, true);
+  }, [effectiveConfirmingDiscard]);
+
+  const handleRequestClose = useCallback(() => {
+    if (saving) return;
+    if (isDirty) {
+      if (isConfirmingDiscard) {
+        keepEditingButtonRef.current?.focus();
+      } else {
+        setIsConfirmingDiscard(true);
+      }
+      return;
+    }
+    onClose();
+  }, [saving, isDirty, isConfirmingDiscard, onClose]);
+
+  const handleKeepEditing = () => {
+    shouldRestoreCancelFocusRef.current = true;
+    setIsConfirmingDiscard(false);
+  };
+
+  const handleConfirmDiscard = () => {
+    shouldRestoreCancelFocusRef.current = false;
+    setIsConfirmingDiscard(false);
+    onClearServerError?.();
+    onClose();
+  };
 
   const { armRemovalFocus: armRuleRemovalFocus, getItemRef: getRuleRemoveBtnRef } =
     useListRemovalFocus({
@@ -159,6 +315,14 @@ function RulePackEditorDrawerContent({
       fallbackRef: addRuleBtnRef,
       fallbackToMainContent: false,
     });
+
+  const clearBannerErrors = () => {
+    setLocalError(null);
+    if (serverError) {
+      setDismissedServerError(serverError);
+    }
+    onClearServerError?.();
+  };
 
   const clearFieldError = (fieldId: string) => {
     setFieldErrors((prev) => {
@@ -169,12 +333,27 @@ function RulePackEditorDrawerContent({
     });
   };
 
+  const setFieldError = (fieldId: string, message: string) => {
+    setFieldErrors((prev) => (prev[fieldId] === message ? prev : { ...prev, [fieldId]: message }));
+  };
+
   const updateRule = (key: string, patch: Partial<RuleDraft>, fieldIdToClear?: string) => {
-    setLocalError(null);
+    clearBannerErrors();
     if (fieldIdToClear) {
       clearFieldError(fieldIdToClear);
     }
     setRules((prev) => prev.map((r) => (r.key === key ? { ...r, ...patch } : r)));
+  };
+
+  const handlePatternBlur = (rule: RuleDraft, fieldId: string) => {
+    const trimmed = rule.name_pattern.trim();
+    if (!trimmed) return;
+    const regexError = validateRegexPattern(trimmed);
+    if (regexError) {
+      setFieldError(fieldId, regexError);
+    } else {
+      clearFieldError(fieldId);
+    }
   };
 
   const toggleRuleType = (
@@ -182,7 +361,7 @@ function RulePackEditorDrawerContent({
     field: 'preferred_types' | 'required_types',
     typeClass: ColumnTypeClass,
   ) => {
-    setLocalError(null);
+    clearBannerErrors();
     setRules((prev) =>
       prev.map((r) => {
         if (r.key !== key) return r;
@@ -196,16 +375,53 @@ function RulePackEditorDrawerContent({
   };
 
   const handleAddRule = () => {
-    setLocalError(null);
+    clearBannerErrors();
     setRules((prev) => [...prev, emptyRuleDraft()]);
   };
 
   const handleRemoveRule = (key: string, index: number) => {
     if (rules.length <= 1) return;
     armRuleRemovalFocus(index);
-    setLocalError(null);
-    setFieldErrors({});
+    clearBannerErrors();
+    const removedPrefix = `${baseId}-${key}-`;
+    setFieldErrors((prev) => {
+      let changed = false;
+      const next: Record<string, string> = {};
+      for (const [fieldId, message] of Object.entries(prev)) {
+        if (fieldId.startsWith(removedPrefix)) {
+          changed = true;
+        } else {
+          next[fieldId] = message;
+        }
+      }
+      return changed ? next : prev;
+    });
     setRules((prev) => (prev.length > 1 ? prev.filter((r) => r.key !== key) : prev));
+  };
+
+  const handleReloadLatest = () => {
+    if (!latestPack) return;
+    const nextDrafts = buildInitialDrafts(latestPack);
+    setName(latestPack.name);
+    setVersion(latestPack.version);
+    setDescription(latestPack.description);
+    setEnabled(latestPack.enabled);
+    setRules(nextDrafts);
+    setBaselineSnapshot(
+      serializeDraftSnapshot(
+        latestPack.name,
+        latestPack.version,
+        latestPack.description,
+        latestPack.enabled,
+        nextDrafts,
+      ),
+    );
+    setBaselineUpdatedAt(latestPack.updated_at);
+    setLoadedPackName(latestPack.name);
+    setDismissedStaleToken(null);
+    setIsConfirmingDiscard(false);
+    setFieldErrors({});
+    clearBannerErrors();
   };
 
   const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
@@ -239,7 +455,7 @@ function RulePackEditorDrawerContent({
     const parsedRules: ColumnRule[] = [];
     for (let i = 0; i < rules.length; i += 1) {
       const draft = rules[i]!;
-      const rulePrefix = `${baseId}-rule-${i}`;
+      const rulePrefix = `${baseId}-${draft.key}`;
       const ruleId = draft.id.trim();
       let ruleValid = true;
       if (!ruleId) {
@@ -265,6 +481,12 @@ function RulePackEditorDrawerContent({
           `${ruleRef} requires a column name regex pattern.`,
         );
         ruleValid = false;
+      } else {
+        const regexError = validateRegexPattern(pattern);
+        if (regexError) {
+          recordFieldError(`${rulePrefix}-pattern`, `${ruleRef}: ${regexError}`);
+          ruleValid = false;
+        }
       }
       const baseScore = Number(draft.base_score);
       if (
@@ -315,6 +537,7 @@ function RulePackEditorDrawerContent({
 
     setFieldErrors({});
     setLocalError(null);
+    setDismissedServerError(null);
     onSubmit({
       name: trimmedName,
       version: trimmedVersion,
@@ -324,12 +547,14 @@ function RulePackEditorDrawerContent({
     });
   };
 
-  const displayError = localError ?? serverError;
+  const activeServerError =
+    serverError && serverError !== dismissedServerError ? serverError : null;
+  const displayError = localError ?? activeServerError;
 
   return (
     <SlideOverDrawer
       open
-      onClose={onClose}
+      onClose={handleRequestClose}
       labelledBy={titleId}
       initialFocusRef={nameInputRef}
       preventClose={saving}
@@ -343,12 +568,13 @@ function RulePackEditorDrawerContent({
             <p className="mt-0.5 text-xs text-slate-600">
               {mode === 'create'
                 ? 'Define custom column-name regex rules dispatched to discovery workers.'
-                : `Editing ${initialPack?.name ?? 'rule pack'} (compiled & validated on save).`}
+                : `Editing ${loadedPackName ?? 'rule pack'} (compiled & validated on save).`}
             </p>
           </div>
           <button
+            ref={closeButtonRef}
             type="button"
-            onClick={onClose}
+            onClick={handleRequestClose}
             disabled={saving}
             aria-label="Close rule pack editor"
             className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:opacity-50"
@@ -362,28 +588,94 @@ function RulePackEditorDrawerContent({
       footer={
         <div className="border-t border-slate-200 bg-slate-50/70 px-6 py-4 space-y-3">
           <FormErrorSummary error={displayError} />
-          <div className="flex items-center justify-end gap-2">
-            <OutlinedButton
-              type="button"
-              onClick={onClose}
-              disabled={saving}
-              className="rounded-lg px-4 py-2 text-sm font-semibold"
+          {effectiveConfirmingDiscard ? (
+            <div
+              role="group"
+              aria-label="Discard unsaved rule pack changes"
+              data-testid="rule-pack-discard-confirm-bar"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2"
             >
-              Cancel
-            </OutlinedButton>
-            <ActionButton
-              type="submit"
-              tone="primary"
-              pending={saving}
-              pendingLabel="Saving…"
-              className="rounded-lg px-4 py-2 text-sm font-semibold shadow-xs"
-            >
-              {mode === 'create' ? 'Create Rule Pack' : 'Save Rule Pack'}
-            </ActionButton>
-          </div>
+              <span className="text-xs font-medium text-amber-900">
+                Discard unsaved rule pack changes?
+              </span>
+              <div className="flex items-center gap-2">
+                <OutlinedButton
+                  ref={keepEditingButtonRef}
+                  type="button"
+                  onClick={handleKeepEditing}
+                  className="rounded-lg px-3 py-1 text-xs font-medium"
+                >
+                  Keep editing
+                </OutlinedButton>
+                <button
+                  type="button"
+                  onClick={handleConfirmDiscard}
+                  className="rounded-lg bg-rose-600 px-3 py-1 text-xs font-semibold text-white hover:bg-rose-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-rose-600"
+                >
+                  Discard changes
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center justify-end gap-2">
+              <OutlinedButton
+                ref={cancelButtonRef}
+                type="button"
+                onClick={handleRequestClose}
+                disabled={saving}
+                className="rounded-lg px-4 py-2 text-sm font-semibold"
+              >
+                Cancel
+              </OutlinedButton>
+              <ActionButton
+                type="submit"
+                tone="primary"
+                pending={saving}
+                pendingLabel="Saving…"
+                className="rounded-lg px-4 py-2 text-sm font-semibold shadow-xs"
+              >
+                {mode === 'create' ? 'Create Rule Pack' : 'Save Rule Pack'}
+              </ActionButton>
+            </div>
+          )}
         </div>
       }
     >
+      {showStaleBanner && (
+        <div
+          role="status"
+          data-testid="rule-pack-stale-banner"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5"
+        >
+          <div className="flex min-w-0 items-center gap-2.5">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+            <p className="text-xs font-medium text-amber-900">
+              {isPackDeleted
+                ? 'This pack was deleted since you opened it.'
+                : 'This pack was updated since you opened it.'}
+            </p>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            {!isPackDeleted && latestPack && (
+              <OutlinedButton
+                type="button"
+                onClick={handleReloadLatest}
+                className="rounded-lg border-amber-300 bg-white px-2.5 py-1 text-xs font-semibold text-amber-900 hover:bg-amber-100/60"
+              >
+                Reload latest
+              </OutlinedButton>
+            )}
+            <button
+              type="button"
+              onClick={() => setDismissedStaleToken(staleToken)}
+              className="rounded-md px-1.5 py-1 text-xs font-semibold text-amber-900 hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-700"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="space-y-3.5">
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
           <FormField
@@ -400,7 +692,7 @@ function RulePackEditorDrawerContent({
                 type="text"
                 value={name}
                 onChange={(e) => {
-                  setLocalError(null);
+                  clearBannerErrors();
                   clearFieldError(`${baseId}-name`);
                   setName(e.target.value);
                 }}
@@ -423,7 +715,7 @@ function RulePackEditorDrawerContent({
               type="text"
               value={version}
               onChange={(e) => {
-                setLocalError(null);
+                clearBannerErrors();
                 setVersion(e.target.value);
               }}
               placeholder="1.0.0"
@@ -444,7 +736,10 @@ function RulePackEditorDrawerContent({
             id={`${baseId}-description`}
             type="text"
             value={description}
-            onChange={(e) => setDescription(e.target.value)}
+            onChange={(e) => {
+              clearBannerErrors();
+              setDescription(e.target.value);
+            }}
             placeholder="Internal hospital MRN and regional payer identifiers"
             className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
             disabled={saving}
@@ -454,7 +749,10 @@ function RulePackEditorDrawerContent({
         <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
           <Checkbox
             checked={enabled}
-            onChange={(e) => setEnabled(e.target.checked)}
+            onChange={(e) => {
+              clearBannerErrors();
+              setEnabled(e.target.checked);
+            }}
             disabled={saving}
           />
           <span>Enabled for discovery workers</span>
@@ -467,8 +765,8 @@ function RulePackEditorDrawerContent({
             <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600">
               Column Rules ({rules.length})
             </h3>
-            <p className="text-xs text-slate-500">
-              Server compiles patterns with a 64 KiB NFA/DFA limit.
+            <p className="text-xs text-slate-600">
+              Keep patterns short and simple so discovery workers compile them reliably.
             </p>
           </div>
           <OutlinedButton
@@ -476,7 +774,7 @@ function RulePackEditorDrawerContent({
             type="button"
             onClick={handleAddRule}
             disabled={saving}
-            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold"
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             Add Rule
@@ -485,7 +783,7 @@ function RulePackEditorDrawerContent({
 
         <div className="space-y-4">
           {rules.map((rule, index) => {
-            const rulePrefix = `${baseId}-rule-${index}`;
+            const rulePrefix = `${baseId}-${rule.key}`;
             return (
               <fieldset
                 key={rule.key}
@@ -538,6 +836,7 @@ function RulePackEditorDrawerContent({
                   label="Regex Pattern"
                   labelClassName="block text-xs font-semibold text-slate-700"
                   error={fieldErrors[`${rulePrefix}-pattern`]}
+                  errorLive="polite"
                 >
                   {(controlProps) => (
                     <TextInput
@@ -551,6 +850,7 @@ function RulePackEditorDrawerContent({
                           `${rulePrefix}-pattern`,
                         )
                       }
+                      onBlur={() => handlePatternBlur(rule, `${rulePrefix}-pattern`)}
                       placeholder="(?:^|_)(?:member_mrn_ext|clinic_chart_id)(?:$|_)"
                       className="mt-1 w-full rounded-lg px-3 py-2 font-mono text-xs"
                       disabled={saving}

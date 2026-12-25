@@ -31,6 +31,7 @@ import {
   TextInput,
 } from './FormControls';
 import { StepStatusIndicator } from './StepStatusIndicator';
+import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { hasPemCertificateBlock } from '../lib/pemValidation';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
@@ -1060,6 +1061,7 @@ function SecretKeyField({
   canReadKeys,
   canManageKeys,
   keys,
+  keysQueryStatus,
   allowedPurposes = ALL_CONNECTOR_SECRET_PURPOSES,
   onCreateSecret,
   label = 'Secret Key',
@@ -1074,6 +1076,7 @@ function SecretKeyField({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   allowedPurposes?: readonly string[];
   onCreateSecret?: () => void;
   label?: string;
@@ -1099,13 +1102,34 @@ function SecretKeyField({
     const errorId = `${id}-error`;
     const describedBy = [hintId, error ? errorId : undefined].filter(Boolean).join(' ');
     return (
-      <div>
+      <div data-guide-section="permissions">
         <label htmlFor={id} className="block text-xs font-medium text-slate-700">
           {label}
         </label>
-        <div className="mt-1 flex items-center gap-2">
-          <Select
+        <div className="mt-1 flex items-start gap-2">
+          <QueryBackedSelect
             id={id}
+            isLoading={keysQueryStatus?.isLoading}
+            error={keysQueryStatus?.error}
+            isFetching={keysQueryStatus?.isFetching}
+            onRetry={keysQueryStatus?.onRetry}
+            loadingLabel="Loading secrets…"
+            errorTitle="Could not load secrets"
+            stateClassName="flex-1 min-w-0"
+            fallbackContent={
+              value.trim() !== '' ? (
+                <TextInput
+                  id={id}
+                  type="text"
+                  invalid={Boolean(error)}
+                  aria-describedby={describedBy}
+                  value={value}
+                  onChange={(e) => onChange(e.target.value)}
+                  placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+                  className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              ) : undefined
+            }
             invalid={Boolean(error)}
             aria-describedby={describedBy}
             value={value}
@@ -1128,7 +1152,7 @@ function SecretKeyField({
               </option>
             )}
             {hasUnknownSelectedKey && <option value={value}>{value}</option>}
-          </Select>
+          </QueryBackedSelect>
           {onCreateSecret && (
             <OutlinedButton
               disabled={!canManageKeys}
@@ -1178,18 +1202,20 @@ function SecretKeyField({
   }
 
   return (
-    <FormField id={id} label={fallbackLabel} error={error} hint={hint}>
-      {(controlProps) => (
-        <TextInput
-          {...controlProps}
-          type="text"
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder="e.g. 00000000-0000-4000-8013-000000000001"
-          className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-        />
-      )}
-    </FormField>
+    <div data-guide-section="permissions">
+      <FormField id={id} label={fallbackLabel} error={error} hint={hint}>
+        {(controlProps) => (
+          <TextInput
+            {...controlProps}
+            type="text"
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+          />
+        )}
+      </FormField>
+    </div>
   );
 }
 
@@ -1201,6 +1227,7 @@ function SshTunnelSection({
   canReadKeys,
   canManageKeys,
   keys,
+  keysQueryStatus,
   onCreateSshTunnelSecret,
 }: {
   idPrefix: string;
@@ -1210,6 +1237,7 @@ function SshTunnelSection({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSshTunnelSecret?: () => void;
 }) {
   const isEnabled = value.sshTunnelMethod !== 'none';
@@ -1220,7 +1248,10 @@ function SshTunnelSection({
   const fingerprintHelperId = `${idPrefix}-ssh-tunnel-fingerprint-helper`;
 
   return (
-    <div className="rounded-lg border border-slate-200 bg-white/80 p-3.5 space-y-3">
+    <div
+      data-guide-section="ssh"
+      className="rounded-lg border border-slate-200 bg-white/80 p-3.5 space-y-3"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <ShieldCheck className="h-3.5 w-3.5 text-indigo-600 shrink-0" aria-hidden="true" />
@@ -1361,6 +1392,7 @@ function SshTunnelSection({
             canReadKeys={canReadKeys}
             canManageKeys={canManageKeys}
             keys={keys}
+            keysQueryStatus={keysQueryStatus}
             allowedPurposes={['ssh_tunnel_credential']}
             onCreateSecret={onCreateSshTunnelSecret}
             label="SSH Tunnel Secret"
@@ -1449,6 +1481,7 @@ function PostgresTlsPanel({
   canReadKeys,
   canManageKeys,
   keys,
+  keysQueryStatus,
   onChangeCaCertificate,
   onChangeTlsClientSecretId,
   onCreateTlsSecret,
@@ -1462,6 +1495,7 @@ function PostgresTlsPanel({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onChangeCaCertificate: (next: string) => void;
   onChangeTlsClientSecretId: (next: string) => void;
   onCreateTlsSecret?: () => void;
@@ -1497,7 +1531,10 @@ function PostgresTlsPanel({
       .join(' ') || undefined;
 
   return (
-    <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-white p-3.5 space-y-3">
+    <div
+      data-guide-section="tls"
+      className="sm:col-span-2 rounded-lg border border-slate-200 bg-white p-3.5 space-y-3"
+    >
       <div>
         <div className="flex items-center justify-between gap-2">
           <label htmlFor={caId} className="block text-xs font-medium text-slate-700">
@@ -1570,9 +1607,30 @@ function PostgresTlsPanel({
                 <label htmlFor={tlsSecretId} className="block text-xs font-medium text-slate-700">
                   TLS Client Certificate Secret
                 </label>
-                <div className="mt-1 flex items-center gap-2">
-                  <Select
+                <div className="mt-1 flex items-start gap-2">
+                  <QueryBackedSelect
                     id={tlsSecretId}
+                    isLoading={keysQueryStatus?.isLoading}
+                    error={keysQueryStatus?.error}
+                    isFetching={keysQueryStatus?.isFetching}
+                    onRetry={keysQueryStatus?.onRetry}
+                    loadingLabel="Loading TLS certificate secrets…"
+                    errorTitle="Could not load TLS certificate secrets"
+                    stateClassName="flex-1 min-w-0"
+                    fallbackContent={
+                      tlsClientSecretId.trim() !== '' ? (
+                        <TextInput
+                          id={tlsSecretId}
+                          type="text"
+                          invalid={Boolean(tlsClientSecretIdError)}
+                          aria-describedby={tlsSelectDescribedBy}
+                          value={tlsClientSecretId}
+                          onChange={(e) => onChangeTlsClientSecretId(e.target.value)}
+                          placeholder="e.g. 00000000-0000-4000-8013-000000000002"
+                          className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                        />
+                      ) : undefined
+                    }
                     invalid={Boolean(tlsClientSecretIdError)}
                     aria-describedby={tlsSelectDescribedBy}
                     value={tlsClientSecretId}
@@ -1595,7 +1653,7 @@ function PostgresTlsPanel({
                     {hasUnknownSelectedTlsKey && (
                       <option value={tlsClientSecretId}>{tlsClientSecretId}</option>
                     )}
-                  </Select>
+                  </QueryBackedSelect>
                   {onCreateTlsSecret && (
                     <OutlinedButton
                       disabled={!canManageKeys}
@@ -1676,6 +1734,7 @@ function ConnectorTailFields(props: {
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
 }) {
@@ -1790,6 +1849,7 @@ export function ConnectionStructuredFields({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
   onCreateTlsSecret?: () => void;
@@ -1837,7 +1897,7 @@ export function ConnectionStructuredFields({
             azureUri.account || value.accountName.trim() || 'prodstorage01'
           }.blob.core.windows.net`;
           return (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div data-guide-section="network" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
                 <FormField
                   id={`${idPrefix}-uri`}
@@ -2033,22 +2093,24 @@ export function ConnectionStructuredFields({
               />
             )}
           </FormField>
-          <FormField id={`${idPrefix}-sslmode`} label="SSL Mode">
-            {(controlProps) => (
-              <Select
-                {...controlProps}
-                value={value.sslMode}
-                onChange={(e) => onChange({ ...value, sslMode: e.target.value })}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              >
-                {PG_SSL_MODES.map((mode) => (
-                  <option key={mode} value={mode}>
-                    {mode}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </FormField>
+          <div data-guide-section="tls">
+            <FormField id={`${idPrefix}-sslmode`} label="SSL Mode">
+              {(controlProps) => (
+                <Select
+                  {...controlProps}
+                  value={value.sslMode}
+                  onChange={(e) => onChange({ ...value, sslMode: e.target.value })}
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                >
+                  {PG_SSL_MODES.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {mode}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </FormField>
+          </div>
           {isPgTlsEnabledSslMode(value.sslMode) ? (
             <PostgresTlsPanel
               idPrefix={idPrefix}
@@ -2060,6 +2122,7 @@ export function ConnectionStructuredFields({
               canReadKeys={tailKeyProps.canReadKeys}
               canManageKeys={tailKeyProps.canManageKeys}
               keys={tailKeyProps.keys}
+              keysQueryStatus={tailKeyProps.keysQueryStatus}
               onChangeCaCertificate={(caCertificate) => onChange({ ...value, caCertificate })}
               onChangeTlsClientSecretId={(tlsClientSecretId) =>
                 onChange({ ...value, tlsClientSecretId })
@@ -2129,6 +2192,7 @@ export function SinkStructuredFields({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
 }) {
@@ -2171,7 +2235,7 @@ export function SinkStructuredFields({
       </div>
 
       {value.kind === 'clickhouse' ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div data-guide-section="prerequisites" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             {value.aliasConflicts?.endpoint && (
               <UrlAliasConflictNotice
@@ -2233,7 +2297,7 @@ export function SinkStructuredFields({
             azureUri.account || value.accountName.trim() || 'prodstorage01'
           }.blob.core.windows.net`;
           return (
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div data-guide-section="network" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
                 <FormField
                   id={`${idPrefix}-object-store-url`}

@@ -5,7 +5,12 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
-import type { PolicyColumnRule, PolicyTableRule, TransformPresetRecord } from '../api/types';
+import type {
+  PolicyColumnRule,
+  PolicyEnvironment,
+  PolicyTableRule,
+  TransformPresetRecord,
+} from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
 import { POLICY_CLINICAL, SNAP_CLINICAL_FULL } from '../mocks/data';
@@ -57,9 +62,11 @@ function createQueryClient() {
 function DrawerHostHarness({
   initialColumnRule = SAMPLE_COLUMN_RULE,
   canPreview = true,
+  environment = 'lower-env',
 }: {
   initialColumnRule?: PolicyColumnRule;
   canPreview?: boolean;
+  environment?: PolicyEnvironment;
 }) {
   const [open, setOpen] = useState(false);
   const [columnRule, setColumnRule] = useState<PolicyColumnRule>(initialColumnRule);
@@ -74,7 +81,7 @@ function DrawerHostHarness({
         <TransformPresetDrawer
           policyId={POLICY_CLINICAL}
           snapshotId={SNAP_CLINICAL_FULL}
-          environment="lower-env"
+          environment={environment}
           tableRule={{ ...SAMPLE_TABLE_RULE, columns: [columnRule] }}
           columnRule={columnRule}
           presets={SAMPLE_PRESETS}
@@ -89,7 +96,11 @@ function DrawerHostHarness({
   );
 }
 
-function renderHarness(props?: { initialColumnRule?: PolicyColumnRule; canPreview?: boolean }) {
+function renderHarness(props?: {
+  initialColumnRule?: PolicyColumnRule;
+  canPreview?: boolean;
+  environment?: PolicyEnvironment;
+}) {
   const queryClient = createQueryClient();
   const session = issueMockSession('alex.steward');
   return render(
@@ -355,7 +366,7 @@ describe('TransformPresetDrawer', () => {
     const actionSelect = screen.getByRole('combobox', { name: 'Action' });
     expect(actionSelect).not.toHaveAttribute('aria-label');
 
-    const keySelect = screen.getByRole('combobox', { name: 'Key name' });
+    const keySelect = await screen.findByRole('combobox', { name: 'Key name' });
     expect(keySelect).not.toHaveAttribute('aria-label');
 
     const fpeCheckbox = screen.getByRole('checkbox', { name: 'Format-preserving (Feistel FPE)' });
@@ -2555,9 +2566,15 @@ describe('TransformPresetDrawer', () => {
     fireEvent.change(patternInput, { target: { value: '^([A-Z]+)-([0-9]+)-([0-9]+)$' } });
     expect(within(dialog).getByTestId('regex-rule-0-group-2')).toBeInTheDocument();
 
-    // Entering an invalid lookahead pattern shows inline alert error.
+    // Entering an invalid lookahead pattern wires aria-invalid and aria-describedby to the polite live error.
     fireEvent.change(patternInput, { target: { value: '(?=foo)([0-9]+)' } });
-    expect(within(dialog).getByRole('alert')).toHaveTextContent(/lookahead/i);
+    expect(patternInput).toHaveAttribute('aria-invalid', 'true');
+    const lookaheadErrorId = patternInput.getAttribute('aria-describedby');
+    expect(lookaheadErrorId).toBeTruthy();
+    const lookaheadErrorEl = document.getElementById(lookaheadErrorId ?? '');
+    expect(lookaheadErrorEl).not.toBeNull();
+    expect(lookaheadErrorEl).toHaveAttribute('aria-live', 'polite');
+    expect(lookaheadErrorEl).toHaveTextContent(/lookahead/i);
   });
 
   it.each([
@@ -4048,9 +4065,15 @@ describe('TransformPresetDrawer', () => {
     fireEvent.change(patternInput, { target: { value: '^([A-Z]+)-([0-9]+)-([0-9]+)$' } });
     expect(within(dialog).getByTestId('regex-rule-0-group-2')).toBeInTheDocument();
 
-    // Entering an invalid lookahead pattern shows inline alert error.
+    // Entering an invalid lookahead pattern wires aria-invalid and aria-describedby to the polite live error.
     fireEvent.change(patternInput, { target: { value: '(?=foo)([0-9]+)' } });
-    expect(within(dialog).getByRole('alert')).toHaveTextContent(/lookahead/i);
+    expect(patternInput).toHaveAttribute('aria-invalid', 'true');
+    const lookaheadErrorId = patternInput.getAttribute('aria-describedby');
+    expect(lookaheadErrorId).toBeTruthy();
+    const lookaheadErrorEl = document.getElementById(lookaheadErrorId ?? '');
+    expect(lookaheadErrorEl).not.toBeNull();
+    expect(lookaheadErrorEl).toHaveAttribute('aria-live', 'polite');
+    expect(lookaheadErrorEl).toHaveTextContent(/lookahead/i);
   });
 
   it.each([
@@ -4409,5 +4432,333 @@ describe('TransformPresetDrawer', () => {
     expect(screen.getByTestId('drawer-preview-status')).toHaveTextContent(
       'Preview paused on error',
     );
+  });
+
+  it('wires aria-invalid and aria-describedby on regex_mask pattern inputs for syntax and capture-group arity errors and clears them when valid', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'mrn',
+        action: 'regex_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          regex_rules: [
+            {
+              pattern: '^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$',
+              groups: [{ action: 'redact', transform_params: { mask_char: '*', keep_last: 0 } }],
+            },
+          ],
+          on_no_match: 'redact',
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+    const patternInput = within(dialog).getByTestId('regex-pattern-input-0');
+
+    // Initial capture-group arity mismatch sets aria-invalid and links aria-describedby to polite error.
+    expect(patternInput).toHaveAttribute('aria-invalid', 'true');
+    const arityDescribedBy = patternInput.getAttribute('aria-describedby');
+    expect(arityDescribedBy).toBeTruthy();
+    const errorEl = document.getElementById(arityDescribedBy ?? '');
+    expect(errorEl).not.toBeNull();
+    expect(errorEl).toHaveAttribute('aria-live', 'polite');
+    expect(errorEl).toHaveTextContent(
+      /Pattern has 2 capture group\(s\) but 1 group rule\(s\) are configured\./i,
+    );
+    expect(within(dialog).queryByTestId('regex-pattern-capture-summary-0')).not.toBeInTheDocument();
+
+    // Entering a syntax error keeps aria-invalid="true" and updates the same polite error node.
+    fireEvent.change(patternInput, { target: { value: '^([0-9]+$' } });
+    expect(patternInput).toHaveAttribute('aria-invalid', 'true');
+    expect(patternInput.getAttribute('aria-describedby')).toBe(arityDescribedBy);
+    expect(errorEl).toHaveTextContent(/invalid|unterminated|parenthes/i);
+    expect(within(dialog).queryByTestId('regex-pattern-capture-summary-0')).not.toBeInTheDocument();
+
+    // Restoring a valid pattern clears aria-invalid, omits aria-describedby, and restores capture summary.
+    fireEvent.change(patternInput, { target: { value: '^ProductId:([0-9]{3})$' } });
+    expect(patternInput).not.toHaveAttribute('aria-invalid');
+    expect(patternInput).not.toHaveAttribute('aria-describedby');
+    expect(within(dialog).getByTestId('regex-pattern-capture-summary-0')).toHaveTextContent(
+      /1 top-level capture group detected/i,
+    );
+  });
+
+  it('wires FormField error linkage and focuses Preset name on empty submission while leaving Preset name valid for unrelated errors', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.post(`${API_BASE}/transform-presets`, () =>
+        HttpResponse.json(
+          { error: { code: 'INTERNAL_ERROR', message: 'Preset storage unavailable' } },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'first_name',
+        action: 'fake',
+        classification: 'phi.direct',
+        key_name: 'patient-token-key',
+        transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+      },
+    });
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const saveForm = within(dialog).getByTestId('preset-save-form');
+    const nameInput = within(saveForm).getByRole('textbox', { name: 'Preset name' });
+
+    // Valid initial state omits aria-invalid and aria-describedby.
+    expect(nameInput).not.toHaveAttribute('aria-invalid');
+    expect(nameInput).not.toHaveAttribute('aria-describedby');
+
+    // Submitting with an empty name marks Preset name invalid, links role="alert" error, and focuses input.
+    await user.click(within(saveForm).getByRole('button', { name: /create preset/i }));
+    expect(nameInput).toHaveAttribute('aria-invalid', 'true');
+    expect(nameInput).toHaveFocus();
+    const errorId = nameInput.getAttribute('aria-describedby');
+    expect(errorId).toBeTruthy();
+    const nameErrorEl = document.getElementById(errorId ?? '');
+    expect(nameErrorEl).not.toBeNull();
+    expect(nameErrorEl).toHaveAttribute('role', 'alert');
+    expect(nameErrorEl).toHaveTextContent('Enter a preset name.');
+
+    // Editing Preset name clears the inline error and ARIA error attributes.
+    await user.type(nameInput, 'Clinical Name Preset');
+    expect(nameInput).not.toHaveAttribute('aria-invalid');
+    expect(nameInput).not.toHaveAttribute('aria-describedby');
+
+    // A server mutation error renders the form-level alert without marking Preset name invalid.
+    await user.click(within(saveForm).getByRole('button', { name: /create preset/i }));
+    await waitFor(() => {
+      expect(within(saveForm).getByRole('alert')).toHaveTextContent('Preset storage unavailable');
+    });
+    expect(nameInput).not.toHaveAttribute('aria-invalid');
+    expect(nameInput).not.toHaveAttribute('aria-describedby');
+
+    // An invalid link group renders the form-level alert without marking Preset name invalid.
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    fireEvent.change(linkGroupInput, { target: { value: 'patient identity!' } });
+    expect(within(saveForm).getByRole('alert')).toHaveTextContent(
+      'Fix the invalid link group before saving this preset.',
+    );
+    expect(nameInput).not.toHaveAttribute('aria-invalid');
+    expect(nameInput).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('seeds compliant character_scramble defaults and disables blocked leaf actions for lower-env secret json_mask columns', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      environment: 'lower-env',
+      initialColumnRule: {
+        column: 'credentials_payload',
+        action: 'json_mask',
+        classification: 'secret',
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+
+    // Shows inline lower-env guardrail note for secret columns.
+    expect(within(dialog).getByTestId('semi-structured-lower-env-guardrail')).toHaveTextContent(
+      /secret columns block keep, cast, redact, and generalize leaf actions/i,
+    );
+
+    // Default path rule seeds character_scramble (with preserve_case: true), not redact.
+    const rule0Card = within(dialog).getByTestId('path-rule-0');
+    const rule0Select = within(rule0Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
+    expect(rule0Select.value).toBe('character_scramble');
+    expect(within(rule0Card).getByLabelText<HTMLInputElement>(/preserve case/i).checked).toBe(true);
+
+    // Blocked options are disabled with `(blocked in lower-env)` suffix; allowed options stay enabled.
+    for (const blocked of ['keep', 'cast', 'redact', 'generalize']) {
+      const opt = within(rule0Select).getByRole<HTMLOptionElement>('option', {
+        name: `${blocked} (blocked in lower-env)`,
+      });
+      expect(opt.disabled).toBe(true);
+    }
+    for (const allowed of [
+      'drop',
+      'null',
+      'tokenize',
+      'fake',
+      'date_shift',
+      'character_scramble',
+    ]) {
+      const opt = within(rule0Select).getByRole<HTMLOptionElement>('option', { name: allowed });
+      expect(opt.disabled).toBe(false);
+    }
+
+    // Adding a second path rule also seeds character_scramble (not redact).
+    await user.click(within(dialog).getByTestId('add-path-rule-button'));
+    const rule1Card = within(dialog).getByTestId('path-rule-1');
+    const rule1Select = within(rule1Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
+    expect(rule1Select.value).toBe('character_scramble');
+    expect(within(rule1Card).getByLabelText<HTMLInputElement>(/preserve case/i).checked).toBe(true);
+  });
+
+  it.each(['phi.direct', 'free_text_possible_phi'] as const)(
+    'disables keep/cast/generalize while permitting redact (keep_last <= 4) for lower-env %s xml_mask columns',
+    async (classification) => {
+      const user = userEvent.setup();
+      renderHarness({
+        canPreview: false,
+        environment: 'lower-env',
+        initialColumnRule: {
+          column: 'clinical_xml',
+          action: 'xml_mask',
+          classification,
+        },
+      });
+
+      await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+      const dialog = screen.getByRole('dialog');
+
+      expect(within(dialog).getByTestId('semi-structured-lower-env-guardrail')).toHaveTextContent(
+        /block keep, cast, and generalize leaf actions/i,
+      );
+
+      const rule0Card = within(dialog).getByTestId('path-rule-0');
+      const rule0Select = within(rule0Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
+      expect(rule0Select.value).toBe('redact');
+
+      for (const blocked of ['keep', 'cast', 'generalize']) {
+        const opt = within(rule0Select).getByRole<HTMLOptionElement>('option', {
+          name: `${blocked} (blocked in lower-env)`,
+        });
+        expect(opt.disabled).toBe(true);
+      }
+      const redactOpt = within(rule0Select).getByRole<HTMLOptionElement>('option', {
+        name: 'redact',
+      });
+      expect(redactOpt.disabled).toBe(false);
+      expect(within(rule0Card).getByLabelText(/keep last \(0–4\)/i)).toBeInTheDocument();
+    },
+  );
+
+  it('preserves a loaded forbidden leaf action in Select while displaying an inline warning', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      environment: 'lower-env',
+      initialColumnRule: {
+        column: 'credentials_payload',
+        action: 'json_mask',
+        classification: 'secret',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.api.token',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+    const rule0Card = within(dialog).getByTestId('path-rule-0');
+    const rule0Select = within(rule0Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
+
+    // Pre-existing saved value remains visible in the select while warning the author.
+    expect(rule0Select.value).toBe('redact');
+    const warning = within(rule0Card).getByTestId('path-rule-0-blocked-action-warning');
+    expect(warning).toHaveTextContent(/leaf action redact is blocked in lower-env for secret/i);
+
+    // Switching to an allowed leaf action clears the warning.
+    await user.selectOptions(rule0Select, 'tokenize');
+    expect(rule0Select.value).toBe('tokenize');
+    expect(within(rule0Card).queryByTestId('path-rule-0-blocked-action-warning')).toBeNull();
+  });
+
+  it.each([
+    { environment: 'lower-env' as const, classification: 'public' as const },
+    { environment: 'prod-analytics' as const, classification: 'secret' as const },
+  ])(
+    'leaves all semi-structured leaf actions enabled for $environment $classification columns',
+    async ({ environment, classification }) => {
+      const user = userEvent.setup();
+      renderHarness({
+        canPreview: false,
+        environment,
+        initialColumnRule: {
+          column: 'payload_json',
+          action: 'json_mask',
+          classification,
+        },
+      });
+
+      await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+      const dialog = screen.getByRole('dialog');
+
+      expect(within(dialog).queryByTestId('semi-structured-lower-env-guardrail')).toBeNull();
+      const rule0Card = within(dialog).getByTestId('path-rule-0');
+      const rule0Select = within(rule0Card).getByLabelText<HTMLSelectElement>(/leaf action/i);
+      expect(rule0Select.value).toBe('redact');
+
+      const options = Array.from(rule0Select.querySelectorAll('option'));
+      expect(options.every((opt) => !opt.disabled)).toBe(true);
+      expect(options.every((opt) => !opt.textContent?.includes('blocked in lower-env'))).toBe(true);
+    },
+  );
+
+  it('surfaces inline keysQuery error with Retry and manual fallback while preserving existing key_name', async () => {
+    const user = userEvent.setup();
+    let failKeys = true;
+
+    server.use(
+      http.get(`${API_BASE}/keys`, () => {
+        if (failKeys) {
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'Tokenization key store unavailable' } },
+            { status: 400 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000055',
+            name: 'patient-token-key',
+            purpose: 'tokenization',
+            version: 1,
+            created_at: '2026-01-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderDrawer({
+      column: 'mrn',
+      action: 'tokenize',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+    });
+
+    const dialog = screen.getByRole('dialog');
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent(/could not load tokenization keys/i);
+    expect(alert).toHaveTextContent(/tokenization key store unavailable/i);
+
+    const keyInput = within(dialog).getByLabelText(/^key name$/i);
+    expect(keyInput.tagName).toBe('INPUT');
+    expect(keyInput).toHaveValue('patient-token-key');
+
+    failKeys = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    });
+    const keySelect = within(dialog).getByLabelText(/^key name$/i);
+    expect(keySelect.tagName).toBe('SELECT');
+    expect(keySelect).toHaveValue('patient-token-key');
   });
 });

@@ -1632,6 +1632,68 @@ describe('UrlAliasConflictNotice focus restoration', () => {
     ).not.toBeInTheDocument();
     expect(kindSelect).toHaveFocus();
   });
+
+  it('renders inline loading, error with Retry, and preserves existing secretId in ConnectionStructuredFields and SinkStructuredFields', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+    const existingSecretId = '00000000-0000-4000-8013-000000000099';
+
+    const { rerender } = render(
+      <ConnectionStructuredFields
+        idPrefix="conn-keys-state"
+        value={{ ...emptyConnectionForm(), secretId: existingSecretId }}
+        onChange={vi.fn()}
+        canReadKeys
+        canManageKeys
+        keys={[]}
+        keysQueryStatus={{ isLoading: true, onRetry }}
+      />,
+    );
+
+    expect(screen.getByRole('status')).toHaveTextContent(/loading secrets/i);
+
+    rerender(
+      <ConnectionStructuredFields
+        idPrefix="conn-keys-state"
+        value={{ ...emptyConnectionForm(), secretId: existingSecretId }}
+        onChange={vi.fn()}
+        canReadKeys
+        canManageKeys
+        keys={[]}
+        keysQueryStatus={{
+          isLoading: false,
+          error: new Error('Key vault offline'),
+          onRetry,
+        }}
+      />,
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/could not load secrets/i);
+    expect(screen.getByRole('alert')).toHaveTextContent(/key vault offline/i);
+    expect(screen.getByLabelText('Secret Key')).toHaveValue(existingSecretId);
+
+    await user.click(screen.getByRole('button', { name: /^retry$/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <SinkStructuredFields
+        idPrefix="sink-keys-state"
+        value={{ ...emptySinkForm(), secretId: existingSecretId }}
+        onChange={vi.fn()}
+        canReadKeys
+        canManageKeys
+        keys={[]}
+        keysQueryStatus={{
+          isLoading: false,
+          error: new Error('Key vault offline'),
+          onRetry,
+        }}
+      />,
+    );
+
+    expect(screen.getByRole('alert')).toHaveTextContent(/could not load secrets/i);
+    expect(screen.getByLabelText('Secret Key')).toHaveValue(existingSecretId);
+  });
 });
 
 describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () => {

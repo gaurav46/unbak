@@ -1516,6 +1516,19 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
   const builtInPacks = useMemo(() => allPacks.filter((p) => p.built_in), [allPacks]);
   const customPacks = useMemo(() => allPacks.filter((p) => !p.built_in), [allPacks]);
 
+  const drawerPack = drawerState.pack;
+  const drawerMode = drawerState.mode;
+  const packsData = packsQuery.data;
+  const liveEditingPack = useMemo(() => {
+    if (drawerMode !== 'edit' || !drawerPack) return undefined;
+    if (!packsData) return drawerPack;
+    return packsData.find((p) => p.id === drawerPack.id) ?? null;
+  }, [drawerMode, drawerPack, packsData]);
+
+  const clearDrawerError = useCallback(() => {
+    setDrawerError(null);
+  }, []);
+
   const openCreateDrawer = () => {
     setDrawerError(null);
     setDrawerState({ open: true, mode: 'create', pack: null });
@@ -1983,8 +1996,10 @@ function CustomRulePacksPanel({ canManageRules }: CustomRulePacksPanelProps) {
         open={drawerState.open}
         mode={drawerState.mode}
         initialPack={drawerState.pack}
+        latestPack={liveEditingPack}
         saving={createPack.isPending || isDrawerSaving}
         serverError={drawerError}
+        onClearServerError={clearDrawerError}
         onClose={closeDrawer}
         onSubmit={handleDrawerSubmit}
       />

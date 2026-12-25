@@ -9,15 +9,19 @@ import { diffPolicyDefinitions } from './policyDiff';
 import { formatPolicyExportJson, parsePolicyImportJson } from './policyJson';
 import {
   actionSupportsKeyName,
+  allowedLowerEnvLeafActions,
   allowedRegexGroupActions,
   applyRuleActionChange,
   compileRustRegexForJs,
+  defaultPathRuleForAction,
+  defaultPathRulesForAction,
   defaultRegexCaptureGroup,
   defaultRegexRules,
   FAKE_KINDS,
   formatFakeKind,
   formatTransformParamsForDiff,
   inspectRegexPattern,
+  isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
   sanitizeTransformParamsForAction,
   summarizeColumnParams,
@@ -895,5 +899,101 @@ describe('policyJson and policyDiff with transform_params', () => {
       ],
     });
     expect(parsePolicyImportJson(catJson).ok).toBe(true);
+  });
+
+  it('enforces lower-env semi-structured leaf guardrails and compliant path rule defaults', () => {
+    const lowerSecret = { environment: 'lower-env' as const, classification: 'secret' as const };
+    for (const blocked of ['keep', 'cast', 'redact', 'generalize'] as const) {
+      expect(isLowerEnvLeafActionBlocked(blocked, lowerSecret)).toBe(true);
+      expect(allowedLowerEnvLeafActions(lowerSecret)).not.toContain(blocked);
+    }
+    for (const allowed of [
+      'drop',
+      'null',
+      'tokenize',
+      'fake',
+      'date_shift',
+      'character_scramble',
+    ] as const) {
+      expect(isLowerEnvLeafActionBlocked(allowed, lowerSecret)).toBe(false);
+      expect(allowedLowerEnvLeafActions(lowerSecret)).toContain(allowed);
+    }
+
+    // Lower-env secret columns seed character_scramble with preserve_case: true.
+    expect(defaultPathRuleForAction('json_mask', '$.api.token', lowerSecret)).toEqual({
+      path: '$.api.token',
+      action: 'character_scramble',
+      transform_params: { preserve_case: true },
+    });
+    expect(defaultPathRulesForAction('json_mask', lowerSecret)).toEqual([
+      {
+        path: '$.patient.ssn',
+        action: 'character_scramble',
+        transform_params: { preserve_case: true },
+      },
+    ]);
+    expect(defaultPathRulesForAction('xml_mask', lowerSecret)).toEqual([
+      {
+        path: '/record/patient/ssn',
+        action: 'character_scramble',
+        transform_params: { preserve_case: true },
+      },
+    ]);
+
+    for (const semiAction of ['json_mask', 'xml_mask'] as const) {
+      const secretPatch = applyRuleActionChange(
+        { key_name: null, transform_params: null, classification: 'secret' },
+        semiAction,
+        lowerSecret,
+      );
+      expect(secretPatch.transform_params?.path_rules?.[0]).toMatchObject({
+        action: 'character_scramble',
+        transform_params: { preserve_case: true },
+      });
+    }
+
+    // Lower-env phi.direct and free_text_possible_phi block keep/cast/generalize but allow redact (keep_last: 4).
+    for (const phiLabel of ['phi.direct', 'free_text_possible_phi'] as const) {
+      const ctx = { environment: 'lower-env' as const, classification: phiLabel };
+      for (const blocked of ['keep', 'cast', 'generalize'] as const) {
+        expect(isLowerEnvLeafActionBlocked(blocked, ctx)).toBe(true);
+        expect(allowedLowerEnvLeafActions(ctx)).not.toContain(blocked);
+      }
+      expect(isLowerEnvLeafActionBlocked('redact', ctx)).toBe(false);
+      expect(defaultPathRulesForAction('json_mask', ctx)).toEqual([
+        {
+          path: '$.patient.ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+      ]);
+      const phiPatch = applyRuleActionChange(
+        { key_name: null, transform_params: null, classification: phiLabel },
+        'json_mask',
+        ctx,
+      );
+      expect(phiPatch.transform_params?.path_rules?.[0]).toEqual({
+        path: '$.patient.ssn',
+        action: 'redact',
+        transform_params: { mask_char: '*', keep_last: 4 },
+      });
+    }
+
+    // Lower-env public, prod-analytics secret, and omitted context allow all actions and default to redact.
+    for (const ctx of [
+      { environment: 'lower-env' as const, classification: 'public' as const },
+      { environment: 'prod-analytics' as const, classification: 'secret' as const },
+      undefined,
+    ]) {
+      expect(isLowerEnvLeafActionBlocked('keep', ctx)).toBe(false);
+      expect(isLowerEnvLeafActionBlocked('redact', ctx)).toBe(false);
+      expect(defaultPathRulesForAction('json_mask', ctx)).toEqual([
+        {
+          path: '$.patient.ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+      ]);
+    }
   });
 });
