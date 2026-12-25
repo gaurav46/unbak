@@ -3951,6 +3951,53 @@
         ],
         "type": "string"
       },
+      "PartitionAttemptInterval": {
+        "properties": {
+          "attempt": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "error_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "$ref": "#/components/schemas/PartitionAttemptOutcome"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "worker_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "attempt",
+          "worker_id",
+          "started_at",
+          "outcome"
+        ],
+        "type": "object"
+      },
+      "PartitionAttemptOutcome": {
+        "enum": [
+          "running",
+          "completed",
+          "failed",
+          "lease_expired"
+        ],
+        "type": "string"
+      },
       "PartitionStatus": {
         "enum": [
           "pending",
@@ -4540,6 +4587,113 @@
         ],
         "type": "string"
       },
+      "PipelineTimelineCategory": {
+        "enum": [
+          "run",
+          "config_schedule",
+          "auto_pause",
+          "schema_change"
+        ],
+        "type": "string"
+      },
+      "PipelineTimelineItem": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actor_display": {
+            "type": "string"
+          },
+          "actor_role": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "category": {
+            "$ref": "#/components/schemas/PipelineTimelineCategory"
+          },
+          "id": {
+            "type": "string"
+          },
+          "metadata": {
+            "additionalProperties": true,
+            "type": "object"
+          },
+          "occurred_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schema_change_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "summary": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "occurred_at",
+          "category",
+          "action",
+          "summary",
+          "actor_display",
+          "metadata"
+        ],
+        "type": "object"
+      },
+      "PipelineTimelineResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "has_more": {
+            "type": "boolean"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineTimelineItem"
+            },
+            "type": "array"
+          },
+          "limit": {
+            "maximum": 100,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "offset": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "pipeline_id",
+          "items",
+          "total",
+          "limit",
+          "offset",
+          "has_more"
+        ],
+        "type": "object"
+      },
       "PlannedReadMode": {
         "enum": [
           "streaming",
@@ -4970,6 +5124,12 @@
             },
             "type": "array"
           },
+          "similar_column_groups": {
+            "items": {
+              "$ref": "#/components/schemas/SimilarColumnGroup"
+            },
+            "type": "array"
+          },
           "snapshot_id": {
             "format": "uuid",
             "type": [
@@ -5006,7 +5166,8 @@
           "tables",
           "columns",
           "recommendation_groups",
-          "total_recommendations"
+          "total_recommendations",
+          "similar_column_groups"
         ],
         "type": "object"
       },
@@ -5241,6 +5402,21 @@
         "required": [
           "targets",
           "seed_ref"
+        ],
+        "type": "object"
+      },
+      "PolicyTableRef": {
+        "properties": {
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name"
         ],
         "type": "object"
       },
@@ -7015,7 +7191,21 @@
           "clear_only": {
             "type": "boolean"
           },
+          "commit_finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "commit_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "commit_started_at": {
+            "format": "date-time",
             "type": [
               "string",
               "null"
@@ -7113,6 +7303,13 @@
             },
             "type": "array"
           },
+          "post_job_started_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "read_mode": {
             "$ref": "#/components/schemas/PlannedReadMode"
           },
@@ -7156,6 +7353,15 @@
           "triggered_by": {
             "format": "uuid",
             "type": "string"
+          },
+          "wave_order": {
+            "items": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "type": "array"
           }
         },
         "required": [
@@ -7358,6 +7564,12 @@
       },
       "RunPartition": {
         "properties": {
+          "attempt_history": {
+            "items": {
+              "$ref": "#/components/schemas/PartitionAttemptInterval"
+            },
+            "type": "array"
+          },
           "attempts": {
             "minimum": 0,
             "type": "integer"
@@ -7433,6 +7645,13 @@
           },
           "table_schema": {
             "type": "string"
+          },
+          "wave_index": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "write_manifest": {
             "anyOf": [
@@ -7782,6 +8001,130 @@
           "recommended_action",
           "column_count",
           "items"
+        ],
+        "type": "object"
+      },
+      "SimilarColumnGroup": {
+        "properties": {
+          "group_id": {
+            "type": "string"
+          },
+          "match_reason": {
+            "type": "string"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/SimilarColumnMember"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "group_id",
+          "match_reason",
+          "members"
+        ],
+        "type": "object"
+      },
+      "SimilarColumnMember": {
+        "properties": {
+          "column_name": {
+            "type": "string"
+          },
+          "current_action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ColumnAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detector": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClassificationLabel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "logical_type": {
+            "type": "string"
+          },
+          "match_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "similarity_score": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "table_included": {
+            "type": "boolean"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "table_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "table_ref",
+          "column_name",
+          "logical_type",
+          "table_included",
+          "label",
+          "current_action",
+          "detector",
+          "similarity_score",
+          "match_reasons"
+        ],
+        "type": "object"
+      },
+      "SinkPolicyTablesEntry": {
+        "properties": {
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PolicyVersionState"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyTableRef"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "policy_id",
+          "policy_version",
+          "state",
+          "tables"
         ],
         "type": "object"
       },
@@ -17289,6 +17632,148 @@
         ]
       }
     },
+    "/api/pipelines/{id}/timeline": {
+      "get": {
+        "operationId": "getPipelineTimeline",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Comma-separated timeline categories to include (`run`, `config_schedule`, `auto_pause`, `schema_change`)",
+            "in": "query",
+            "name": "event_types",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive UTC RFC 3339 lower bound on `occurred_at`",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive UTC RFC 3339 upper bound on `occurred_at`",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Maximum number of timeline entries to return (default 25, maximum 100)",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 25,
+              "maximum": 100,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Zero-based pagination offset (default 0)",
+            "in": "query",
+            "name": "offset",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineTimelineResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Return a normalized, newest-first timeline of pipeline runs, config/schedule edits, auto-pause events, and policy-scoped schema changes (catalog:read)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
     "/api/policies": {
       "get": {
         "operationId": "listPolicies",
@@ -21450,6 +21935,99 @@
           }
         ],
         "summary": "Update a target sink (connections:manage)",
+        "tags": [
+          "sinks"
+        ]
+      }
+    },
+    "/api/sinks/{id}/policy-tables": {
+      "get": {
+        "operationId": "listSinkPolicyTables",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SinkPolicyTablesEntry"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List deduplicated policy-version table-name projections for pipelines targeting a sink (catalog:read)",
         "tags": [
           "sinks"
         ]
