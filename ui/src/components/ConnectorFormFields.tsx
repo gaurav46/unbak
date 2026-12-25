@@ -1510,10 +1510,22 @@ function ConnectorTailFields(props: {
 function UrlAliasConflictNotice({
   conflict,
   onSelectValue,
+  returnFocusRef,
 }: {
   conflict: UrlAliasConflict;
   onSelectValue: (nextValue: string) => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }) {
+  const armFocusRestore = useDismissFocusRestore({
+    returnFocusRef,
+    restoreOnUnmount: true,
+  });
+
+  const handleSelectValue = (nextValue: string) => {
+    armFocusRestore();
+    onSelectValue(nextValue);
+  };
+
   return (
     <div
       role="status"
@@ -1530,14 +1542,14 @@ function UrlAliasConflictNotice({
       <div className="flex flex-wrap gap-1.5 pl-5">
         <button
           type="button"
-          onClick={() => onSelectValue(conflict.canonicalValue)}
+          onClick={() => handleSelectValue(conflict.canonicalValue)}
           className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] text-amber-950 hover:bg-amber-100 transition-colors"
         >
           Use {conflict.canonicalKey}: {conflict.canonicalValue}
         </button>
         <button
           type="button"
-          onClick={() => onSelectValue(conflict.aliasValue)}
+          onClick={() => handleSelectValue(conflict.aliasValue)}
           className="rounded border border-amber-400/80 bg-white px-2 py-0.5 font-mono text-[11px] text-amber-950 hover:bg-amber-100 transition-colors"
         >
           Use {conflict.aliasKey}: {conflict.aliasValue}
@@ -1566,6 +1578,8 @@ export function ConnectionStructuredFields({
   onCreateSshTunnelSecret?: () => void;
   onCreateTlsSecret?: () => void;
 }) {
+  const endpointUrlInputRef = useRef<HTMLInputElement>(null);
+
   return (
     <div className="space-y-3">
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1641,6 +1655,7 @@ export function ConnectionStructuredFields({
             {value.aliasConflicts?.endpointUrl && (
               <UrlAliasConflictNotice
                 conflict={value.aliasConflicts.endpointUrl}
+                returnFocusRef={endpointUrlInputRef}
                 onSelectValue={(endpointUrl) =>
                   onChange({
                     ...value,
@@ -1658,6 +1673,7 @@ export function ConnectionStructuredFields({
               {(controlProps) => (
                 <TextInput
                   {...controlProps}
+                  ref={endpointUrlInputRef}
                   type="text"
                   value={value.endpointUrl}
                   onChange={(e) =>
@@ -1800,6 +1816,10 @@ export function SinkStructuredFields({
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
 }) {
+  const clickhouseEndpointInputRef = useRef<HTMLInputElement>(null);
+  const icebergCatalogUriInputRef = useRef<HTMLInputElement>(null);
+  const icebergEndpointUrlInputRef = useRef<HTMLInputElement>(null);
+
   return (
     <div className="space-y-3">
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -1840,6 +1860,7 @@ export function SinkStructuredFields({
             {value.aliasConflicts?.endpoint && (
               <UrlAliasConflictNotice
                 conflict={value.aliasConflicts.endpoint}
+                returnFocusRef={clickhouseEndpointInputRef}
                 onSelectValue={(endpoint) =>
                   onChange({
                     ...value,
@@ -1857,6 +1878,7 @@ export function SinkStructuredFields({
               {(controlProps) => (
                 <TextInput
                   {...controlProps}
+                  ref={clickhouseEndpointInputRef}
                   type="text"
                   required
                   value={value.endpoint}
@@ -1924,6 +1946,7 @@ export function SinkStructuredFields({
             {value.aliasConflicts?.catalogUri && (
               <UrlAliasConflictNotice
                 conflict={value.aliasConflicts.catalogUri}
+                returnFocusRef={icebergCatalogUriInputRef}
                 onSelectValue={(catalogUri) =>
                   onChange({
                     ...value,
@@ -1941,6 +1964,7 @@ export function SinkStructuredFields({
               {(controlProps) => (
                 <TextInput
                   {...controlProps}
+                  ref={icebergCatalogUriInputRef}
                   type="text"
                   value={value.catalogUri}
                   onChange={(e) =>
@@ -1960,6 +1984,7 @@ export function SinkStructuredFields({
             {value.aliasConflicts?.endpointUrl && (
               <UrlAliasConflictNotice
                 conflict={value.aliasConflicts.endpointUrl}
+                returnFocusRef={icebergEndpointUrlInputRef}
                 onSelectValue={(endpointUrl) =>
                   onChange({
                     ...value,
@@ -1977,6 +2002,7 @@ export function SinkStructuredFields({
               {(controlProps) => (
                 <TextInput
                   {...controlProps}
+                  ref={icebergEndpointUrlInputRef}
                   type="text"
                   value={value.endpointUrl}
                   onChange={(e) =>
