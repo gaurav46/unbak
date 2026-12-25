@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } fr
 import {
   AlertTriangle,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
@@ -31,6 +32,7 @@ import {
 } from './FormControls';
 import { StepStatusIndicator } from './StepStatusIndicator';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import { hasPemCertificateBlock } from '../lib/pemValidation';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
@@ -68,11 +70,13 @@ function parseSshTunnelMethod(value: unknown): SshTunnelMethod {
 }
 
 const PRIVATE_KEY_PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i;
-const CERT_PEM_BEGIN = '-----BEGIN CERTIFICATE-----';
-const CERT_PEM_END = '-----END CERTIFICATE-----';
 
 function isPgVerifySslMode(sslMode: string): boolean {
   return sslMode === 'verify-ca' || sslMode === 'verify-full';
+}
+
+function isPgTlsEnabledSslMode(sslMode: string): boolean {
+  return sslMode.trim().toLowerCase() !== 'disable';
 }
 
 function hasParentDirTraversal(input: string): boolean {
@@ -483,7 +487,7 @@ export const CONNECTION_FIELD_ID_SUFFIX: Record<ConnectionFieldKey, string> = {
 
 export function validateAndBuildConnectionPayload(
   form: ConnectionFormState,
-  opts: { requireName: boolean; validateUuid: boolean },
+  opts: { requireName: boolean; validateUuid: boolean; keys?: readonly SecretRef[] },
 ): {
   error?: string;
   fieldErrors?: ConnectionFieldErrors;
@@ -549,28 +553,40 @@ export function validateAndBuildConnectionPayload(
     if (!database) {
       recordError('database', 'Database is required for PostgreSQL sources.');
     }
-    if (isPgVerifySslMode(sslMode)) {
-      if (!caPem) {
+    if (isPgTlsEnabledSslMode(sslMode)) {
+      if (isPgVerifySslMode(sslMode) && !caPem) {
         recordError(
           'caCertificate',
           `CA Certificate (PEM) is required when SSL Mode is ${sslMode}.`,
         );
-      } else if (PRIVATE_KEY_PEM_RE.test(caPem)) {
-        recordError(
-          'caCertificate',
-          'CA Certificate must not contain a private key. Store client keys in an envelope-encrypted mTLS secret instead (ADR 0008).',
-        );
-      } else if (!caPem.includes(CERT_PEM_BEGIN) || !caPem.includes(CERT_PEM_END)) {
-        recordError(
-          'caCertificate',
-          'CA Certificate must contain at least one PEM certificate block (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----).',
-        );
+      } else if (caPem) {
+        if (PRIVATE_KEY_PEM_RE.test(caPem)) {
+          recordError(
+            'caCertificate',
+            'CA Certificate must not contain a private key. Store client keys in an envelope-encrypted mTLS secret instead (ADR 0008).',
+          );
+        } else if (!hasPemCertificateBlock(caPem)) {
+          recordError(
+            'caCertificate',
+            'CA Certificate must contain at least one PEM certificate block (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----).',
+          );
+        }
       }
-      if (tlsClientSecretId && opts.validateUuid && !UUID_RE.test(tlsClientSecretId)) {
-        recordError(
-          'tlsClientSecretId',
-          'TLS Client Certificate Secret ID must be a valid UUID (e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).',
-        );
+      if (tlsClientSecretId) {
+        if (opts.validateUuid && !UUID_RE.test(tlsClientSecretId)) {
+          recordError(
+            'tlsClientSecretId',
+            'TLS Client Certificate Secret ID must be a valid UUID (e.g. xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).',
+          );
+        } else if (opts.keys) {
+          const selectedTlsKey = opts.keys.find((k) => k.id === tlsClientSecretId);
+          if (selectedTlsKey && selectedTlsKey.purpose !== 'tls_client_cert') {
+            recordError(
+              'tlsClientSecretId',
+              `Selected key ${selectedTlsKey.name} has purpose ${selectedTlsKey.purpose} and cannot be used for PostgreSQL mTLS. Select a tls_client_cert secret.`,
+            );
+          }
+        }
       }
     }
     if (
@@ -584,8 +600,10 @@ export function validateAndBuildConnectionPayload(
       config.port = portNum;
       config.database = database;
       config.sslmode = sslMode;
-      if (isPgVerifySslMode(sslMode)) {
-        config.ca_certificate = caPem;
+      if (isPgTlsEnabledSslMode(sslMode)) {
+        if (caPem) {
+          config.ca_certificate = caPem;
+        }
         if (tlsClientSecretId) {
           config.tls_client_secret_id = tlsClientSecretId;
         }
@@ -1273,10 +1291,13 @@ function PostgresTlsPanel({
   onCreateTlsSecret?: () => void;
 }) {
   const caId = `${idPrefix}-ca-certificate`;
+  const caHintId = `${caId}-hint`;
   const caErrorId = `${caId}-error`;
   const tlsSecretId = `${idPrefix}-tls-client-secret`;
   const tlsSecretErrorId = `${tlsSecretId}-error`;
   const tlsSecretWarningId = `${tlsSecretId}-warning`;
+  const isCaRequired = isPgVerifySslMode(sslMode);
+  const caDescribedBy = [caHintId, caCertificateError ? caErrorId : null].filter(Boolean).join(' ');
   const tlsKeys = keys.filter((k) => k.purpose === 'tls_client_cert');
   const selectedTlsKey =
     tlsClientSecretId !== '' ? keys.find((k) => k.id === tlsClientSecretId) : undefined;
@@ -1284,13 +1305,17 @@ function PostgresTlsPanel({
   const hasDisallowedSelectedTlsKey = Boolean(
     selectedTlsKey && selectedTlsKey.purpose !== 'tls_client_cert',
   );
+  const hasValidSelectedTlsKey = Boolean(
+    selectedTlsKey && selectedTlsKey.purpose === 'tls_client_cert',
+  );
   const selectedSecretLabel = selectedTlsKey?.name ?? (tlsClientSecretId.trim() || null);
   const [mtlsOpen, setMtlsOpen] = useState(() => tlsClientSecretId.trim().length > 0);
   const isMtlsOpen = mtlsOpen || Boolean(tlsClientSecretIdError) || hasDisallowedSelectedTlsKey;
+  const showDisallowedWarning = hasDisallowedSelectedTlsKey && !tlsClientSecretIdError;
   const tlsSelectDescribedBy =
     [
       tlsClientSecretIdError ? tlsSecretErrorId : null,
-      hasDisallowedSelectedTlsKey ? tlsSecretWarningId : null,
+      showDisallowedWarning ? tlsSecretWarningId : null,
     ]
       .filter(Boolean)
       .join(' ') || undefined;
@@ -1302,20 +1327,27 @@ function PostgresTlsPanel({
           <label htmlFor={caId} className="block text-xs font-medium text-slate-700">
             CA Certificate (PEM)
           </label>
-          <span className="text-[11px] font-medium text-indigo-700">Required for {sslMode}</span>
+          <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+            {isCaRequired ? `Required for ${sslMode}` : `Optional for ${sslMode}`}
+          </span>
         </div>
         <TextArea
           id={caId}
           rows={4}
-          required
+          required={isCaRequired}
           spellCheck={false}
           invalid={Boolean(caCertificateError)}
-          aria-describedby={caCertificateError ? caErrorId : undefined}
+          aria-describedby={caDescribedBy}
           value={caCertificate}
           onChange={(e) => onChangeCaCertificate(e.target.value)}
           placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
           className="mt-1.5 w-full rounded-md px-2.5 py-1.5 font-mono text-xs resize-y"
         />
+        <p id={caHintId} className="mt-1 text-[11px] text-slate-500">
+          {isCaRequired
+            ? 'Paste one or more PEM-encoded CA certificates. Private keys are rejected.'
+            : 'Leave blank to use WebPKI roots. Private keys are rejected.'}
+        </p>
         <FieldError id={caErrorId} error={caCertificateError} />
       </div>
 
@@ -1404,7 +1436,7 @@ function PostgresTlsPanel({
                   )}
                 </div>
                 <FieldError id={tlsSecretErrorId} error={tlsClientSecretIdError} />
-                {hasDisallowedSelectedTlsKey && selectedTlsKey && (
+                {showDisallowedWarning && selectedTlsKey && (
                   <p
                     id={tlsSecretWarningId}
                     role="alert"
@@ -1418,6 +1450,14 @@ function PostgresTlsPanel({
                       Selected key <span className="font-mono">{selectedTlsKey.name}</span> has
                       purpose <span className="font-mono">{selectedTlsKey.purpose}</span> and cannot
                       be used for PostgreSQL mTLS. Select a TLS client certificate secret.
+                    </span>
+                  </p>
+                )}
+                {hasValidSelectedTlsKey && !tlsClientSecretIdError && (
+                  <p className="mt-1.5 flex items-center gap-1.5 text-[11px] font-medium text-emerald-700">
+                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>
+                      Valid tls_client_cert secret — preserved on save for sslmode={sslMode}
                     </span>
                   </p>
                 )}
@@ -1759,10 +1799,10 @@ export function ConnectionStructuredFields({
               </Select>
             )}
           </FormField>
-          {isPgVerifySslMode(value.sslMode) && (
+          {isPgTlsEnabledSslMode(value.sslMode) ? (
             <PostgresTlsPanel
               idPrefix={idPrefix}
-              sslMode={value.sslMode}
+              sslMode={value.sslMode || PG_SSL_MODES[0]}
               caCertificate={value.caCertificate}
               tlsClientSecretId={value.tlsClientSecretId}
               caCertificateError={fieldErrors.caCertificate}
@@ -1776,6 +1816,32 @@ export function ConnectionStructuredFields({
               }
               onCreateTlsSecret={onCreateTlsSecret}
             />
+          ) : (
+            (value.caCertificate.trim().length > 0 ||
+              value.tlsClientSecretId.trim().length > 0) && (
+              <div
+                role="alert"
+                className="sm:col-span-2 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+              >
+                <AlertTriangle
+                  className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <span>
+                  TLS is disabled (<code className="font-mono">sslmode=disable</code>). Saving with{' '}
+                  <code className="font-mono">disable</code> will omit the configured{' '}
+                  {[
+                    value.caCertificate.trim().length > 0 ? 'CA certificate' : null,
+                    value.tlsClientSecretId.trim().length > 0
+                      ? 'mTLS client certificate secret'
+                      : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' and ')}{' '}
+                  from this connection. Switch back to another SSL mode to keep TLS credentials.
+                </span>
+              </div>
+            )
           )}
           <p className="sm:col-span-2 text-[11px] text-slate-500">
             Note: unbak-worker currently discovers local .bak files only. PostgreSQL sources can be

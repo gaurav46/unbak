@@ -93,6 +93,124 @@ describe('ConnectorFormFields validation', () => {
     expect(result.firstInvalidField).toBe('host');
   });
 
+  it('preserves PostgreSQL TLS fields for require/prefer, enforces hasPemCertificateBlock, and blocks non-tls_client_cert secrets', () => {
+    const validCaPem = '-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----';
+    const tlsSecretId = '00000000-0000-4000-8013-000000000111';
+    const backupSecretId = '00000000-0000-4000-8013-000000000222';
+    const keys = [
+      {
+        id: tlsSecretId,
+        name: 'pg-mtls-client',
+        purpose: 'tls_client_cert',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 2,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: backupSecretId,
+        name: 'prod-backup-key',
+        purpose: 'backup_cert',
+        kek_id: 'kek-primary-2026',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: '00000000-0000-4000-8001-000000000005',
+        created_at: '2026-11-02T09:47:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+    ];
+
+    const basePg = {
+      ...emptyConnectionForm('postgres'),
+      name: 'prod-claims-pg',
+      host: 'pg.synthetic.example',
+      port: '5432',
+      database: 'claims',
+    };
+
+    // require with mTLS only (blank CA -> WebPKI roots) preserves tls_client_secret_id and omits ca_certificate.
+    const requireMtlsOnly = validateAndBuildConnectionPayload(
+      { ...basePg, sslMode: 'require', tlsClientSecretId: tlsSecretId },
+      { requireName: true, validateUuid: true, keys },
+    );
+    expect(requireMtlsOnly.error).toBeUndefined();
+    expect(requireMtlsOnly.config).toEqual({
+      host: 'pg.synthetic.example',
+      port: 5432,
+      database: 'claims',
+      sslmode: 'require',
+      tls_client_secret_id: tlsSecretId,
+    });
+
+    // prefer with both CA and mTLS preserves both fields.
+    const preferBoth = validateAndBuildConnectionPayload(
+      { ...basePg, sslMode: 'prefer', caCertificate: validCaPem, tlsClientSecretId: tlsSecretId },
+      { requireName: true, validateUuid: true, keys },
+    );
+    expect(preferBoth.error).toBeUndefined();
+    expect(preferBoth.config).toEqual({
+      host: 'pg.synthetic.example',
+      port: 5432,
+      database: 'claims',
+      sslmode: 'prefer',
+      ca_certificate: validCaPem,
+      tls_client_secret_id: tlsSecretId,
+    });
+
+    // disable omits both TLS fields.
+    const disabledTls = validateAndBuildConnectionPayload(
+      { ...basePg, sslMode: 'disable', caCertificate: validCaPem, tlsClientSecretId: tlsSecretId },
+      { requireName: true, validateUuid: true, keys },
+    );
+    expect(disabledTls.error).toBeUndefined();
+    expect(disabledTls.config).toEqual({
+      host: 'pg.synthetic.example',
+      port: 5432,
+      database: 'claims',
+      sslmode: 'disable',
+    });
+
+    // Rejects empty, reversed, single-line, and private-key PEM blocks even on sslmode=require.
+    for (const badPem of [
+      '-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----',
+      '-----END CERTIFICATE-----\nMAMCAQE=\n-----BEGIN CERTIFICATE-----',
+      '-----BEGIN CERTIFICATE----- MAMCAQE= -----END CERTIFICATE-----',
+    ]) {
+      const badPemRes = validateAndBuildConnectionPayload(
+        { ...basePg, sslMode: 'require', caCertificate: badPem },
+        { requireName: true, validateUuid: false, keys },
+      );
+      expect(badPemRes.error).toBeDefined();
+      expect(badPemRes.fieldErrors?.caCertificate).toMatch(/pem certificate block/i);
+      expect(badPemRes.firstInvalidField).toBe('caCertificate');
+    }
+
+    const privateKeyRes = validateAndBuildConnectionPayload(
+      {
+        ...basePg,
+        sslMode: 'require',
+        caCertificate: '-----BEGIN PRIVATE KEY-----\nMAMCAQE=\n-----END PRIVATE KEY-----',
+      },
+      { requireName: true, validateUuid: false, keys },
+    );
+    expect(privateKeyRes.fieldErrors?.caCertificate).toMatch(/must not contain a private key/i);
+
+    // Blocks submission when selected mTLS secret does not have purpose tls_client_cert.
+    const wrongPurposeRes = validateAndBuildConnectionPayload(
+      { ...basePg, sslMode: 'require', tlsClientSecretId: backupSecretId },
+      { requireName: true, validateUuid: false, keys },
+    );
+    expect(wrongPurposeRes.error).toBeDefined();
+    expect(wrongPurposeRes.fieldErrors?.tlsClientSecretId).toMatch(
+      /prod-backup-key has purpose backup_cert/i,
+    );
+    expect(wrongPurposeRes.firstInvalidField).toBe('tlsClientSecretId');
+  });
+
   it('returns field-keyed errors for iceberg sink objectStoreUrl, namespace, and advancedJson', () => {
     const form = {
       ...emptySinkForm(),

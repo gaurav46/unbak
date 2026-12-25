@@ -1,5 +1,14 @@
-import { useId, useMemo, useRef, useState } from 'react';
-import { Info, MinusCircle, PlusCircle, RefreshCw, X } from 'lucide-react';
+import { memo, useCallback, useId, useMemo, useRef, useState } from 'react';
+import {
+  AlertTriangle,
+  Info,
+  Loader2,
+  Lock,
+  MinusCircle,
+  PlusCircle,
+  RefreshCw,
+  X,
+} from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
   useApplySchemaChangesToDraft,
@@ -10,6 +19,7 @@ import {
 import type {
   ApplyDriftColumnOverride,
   ApplySchemaChangesToDraftResponse,
+  CatalogTable,
   ClassificationLabel,
   ColumnAction,
   Policy,
@@ -19,7 +29,9 @@ import type {
 } from '../api/types';
 import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
 import { ActionButton, OutlinedButton, Select } from './FormControls';
+import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
+import { VirtualizedList } from './VirtualizedList';
 
 const DRIFT_TRANSFORM_ACTIONS: readonly ColumnAction[] = [
   'drop',
@@ -90,6 +102,20 @@ function formatActionOptionLabel(action: ColumnAction): string {
   return formatColumnAction(action);
 }
 
+const DRIFT_TRANSFORM_ACTION_OPTIONS: readonly { action: ColumnAction; label: string }[] =
+  DRIFT_TRANSFORM_ACTIONS.map((action) => ({
+    action,
+    label: formatActionOptionLabel(action),
+  }));
+
+const PREVIEW_ROW_ESTIMATE_PX = 80;
+const PREVIEW_LIST_OVERSCAN = 6;
+const PREVIEW_LIST_INITIAL_RECT = { width: 400, height: 360 } as const;
+
+function getCatalogTableKey(schemaName: string, tableName: string): string {
+  return `${schemaName}\0${tableName}`;
+}
+
 interface PreviewRow {
   key: string;
   schemaName: string;
@@ -102,6 +128,114 @@ interface PreviewRow {
   existingRule: PolicyColumnRule | null;
   editable: boolean;
 }
+
+function getPreviewRowKey(row: PreviewRow): string {
+  return `${row.kind}:${row.key}`;
+}
+
+function getPreviewRowItemClassName(_row: PreviewRow, index: number): string | undefined {
+  return index > 0 ? 'border-t border-slate-200' : undefined;
+}
+
+interface ApplyDriftPreviewRowProps {
+  row: PreviewRow;
+  currentValue: ColumnAction;
+  environment: PolicyEnvironment;
+  disabled: boolean;
+  onActionChange: (rowKey: string, action: ColumnAction) => void;
+}
+
+const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
+  row,
+  currentValue,
+  environment,
+  disabled,
+  onActionChange,
+}: ApplyDriftPreviewRowProps) {
+  const isRemoval = row.kind === 'column_removed' || row.kind === 'table_removed';
+  const isAddition = row.kind === 'column_added' || row.kind === 'table_added';
+  const identifier = row.columnName
+    ? `${row.schemaName}.${row.tableName}.${row.columnName}`
+    : `${row.schemaName}.${row.tableName}`;
+  const labelText = isAddition ? 'Default transform' : 'Transform action';
+
+  return (
+    <div
+      data-testid={`apply-drift-row-${row.columnName ?? row.tableName}`}
+      className="px-3.5 py-3 space-y-2 bg-white"
+    >
+      <div className="flex items-start justify-between gap-2">
+        <div className="min-w-0 flex items-center gap-1.5">
+          {isRemoval ? (
+            <MinusCircle className="h-3.5 w-3.5 text-rose-600 shrink-0" aria-hidden="true" />
+          ) : isAddition ? (
+            <PlusCircle className="h-3.5 w-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+          ) : (
+            <RefreshCw className="h-3.5 w-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+          )}
+          <span className="font-mono text-xs font-medium text-slate-900 truncate">
+            {identifier}
+          </span>
+          {row.typeHint && (
+            <span className="font-mono text-[11px] text-slate-600 shrink-0">({row.typeHint})</span>
+          )}
+        </div>
+
+        {isRemoval ? (
+          <span className="inline-flex items-center rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800 shrink-0">
+            {row.kind === 'table_removed' ? 'Remove table' : 'Remove rule'}
+          </span>
+        ) : isSensitiveLabel(row.classification) ? (
+          <span className="inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 shrink-0">
+            {formatClassificationLabel(row.classification)}
+          </span>
+        ) : (
+          <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 shrink-0">
+            {formatClassificationLabel(row.classification)}
+          </span>
+        )}
+      </div>
+
+      {isRemoval ? (
+        <p className="text-xs text-slate-600">
+          {row.kind === 'table_removed'
+            ? 'Removes stale table rule from the staged draft policy.'
+            : row.existingRule
+              ? `Removes stale PolicyColumnRule (currently ${formatColumnAction(row.existingRule.action)}).`
+              : 'Removes stale column rule from the staged draft policy.'}
+        </p>
+      ) : row.editable ? (
+        <div className="flex items-center justify-between gap-3">
+          <label htmlFor={`drift-action-${row.key}`} className="text-xs text-slate-600">
+            {labelText}
+          </label>
+          <Select
+            id={`drift-action-${row.key}`}
+            aria-label={`${labelText} for ${identifier}`}
+            value={currentValue}
+            disabled={disabled}
+            onChange={(e) => onActionChange(row.key, e.target.value as ColumnAction)}
+            className="rounded-md px-2 py-1 text-xs font-medium"
+          >
+            {DRIFT_TRANSFORM_ACTION_OPTIONS.map(({ action, label }) => (
+              <option
+                key={action}
+                value={action}
+                disabled={isActionForbiddenInLowerEnv(environment, row.classification, action)}
+              >
+                {label}
+              </option>
+            ))}
+          </Select>
+        </div>
+      ) : (
+        <p className="text-xs text-slate-600">
+          Preserves existing policy rule in the staged draft.
+        </p>
+      )}
+    </div>
+  );
+});
 
 export interface ApplyDriftToDraftDrawerProps {
   open: boolean;
@@ -149,6 +283,7 @@ function ApplyDriftToDraftDrawerContent({
 }: Omit<ApplyDriftToDraftDrawerProps, 'open' | 'openKey'>) {
   const titleId = useId();
   const policySelectId = useId();
+  const selectedChangesHeadingId = useId();
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const [selectedPolicyId, setSelectedPolicyId] = useState<string>(
@@ -175,6 +310,65 @@ function ApplyDriftToDraftDrawerContent({
   const classificationsQuery = useClassifications(effectiveSnapshotId);
   const baseVersionQuery = usePolicyVersion(targetPolicy.id, baseVersionNum);
   const applyMutation = useApplySchemaChangesToDraft();
+
+  const isCatalogError = Boolean(catalogQuery.isError || catalogQuery.error);
+  const isClassificationsError = Boolean(
+    classificationsQuery.isError || classificationsQuery.error,
+  );
+  const isBaseVersionError = Boolean(baseVersionQuery.isError || baseVersionQuery.error);
+
+  const isCatalogLoading =
+    Boolean(effectiveSnapshotId) && catalogQuery.isLoading && !isCatalogError;
+  const isClassificationsLoading =
+    Boolean(effectiveSnapshotId) && classificationsQuery.isLoading && !isClassificationsError;
+  const isBaseVersionLoading =
+    baseVersionNum !== null && baseVersionQuery.isLoading && !isBaseVersionError;
+
+  const failedPrerequisites = [
+    ...(isCatalogError
+      ? [
+          {
+            id: 'catalog' as const,
+            label: 'Catalog',
+            detail: errorMessage(catalogQuery.error),
+            refetch: catalogQuery.refetch,
+          },
+        ]
+      : []),
+    ...(isClassificationsError
+      ? [
+          {
+            id: 'classifications' as const,
+            label: 'Classifications',
+            detail: errorMessage(classificationsQuery.error),
+            refetch: classificationsQuery.refetch,
+          },
+        ]
+      : []),
+    ...(isBaseVersionError
+      ? [
+          {
+            id: 'baseVersion' as const,
+            label: baseVersionNum !== null ? `Base policy v${baseVersionNum}` : 'Base policy',
+            detail: errorMessage(baseVersionQuery.error),
+            refetch: baseVersionQuery.refetch,
+          },
+        ]
+      : []),
+  ];
+
+  const hasPrerequisiteError = failedPrerequisites.length > 0;
+  const isAnyPrerequisiteLoading =
+    isCatalogLoading || isClassificationsLoading || isBaseVersionLoading;
+  const isRetryingPrerequisites =
+    (isCatalogError && catalogQuery.isFetching) ||
+    (isClassificationsError && classificationsQuery.isFetching) ||
+    (isBaseVersionError && baseVersionQuery.isFetching);
+  const arePrerequisitesReady = !hasPrerequisiteError && !isAnyPrerequisiteLoading;
+
+  const handleRetryFailedPrerequisites = () => {
+    void Promise.all(failedPrerequisites.map((item) => item.refetch()));
+  };
 
   const existingRuleByKey = useMemo(() => {
     const map = new Map<string, PolicyColumnRule>();
@@ -209,13 +403,22 @@ function ApplyDriftToDraftDrawerContent({
     return map;
   }, [catalogQuery.data, classificationsQuery.data]);
 
+  const catalogTableByKey = useMemo(() => {
+    const map = new Map<string, CatalogTable>();
+    for (const tbl of catalogQuery.data?.tables ?? []) {
+      const key = getCatalogTableKey(tbl.schema_name, tbl.table_name);
+      if (!map.has(key)) {
+        map.set(key, tbl);
+      }
+    }
+    return map;
+  }, [catalogQuery.data]);
+
   const previewRows = useMemo<PreviewRow[]>(() => {
     const rows: PreviewRow[] = [];
     for (const ch of changes) {
       if (ch.change_kind === 'table_added') {
-        const catTbl = (catalogQuery.data?.tables ?? []).find(
-          (t) => t.schema_name === ch.schema_name && t.table_name === ch.table_name,
-        );
+        const catTbl = catalogTableByKey.get(getCatalogTableKey(ch.schema_name, ch.table_name));
         if (catTbl && catTbl.columns.length > 0) {
           for (const col of catTbl.columns) {
             const key = `${ch.schema_name}.${ch.table_name}.${col.name}`;
@@ -320,19 +523,29 @@ function ApplyDriftToDraftDrawerContent({
     return rows;
   }, [
     changes,
-    catalogQuery.data,
+    catalogTableByKey,
     classificationByKey,
     existingRuleByKey,
     targetPolicy.environment,
   ]);
 
+  const canSubmit = baseVersionNum !== null && arePrerequisitesReady && !applyMutation.isPending;
+
+  const handleActionOverrideChange = useCallback((rowKey: string, action: ColumnAction) => {
+    setActionOverrides((prev) => ({
+      ...prev,
+      [rowKey]: action,
+    }));
+  }, []);
+
   const handleStageDraft = () => {
+    if (!canSubmit) return;
     setSubmitError(null);
     const columnOverrides: ApplyDriftColumnOverride[] = [];
     for (const row of previewRows) {
       if (!row.editable || !row.columnName) continue;
       const chosenAction = actionOverrides[row.key];
-      if (!chosenAction || chosenAction === row.defaultAction) continue;
+      if (!chosenAction) continue;
       columnOverrides.push({
         schema_name: row.schemaName,
         table_name: row.tableName,
@@ -363,7 +576,14 @@ function ApplyDriftToDraftDrawerContent({
     );
   };
 
-  const canSubmit = baseVersionNum !== null && !applyMutation.isPending;
+  const submitDisabledReason =
+    baseVersionNum === null
+      ? 'Target policy must have an existing version before staging drift changes.'
+      : hasPrerequisiteError
+        ? 'Resolve failed prerequisite checks before staging the draft.'
+        : isAnyPrerequisiteLoading
+          ? 'Loading draft prerequisites…'
+          : undefined;
 
   return (
     <SlideOverDrawer
@@ -372,231 +592,219 @@ function ApplyDriftToDraftDrawerContent({
       labelledBy={titleId}
       initialFocusRef={closeBtnRef}
       widthClassName="max-w-[440px]"
-    >
-      {/* Drawer Header */}
-      <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
-        <div className="min-w-0">
-          <h2 id={titleId} className="text-base font-semibold text-slate-900">
-            Apply Drift to Draft Policy
-          </h2>
-          <p
-            data-testid="apply-drift-target-summary"
-            className="mt-1 font-mono text-xs text-slate-600 truncate"
-          >
-            Target: {targetPolicy.name} -&gt; Draft v{nextDraftVersion}
-          </p>
-        </div>
-        <button
-          ref={closeBtnRef}
-          type="button"
-          aria-label="Close drawer"
-          disabled={applyMutation.isPending}
-          onClick={onClose}
-          className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer disabled:opacity-50"
-        >
-          <X className="h-4 w-4" aria-hidden="true" />
-        </button>
-      </div>
-
-      {/* Drawer Body */}
-      <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
-        {candidatePolicies.length > 1 && (
-          <div className="space-y-1">
-            <label htmlFor={policySelectId} className="block text-xs font-semibold text-slate-700">
-              Target policy
-            </label>
-            <Select
-              id={policySelectId}
-              value={targetPolicy.id}
-              disabled={applyMutation.isPending}
-              onChange={(e) => {
-                setSelectedPolicyId(e.target.value);
-                setActionOverrides({});
-                setSubmitError(null);
-              }}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs font-medium"
+      bodyClassName="px-5 py-4 space-y-4"
+      header={
+        <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
+          <div className="min-w-0">
+            <h2 id={titleId} className="text-base font-semibold text-slate-900">
+              Apply Drift to Draft Policy
+            </h2>
+            <p
+              data-testid="apply-drift-target-summary"
+              className="mt-1 font-mono text-xs text-slate-600 truncate"
             >
-              {candidatePolicies.map((pol) => (
-                <option key={pol.id} value={pol.id}>
-                  {pol.name} (v{pol.latest_approved_version ?? pol.latest_version} -&gt; Draft v
-                  {pol.latest_version + 1})
-                </option>
-              ))}
-            </Select>
+              Target: {targetPolicy.name} -&gt; Draft v{nextDraftVersion}
+            </p>
           </div>
-        )}
-
-        <div className="space-y-2">
-          <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-            <span>Selected Changes ({previewRows.length})</span>
-            {baseVersionNum !== null && (
-              <span className="font-mono normal-case font-normal text-slate-500">
-                Base: v{baseVersionNum}
+          <button
+            ref={closeBtnRef}
+            type="button"
+            aria-label="Close drawer"
+            disabled={applyMutation.isPending}
+            onClick={onClose}
+            className="rounded-lg p-1.5 text-slate-500 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer disabled:opacity-50"
+          >
+            <X className="h-4 w-4" aria-hidden="true" />
+          </button>
+        </div>
+      }
+      footer={
+        <div className="flex items-center justify-between gap-3 border-t border-slate-200 bg-slate-50 px-5 py-3">
+          <OutlinedButton
+            tone="neutral"
+            disabled={applyMutation.isPending}
+            onClick={onClose}
+            className="rounded-md px-3.5 py-1.5 text-xs font-semibold"
+          >
+            Cancel
+          </OutlinedButton>
+          <div className="flex flex-col items-end gap-1">
+            <ActionButton
+              tone="primary"
+              pending={applyMutation.isPending}
+              pendingLabel="Staging draft…"
+              disabled={!canSubmit}
+              disabledReason={submitDisabledReason}
+              onClick={handleStageDraft}
+              className="rounded-md px-4 py-1.5 text-xs font-semibold"
+            >
+              {`Stage Draft v${nextDraftVersion}`}
+            </ActionButton>
+            {hasPrerequisiteError && (
+              <span className="text-[11px] text-slate-600">
+                Resolve failed checks to stage draft
               </span>
             )}
           </div>
-
-          <div
-            data-testid="apply-drift-preview-list"
-            className="divide-y divide-slate-200 rounded-lg border border-slate-200 bg-white overflow-hidden"
+        </div>
+      }
+    >
+      {candidatePolicies.length > 1 && (
+        <div className="space-y-1">
+          <label htmlFor={policySelectId} className="block text-xs font-semibold text-slate-700">
+            Target policy
+          </label>
+          <Select
+            id={policySelectId}
+            value={targetPolicy.id}
+            disabled={applyMutation.isPending}
+            onChange={(e) => {
+              setSelectedPolicyId(e.target.value);
+              setActionOverrides({});
+              setSubmitError(null);
+            }}
+            className="w-full rounded-md px-2.5 py-1.5 text-xs font-medium"
           >
-            {previewRows.map((row) => {
-              const isRemoval = row.kind === 'column_removed' || row.kind === 'table_removed';
-              const isAddition = row.kind === 'column_added' || row.kind === 'table_added';
-              const identifier = row.columnName
-                ? `${row.schemaName}.${row.tableName}.${row.columnName}`
-                : `${row.schemaName}.${row.tableName}`;
-              const currentValue = actionOverrides[row.key] ?? row.defaultAction ?? 'drop';
+            {candidatePolicies.map((pol) => (
+              <option key={pol.id} value={pol.id}>
+                {pol.name} (v{pol.latest_approved_version ?? pol.latest_version} -&gt; Draft v
+                {pol.latest_version + 1})
+              </option>
+            ))}
+          </Select>
+        </div>
+      )}
 
+      {hasPrerequisiteError && (
+        <div
+          role="alert"
+          data-testid="apply-drift-prerequisites-error"
+          className="rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-3 text-xs text-rose-900 space-y-2.5"
+        >
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 text-rose-700 shrink-0 mt-0.5" aria-hidden="true" />
+            <div className="min-w-0 space-y-1">
+              <h3 className="font-semibold text-rose-900">Unable to load draft prerequisites</h3>
+              <ul className="list-disc pl-4 space-y-0.5 text-rose-800">
+                {failedPrerequisites.map((item) => (
+                  <li key={item.id} className="wrap-break-word">
+                    {item.label}: {item.detail}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </div>
+          <div className="pl-6">
+            <OutlinedButton
+              tone="danger"
+              disabled={isRetryingPrerequisites}
+              onClick={handleRetryFailedPrerequisites}
+              className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold"
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${isRetryingPrerequisites ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{isRetryingPrerequisites ? 'Retrying…' : 'Retry failed checks'}</span>
+            </OutlinedButton>
+          </div>
+        </div>
+      )}
+
+      <div className="space-y-2">
+        <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+          <span id={selectedChangesHeadingId}>
+            Selected Changes ({arePrerequisitesReady ? previewRows.length : changes.length})
+          </span>
+          {hasPrerequisiteError ? (
+            <Lock className="h-3.5 w-3.5 text-slate-500 shrink-0" aria-hidden="true" />
+          ) : (
+            baseVersionNum !== null && (
+              <span className="font-mono normal-case font-normal text-slate-600">
+                Base: v{baseVersionNum}
+              </span>
+            )
+          )}
+        </div>
+
+        {hasPrerequisiteError ? (
+          <div
+            data-testid="apply-drift-locked-preview"
+            className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2"
+          >
+            {changes.map((ch) => {
+              const identifier = ch.column_name
+                ? `${ch.schema_name}.${ch.table_name}.${ch.column_name}`
+                : `${ch.schema_name}.${ch.table_name}`;
               return (
                 <div
-                  key={`${row.kind}:${row.key}`}
-                  data-testid={`apply-drift-row-${row.columnName ?? row.tableName}`}
-                  className="px-3.5 py-3 space-y-2 bg-white"
+                  key={ch.id}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-900 truncate"
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0 flex items-center gap-1.5">
-                      {isRemoval ? (
-                        <MinusCircle
-                          className="h-3.5 w-3.5 text-rose-600 shrink-0"
-                          aria-hidden="true"
-                        />
-                      ) : isAddition ? (
-                        <PlusCircle
-                          className="h-3.5 w-3.5 text-emerald-700 shrink-0"
-                          aria-hidden="true"
-                        />
-                      ) : (
-                        <RefreshCw
-                          className="h-3.5 w-3.5 text-amber-700 shrink-0"
-                          aria-hidden="true"
-                        />
-                      )}
-                      <span className="font-mono text-xs font-medium text-slate-900 truncate">
-                        {identifier}
-                      </span>
-                      {row.typeHint && (
-                        <span className="font-mono text-[11px] text-slate-500 shrink-0">
-                          ({row.typeHint})
-                        </span>
-                      )}
-                    </div>
-
-                    {isRemoval ? (
-                      <span className="inline-flex items-center rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800 shrink-0">
-                        {row.kind === 'table_removed' ? 'Remove table' : 'Remove rule'}
-                      </span>
-                    ) : isSensitiveLabel(row.classification) ? (
-                      <span className="inline-flex items-center rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 shrink-0">
-                        {formatClassificationLabel(row.classification)}
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center rounded-md border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-700 shrink-0">
-                        {formatClassificationLabel(row.classification)}
-                      </span>
-                    )}
-                  </div>
-
-                  {isRemoval ? (
-                    <p className="text-xs text-slate-600">
-                      {row.kind === 'table_removed'
-                        ? 'Removes stale table rule from the staged draft policy.'
-                        : row.existingRule
-                          ? `Removes stale PolicyColumnRule (currently ${formatColumnAction(row.existingRule.action)}).`
-                          : 'Removes stale column rule from the staged draft policy.'}
-                    </p>
-                  ) : row.editable ? (
-                    <div className="flex items-center justify-between gap-3">
-                      <label htmlFor={`drift-action-${row.key}`} className="text-xs text-slate-600">
-                        {isAddition ? 'Default transform' : 'Transform action'}
-                      </label>
-                      <Select
-                        id={`drift-action-${row.key}`}
-                        aria-label={`Transform for ${identifier}`}
-                        value={currentValue}
-                        disabled={applyMutation.isPending}
-                        onChange={(e) =>
-                          setActionOverrides((prev) => ({
-                            ...prev,
-                            [row.key]: e.target.value as ColumnAction,
-                          }))
-                        }
-                        className="rounded-md px-2 py-1 text-xs font-medium"
-                      >
-                        {DRIFT_TRANSFORM_ACTIONS.map((action) => (
-                          <option
-                            key={action}
-                            value={action}
-                            disabled={isActionForbiddenInLowerEnv(
-                              targetPolicy.environment,
-                              row.classification,
-                              action,
-                            )}
-                          >
-                            {formatActionOptionLabel(action)}
-                          </option>
-                        ))}
-                      </Select>
-                    </div>
-                  ) : (
-                    <p className="text-xs text-slate-600">
-                      Preserves existing policy rule in the staged draft.
-                    </p>
-                  )}
+                  {identifier}
                 </div>
               );
             })}
+            <p className="text-xs text-slate-600 pt-0.5">
+              Waiting for prerequisite data before configuring transforms.
+            </p>
           </div>
-        </div>
-
-        {/* Four-eyes reminder banner */}
-        <div
-          data-testid="apply-drift-four-eyes-banner"
-          className="flex items-start gap-2.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-xs text-slate-800"
-        >
-          <Info className="h-4 w-4 text-indigo-700 shrink-0 mt-0.5" aria-hidden="true" />
-          <p>
-            Creates Draft v{nextDraftVersion}. Four-eyes approval is still required before runs use
-            this version.
-          </p>
-        </div>
-
-        {submitError && (
-          <div
-            role="alert"
-            className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+        ) : isAnyPrerequisiteLoading ? (
+          <LoadingStatus
+            testId="apply-drift-prerequisites-loading"
+            className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs font-medium text-slate-700"
           >
-            {submitError}
-          </div>
+            <Loader2
+              className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+              aria-hidden="true"
+            />
+            <span>Loading catalog, classifications, and base policy…</span>
+          </LoadingStatus>
+        ) : (
+          <VirtualizedList
+            ariaLabelledBy={selectedChangesHeadingId}
+            items={previewRows}
+            estimateSize={PREVIEW_ROW_ESTIMATE_PX}
+            overscan={PREVIEW_LIST_OVERSCAN}
+            initialRect={PREVIEW_LIST_INITIAL_RECT}
+            measureElement={true}
+            getItemKey={getPreviewRowKey}
+            itemClassName={getPreviewRowItemClassName}
+            className="max-h-[420px] rounded-lg border border-slate-200 bg-white"
+            data-testid="apply-drift-preview-list"
+            renderItem={(row) => (
+              <ApplyDriftPreviewRow
+                row={row}
+                currentValue={actionOverrides[row.key] ?? row.defaultAction ?? 'drop'}
+                environment={targetPolicy.environment}
+                disabled={applyMutation.isPending}
+                onActionChange={handleActionOverrideChange}
+              />
+            )}
+          />
         )}
       </div>
 
-      {/* Drawer Footer */}
-      <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
-        <OutlinedButton
-          tone="neutral"
-          disabled={applyMutation.isPending}
-          onClick={onClose}
-          className="rounded-md px-3.5 py-1.5 text-xs font-semibold"
-        >
-          Cancel
-        </OutlinedButton>
-        <ActionButton
-          tone="primary"
-          pending={applyMutation.isPending}
-          pendingLabel="Staging draft…"
-          disabled={!canSubmit}
-          disabledReason={
-            baseVersionNum === null
-              ? 'Target policy must have an existing version before staging drift changes.'
-              : undefined
-          }
-          onClick={handleStageDraft}
-          className="rounded-md px-4 py-1.5 text-xs font-semibold"
-        >
-          {`Stage Draft v${nextDraftVersion}`}
-        </ActionButton>
+      {/* Four-eyes reminder banner */}
+      <div
+        data-testid="apply-drift-four-eyes-banner"
+        className="flex items-start gap-2.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3.5 py-2.5 text-xs text-slate-800"
+      >
+        <Info className="h-4 w-4 text-indigo-700 shrink-0 mt-0.5" aria-hidden="true" />
+        <p>
+          Creates Draft v{nextDraftVersion}. Four-eyes approval is still required before runs use
+          this version.
+        </p>
       </div>
+
+      {submitError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+        >
+          {submitError}
+        </div>
+      )}
     </SlideOverDrawer>
   );
 }
