@@ -4,12 +4,12 @@
 Retention policy (applied exclusively to caches scoped to ``refs/heads/main``):
 - Keep the newest 2 ``v0-rust-rust-workspace-*`` entries.
 - Keep the newest 2 ``codeql-overlay-base-database-*`` entries.
-- Keep the latest ``index-ci-containers`` revision (deleting older revisions and
-  legacy ``index-ci-unbak-server`` / ``index-ci-unbak-worker`` indexes once
-  ``index-ci-containers`` exists).
+- Keep the latest ``index-ci-unbak-server`` and ``index-ci-unbak-worker``
+  revisions (deleting older revisions per scope and legacy
+  ``index-ci-containers`` indexes once both active target indexes exist).
 - Keep any ``buildkit-blob-1-*`` entry accessed or created during or after the
   latest successful ``main`` container build; delete older blobs only when both
-  a ``index-ci-containers`` anchor and a valid build start cutoff exist.
+  active target indexes and a valid build start cutoff exist.
 - Never delete protected caches (``nightly``, ``playwright``, ``node-cache``,
   ``rust-fuzz`` / ``v0-rust-fuzz-``, ``unbak-testdata-p0``) or any unmanaged key.
 """
@@ -45,8 +45,8 @@ ISO_FRAC_RE = re.compile(r"(\.\d+)")
 
 RUST_WORKSPACE_PREFIX = "v0-rust-rust-workspace-"
 CODEQL_OVERLAY_PREFIX = "codeql-overlay-base-database-"
-BUILDKIT_INDEX_KEY = "index-ci-containers"
-BUILDKIT_LEGACY_INDEX_KEYS = ("index-ci-unbak-server", "index-ci-unbak-worker")
+BUILDKIT_INDEX_KEYS = ("index-ci-unbak-server", "index-ci-unbak-worker")
+BUILDKIT_LEGACY_INDEX_KEYS = ("index-ci-containers",)
 BUILDKIT_BLOB_PREFIX = "buildkit-blob-1-"
 CONTAINER_JOB_PREFIX = "Containers · build"
 
@@ -118,13 +118,21 @@ def is_protected_cache_key(key: str) -> bool:
     return any(token in lowered for token in PROTECTED_KEY_TOKENS)
 
 
+def buildkit_index_scope(key: str) -> str | None:
+    """Return the active BuildKit index prefix matching key, or None."""
+    for prefix in BUILDKIT_INDEX_KEYS:
+        if key == prefix or key.startswith(f"{prefix}-"):
+            return prefix
+    return None
+
+
 def is_buildkit_index_key(key: str) -> bool:
-    """Return True if key is the shared CI BuildKit cache index."""
-    return key == BUILDKIT_INDEX_KEY or key.startswith(f"{BUILDKIT_INDEX_KEY}-")
+    """Return True if key is an active per-target CI BuildKit cache index."""
+    return buildkit_index_scope(key) is not None
 
 
 def is_legacy_buildkit_index_key(key: str) -> bool:
-    """Return True if key is a superseded per-target CI BuildKit cache index."""
+    """Return True if key is a superseded shared CI BuildKit cache index."""
     return any(
         key == prefix or key.startswith(f"{prefix}-")
         for prefix in BUILDKIT_LEGACY_INDEX_KEYS
@@ -201,7 +209,9 @@ def plan_prune(
 
     rust_entries: list[CacheEntry] = []
     codeql_entries: list[CacheEntry] = []
-    buildkit_indexes: list[CacheEntry] = []
+    buildkit_indexes_by_scope: dict[str, list[CacheEntry]] = {
+        prefix: [] for prefix in BUILDKIT_INDEX_KEYS
+    }
     legacy_buildkit_indexes: list[CacheEntry] = []
     buildkit_blobs: list[CacheEntry] = []
 
@@ -217,8 +227,8 @@ def plan_prune(
             rust_entries.append(entry)
         elif entry.key.startswith(CODEQL_OVERLAY_PREFIX):
             codeql_entries.append(entry)
-        elif is_buildkit_index_key(entry.key):
-            buildkit_indexes.append(entry)
+        elif (scope := buildkit_index_scope(entry.key)) is not None:
+            buildkit_indexes_by_scope[scope].append(entry)
         elif is_legacy_buildkit_index_key(entry.key):
             legacy_buildkit_indexes.append(entry)
         elif entry.key.startswith(BUILDKIT_BLOB_PREFIX):
@@ -236,24 +246,33 @@ def plan_prune(
     plan.keep.extend(sorted_codeql[:codeql_keep])
     plan.delete.extend(sorted_codeql[codeql_keep:])
 
-    # 3. Keep latest index-ci-containers revision; delete older revisions and
-    #    legacy per-target indexes once index-ci-containers exists.
-    sorted_indexes = _sort_newest_first(buildkit_indexes)
-    if sorted_indexes:
-        plan.keep.append(sorted_indexes[0])
-        plan.delete.extend(sorted_indexes[1:])
+    # 3. Keep latest revision for each active per-target BuildKit index; delete
+    #    older revisions per scope, and delete legacy index-ci-containers only
+    #    after both active target indexes exist on target_ref.
+    missing_scopes: list[str] = []
+    for scope in BUILDKIT_INDEX_KEYS:
+        sorted_scope = _sort_newest_first(buildkit_indexes_by_scope[scope])
+        if sorted_scope:
+            plan.keep.append(sorted_scope[0])
+            plan.delete.extend(sorted_scope[1:])
+        else:
+            missing_scopes.append(scope)
+
+    all_active_indexes_present = not missing_scopes
+    if all_active_indexes_present:
         plan.delete.extend(_sort_newest_first(legacy_buildkit_indexes))
     else:
         plan.keep.extend(legacy_buildkit_indexes)
         if buildkit_blobs or legacy_buildkit_indexes:
+            missing_list = ", ".join(missing_scopes)
             plan.skipped_reasons.append(
-                "No index-ci-containers entry found on target ref; skipping BuildKit index/blob pruning."
+                f"Missing active BuildKit index(es) ({missing_list}) on target ref; skipping legacy index and BuildKit blob pruning."
             )
 
     # 4. Keep buildkit-blob-1-* entries accessed or created at/after the latest
     #    successful main container build start.
     if buildkit_blobs:
-        if not sorted_indexes:
+        if not all_active_indexes_present:
             plan.keep.extend(buildkit_blobs)
         elif buildkit_cutoff is None:
             plan.keep.extend(buildkit_blobs)
@@ -428,10 +447,10 @@ def prune_main_caches(
     fetcher: JsonFetcher = _default_fetch_json,
     deleter: CacheDeleter = _default_delete_request,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
-) -> tuple[PrunePlan, list[int], list[str]]:
+) -> tuple[PrunePlan, list[int], list[str], list[str]]:
     """Query main caches, plan pruning, and execute deletions unless dry_run is True.
 
-    Returns ``(plan, deleted_ids, warnings)``.
+    Returns ``(plan, deleted_ids, warnings, errors)``.
     """
     if not REPO_RE.match(repo):
         raise ValueError(f"invalid repository {repo!r}")
@@ -451,8 +470,14 @@ def prune_main_caches(
     )
 
     warnings: list[str] = []
+    errors: list[str] = []
     resolved_cutoff = buildkit_cutoff
-    if resolved_cutoff is None and any(is_buildkit_index_key(e.key) for e in entries if e.ref == ref):
+    present_scopes = {
+        scope
+        for e in entries
+        if e.ref == ref and (scope := buildkit_index_scope(e.key)) is not None
+    }
+    if resolved_cutoff is None and len(present_scopes) == len(BUILDKIT_INDEX_KEYS):
         try:
             branch = ref.removeprefix("refs/heads/")
             resolved_cutoff = find_latest_main_container_build_start(
@@ -479,7 +504,7 @@ def prune_main_caches(
 
     deleted_ids: list[int] = []
     if dry_run:
-        return plan, deleted_ids, warnings
+        return plan, deleted_ids, warnings, errors
 
     base = api_url.rstrip("/")
     for entry in plan.delete:
@@ -491,13 +516,13 @@ def prune_main_caches(
             if exc.code == 404:
                 warnings.append(f"Cache id={entry.id} ({entry.key}) already deleted (HTTP 404).")
             else:
-                warnings.append(
+                errors.append(
                     f"Failed to delete cache id={entry.id} ({entry.key}): HTTP {exc.code}."
                 )
         except (urllib.error.URLError, TimeoutError) as exc:
-            warnings.append(f"Failed to delete cache id={entry.id} ({entry.key}): {exc}.")
+            errors.append(f"Failed to delete cache id={entry.id} ({entry.key}): {exc}.")
 
-    return plan, deleted_ids, warnings
+    return plan, deleted_ids, warnings, errors
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -569,7 +594,7 @@ def main(
             return 1
 
     try:
-        plan, deleted_ids, warnings = prune_main_caches(
+        plan, deleted_ids, warnings, errors = prune_main_caches(
             repo=repo,
             token=token,
             api_url=api_url,
@@ -587,12 +612,14 @@ def main(
 
     for warning in warnings:
         print(f"::warning::{warning}")
+    for error in errors:
+        print(f"::error::{error}")
 
     mode = "DRY RUN" if dry_run else "PRUNE"
     print(
         f"[{mode}] ref={args.ref} keep={len(plan.keep)} ({_format_mib(plan.keep_bytes)}) "
         f"planned_delete={len(plan.delete)} ({_format_mib(plan.delete_bytes)}) "
-        f"deleted={len(deleted_ids)}"
+        f"deleted={len(deleted_ids)} failed={len(errors)}"
     )
     for entry in plan.delete:
         verb = "would delete" if dry_run else "delete"
@@ -601,7 +628,7 @@ def main(
             f"size={_format_mib(entry.size_in_bytes)} "
             f"created={entry.created_at.isoformat()} accessed={entry.last_accessed_at.isoformat()}"
         )
-    return 0
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":

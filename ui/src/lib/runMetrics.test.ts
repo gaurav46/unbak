@@ -495,4 +495,36 @@ describe('runMetrics', () => {
     expect(fullAtT2[0]!.rowsPerSec).toBe(activeT2.rowsPerSec);
     expect(fullAtT2[0]!.mbPerSec).toBe(activeT2.mbPerSec);
   });
+
+  it('omits leading dots for schemaless tables to match backend qualified_table_name', () => {
+    const rollups = buildStaticTableRollups([
+      makePartition({
+        id: 'schemaless-1',
+        partition_id: 'users-0',
+        table_schema: '',
+        table_name: 'users',
+        status: 'completed',
+      }),
+      makePartition({
+        id: 'schemaless-2',
+        partition_id: 'users-1',
+        table_schema: '',
+        table_name: 'users',
+        status: 'completed',
+      }),
+      makePartition({
+        id: 'qualified-1',
+        partition_id: 'orders-0',
+        table_schema: 'public',
+        table_name: 'orders',
+        status: 'completed',
+      }),
+    ]);
+
+    expect(rollups.map((r) => r.tableKey)).toEqual(['public.orders', 'users']);
+    const usersRollup = rollups.find((r) => r.tableKey === 'users');
+    expect(usersRollup?.totalPartitions).toBe(2);
+    expect(usersRollup?.tableSchema).toBe('');
+    expect(usersRollup?.tableName).toBe('users');
+  });
 });

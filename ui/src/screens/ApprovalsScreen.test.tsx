@@ -1434,4 +1434,264 @@ describe('ApprovalsScreen', () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it('exposes ARIA table, sticky columnheader, rowheader/cell, heading, and row-rule list semantics in Full Policy view', async () => {
+    const user = userEvent.setup();
+    const policyId = 'ffffffff-ffff-ffff-ffff-fffffffffff1';
+    const policy = {
+      id: policyId,
+      name: 'Semantics Policy',
+      description: 'Verifies ARIA table and list semantics in Full Policy view',
+      environment: 'dev' as const,
+      classification_default: 'deny' as const,
+      created_at: '2026-11-10T09:00:00Z',
+    };
+
+    const version = {
+      id: 'ffffffff-ffff-ffff-ffff-fffffffffff2',
+      policy_id: policyId,
+      version: 1,
+      state: 'in_review' as const,
+      author_id: '00000000-0000-0000-0000-000000000002',
+      author_username: 'alex.steward',
+      author_display_name: 'Alex Steward',
+      definition: {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            mode: 'de_identify' as const,
+            columns: [
+              {
+                column: 'patient_id',
+                action: 'tokenize' as const,
+                classification: 'public' as const,
+              },
+              {
+                column: 'email',
+                action: 'fake' as const,
+                classification: 'pii' as const,
+              },
+            ],
+            rows: [
+              { exclude_when: "status = 'deleted'" },
+              {
+                when: "region = 'EU'",
+                column_overrides: { email: { action: 'redact' as const } },
+              },
+            ],
+          },
+          {
+            schema_name: 'dbo',
+            table_name: 'AuditLogs',
+            mode: 'truncate' as const,
+            columns: [],
+            rows: [],
+          },
+        ],
+      },
+      definition_hash: 'sha256:semantics-v1',
+      created_at: '2026-11-10T09:00:00Z',
+      submitted_at: '2026-11-10T09:05:00Z',
+      finalized_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policy])),
+      http.get(`${API_BASE}/approvals/queue`, () =>
+        HttpResponse.json([
+          {
+            policy,
+            current: { export_version: '1', policy, version, approvals: [] },
+            previous: null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+
+    const card = await screen.findByRole('article', {
+      name: /approval review for Semantics Policy version 1/i,
+    });
+
+    await user.click(within(card).getByRole('tab', { name: /full policy \(2 tables\)/i }));
+    const fullPanel = within(card).getByRole('tabpanel', { name: /full policy \(2 tables\)/i });
+
+    const scrollRegion = within(fullPanel).getByTestId('full-policy-table-list');
+    expect(scrollRegion.style.scrollPaddingTop).toBe('36px');
+
+    const table = within(scrollRegion).getByRole('table', {
+      name: 'Semantics Policy v1 full policy rules',
+    });
+    // 1 sticky header row + 8 virtualized items (Patients: header, 2 columns, row-rules; AuditLogs: header, mode-notice, empty-columns, row-rules-empty)
+    expect(table).toHaveAttribute('aria-rowcount', '9');
+    expect(table).toHaveAttribute('aria-colcount', '5');
+
+    const rowgroups = within(table).getAllByRole('rowgroup');
+    expect(rowgroups).toHaveLength(2);
+    const headerGroup = rowgroups[0];
+    const bodyGroup = rowgroups[1];
+    if (!headerGroup || !bodyGroup) {
+      throw new Error('Expected header and body rowgroup elements');
+    }
+
+    // Sticky column header row
+    const headerRow = within(headerGroup).getByRole('row');
+    expect(headerRow).toHaveAttribute('aria-rowindex', '1');
+    const columnHeaders = within(headerRow).getAllByRole('columnheader');
+    expect(columnHeaders.map((h) => h.textContent)).toEqual([
+      'Column',
+      'Action',
+      'Classification',
+      'Parameters / Key / Entity',
+      'Preview',
+    ]);
+    columnHeaders.forEach((header, idx) => {
+      expect(header).toHaveAttribute('aria-colindex', String(idx + 1));
+    });
+
+    // Every direct child of the virtualized rowgroup is a valid role="row" with consecutive aria-rowindex.
+    const bodyChildren = Array.from(bodyGroup.children);
+    expect(bodyChildren).toHaveLength(8);
+    bodyChildren.forEach((child, idx) => {
+      expect(child).toHaveAttribute('role', 'row');
+      expect(child).toHaveAttribute('data-index', String(idx));
+      expect(child).toHaveAttribute('aria-rowindex', String(idx + 2));
+    });
+
+    // Table headers expose heading level 3 inside a full-width spanning cell.
+    const patientsHeading = within(bodyGroup).getByRole('heading', {
+      level: 3,
+      name: 'dbo.Patients',
+    });
+    const patientsCell = patientsHeading.closest('[role="cell"]');
+    expect(patientsCell).toHaveAttribute('aria-colindex', '1');
+    expect(patientsCell).toHaveAttribute('aria-colspan', '5');
+
+    const auditHeading = within(bodyGroup).getByRole('heading', {
+      level: 3,
+      name: 'dbo.AuditLogs',
+    });
+    const auditCell = auditHeading.closest('[role="cell"]');
+    expect(auditCell).toHaveAttribute('aria-colindex', '1');
+    expect(auditCell).toHaveAttribute('aria-colspan', '5');
+
+    // Column rows expose rowheader (col 1) and cells (cols 2..5).
+    const patientIdHeader = within(bodyGroup).getByRole('rowheader', { name: 'patient_id' });
+    expect(patientIdHeader).toHaveAttribute('aria-colindex', '1');
+    const patientIdRow = patientIdHeader.closest('[role="row"]') as HTMLElement;
+    const patientIdCells = within(patientIdRow).getAllByRole('cell');
+    expect(patientIdCells).toHaveLength(4);
+    expect(patientIdCells.map((c) => c.getAttribute('aria-colindex'))).toEqual([
+      '2',
+      '3',
+      '4',
+      '5',
+    ]);
+
+    // Row rules are grouped into a single spanning cell with a semantic list and listitems.
+    const rowRulesList = within(bodyGroup).getByRole('list', {
+      name: 'Row rules for dbo.Patients',
+    });
+    const rowRulesCell = rowRulesList.closest('[role="cell"]');
+    expect(rowRulesCell).toHaveAttribute('aria-colindex', '1');
+    expect(rowRulesCell).toHaveAttribute('aria-colspan', '5');
+    const rowRuleItems = within(rowRulesList).getAllByRole('listitem');
+    expect(rowRuleItems).toHaveLength(2);
+    expect(rowRuleItems[0]).toHaveTextContent("exclude when status = 'deleted'");
+    expect(rowRuleItems[1]).toHaveTextContent("when region = 'EU': email → redact");
+
+    // Mode notice, empty-columns, and row-rules-empty each use a single spanning cell.
+    for (const text of [
+      /Truncate mode skips source row scanning/i,
+      /No columns allowed in this table\./i,
+      /None \(all rows included\)/i,
+    ]) {
+      const cell = within(bodyGroup).getByText(text).closest('[role="cell"]');
+      expect(cell).toHaveAttribute('aria-colindex', '1');
+      expect(cell).toHaveAttribute('aria-colspan', '5');
+    }
+  });
+
+  it('uses 4-column ARIA table metadata when preview is unavailable and all tables have zero columns', async () => {
+    const user = userEvent.setup();
+    const policyId = 'ffffffff-ffff-ffff-ffff-fffffffffff3';
+    const policy = {
+      id: policyId,
+      name: 'Empty Columns Policy',
+      description: 'Verifies 4-column semantics without preview permission',
+      environment: 'dev' as const,
+      classification_default: 'deny' as const,
+      created_at: '2026-11-10T09:00:00Z',
+    };
+
+    const version = {
+      id: 'ffffffff-ffff-ffff-ffff-fffffffffff4',
+      policy_id: policyId,
+      version: 1,
+      state: 'in_review' as const,
+      author_id: '00000000-0000-0000-0000-000000000002',
+      author_username: 'alex.steward',
+      author_display_name: 'Alex Steward',
+      definition: {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'EmptyTable',
+            mode: 'de_identify' as const,
+            columns: [],
+            rows: [],
+          },
+        ],
+      },
+      definition_hash: 'sha256:empty-cols-v1',
+      created_at: '2026-11-10T09:00:00Z',
+      submitted_at: '2026-11-10T09:05:00Z',
+      finalized_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policy])),
+      http.get(`${API_BASE}/approvals/queue`, () =>
+        HttpResponse.json([
+          {
+            policy,
+            current: { export_version: '1', policy, version, approvals: [] },
+            previous: null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('pat.viewer', 'approvals');
+
+    const card = await screen.findByRole('article', {
+      name: /approval review for Empty Columns Policy version 1/i,
+    });
+
+    await user.click(within(card).getByRole('tab', { name: /full policy \(1 table\)/i }));
+    const fullPanel = within(card).getByRole('tabpanel', { name: /full policy \(1 table\)/i });
+
+    const table = within(fullPanel).getByRole('table', {
+      name: 'Empty Columns Policy v1 full policy rules',
+    });
+    // 1 sticky header row + 3 items (table-header, empty-columns, row-rules-empty)
+    expect(table).toHaveAttribute('aria-rowcount', '4');
+    expect(table).toHaveAttribute('aria-colcount', '4');
+
+    const columnHeaders = within(table).getAllByRole('columnheader');
+    expect(columnHeaders.map((h) => h.textContent)).toEqual([
+      'Column',
+      'Action',
+      'Classification',
+      'Parameters / Key / Entity',
+    ]);
+
+    const emptyColsCell = within(table)
+      .getByText('No columns allowed in this table.')
+      .closest('[role="cell"]');
+    expect(emptyColsCell).toHaveAttribute('aria-colindex', '1');
+    expect(emptyColsCell).toHaveAttribute('aria-colspan', '4');
+  });
 });

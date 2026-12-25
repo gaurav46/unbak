@@ -33,15 +33,15 @@ const TABLE_MODE_LABELS: Record<TableMode, string> = {
 };
 
 function isKnownClassification(label: string): label is ClassificationLabel {
-  return Object.prototype.hasOwnProperty.call(CLASSIFICATION_LABELS, label);
+  return Object.hasOwn(CLASSIFICATION_LABELS, label);
 }
 
 function isKnownColumnAction(action: string): action is ColumnAction {
-  return Object.prototype.hasOwnProperty.call(COLUMN_ACTION_LABELS, action);
+  return Object.hasOwn(COLUMN_ACTION_LABELS, action);
 }
 
 function isKnownTableMode(mode: string): mode is TableMode {
-  return Object.prototype.hasOwnProperty.call(TABLE_MODE_LABELS, mode);
+  return Object.hasOwn(TABLE_MODE_LABELS, mode);
 }
 
 /**

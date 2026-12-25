@@ -1,14 +1,16 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import { getRunPollIntervalMs, setRunPollIntervalMs } from '../api/hooks';
 import type { PipelineSyncSummaryResponse } from '../api/types';
 import { server } from '../mocks/server';
 import { PipelineSyncStatusPanel } from './PipelineSyncStatusPanel';
 
 const PIPELINE_ID = '00000000-0000-4000-8030-000000000001';
 const RUN_ID = '00000000-0000-4000-8040-000000000001';
+const RUN_ID_2 = '00000000-0000-4000-8040-000000000002';
 
 const PARTIAL_SYNC_SUMMARY: PipelineSyncSummaryResponse = {
   pipeline_id: PIPELINE_ID,
@@ -60,7 +62,13 @@ function renderPanel(onSelectRun = vi.fn()) {
 }
 
 describe('PipelineSyncStatusPanel', () => {
-  it('uses theme-inverting semantic contrast tokens for chart tooltips and non-synced bar segments', async () => {
+  const originalPollIntervalMs = getRunPollIntervalMs();
+
+  afterEach(() => {
+    setRunPollIntervalMs(originalPollIntervalMs);
+  });
+
+  it('uses theme-inverting semantic contrast tokens for floating chart tooltips and non-synced bar segments', async () => {
     server.use(
       http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
         HttpResponse.json(PARTIAL_SYNC_SUMMARY),
@@ -77,17 +85,21 @@ describe('PipelineSyncStatusPanel', () => {
     expect(nonSyncedRect).toBeDefined();
     expect(rects.some((rect) => rect.classList.contains('fill-slate-300'))).toBe(false);
 
-    // Focusing/hovering the streams bar shows the tooltip with text-primary-container on "Click to open".
+    // Focusing/hovering the streams bar shows a floating tooltip with pointer-events-none and text-primary-container.
     fireEvent.mouseEnter(streamsBar);
     const streamsTooltip = await screen.findByTestId(`streams-chart-tooltip-${PIPELINE_ID}`);
+    expect(streamsTooltip).toHaveClass('absolute', 'pointer-events-none');
+    expect(streamsTooltip).not.toHaveClass('mb-2');
     const streamsClickHint = within(streamsTooltip).getByText('Click to open');
     expect(streamsClickHint).toHaveClass('text-primary-container');
     expect(streamsClickHint).not.toHaveClass('text-indigo-300');
 
-    // Focusing the rows bar shows the rows tooltip with text-primary-container on "Click to open".
+    // Focusing the rows bar shows the floating rows tooltip with pointer-events-none and text-primary-container.
     const rowsBar = screen.getByTestId(`rows-bar-${RUN_ID}`);
     fireEvent.focus(rowsBar);
     const rowsTooltip = await screen.findByTestId(`rows-chart-tooltip-${PIPELINE_ID}`);
+    expect(rowsTooltip).toHaveClass('absolute', 'pointer-events-none');
+    expect(rowsTooltip).not.toHaveClass('mb-2');
     const rowsClickHint = within(rowsTooltip).getByText('Click to open');
     expect(rowsClickHint).toHaveClass('text-primary-container');
     expect(rowsClickHint).not.toHaveClass('text-indigo-300');
@@ -144,5 +156,120 @@ describe('PipelineSyncStatusPanel', () => {
     const disabledBtn = screen.getByTestId('clear-table-btn-dbo.Patients');
     expect(disabledBtn).toBeDisabled();
     expect(disabledBtn).toHaveAttribute('title', 'Requires Operator or Admin role');
+  });
+
+  it('omits schema dot when table_schema is empty and formats error_kind tokens into readable labels', async () => {
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json({
+          ...PARTIAL_SYNC_SUMMARY,
+          runs: [{ ...PARTIAL_SYNC_SUMMARY.runs[0]!, status: 'failed' }],
+          tables: [
+            {
+              table_schema: '',
+              table_name: 'billing_events',
+              latest_status: 'failed',
+              last_committed_at: null,
+              latest_run_id: RUN_ID,
+              rows_out: 0,
+              bytes_written: 0,
+              error_kind: 'corrupt_page',
+            },
+            {
+              table_schema: 'public',
+              table_name: 'orders',
+              latest_status: 'failed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: RUN_ID,
+              rows_out: 100,
+              bytes_written: 4096,
+              error_kind: 'disk_quota_exceeded',
+            },
+          ],
+        } satisfies PipelineSyncSummaryResponse),
+      ),
+    );
+
+    renderPanel();
+
+    expect(await screen.findByText('billing_events')).toBeInTheDocument();
+    expect(screen.queryByText('.billing_events')).not.toBeInTheDocument();
+    expect(screen.getByText('Corrupt page')).toBeInTheDocument();
+    expect(screen.queryByText('corrupt_page')).not.toBeInTheDocument();
+
+    expect(screen.getByText('public.orders')).toBeInTheDocument();
+    expect(screen.getByText('Disk quota exceeded')).toBeInTheDocument();
+    expect(screen.queryByText('disk_quota_exceeded')).not.toBeInTheDocument();
+  });
+
+  it('shows the live status strip, supports manual refresh with busy state, and polls active runs while offline', async () => {
+    setRunPollIntervalMs(40);
+    let fetchCount = 0;
+    let releaseManualRefresh: () => void = () => {};
+    let holdNextFetch = false;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, async () => {
+        fetchCount += 1;
+        if (holdNextFetch) {
+          holdNextFetch = false;
+          await new Promise<void>((resolve) => {
+            releaseManualRefresh = resolve;
+          });
+        }
+        const isTerminal = fetchCount >= 2;
+        return HttpResponse.json({
+          ...PARTIAL_SYNC_SUMMARY,
+          runs: [
+            {
+              ...PARTIAL_SYNC_SUMMARY.runs[0]!,
+              run_id: isTerminal ? RUN_ID_2 : RUN_ID,
+              status: isTerminal ? 'committed' : 'running',
+              rows_out: isTerminal ? 2500 : 1000,
+              tables_synced: isTerminal ? 4 : 1,
+              tables_failed: isTerminal ? 0 : 1,
+            },
+          ],
+        } satisfies PipelineSyncSummaryResponse);
+      }),
+    );
+
+    renderPanel();
+
+    // Initially offline with an active run -> shows Polling active runs and polls until terminal.
+    const statusStrip = await screen.findByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
+    expect(within(statusStrip).getByText(/polling active runs/i)).toBeInTheDocument();
+    expect(within(statusStrip).getByText(/updated/i)).toBeInTheDocument();
+
+    await waitFor(() => {
+      expect(fetchCount).toBeGreaterThanOrEqual(2);
+    });
+
+    // Once terminal, status strip switches to offline mode and polling stops.
+    await waitFor(() => {
+      expect(within(statusStrip).getByText(/live updates offline/i)).toBeInTheDocument();
+    });
+
+    const settledCount = fetchCount;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(fetchCount).toBe(settledCount);
+
+    // Manual Refresh button triggers refetch and exposes aria-busy while in flight.
+    holdNextFetch = true;
+    const refreshBtn = screen.getByTestId(`pipeline-sync-summary-refresh-${PIPELINE_ID}`);
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(refreshBtn).toHaveAttribute('aria-busy', 'true');
+      expect(refreshBtn).toBeDisabled();
+    });
+
+    releaseManualRefresh();
+
+    await waitFor(() => {
+      expect(refreshBtn).toHaveAttribute('aria-busy', 'false');
+      expect(refreshBtn).not.toBeDisabled();
+    });
+    expect(fetchCount).toBe(settledCount + 1);
   });
 });

@@ -56,7 +56,7 @@ const CLASSIFICATION_STYLE: Record<ClassificationLabel, [Tone, LucideIcon]> = {
 };
 
 function isKnownLabel(label: string): label is ClassificationLabel {
-  return Object.prototype.hasOwnProperty.call(CLASSIFICATION_STYLE, label);
+  return Object.hasOwn(CLASSIFICATION_STYLE, label);
 }
 
 /** Accepts any string because catalog columns carry the label as free text. */

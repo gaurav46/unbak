@@ -8284,7 +8284,7 @@ describe('PipelinesRunsScreen', () => {
       expect(within(panel).getByText(/rows loaded \(last 8 syncs\)/i)).toBeInTheDocument();
       expect(within(panel).getByText('public.orders')).toBeInTheDocument();
       expect(within(panel).getByText('public.payments')).toBeInTheDocument();
-      expect(within(panel).getByText('transient')).toBeInTheDocument();
+      expect(within(panel).getByText('Transient error')).toBeInTheDocument();
 
       // Rows loaded legend, aria-label status, and hatch pattern for failed runs (WCAG 1.4.1 / 4.1.2).
       const rowsLegend = within(panel).getByTestId(`rows-chart-legend-${PIPELINE_CLINICAL}`);
@@ -8924,6 +8924,544 @@ describe('PipelinesRunsScreen', () => {
     expect(
       await within(cloneDialog).findByText(/conflicts with pipeline sibling-patients-ch/i),
     ).toBeInTheDocument();
+  });
+
+  it('fails closed in RunOptionsModal when policy loading fails during Refresh table and supports Retry or explicit full-pipeline switch', async () => {
+    const committedRunId = '00000000-0000-4000-800c-000000009200';
+    const pipelineId = PIPELINE_CLINICAL;
+    const startRequests: Array<Record<string, unknown>> = [];
+    let failPolicyVersion = true;
+
+    const committedRun = {
+      id: committedRunId,
+      pipeline_id: pipelineId,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8003-000000000002',
+      snapshot_id: null,
+      status: 'committed',
+      read_mode: 'selective',
+      stage_id: 'stage-9200',
+      commit_id: 'commit-9200',
+      key_versions: {},
+      rows_in: 1000,
+      rows_out: 1000,
+      bytes_written: 60000,
+      triggered_by: '00000000-0000-4000-8000-000000000002',
+      started_at: '2026-04-01T00:00:00Z',
+      finished_at: '2026-04-01T00:01:00Z',
+      partitions_total: 1,
+      partitions_completed: 1,
+      data_committed: true,
+      post_job_results: [],
+      destination_targets: [],
+      policy_tables_total: 2,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000009201',
+          run_id: committedRunId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-1',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Patients#0',
+            rows_in: 1000,
+            rows_out: 1000,
+            bytes_written: 60000,
+            artifact_ids: ['a1'],
+          },
+          started_at: '2026-04-01T00:00:05Z',
+          finished_at: '2026-04-01T00:01:00Z',
+        },
+      ],
+    };
+
+    const runsStore: Array<
+      Omit<typeof committedRun, 'commit_id' | 'finished_at'> & {
+        commit_id: string | null;
+        finished_at: string | null;
+        selected_tables?: string[];
+      }
+    > = [committedRun];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage(runsStore))),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const match = runsStore.find((r) => r.id === String(params.id));
+        return match
+          ? HttpResponse.json(match)
+          : HttpResponse.json(
+              { error: { code: 'not_found', message: 'not found' } },
+              { status: 404 },
+            );
+      }),
+      http.get(`${API_BASE}/policies/:id/export`, ({ params, request }) => {
+        if (failPolicyVersion) {
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'Network timeout' } },
+            { status: 400 },
+          );
+        }
+        const version = Number(new URL(request.url).searchParams.get('version') ?? '1');
+        return HttpResponse.json({
+          policy_id: String(params.id),
+          version: {
+            id: '00000000-0000-4000-8003-000000000002',
+            policy_id: String(params.id),
+            version,
+            state: 'approved',
+            author_id: '00000000-0000-4000-8000-000000000001',
+            approver_id: '00000000-0000-4000-8000-000000000002',
+            approval_comment: 'ok',
+            created_at: '2026-04-01T00:00:00Z',
+            approved_at: '2026-04-01T00:00:00Z',
+            definition: {
+              tables: [
+                { schema_name: 'dbo', table_name: 'Patients', columns: [], rows: [] },
+                { schema_name: 'dbo', table_name: 'Encounters', columns: [], rows: [] },
+              ],
+            },
+          },
+        });
+      }),
+      http.post(`${API_BASE}/pipelines/:id/runs`, async ({ request, params }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        startRequests.push(body);
+        const created = {
+          ...committedRun,
+          id: '00000000-0000-4000-800c-000000009209',
+          pipeline_id: String(params.id),
+          status: 'planned',
+          data_committed: false,
+          finished_at: null,
+          commit_id: null,
+          selected_tables: Array.isArray(body.selected_tables)
+            ? (body.selected_tables as string[])
+            : undefined,
+        };
+        runsStore.unshift(created);
+        return HttpResponse.json(created, { status: 201 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Open the committed run and trigger Refresh table on dbo.Patients.
+    const runsTable = await screen.findByRole('table', { name: /run history/i });
+    const committedRow = within(runsTable)
+      .getAllByRole('row')
+      .find((row) => /committed/i.test(row.textContent ?? ''));
+    expect(committedRow).toBeDefined();
+    await user.click(within(committedRow!).getAllByRole('button')[0]!);
+
+    const refreshBtn = await screen.findByRole('button', {
+      name: /^refresh table dbo\.Patients$/i,
+    });
+    await user.click(refreshBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+    expect(
+      await within(dialog).findByText(
+        /selective run is paused to prevent an accidental full-pipeline run/i,
+      ),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByText(/you can still start a full-pipeline run/i)).toBeNull();
+    expect(within(dialog).getByText(/locked to requested table:/i)).toBeInTheDocument();
+    expect(within(dialog).getByTestId('run-options-planned-summary').textContent).toBe(
+      'Waiting for policy tables',
+    );
+
+    const lockedSubmit = within(dialog).getByRole('button', { name: /start selective run/i });
+    expect(lockedSubmit).toBeDisabled();
+    const retryBtn = within(dialog).getByRole('button', { name: /^retry$/i });
+    expect(retryBtn).toBeEnabled();
+    const switchBtn = within(dialog).getByRole('button', {
+      name: /switch to full-pipeline run/i,
+    });
+    expect(switchBtn).toBeEnabled();
+
+    // 1. Explicit "Switch to full-pipeline run" unlocks Start Run and submits without selected_tables.
+    await user.click(switchBtn);
+    expect(
+      within(dialog).getByText(/you can still start a full-pipeline run/i),
+    ).toBeInTheDocument();
+    const fullRunSubmit = within(dialog).getByRole('button', { name: /^start run$/i });
+    expect(fullRunSubmit).toBeEnabled();
+    await user.click(fullRunSubmit);
+
+    await waitFor(() => {
+      expect(startRequests).toHaveLength(1);
+    });
+    expect(startRequests[0]).toEqual({});
+
+    // 2. Re-open Refresh table under error and click Retry after recovery: dbo.Patients remains selected.
+    const committedRowAgain = within(await screen.findByRole('table', { name: /run history/i }))
+      .getAllByRole('row')
+      .find((row) => /committed/i.test(row.textContent ?? ''));
+    expect(committedRowAgain).toBeDefined();
+    await user.click(within(committedRowAgain!).getAllByRole('button')[0]!);
+
+    const refreshBtn2 = await screen.findByRole('button', {
+      name: /^refresh table dbo\.Patients$/i,
+    });
+    await user.click(refreshBtn2);
+
+    const dialog2 = await screen.findByRole('dialog', { name: /run with options/i });
+    const retryBtn2 = await within(dialog2).findByRole('button', { name: /^retry$/i });
+    failPolicyVersion = false;
+    await user.click(retryBtn2);
+
+    const checklist = await within(dialog2).findByRole('group', {
+      name: /policy tables checklist/i,
+    });
+    expect(within(checklist).getByRole('checkbox', { name: /dbo\.Patients/i })).toBeChecked();
+    expect(within(checklist).getByRole('checkbox', { name: /dbo\.Encounters/i })).not.toBeChecked();
+    expect(within(dialog2).getByRole('button', { name: /start selective run/i })).toBeEnabled();
+  });
+
+  it('preserves schemaless table selection and warns on removed tables in RunOptionsModal', async () => {
+    const committedRunId = '00000000-0000-4000-800c-000000009300';
+    const pipelineId = PIPELINE_CLINICAL;
+    const startRequests: Array<Record<string, unknown>> = [];
+
+    const committedRun = {
+      id: committedRunId,
+      pipeline_id: pipelineId,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8003-000000000002',
+      snapshot_id: null,
+      status: 'committed',
+      read_mode: 'selective',
+      stage_id: 'stage-9300',
+      commit_id: 'commit-9300',
+      key_versions: {},
+      rows_in: 1000,
+      rows_out: 1000,
+      bytes_written: 60000,
+      triggered_by: '00000000-0000-4000-8000-000000000002',
+      started_at: '2026-04-01T00:00:00Z',
+      finished_at: '2026-04-01T00:01:00Z',
+      partitions_total: 2,
+      partitions_completed: 2,
+      data_committed: true,
+      post_job_results: [],
+      destination_targets: [],
+      policy_tables_total: 2,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000009301',
+          run_id: committedRunId,
+          partition_id: 'users#0',
+          table_schema: '',
+          table_name: 'users',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-1',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'users#0',
+            rows_in: 500,
+            rows_out: 500,
+            bytes_written: 30000,
+            artifact_ids: ['u1'],
+          },
+          started_at: '2026-04-01T00:00:05Z',
+          finished_at: '2026-04-01T00:00:30Z',
+        },
+        {
+          id: '00000000-0000-4000-800d-000000009302',
+          run_id: committedRunId,
+          partition_id: 'dbo.RemovedLegacy#0',
+          table_schema: 'dbo',
+          table_name: 'RemovedLegacy',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-1',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.RemovedLegacy#0',
+            rows_in: 500,
+            rows_out: 500,
+            bytes_written: 30000,
+            artifact_ids: ['r1'],
+          },
+          started_at: '2026-04-01T00:00:05Z',
+          finished_at: '2026-04-01T00:00:30Z',
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([committedRun]))),
+      http.get(`${API_BASE}/runs/${committedRunId}`, () => HttpResponse.json(committedRun)),
+      http.get(`${API_BASE}/policies/:id/export`, ({ params, request }) => {
+        const version = Number(new URL(request.url).searchParams.get('version') ?? '1');
+        return HttpResponse.json({
+          policy_id: String(params.id),
+          version: {
+            id: '00000000-0000-4000-8003-000000000002',
+            policy_id: String(params.id),
+            version,
+            state: 'approved',
+            author_id: '00000000-0000-4000-8000-000000000001',
+            approver_id: '00000000-0000-4000-8000-000000000002',
+            approval_comment: 'ok',
+            created_at: '2026-04-01T00:00:00Z',
+            approved_at: '2026-04-01T00:00:00Z',
+            definition: {
+              tables: [
+                { schema_name: '', table_name: 'users', columns: [], rows: [] },
+                { schema_name: 'dbo', table_name: 'Patients', columns: [], rows: [] },
+              ],
+            },
+          },
+        });
+      }),
+      http.post(`${API_BASE}/pipelines/:id/runs`, async ({ request, params }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        startRequests.push(body);
+        return HttpResponse.json(
+          {
+            ...committedRun,
+            id: '00000000-0000-4000-800c-000000009309',
+            pipeline_id: String(params.id),
+            status: 'planned',
+            data_committed: false,
+            finished_at: null,
+            commit_id: null,
+            selected_tables: Array.isArray(body.selected_tables) ? body.selected_tables : undefined,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const runsTable = await screen.findByRole('table', { name: /run history/i });
+    const committedRow = within(runsTable)
+      .getAllByRole('row')
+      .find((row) => /committed/i.test(row.textContent ?? ''));
+    expect(committedRow).toBeDefined();
+    await user.click(within(committedRow!).getAllByRole('button')[0]!);
+
+    // 1. Schemaless table uses "users" (not ".users") and stays checked in RunOptionsModal.
+    const refreshUsersBtn = await screen.findByRole('button', {
+      name: /^refresh table users$/i,
+    });
+    await user.click(refreshUsersBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const checklist = await within(dialog).findByRole('group', {
+      name: /policy tables checklist/i,
+    });
+    expect(within(checklist).getByRole('checkbox', { name: /^users/i })).toBeChecked();
+    expect(within(checklist).getByRole('checkbox', { name: /dbo\.Patients/i })).not.toBeChecked();
+    expect(within(dialog).queryByTestId('run-options-missing-tables-warning')).toBeNull();
+
+    await user.click(within(dialog).getByRole('button', { name: /start selective run/i }));
+    await waitFor(() => {
+      expect(startRequests).toHaveLength(1);
+    });
+    expect(startRequests[0]).toEqual({ selected_tables: ['users'] });
+
+    // Re-select the committed run and click Refresh table on dbo.RemovedLegacy.
+    await user.click(within(committedRow!).getAllByRole('button')[0]!);
+    const refreshRemovedBtn = await screen.findByRole('button', {
+      name: /^refresh table dbo\.RemovedLegacy$/i,
+    });
+    await user.click(refreshRemovedBtn);
+
+    const removedDialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const warning = await within(removedDialog).findByTestId('run-options-missing-tables-warning');
+    expect(warning.textContent).toMatch(/dbo\.RemovedLegacy/);
+    expect(warning.textContent).toMatch(/no longer in the active policy version/i);
+    expect(within(removedDialog).getByRole('button', { name: /^start run$/i })).toBeDisabled();
+  });
+
+  it('preserves selected_tables on selective re-run and opens RunOptionsModal on HTTP 400 unknown-table errors', async () => {
+    const failedRunId = '00000000-0000-4000-800c-000000009400';
+    const abortedRunId = '00000000-0000-4000-800c-000000009401';
+    const pipelineId = PIPELINE_CLINICAL;
+    const snapshotId = '00000000-0000-4000-8002-000000000001';
+    const startRequests: Array<Record<string, unknown>> = [];
+    let rejectUnknownTable = false;
+
+    const baseSelectiveRun = {
+      pipeline_id: pipelineId,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8003-000000000002',
+      snapshot_id: snapshotId,
+      read_mode: 'selective',
+      stage_id: 'stage-9400',
+      commit_id: null,
+      key_versions: {},
+      rows_in: 0,
+      rows_out: 0,
+      bytes_written: 0,
+      triggered_by: '00000000-0000-4000-8000-000000000002',
+      started_at: '2026-04-01T00:00:00Z',
+      finished_at: '2026-04-01T00:01:00Z' as string | null,
+      partitions_total: 1,
+      partitions_completed: 0,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      policy_tables_total: 3,
+      partitions: [],
+    };
+
+    const failedSelectiveRun = {
+      ...baseSelectiveRun,
+      id: failedRunId,
+      status: 'failed',
+      selected_tables: ['dbo.Patients', 'dbo.RemovedTable'],
+    };
+
+    const abortedSelectiveRun = {
+      ...baseSelectiveRun,
+      id: abortedRunId,
+      status: 'aborted',
+      selected_tables: ['dbo.Patients'],
+    };
+
+    const runsStore = [failedSelectiveRun, abortedSelectiveRun];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage(runsStore))),
+      http.get(`${API_BASE}/runs/:id`, ({ params }) => {
+        const match = runsStore.find((r) => r.id === String(params.id));
+        return match
+          ? HttpResponse.json(match)
+          : HttpResponse.json(
+              { error: { code: 'not_found', message: 'not found' } },
+              { status: 404 },
+            );
+      }),
+      http.get(`${API_BASE}/policies/:id/export`, ({ params, request }) => {
+        const version = Number(new URL(request.url).searchParams.get('version') ?? '1');
+        return HttpResponse.json({
+          policy_id: String(params.id),
+          version: {
+            id: '00000000-0000-4000-8003-000000000002',
+            policy_id: String(params.id),
+            version,
+            state: 'approved',
+            author_id: '00000000-0000-4000-8000-000000000001',
+            approver_id: '00000000-0000-4000-8000-000000000002',
+            approval_comment: 'ok',
+            created_at: '2026-04-01T00:00:00Z',
+            approved_at: '2026-04-01T00:00:00Z',
+            definition: {
+              tables: [
+                { schema_name: 'dbo', table_name: 'Patients', columns: [], rows: [] },
+                { schema_name: 'dbo', table_name: 'Encounters', columns: [], rows: [] },
+              ],
+            },
+          },
+        });
+      }),
+      http.post(`${API_BASE}/pipelines/:id/runs`, async ({ request, params }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        startRequests.push(body);
+        if (rejectUnknownTable) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'bad_request',
+                message: 'unknown table in selected_tables: `dbo.RemovedTable`',
+              },
+            },
+            { status: 400 },
+          );
+        }
+        const created = {
+          ...baseSelectiveRun,
+          id: `00000000-0000-4000-800c-00000000941${startRequests.length}`,
+          pipeline_id: String(params.id),
+          status: 'planned',
+          finished_at: null,
+          selected_tables: Array.isArray(body.selected_tables)
+            ? (body.selected_tables as string[])
+            : [],
+        };
+        runsStore.unshift(created);
+        return HttpResponse.json(created, { status: 201 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    // 1. Aborted selective run sends selected_tables and snapshot_id.
+    const runsTable = await screen.findByRole('table', { name: /run history/i });
+    const abortedRow = within(runsTable)
+      .getAllByRole('row')
+      .find((row) => /aborted/i.test(row.textContent ?? ''));
+    expect(abortedRow).toBeDefined();
+    await user.click(within(abortedRow!).getAllByRole('button')[0]!);
+
+    const rerunAbortedBtn = await screen.findByRole('button', {
+      name: /re-run selected tables \(1\)/i,
+    });
+    await user.click(rerunAbortedBtn);
+
+    await waitFor(() => {
+      expect(startRequests).toHaveLength(1);
+    });
+    expect(startRequests[0]).toEqual({
+      snapshot_id: snapshotId,
+      selected_tables: ['dbo.Patients'],
+    });
+
+    // 2. Failed selective run with a removed table opens RunOptionsModal prefilled on HTTP 400.
+    rejectUnknownTable = true;
+    const failedRow = within(runsTable)
+      .getAllByRole('row')
+      .find((row) => /failed/i.test(row.textContent ?? ''));
+    expect(failedRow).toBeDefined();
+    await user.click(within(failedRow!).getAllByRole('button')[0]!);
+
+    const rerunFailedBtn = await screen.findByRole('button', {
+      name: /re-run selected tables \(2\)/i,
+    });
+    await user.click(rerunFailedBtn);
+
+    const fallbackDialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const warning = await within(fallbackDialog).findByTestId('run-options-missing-tables-warning');
+    expect(warning.textContent).toMatch(/dbo\.RemovedTable/);
+
+    const checklist = within(fallbackDialog).getByRole('group', {
+      name: /policy tables checklist/i,
+    });
+    expect(within(checklist).getByRole('checkbox', { name: /dbo\.Patients/i })).toBeChecked();
+    expect(within(checklist).getByRole('checkbox', { name: /dbo\.Encounters/i })).not.toBeChecked();
+
+    const snapshotSelect = within(fallbackDialog).getByLabelText(/source snapshot/i);
+    expect(snapshotSelect).toHaveValue(snapshotId);
   });
 
   it('opens Clear Destination modal from pipeline card and Table freshness row, validates confirmation, surfaces errors, and respects RBAC', async () => {
