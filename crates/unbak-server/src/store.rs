@@ -5964,15 +5964,6 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
 }
 
-/// Returns `true` when `action` always accepts a logical `key_name` reference.
-#[must_use]
-pub const fn action_supports_key_name(action: ColumnAction) -> bool {
-    matches!(
-        action,
-        ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift
-    )
-}
-
 /// Returns `true` when `(action, params)` accepts a logical `key_name` reference.
 ///
 /// In addition to `tokenize`, `fake`, and `date_shift`, `character_scramble` accepts a `key_name`
