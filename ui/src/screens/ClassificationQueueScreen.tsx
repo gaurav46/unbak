@@ -127,6 +127,7 @@ const MIN_SCORE_OPTIONS: readonly { value: number; label: string }[] = [
 const ESTIMATED_CARD_HEIGHT = 240;
 const CARD_GAP_PX = 12;
 const INITIAL_QUEUE_RECT = { width: 800, height: 720 };
+const CLASSIFICATION_FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
 /** Unmasked samples are dropped from the screen after this long, even if the user does nothing. */
 export const UNMASK_VISIBLE_MS = 120_000;
@@ -198,7 +199,13 @@ function useSuggestionUnmaskState() {
   );
 
   const unmaskSample = useCallback(
-    (suggestionId: string, qualifiedName: string, reason: string, onSuccess?: () => void) => {
+    (
+      suggestionId: string,
+      qualifiedName: string,
+      reason: string,
+      onSuccess?: () => void,
+      onAutoExpire?: () => void,
+    ) => {
       const trimmed = reason.trim();
       if (!trimmed) return;
       const startGen = resetGenRef.current;
@@ -228,6 +235,7 @@ function useSuggestionUnmaskState() {
             const timer = window.setTimeout(() => {
               timersRef.current.delete(suggestionId);
               if (resetGenRef.current !== startGen) return;
+              onAutoExpire?.();
               setUnmaskedById((prev) => {
                 if (!prev.has(suggestionId)) return prev;
                 const next = new Map(prev);
@@ -566,6 +574,61 @@ export function ClassificationQueueScreen({
       };
     }
   }, [selection.snapshotId, statusFilter, searchText, tableFilter, labelFilter, minScore]);
+
+  const prevFilterAnnounceRef = useRef({
+    snapshotId: selection.snapshotId,
+    statusFilter,
+    searchText,
+    tableFilter,
+    labelFilter,
+    minScore,
+  });
+
+  useEffect(() => {
+    const prev = prevFilterAnnounceRef.current;
+    const snapshotChanged = prev.snapshotId !== selection.snapshotId;
+    const filtersChanged =
+      prev.statusFilter !== statusFilter ||
+      prev.searchText !== searchText ||
+      prev.tableFilter !== tableFilter ||
+      prev.labelFilter !== labelFilter ||
+      prev.minScore !== minScore;
+
+    prevFilterAnnounceRef.current = {
+      snapshotId: selection.snapshotId,
+      statusFilter,
+      searchText,
+      tableFilter,
+      labelFilter,
+      minScore,
+    };
+
+    if (snapshotChanged || !filtersChanged) return;
+    if (activeTab !== 'queue' || !suggestionsQuery.isSuccess) return;
+
+    const noun = allSuggestions.length === 1 ? 'suggestion' : 'suggestions';
+    const message =
+      suggestions.length === 0
+        ? `No suggestions match the current filters. Showing 0 of ${allSuggestions.length} ${noun}.`
+        : `Showing ${suggestions.length} of ${allSuggestions.length} ${noun}.`;
+
+    const timer = window.setTimeout(() => {
+      announce(message);
+    }, CLASSIFICATION_FILTER_ANNOUNCE_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [
+    activeTab,
+    allSuggestions.length,
+    announce,
+    labelFilter,
+    minScore,
+    searchText,
+    selection.snapshotId,
+    statusFilter,
+    suggestions.length,
+    suggestionsQuery.isSuccess,
+    tableFilter,
+  ]);
 
   const applyFilterChange = (nextPatch: Partial<QueueFilters>) => {
     const nextFilters: QueueFilters = {
@@ -2051,6 +2114,7 @@ interface VirtualizedSuggestionListProps {
     qualifiedName: string,
     reason: string,
     onSuccess?: () => void,
+    onAutoExpire?: () => void,
   ) => void;
   onRemask: (suggestionId: string, qualifiedName: string) => void;
   onClearUnmaskError: (suggestionId: string) => void;
@@ -2309,6 +2373,7 @@ interface SuggestionCardProps {
     qualifiedName: string,
     reason: string,
     onSuccess?: () => void,
+    onAutoExpire?: () => void,
   ) => void;
   onRemask: (suggestionId: string, qualifiedName: string) => void;
   onClearUnmaskError: (suggestionId: string) => void;
@@ -2339,7 +2404,12 @@ const SuggestionCard = memo(function SuggestionCard({
   const [promptOpen, setPromptOpen] = useState(false);
   const [reason, setReason] = useState('');
   const remaskButtonRef = useRef<HTMLButtonElement | null>(null);
+  const unmaskTriggerRef = useRef<HTMLButtonElement | null>(null);
   const acceptButtonRef = useRef<HTMLButtonElement | null>(null);
+  const armRemaskFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(unmasked),
+    returnFocusRef: unmaskTriggerRef,
+  });
   const armReviewErrorFocusRestore = useDismissFocusRestore({
     isVisible: Boolean(reviewError),
     returnFocusRef: acceptButtonRef,
@@ -2352,10 +2422,20 @@ const SuggestionCard = memo(function SuggestionCard({
 
   const confirmUnmask = () => {
     if (!reason.trim() || isUnmaskPending) return;
-    onUnmask(sug.id, qualifiedName, reason, () => {
-      setPromptOpen(false);
-      setReason('');
-    });
+    onUnmask(
+      sug.id,
+      qualifiedName,
+      reason,
+      () => {
+        setPromptOpen(false);
+        setReason('');
+      },
+      () => {
+        if (remaskButtonRef.current && document.activeElement === remaskButtonRef.current) {
+          armRemaskFocusRestore();
+        }
+      },
+    );
   };
 
   return (
@@ -2527,7 +2607,10 @@ const SuggestionCard = memo(function SuggestionCard({
                   unmasked ? (
                     <OutlinedButton
                       ref={remaskButtonRef}
-                      onClick={() => onRemask(sug.id, qualifiedName)}
+                      onClick={() => {
+                        armRemaskFocusRestore();
+                        onRemask(sug.id, qualifiedName);
+                      }}
                       className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold hover:bg-slate-100"
                     >
                       <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
@@ -2536,6 +2619,10 @@ const SuggestionCard = memo(function SuggestionCard({
                   ) : (
                     <button
                       {...triggerProps}
+                      ref={(node) => {
+                        triggerProps.ref.current = node;
+                        unmaskTriggerRef.current = node;
+                      }}
                       type="button"
                       onClick={() => {
                         if (!open) onClearUnmaskError(sug.id);
