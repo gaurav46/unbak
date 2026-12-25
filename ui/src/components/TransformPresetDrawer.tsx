@@ -85,6 +85,7 @@ import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { TransformPresetOptions } from './TransformPresetOptions';
 import { useColumnPreview } from './useColumnPreview';
+import type { TablePreviewStatus } from './useTablePreview';
 
 export interface ConditionalOverrideDrawerConfig {
   /** 0-based index into `tableRule.rows` being edited. */
@@ -120,6 +121,8 @@ export interface TransformPresetDrawerProps {
    * instead of a modal SlideOverDrawer backdrop.
    */
   docked?: boolean;
+  /** Live health status of the adjacent table preview when `docked` is true. */
+  previewStatus?: TablePreviewStatus;
 }
 
 const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
@@ -265,6 +268,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   returnFocusRef,
   conditionalOverride,
   docked = false,
+  previewStatus = 'live',
 }: TransformPresetDrawerProps) {
   const isTablePreserved = tableRule.mode === 'preserve_destination';
   const editable = editableProp && !isTablePreserved;
@@ -1099,11 +1103,33 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             {content}
           </ScrollableRegion>
           <div className="flex items-center justify-between gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3 text-xs text-slate-600 rounded-b-xl">
-            <span className="inline-flex items-center gap-1.5 font-medium text-emerald-700">
-              <span className="h-2 w-2 rounded-full bg-emerald-500" aria-hidden="true" />
-              Preview updates live
+            <span
+              data-testid="drawer-preview-status"
+              className={`inline-flex items-center gap-1.5 font-medium ${
+                previewStatus === 'error'
+                  ? 'text-amber-900'
+                  : previewStatus === 'updating'
+                    ? 'text-indigo-700'
+                    : 'text-emerald-700'
+              }`}
+            >
+              <span
+                className={`h-2 w-2 rounded-full ${
+                  previewStatus === 'error'
+                    ? 'bg-amber-600'
+                    : previewStatus === 'updating'
+                      ? 'bg-indigo-500 animate-pulse'
+                      : 'bg-emerald-500'
+                }`}
+                aria-hidden="true"
+              />
+              {previewStatus === 'error'
+                ? 'Preview paused on error'
+                : previewStatus === 'updating'
+                  ? 'Updating preview'
+                  : 'Preview updates live'}
             </span>
-            <span className="font-mono text-[11px] text-slate-500">{effectiveRule.action}</span>
+            <span className="font-mono text-[11px] text-slate-600">{effectiveRule.action}</span>
           </div>
         </aside>
       );

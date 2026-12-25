@@ -172,6 +172,9 @@ fn check_identifier_len(field: &str, value: &str) -> Result<()> {
 /// - an explicit `req.column` filter is empty, too long, or absent from `table_rule.columns`,
 /// - `req.reason` exceeds [`MAX_PREVIEW_REASON_BYTES`], or
 /// - `req.use_unmasked` is `true` without a non-empty `req.reason`.
+///
+/// Returns [`ServerError::InvalidRowFilter`] if `req.row_filter` exceeds
+/// [`MAX_PREVIEW_ROW_FILTER_BYTES`] or fails [`RowPredicate::parse`].
 pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
     if let Some(ref reason) = req.reason
         && reason.len() > MAX_PREVIEW_REASON_BYTES
@@ -276,14 +279,14 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
 
     if let Some(ref filter_expr) = req.row_filter {
         if filter_expr.len() > MAX_PREVIEW_ROW_FILTER_BYTES {
-            return Err(ServerError::Validation(format!(
+            return Err(ServerError::InvalidRowFilter(format!(
                 "row_filter exceeds maximum length of {MAX_PREVIEW_ROW_FILTER_BYTES} bytes"
             )));
         }
         let trimmed = filter_expr.trim();
         if !trimmed.is_empty() {
             RowPredicate::parse(trimmed).map_err(|err| {
-                ServerError::Validation(format!("invalid row_filter predicate: {err}"))
+                ServerError::InvalidRowFilter(format!("invalid row_filter predicate: {err}"))
             })?;
         }
     }
@@ -332,8 +335,9 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
 /// Execute a stateless column/table preview for `req` against pre-loaded `ctx`.
 ///
 /// # Errors
-/// Returns [`ServerError::Validation`] if `req` fails [`validate_preview_request`] or if
-/// `req.row_filter` cannot be evaluated against the table's cached/synthetic row schema.
+/// Returns [`ServerError::Validation`] if `req` fails non-filter validation in
+/// [`validate_preview_request`], or [`ServerError::InvalidRowFilter`] if `req.row_filter` fails
+/// length/parse validation or cannot be evaluated against the table's cached/synthetic row schema.
 pub fn execute_policy_preview(
     req: &PolicyPreviewRequest,
     ctx: &PolicyPreviewContext,
@@ -459,11 +463,11 @@ fn execute_row_aligned_preview(
     // Apply optional `row_filter` predicate against source rows BEFORE transformation.
     let filtered_indices: Vec<usize> = if let Some(filter_expr) = row_filter_trimmed {
         let predicate = RowPredicate::parse(filter_expr).map_err(|err| {
-            ServerError::Validation(format!("invalid row_filter predicate: {err}"))
+            ServerError::InvalidRowFilter(format!("invalid row_filter predicate: {err}"))
         })?;
         if let Some(ref batch) = source_batch {
             let mask = predicate.evaluate_mask(batch).map_err(|err| {
-                ServerError::Validation(format!("row_filter evaluation failed: {err}"))
+                ServerError::InvalidRowFilter(format!("row_filter evaluation failed: {err}"))
             })?;
             (0..batch.num_rows())
                 .filter(|&i| !mask.is_null(i) && mask.value(i))
@@ -3931,13 +3935,13 @@ mod tests {
             "leaked reported row: {debug_rep}"
         );
 
-        // Invalid row_filter syntax returns Validation error.
+        // Invalid row_filter syntax returns typed InvalidRowFilter error.
         let mut bad_req = req;
         bad_req.row_filter = Some("state = 'CA".to_owned());
-        assert!(matches!(
-            execute_policy_preview(&bad_req, &ctx),
-            Err(ServerError::Validation(_))
-        ));
+        let bad_err = execute_policy_preview(&bad_req, &ctx)
+            .expect_err("malformed row_filter must return InvalidRowFilter");
+        assert!(matches!(bad_err, ServerError::InvalidRowFilter(_)));
+        assert_eq!(bad_err.code(), "invalid_row_filter");
 
         // Synthetic fallback when table_rows is None.
         let mut synth_ctx = sample_context(PolicyEnvironment::LowerEnv);
@@ -4602,5 +4606,109 @@ mod tests {
                 col.column
             );
         }
+    }
+
+    #[test]
+    fn validate_preview_request_distinguishes_row_filter_errors_from_rule_validation() {
+        let base_table = PolicyTableRule {
+            schema_name: "dbo".to_owned(),
+            table_name: "Patients".to_owned(),
+            mode: Default::default(),
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![PolicyColumnRule {
+                column: "zip_code".to_owned(),
+                classification: Some(ClassificationLabel::PhiQuasi),
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+            }],
+            rows: Vec::new(),
+        };
+
+        // 1. Malformed row_filter syntax -> InvalidRowFilter ("invalid_row_filter", 422).
+        let parse_err_req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: base_table.clone(),
+            column: None,
+            row_rule_index: None,
+            row_filter: Some("zip_code = '94107".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+        let err = validate_preview_request(&parse_err_req)
+            .expect_err("malformed row_filter must fail validation");
+        assert!(matches!(err, ServerError::InvalidRowFilter(_)));
+        assert_eq!(err.code(), "invalid_row_filter");
+        assert_eq!(
+            err.status_code(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        // 2. Overlong row_filter -> InvalidRowFilter ("invalid_row_filter", 422).
+        let overlong_req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: base_table.clone(),
+            column: None,
+            row_rule_index: None,
+            row_filter: Some("a".repeat(MAX_PREVIEW_ROW_FILTER_BYTES + 1)),
+            use_unmasked: false,
+            reason: None,
+        };
+        let err = validate_preview_request(&overlong_req)
+            .expect_err("overlong row_filter must fail validation");
+        assert!(matches!(err, ServerError::InvalidRowFilter(_)));
+        assert_eq!(err.code(), "invalid_row_filter");
+        assert_eq!(
+            err.status_code(),
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY
+        );
+
+        // 3. Invalid column transform_params even with a valid row_filter -> Validation ("validation_error").
+        let mut bad_col_table = base_table.clone();
+        bad_col_table.columns[0].action = ColumnAction::JsonMask;
+        bad_col_table.columns[0].transform_params = None;
+        let bad_col_req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: bad_col_table,
+            column: None,
+            row_rule_index: None,
+            row_filter: Some("zip_code = '94107'".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+        let err = validate_preview_request(&bad_col_req)
+            .expect_err("json_mask without rules must fail validation");
+        assert!(matches!(err, ServerError::Validation(_)));
+        assert_eq!(err.code(), "validation_error");
+
+        // 4. Exceeding MAX_PREVIEW_COLUMNS -> Validation ("validation_error").
+        let mut wide_table = base_table;
+        wide_table.columns = (0..=MAX_PREVIEW_COLUMNS)
+            .map(|idx| PolicyColumnRule {
+                column: format!("col_{idx}"),
+                classification: None,
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+            })
+            .collect();
+        let wide_req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: wide_table,
+            column: None,
+            row_rule_index: None,
+            row_filter: Some("col_0 = 'x'".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+        let err = validate_preview_request(&wide_req)
+            .expect_err("exceeding MAX_PREVIEW_COLUMNS must fail validation");
+        assert!(matches!(err, ServerError::Validation(_)));
+        assert_eq!(err.code(), "validation_error");
     }
 }

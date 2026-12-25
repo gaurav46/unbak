@@ -2559,4 +2559,43 @@ describe('TransformPresetDrawer', () => {
     fireEvent.change(patternInput, { target: { value: '(?=foo)([0-9]+)' } });
     expect(within(dialog).getByRole('alert')).toHaveTextContent(/lookahead/i);
   });
+
+  it('reflects live, updating, and error previewStatus in the docked footer', () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const session = issueMockSession('alex.steward');
+    const renderDocked = (previewStatus: 'live' | 'updating' | 'error') => (
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              docked
+              previewStatus={previewStatus}
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>
+    );
+
+    const { rerender } = render(renderDocked('live'));
+    expect(screen.getByTestId('drawer-preview-status')).toHaveTextContent('Preview updates live');
+
+    rerender(renderDocked('updating'));
+    expect(screen.getByTestId('drawer-preview-status')).toHaveTextContent('Updating preview');
+
+    rerender(renderDocked('error'));
+    expect(screen.getByTestId('drawer-preview-status')).toHaveTextContent(
+      'Preview paused on error',
+    );
+  });
 });

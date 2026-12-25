@@ -74,15 +74,15 @@ const TablePreviewRow = memo(function TablePreviewRow({
         </div>
       </td>
       {columns.map((col) => {
-        const cell = row.cells[col.column];
+        const hasCell = Object.prototype.hasOwnProperty.call(row.cells, col.column);
+        const cell = hasCell ? row.cells[col.column] : undefined;
+        const isUnavailable = cell === undefined;
         const isSelected = selectedColumn === col.column;
         const isLinkedHighlight = highlightedColumnSet.has(col.column);
         const rawInput = cell?.input ?? null;
         const rawOutput = cell?.output ?? null;
         const changed =
-          displayMode === 'preview' &&
-          cell !== undefined &&
-          (cell.dropped || rawInput !== rawOutput);
+          displayMode === 'preview' && !isUnavailable && (cell.dropped || rawInput !== rawOutput);
 
         const cellBg =
           showDiff && changed
@@ -98,20 +98,29 @@ const TablePreviewRow = memo(function TablePreviewRow({
             key={col.column}
             className={`max-w-[240px] border-r border-slate-100 px-3 py-2 font-mono text-xs last:border-r-0 ${cellBg}`}
             title={
-              displayMode === 'source'
-                ? (rawInput ?? 'NULL')
-                : cell?.dropped
-                  ? 'dropped'
-                  : (rawOutput ?? 'NULL')
+              isUnavailable
+                ? 'Preview unavailable for this column'
+                : displayMode === 'source'
+                  ? (rawInput ?? 'NULL')
+                  : cell.dropped
+                    ? 'dropped'
+                    : (rawOutput ?? 'NULL')
             }
           >
-            {displayMode === 'source' ? (
+            {isUnavailable ? (
+              <span
+                data-testid={`table-preview-cell-unavailable-${row.row_index}-${col.column}`}
+                className="italic text-slate-600"
+              >
+                Unavailable
+              </span>
+            ) : displayMode === 'source' ? (
               rawInput === null ? (
                 <span className="italic text-slate-400">NULL</span>
               ) : (
                 <span className="block truncate text-slate-700">{rawInput}</span>
               )
-            ) : cell?.dropped ? (
+            ) : cell.dropped ? (
               <span className="inline-flex rounded bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700">
                 dropped
               </span>
@@ -131,7 +140,7 @@ const TablePreviewRow = memo(function TablePreviewRow({
                     {rawInput}
                   </span>
                 )}
-                {cell?.overridden && (
+                {cell.overridden && (
                   <span className="inline-flex rounded bg-amber-100 px-1 py-0.25 text-[9px] font-semibold text-amber-900">
                     when override
                   </span>

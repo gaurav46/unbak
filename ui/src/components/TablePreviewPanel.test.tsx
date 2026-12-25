@@ -393,8 +393,11 @@ describe('TablePreviewPanel', () => {
 
     expect(previewRequests).toBeLessThanOrEqual(1);
     expect(profilerCounts.grid).toBeLessThanOrEqual(previewRequests);
-    expect(profilerCounts.drawer).toBe(0);
-    expect(stringifySpy.mock.calls.length).toBe(previewRequests);
+    // Docked drawer reflects live -> updating (and back to live if request completes), not per-keystroke renders.
+    expect(profilerCounts.drawer).toBeLessThanOrEqual(1 + previewRequests);
+    expect(stringifySpy.mock.calls.length).toBeLessThanOrEqual(
+      previewRequests + profilerCounts.drawer,
+    );
     if (previewRequests === 0) {
       expect(screen.getByText('Updating…')).toBeInTheDocument();
     }
@@ -423,5 +426,219 @@ describe('TablePreviewPanel', () => {
     expect(screen.getByText('Updating…')).toBeInTheDocument();
 
     stringifySpy.mockRestore();
+  });
+
+  it('displays QueryErrorBanner with Retry and keeps rowFilter neutral on 500, 403, and column-rule 422 errors', async () => {
+    const user = userEvent.setup();
+    let injectedError: { status: number; code: string; message: string } | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () => {
+        if (injectedError) {
+          return HttpResponse.json(
+            { error: { code: injectedError.code, message: injectedError.message } },
+            { status: injectedError.status },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    renderTablePreview();
+    await screen.findByTestId('table-preview-grid');
+
+    // Apply a valid rowFilter first.
+    const filterInput = screen.getByTestId('table-preview-row-filter');
+    await user.type(filterInput, "zip_code = '94107'");
+    await waitFor(() => {
+      expect(screen.getByTestId('table-preview-row-count')).toHaveTextContent(
+        '10 of 25 cached rows',
+      );
+    });
+
+    for (const scenario of [
+      {
+        status: 422,
+        code: 'validation_error',
+        message: 'validation error: column `zip_code`: json_mask requires at least one rule',
+      },
+      {
+        status: 403,
+        code: 'forbidden',
+        message: 'access denied: missing samples:unmask permission',
+      },
+      {
+        status: 500,
+        code: 'internal_error',
+        message: 'internal server error: preview worker unavailable',
+      },
+    ]) {
+      injectedError = scenario;
+      // Trigger retry or a filter edit; on first iteration, edit filter slightly to trigger request, on subsequent click Retry.
+      if (screen.queryByTestId('table-preview-error-banner')) {
+        await user.click(
+          within(screen.getByTestId('table-preview-error-banner')).getByRole('button', {
+            name: /retry/i,
+          }),
+        );
+      } else {
+        await user.type(filterInput, ' ');
+        await user.clear(filterInput);
+        await user.type(filterInput, "zip_code = '94107'");
+      }
+
+      const banner = await screen.findByTestId('table-preview-error-banner');
+      await waitFor(() => {
+        expect(banner).toHaveTextContent(scenario.message);
+      });
+      expect(within(banner).getByRole('button', { name: /retry/i })).toBeInTheDocument();
+      // Filter input must stay neutral and must NOT show Invalid filter.
+      expect(filterInput).toHaveAttribute('aria-invalid', 'false');
+      expect(screen.queryByTestId('table-preview-filter-error')).not.toBeInTheDocument();
+      // Last valid grid stays mounted with stale preview badge.
+      expect(screen.getByTestId('table-preview-grid')).toBeInTheDocument();
+      expect(screen.getByTestId('table-preview-stale-notice')).toHaveTextContent('Stale preview');
+    }
+
+    // Retry recovers when backend succeeds again.
+    injectedError = null;
+    await user.click(
+      within(screen.getByTestId('table-preview-error-banner')).getByRole('button', {
+        name: /retry/i,
+      }),
+    );
+    await waitFor(() => {
+      expect(screen.queryByTestId('table-preview-error-banner')).not.toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('table-preview-stale-notice')).not.toBeInTheDocument();
+  });
+
+  it('keeps grid mounted with stale notice and pauses docked drawer footer on transient column-rule error', async () => {
+    const user = userEvent.setup();
+    renderTablePreview();
+
+    await screen.findByTestId('table-preview-grid');
+    await user.click(screen.getByTestId('table-preview-col-header-zip_code'));
+
+    const drawer = await screen.findByTestId('transform-preset-drawer');
+    expect(within(drawer).getByTestId('drawer-preview-status')).toHaveTextContent(
+      'Preview updates live',
+    );
+
+    // Switch action to regex_mask and enter an invalid regex pattern to trigger a 422 validation_error.
+    const actionSelect = within(drawer).getByLabelText(/^Action$/i);
+    await user.selectOptions(actionSelect, 'regex_mask');
+
+    const patternInput = await within(drawer).findByTestId('regex-pattern-input-0');
+    await user.clear(patternInput);
+    await user.click(patternInput);
+    await user.paste('[unclosed');
+
+    // Error banner appears, grid stays mounted, stale badge appears, and docked drawer footer switches to paused state.
+    expect(await screen.findByTestId('table-preview-error-banner')).toBeInTheDocument();
+    expect(screen.getByTestId('table-preview-grid')).toBeInTheDocument();
+    expect(screen.getByTestId('table-preview-stale-notice')).toHaveTextContent('Stale preview');
+    expect(within(drawer).getByTestId('drawer-preview-status')).toHaveTextContent(
+      'Preview paused on error',
+    );
+  });
+
+  it('windows a 75-column table into 1-64 and 65-75 with real preview cells, zero false NULLs, and split link_group notice', async () => {
+    const colCount = 75;
+    const columns: PolicyColumnRule[] = Array.from({ length: colCount }, (_, i) => ({
+      column: `col_${i}`,
+      action: i === 1 || i === 70 ? 'fake' : 'keep',
+      classification: i === 1 || i === 70 ? 'phi.direct' : 'public',
+      key_name: i === 1 || i === 70 ? 'patient-key' : null,
+      transform_params:
+        i === 1
+          ? { kind: 'first_name', link_group: 'person' }
+          : i === 70
+            ? { kind: 'last_name', link_group: 'person' }
+            : null,
+    }));
+    const wideRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'WidePatients',
+      entity_type: 'patient',
+      entity_key_column: 'col_0',
+      columns,
+      rows: [],
+    };
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, async ({ request }) => {
+        const body = (await request.json()) as { table_rule: PolicyTableRule };
+        expect(body.table_rule.columns.length).toBeLessThanOrEqual(64);
+        const cells: PolicyPreviewResponse['rows'][number]['cells'] = {};
+        for (const col of body.table_rule.columns) {
+          cells[col.column] = {
+            input: `src_${col.column}`,
+            output: `val_${col.column}`,
+            dropped: false,
+            overridden: false,
+          };
+        }
+        const resp: PolicyPreviewResponse = {
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: null,
+          schema_name: 'dbo',
+          table_name: 'WidePatients',
+          sample_source: 'catalog_masked',
+          total_cached_rows: 1,
+          matched_rows: 1,
+          audit_entry_id: null,
+          columns: body.table_rule.columns.map((col) => ({
+            column: col.column,
+            action: col.action,
+            classification: col.classification ?? null,
+            dropped: false,
+            key_name: col.key_name ?? null,
+            logical_type: 'string',
+            sample_source: 'catalog_masked',
+            samples: [],
+            warnings: [],
+          })),
+          rows: [{ row_index: 0, excluded: false, cells }],
+        };
+        return HttpResponse.json(resp);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderTablePreview({ initialRule: wideRule });
+
+    const grid = await screen.findByTestId('table-preview-grid');
+    expect(screen.getByTestId('table-preview-column-window-label')).toHaveTextContent(
+      'Columns 1-64 of 75',
+    );
+    expect(screen.getByTestId('table-preview-window-prev')).toBeDisabled();
+    expect(screen.getByTestId('table-preview-window-next')).toBeEnabled();
+
+    // Split link_group notice warns that col_70 sits in columns 65-75.
+    expect(screen.getByTestId('table-preview-split-link-group-notice')).toHaveTextContent(
+      /col_70 in columns 65-75/i,
+    );
+
+    // Only columns 0..63 are rendered initially, with zero false NULL cells.
+    expect(screen.getByTestId('table-preview-col-header-col_0')).toBeInTheDocument();
+    expect(screen.getByTestId('table-preview-col-header-col_63')).toBeInTheDocument();
+    expect(screen.queryByTestId('table-preview-col-header-col_64')).not.toBeInTheDocument();
+    expect(within(grid).queryByText('NULL')).not.toBeInTheDocument();
+
+    // Advance to the next window -> Columns 65-75 of 75.
+    await user.click(screen.getByTestId('table-preview-window-next'));
+    expect(screen.getByTestId('table-preview-column-window-label')).toHaveTextContent(
+      'Columns 65-75 of 75',
+    );
+    expect(screen.getByTestId('table-preview-window-prev')).toBeEnabled();
+    expect(screen.getByTestId('table-preview-window-next')).toBeDisabled();
+
+    await waitFor(() => {
+      expect(within(grid).getByText('val_col_64')).toBeInTheDocument();
+      expect(within(grid).getByText('val_col_74')).toBeInTheDocument();
+    });
+    expect(screen.queryByTestId('table-preview-col-header-col_0')).not.toBeInTheDocument();
+    expect(within(grid).queryByText('NULL')).not.toBeInTheDocument();
   });
 });
