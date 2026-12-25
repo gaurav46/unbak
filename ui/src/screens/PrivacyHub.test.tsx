@@ -72,15 +72,16 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     // Groups should be rendered by sensitivity label (e.g., phi.direct).
     const phiDirectGroup = within(drawer).getByTestId('recommendation-group-phi.direct');
     expect(phiDirectGroup).toBeInTheDocument();
-    expect(within(phiDirectGroup).getByText(/dbo\.Patients\.first_name/i)).toBeInTheDocument();
+    const firstNameRow = within(drawer).getByTestId('recommendation-row-dbo.Patients.first_name');
+    expect(within(firstNameRow).getByText(/dbo\.Patients\.first_name/i)).toBeInTheDocument();
 
     // Override action for first_name to tokenize and set a tokenization key.
-    const actionSelect = within(phiDirectGroup).getByLabelText(
+    const actionSelect = within(firstNameRow).getByLabelText(
       /recommended action for dbo\.Patients\.first_name/i,
     );
     await user.selectOptions(actionSelect, 'tokenize');
 
-    const keyInput = within(phiDirectGroup).getByLabelText(
+    const keyInput = within(firstNameRow).getByLabelText(
       /tokenization key for dbo\.Patients\.first_name/i,
     );
     if (keyInput.tagName === 'SELECT') {
@@ -92,9 +93,6 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     }
 
     // Run masked preview for first_name via POST /api/policies/{id}/preview.
-    const firstNameRow = within(phiDirectGroup).getByTestId(
-      'recommendation-row-dbo.Patients.first_name',
-    );
     const previewBtn = within(firstNameRow).getByRole('button', {
       name: /preview masked output/i,
     });
@@ -106,7 +104,7 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     });
 
     // Deselect one column and verify Apply button count updates on toggle.
-    const firstNameCheckbox = within(phiDirectGroup).getByRole('checkbox', {
+    const firstNameCheckbox = within(firstNameRow).getByRole('checkbox', {
       name: /select dbo\.Patients\.first_name/i,
     });
     const applyBtn = within(drawer).getByTestId('recommended-rules-apply-btn');
@@ -169,7 +167,7 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     expect(drawer).toBeInTheDocument();
   });
 
-  it('preserves preview button focus, announces preview states, avoids sample truncation, and wires group aria-controls', async () => {
+  it('preserves preview button focus, announces preview states, avoids sample truncation, and manages group aria-expanded', async () => {
     const user = userEvent.setup();
     let previewRequests = 0;
     const previewGate: { release: (() => void) | null } = { release: null };
@@ -221,30 +219,28 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     const drawer = await screen.findByRole('dialog', { name: /recommended rules/i });
     const phiDirectGroup = within(drawer).getByTestId('recommendation-group-phi.direct');
 
-    // Group toggle button references a mounted panel via aria-controls both expanded and collapsed.
+    // Group toggle button manages aria-expanded and collapses/expands sibling virtualized rows
+    // without a dangling aria-controls reference.
     const toggleBtn = within(phiDirectGroup).getByRole('button', {
       name: /collapse phi\.direct group/i,
     });
-    const panelId = toggleBtn.getAttribute('aria-controls');
-    expect(panelId).toBeTruthy();
-    const panel = document.getElementById(panelId ?? '');
-    expect(panel).not.toBeNull();
+    expect(toggleBtn).not.toHaveAttribute('aria-controls');
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
-    expect(panel).not.toHaveAttribute('hidden');
+    expect(
+      within(drawer).getByTestId('recommendation-row-dbo.Patients.first_name'),
+    ).toBeInTheDocument();
 
     await user.click(toggleBtn);
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'false');
-    expect(document.getElementById(panelId ?? '')).toBe(panel);
-    expect(panel).toHaveAttribute('hidden');
+    expect(
+      within(drawer).queryByTestId('recommendation-row-dbo.Patients.first_name'),
+    ).not.toBeInTheDocument();
 
     await user.click(toggleBtn);
     expect(toggleBtn).toHaveAttribute('aria-expanded', 'true');
-    expect(panel).not.toHaveAttribute('hidden');
 
     // Activate preview button and verify focus, aria-busy/aria-disabled, LoadingStatus, and live announcer.
-    const firstNameRow = within(phiDirectGroup).getByTestId(
-      'recommendation-row-dbo.Patients.first_name',
-    );
+    const firstNameRow = within(drawer).getByTestId('recommendation-row-dbo.Patients.first_name');
     const previewBtn = within(firstNameRow).getByRole('button', {
       name: /preview masked output/i,
     });
