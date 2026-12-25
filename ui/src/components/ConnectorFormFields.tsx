@@ -75,6 +75,10 @@ function isPgVerifySslMode(sslMode: string): boolean {
   return sslMode === 'verify-ca' || sslMode === 'verify-full';
 }
 
+function isPgTlsEnabledSslMode(sslMode: string): boolean {
+  return sslMode !== 'disable';
+}
+
 function hasParentDirTraversal(input: string): boolean {
   if (input.includes('\\')) return true;
   if (/(^|\/)\.\.(\/|$)/.test(input)) return true;
@@ -566,6 +570,8 @@ export function validateAndBuildConnectionPayload(
           'CA Certificate must contain at least one PEM certificate block (-----BEGIN CERTIFICATE----- ... -----END CERTIFICATE-----).',
         );
       }
+    }
+    if (isPgTlsEnabledSslMode(sslMode)) {
       if (tlsClientSecretId && opts.validateUuid && !UUID_RE.test(tlsClientSecretId)) {
         recordError(
           'tlsClientSecretId',
@@ -586,9 +592,9 @@ export function validateAndBuildConnectionPayload(
       config.sslmode = sslMode;
       if (isPgVerifySslMode(sslMode)) {
         config.ca_certificate = caPem;
-        if (tlsClientSecretId) {
-          config.tls_client_secret_id = tlsClientSecretId;
-        }
+      }
+      if (isPgTlsEnabledSslMode(sslMode) && tlsClientSecretId) {
+        config.tls_client_secret_id = tlsClientSecretId;
       }
     }
   }
@@ -1295,31 +1301,35 @@ function PostgresTlsPanel({
       .filter(Boolean)
       .join(' ') || undefined;
 
+  const showCaCertificate = isPgVerifySslMode(sslMode);
+
   return (
     <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-white p-3.5 space-y-3">
-      <div>
-        <div className="flex items-center justify-between gap-2">
-          <label htmlFor={caId} className="block text-xs font-medium text-slate-700">
-            CA Certificate (PEM)
-          </label>
-          <span className="text-[11px] font-medium text-indigo-700">Required for {sslMode}</span>
+      {showCaCertificate && (
+        <div>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor={caId} className="block text-xs font-medium text-slate-700">
+              CA Certificate (PEM)
+            </label>
+            <span className="text-[11px] font-medium text-indigo-700">Required for {sslMode}</span>
+          </div>
+          <TextArea
+            id={caId}
+            rows={4}
+            required
+            spellCheck={false}
+            invalid={Boolean(caCertificateError)}
+            aria-describedby={caCertificateError ? caErrorId : undefined}
+            value={caCertificate}
+            onChange={(e) => onChangeCaCertificate(e.target.value)}
+            placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+            className="mt-1.5 w-full rounded-md px-2.5 py-1.5 font-mono text-xs resize-y"
+          />
+          <FieldError id={caErrorId} error={caCertificateError} />
         </div>
-        <TextArea
-          id={caId}
-          rows={4}
-          required
-          spellCheck={false}
-          invalid={Boolean(caCertificateError)}
-          aria-describedby={caCertificateError ? caErrorId : undefined}
-          value={caCertificate}
-          onChange={(e) => onChangeCaCertificate(e.target.value)}
-          placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
-          className="mt-1.5 w-full rounded-md px-2.5 py-1.5 font-mono text-xs resize-y"
-        />
-        <FieldError id={caErrorId} error={caCertificateError} />
-      </div>
+      )}
 
-      <div className="border-t border-slate-200 pt-2.5">
+      <div className={showCaCertificate ? 'border-t border-slate-200 pt-2.5' : undefined}>
         <button
           type="button"
           aria-expanded={isMtlsOpen}
@@ -1743,7 +1753,7 @@ export function ConnectionStructuredFields({
               </Select>
             )}
           </FormField>
-          {isPgVerifySslMode(value.sslMode) && (
+          {isPgTlsEnabledSslMode(value.sslMode) && (
             <PostgresTlsPanel
               idPrefix={idPrefix}
               sslMode={value.sslMode}

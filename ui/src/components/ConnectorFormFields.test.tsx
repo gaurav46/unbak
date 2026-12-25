@@ -716,6 +716,209 @@ describe('ConnectorFormFields validation', () => {
         .some((el) => /endpoint url must start with http:\/\/ or https:\/\//i.test(el.textContent)),
     ).toBe(true);
   });
+
+  it('validates and preserves PostgreSQL tls_client_secret_id under require and prefer while omitting TLS fields under disable', () => {
+    const tlsSecretId = '00000000-0000-4000-8013-000000000042';
+
+    for (const sslMode of ['require', 'prefer'] as const) {
+      const valid = validateAndBuildConnectionPayload(
+        {
+          ...emptyConnectionForm('postgres'),
+          name: `pg-${sslMode}`,
+          host: 'pg.synthetic.example',
+          port: '5432',
+          database: 'claims',
+          sslMode,
+          tlsClientSecretId: tlsSecretId,
+        },
+        { requireName: true, validateUuid: true },
+      );
+
+      expect(valid.error).toBeUndefined();
+      expect(valid.config).toEqual({
+        host: 'pg.synthetic.example',
+        port: 5432,
+        database: 'claims',
+        sslmode: sslMode,
+        tls_client_secret_id: tlsSecretId,
+      });
+
+      const roundTripped = connectionToForm({
+        id: '00000000-0000-4000-8001-000000000060',
+        name: valid.name,
+        kind: valid.kind,
+        config: valid.config,
+        secret_id: null,
+        created_by: '00000000-0000-4000-8000-000000000001',
+        created_at: '2026-01-01T00:00:00Z',
+      });
+      expect(roundTripped.sslMode).toBe(sslMode);
+      expect(roundTripped.tlsClientSecretId).toBe(tlsSecretId);
+      expect(roundTripped.advancedJson).toBe('');
+
+      const reBuilt = validateAndBuildConnectionPayload(roundTripped, {
+        requireName: true,
+        validateUuid: true,
+      });
+      expect(reBuilt.error).toBeUndefined();
+      expect(reBuilt.config).toEqual(valid.config);
+
+      const invalidUuid = validateAndBuildConnectionPayload(
+        {
+          ...emptyConnectionForm('postgres'),
+          name: `pg-${sslMode}-bad-uuid`,
+          host: 'pg.synthetic.example',
+          port: '5432',
+          database: 'claims',
+          sslMode,
+          tlsClientSecretId: 'not-a-uuid',
+        },
+        { requireName: true, validateUuid: true },
+      );
+      expect(invalidUuid.firstInvalidField).toBe('tlsClientSecretId');
+      expect(invalidUuid.fieldErrors?.tlsClientSecretId).toMatch(/valid uuid/i);
+
+      const withoutMtls = validateAndBuildConnectionPayload(
+        {
+          ...emptyConnectionForm('postgres'),
+          name: `pg-${sslMode}-no-mtls`,
+          host: 'pg.synthetic.example',
+          port: '5432',
+          database: 'claims',
+          sslMode,
+        },
+        { requireName: true, validateUuid: true },
+      );
+      expect(withoutMtls.error).toBeUndefined();
+      expect(withoutMtls.config).toEqual({
+        host: 'pg.synthetic.example',
+        port: 5432,
+        database: 'claims',
+        sslmode: sslMode,
+      });
+    }
+
+    const disabled = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm('postgres'),
+        name: 'pg-disable',
+        host: 'pg.synthetic.example',
+        port: '5432',
+        database: 'claims',
+        sslMode: 'disable',
+        caCertificate: '-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----',
+        tlsClientSecretId: 'not-a-uuid',
+      },
+      { requireName: true, validateUuid: true },
+    );
+    expect(disabled.error).toBeUndefined();
+    expect(disabled.config).toEqual({
+      host: 'pg.synthetic.example',
+      port: 5432,
+      database: 'claims',
+      sslmode: 'disable',
+    });
+  });
+
+  it('renders PostgresTlsPanel across disable, prefer, require, verify-ca, and verify-full and preserves mTLS selection across mode toggles', async () => {
+    const user = userEvent.setup();
+    const tlsSecretId = '00000000-0000-4000-8013-000000000043';
+    const keys = [
+      {
+        id: tlsSecretId,
+        name: 'pg-client-mtls',
+        purpose: 'tls_client_cert' as const,
+        algorithm: 'AES-256-GCM',
+        kek_id: 'local-kek-v1',
+        version: 1,
+        created_at: '2026-01-01T00:00:00Z',
+        created_by: '00000000-0000-4000-8000-000000000001',
+        used_by: [],
+      },
+    ];
+
+    function PgTlsHarness({ initialTlsSecretId = '' }: { initialTlsSecretId?: string }) {
+      const [form, setForm] = useState(() => ({
+        ...emptyConnectionForm('postgres'),
+        name: 'pg-tls-test',
+        host: 'pg.synthetic.example',
+        database: 'claims',
+        tlsClientSecretId: initialTlsSecretId,
+      }));
+      return (
+        <ConnectionStructuredFields
+          idPrefix="pg-tls-test"
+          value={form}
+          onChange={setForm}
+          canReadKeys
+          canManageKeys
+          keys={keys}
+        />
+      );
+    }
+
+    const { unmount } = render(<PgTlsHarness />);
+    const sslModeSelect = screen.getByLabelText(/ssl mode/i);
+
+    // Default sslmode=require shows optional mTLS card without CA Certificate or top divider.
+    expect(sslModeSelect).toHaveValue('require');
+    expect(screen.queryByLabelText(/ca certificate \(pem\)/i)).not.toBeInTheDocument();
+    const mtlsToggle = screen.getByRole('button', {
+      name: /client authentication \(mtls, optional\)/i,
+    });
+    expect(mtlsToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(mtlsToggle.parentElement).not.toHaveClass('border-t');
+
+    // Expand mTLS and select a client cert secret under require.
+    await user.click(mtlsToggle);
+    expect(mtlsToggle).toHaveAttribute('aria-expanded', 'true');
+    await user.selectOptions(screen.getByLabelText(/tls client certificate secret/i), tlsSecretId);
+    expect(screen.getByLabelText(/tls client certificate secret/i)).toHaveValue(tlsSecretId);
+
+    // Switch to prefer: mTLS stays visible without CA Certificate or top divider.
+    await user.selectOptions(sslModeSelect, 'prefer');
+    expect(screen.queryByLabelText(/ca certificate \(pem\)/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /client authentication \(mtls, optional\)/i })
+        .parentElement,
+    ).not.toHaveClass('border-t');
+    expect(screen.getByLabelText(/tls client certificate secret/i)).toHaveValue(tlsSecretId);
+
+    // Switch to verify-ca and verify-full: both CA Certificate and top-divided mTLS render.
+    for (const verifyMode of ['verify-ca', 'verify-full'] as const) {
+      await user.selectOptions(sslModeSelect, verifyMode);
+      expect(screen.getByLabelText(/ca certificate \(pem\)/i)).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: /client authentication \(mtls, optional\)/i })
+          .parentElement,
+      ).toHaveClass('border-t');
+    }
+
+    // Switch to disable: entire PostgresTlsPanel is hidden.
+    await user.selectOptions(sslModeSelect, 'disable');
+    expect(screen.queryByLabelText(/ca certificate \(pem\)/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /client authentication \(mtls, optional\)/i }),
+    ).not.toBeInTheDocument();
+
+    // Switch back to require: in-memory tlsClientSecretId is retained and auto-expands mTLS.
+    await user.selectOptions(sslModeSelect, 'require');
+    const restoredToggle = screen.getByRole('button', {
+      name: /client authentication \(mtls, optional\)/i,
+    });
+    expect(restoredToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText(/tls client certificate secret/i)).toHaveValue(tlsSecretId);
+
+    unmount();
+
+    // Mounting an existing require connection with a bound tls_client_secret_id auto-expands mTLS.
+    render(<PgTlsHarness initialTlsSecretId={tlsSecretId} />);
+    expect(screen.queryByLabelText(/ca certificate \(pem\)/i)).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: /client authentication \(mtls, optional\)/i }),
+    ).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByLabelText(/tls client certificate secret/i)).toHaveValue(tlsSecretId);
+  });
 });
 
 function renderTestResultBox(
