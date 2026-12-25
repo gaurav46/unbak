@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import type { PolicyCycleBreakEdge, TableSubsetEstimate } from '../api/types';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import type {
@@ -85,11 +86,13 @@ export function SubsetCascadeGraph({
   formatTableByteFlow,
 }: SubsetCascadeGraphProps) {
   const markerPrefix = useId().replace(/:/g, '');
+  const announce = useLiveAnnounce();
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
   const [selectedCycleEdgeId, setSelectedCycleEdgeId] = useState<string | null>(null);
   const nodeButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const cycleEdgeButtonRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+  const emptyClearFiltersBtnRef = useRef<HTMLButtonElement | null>(null);
   const tableReturnFocusRef = useRef<HTMLElement | null>(null);
   const pendingTableCloseIdRef = useRef<string | null>(null);
   const cycleReturnFocusRef = useRef<HTMLElement | null>(null);
@@ -122,6 +125,65 @@ export function SubsetCascadeGraph({
     [dagLayout, activeRoleFilter, normalizedSearch],
   );
   const matchingNodeIds = useMemo(() => new Set(matchingNodes.map((n) => n.id)), [matchingNodes]);
+
+  const totalDagNodeCount = !isCycleMode && dagLayout ? dagLayout.nodes.length : 0;
+  const hasFilter = activeRoleFilter !== null || normalizedSearch.length > 0;
+  const hasZeroMatches = totalDagNodeCount > 0 && hasFilter && matchingNodes.length === 0;
+
+  const emptyDetailText = useMemo(() => {
+    const roleText = roleFilterLabel ?? activeRoleFilter;
+    if (roleText && trimmedSearch.length > 0) {
+      return `0 ${roleText} tables match "${trimmedSearch}".`;
+    }
+    if (trimmedSearch.length > 0) {
+      return `0 tables match "${trimmedSearch}".`;
+    }
+    if (roleText) {
+      return `0 tables match the ${roleText} role.`;
+    }
+    return null;
+  }, [activeRoleFilter, roleFilterLabel, trimmedSearch]);
+
+  const prevFilterRef = useRef({ activeRoleFilter, normalizedSearch });
+  const hasFilterInteractedRef = useRef(false);
+
+  useEffect(() => {
+    const filterChanged =
+      prevFilterRef.current.activeRoleFilter !== activeRoleFilter ||
+      prevFilterRef.current.normalizedSearch !== normalizedSearch;
+
+    if (filterChanged) {
+      hasFilterInteractedRef.current = true;
+      prevFilterRef.current = { activeRoleFilter, normalizedSearch };
+    }
+
+    if (!hasFilterInteractedRef.current || totalDagNodeCount === 0) {
+      return;
+    }
+
+    if (!filterChanged && !hasFilter) {
+      return;
+    }
+
+    if (hasZeroMatches) {
+      announce(emptyDetailText ?? 'No tables match the active filter.');
+    } else if (hasFilter) {
+      announce(
+        `Showing ${formatNumber(matchingNodes.length)} of ${formatNumber(totalDagNodeCount)} tables.`,
+      );
+    } else {
+      announce(`Showing all ${formatNumber(totalDagNodeCount)} tables.`);
+    }
+  }, [
+    activeRoleFilter,
+    announce,
+    emptyDetailText,
+    hasFilter,
+    hasZeroMatches,
+    matchingNodes.length,
+    normalizedSearch,
+    totalDagNodeCount,
+  ]);
 
   const zoomRef = useRef(zoom);
   useEffect(() => {
@@ -168,10 +230,15 @@ export function SubsetCascadeGraph({
     if (!hasSelectedTable && pendingTableCloseIdRef.current !== null) {
       const nodeId = pendingTableCloseIdRef.current;
       pendingTableCloseIdRef.current = null;
+      if (hasZeroMatches) {
+        const clearBtn = emptyClearFiltersBtnRef.current;
+        tableReturnFocusRef.current = clearBtn?.isConnected ? clearBtn : null;
+        return;
+      }
       const nodeBtn = nodeButtonRefs.current.get(nodeId) ?? null;
       tableReturnFocusRef.current = nodeBtn?.isConnected ? nodeBtn : viewportRef.current;
     }
-  }, [hasSelectedTable, viewportRef]);
+  }, [hasSelectedTable, hasZeroMatches, viewportRef]);
 
   const armTableCloseFocus = useDismissFocusRestore({
     isVisible: hasSelectedTable,
@@ -562,22 +629,6 @@ export function SubsetCascadeGraph({
 
   const scaledW = Math.round(dagLayout.width * zoom);
   const scaledH = Math.round(dagLayout.height * zoom);
-  const hasFilter = activeRoleFilter !== null || normalizedSearch.length > 0;
-  const hasZeroMatches = hasFilter && matchingNodes.length === 0;
-
-  const emptyDetailText = (() => {
-    const roleText = roleFilterLabel ?? activeRoleFilter;
-    if (roleText && trimmedSearch.length > 0) {
-      return `0 ${roleText} tables match "${trimmedSearch}".`;
-    }
-    if (trimmedSearch.length > 0) {
-      return `0 tables match "${trimmedSearch}".`;
-    }
-    if (roleText) {
-      return `0 tables match the ${roleText} role.`;
-    }
-    return null;
-  })();
 
   const handleSelectLinkedTable = (tableId: string) => {
     onSelectTable(tableId);
@@ -611,6 +662,7 @@ export function SubsetCascadeGraph({
           ref={viewportRef}
           axis="both"
           ariaLabel="Foreign-key cascade diagram canvas"
+          inert={hasZeroMatches}
           className="flex-1 min-w-0 min-h-[320px] max-h-[520px] bg-slate-50 dag-grid p-4"
         >
           <div
@@ -775,6 +827,7 @@ export function SubsetCascadeGraph({
                       }
                     }}
                     type="button"
+                    tabIndex={hasZeroMatches ? -1 : undefined}
                     data-testid={`subset-graph-node-${node.id}`}
                     data-dimmed={isDimmed ? 'true' : undefined}
                     aria-pressed={isSelected}
@@ -861,6 +914,7 @@ export function SubsetCascadeGraph({
               </div>
               {onClearFilters && (
                 <button
+                  ref={emptyClearFiltersBtnRef}
                   type="button"
                   onClick={onClearFilters}
                   className="inline-flex min-h-8 items-center justify-center rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-indigo-700 transition-colors focus-ring-visible"
