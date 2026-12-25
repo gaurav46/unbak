@@ -1,15 +1,24 @@
 import { useId, type RefObject } from 'react';
-import { Trash2 } from 'lucide-react';
+import { Loader2, Trash2 } from 'lucide-react';
 import { ActionButton, OutlinedButton } from './FormControls';
 import { ModalDialog } from './ModalDialog';
+
+export interface SampleDependentPolicy {
+  name: string;
+  archived: boolean;
+}
 
 export interface RemoveSampleDatasetDialogProps {
   open: boolean;
   sampleConnectionNames: readonly string[];
   sampleSinkNames: readonly string[];
   sampleSnapshotCount: number;
-  dependentPolicyNames: readonly string[];
+  dependentPolicies: readonly SampleDependentPolicy[];
   dependentPipelineNames: readonly string[];
+  dependentsLoading?: boolean;
+  dependentsError?: string | null;
+  onRetryDependents?: () => void;
+  cascadeRecovery?: boolean;
   canCascadeDelete: boolean;
   missingCascadePermissionsLabel?: string | null;
   deleting: boolean;
@@ -43,8 +52,12 @@ export function RemoveSampleDatasetDialog({
   sampleConnectionNames,
   sampleSinkNames,
   sampleSnapshotCount,
-  dependentPolicyNames,
+  dependentPolicies,
   dependentPipelineNames,
+  dependentsLoading = false,
+  dependentsError = null,
+  onRetryDependents,
+  cascadeRecovery = false,
   canCascadeDelete,
   missingCascadePermissionsLabel = null,
   deleting,
@@ -56,9 +69,10 @@ export function RemoveSampleDatasetDialog({
   const titleId = useId();
   const descriptionId = useId();
 
-  const policyCount = dependentPolicyNames.length;
+  const policyCount = dependentPolicies.length;
   const pipelineCount = dependentPipelineNames.length;
   const hasDependents = policyCount > 0 || pipelineCount > 0;
+  const requiresCascade = hasDependents || cascadeRecovery;
 
   const sampleResourceItems: string[] = [...sampleConnectionNames, ...sampleSinkNames];
   if (sampleSnapshotCount > 0) {
@@ -66,11 +80,13 @@ export function RemoveSampleDatasetDialog({
   }
 
   const dependentItems: string[] = [
-    ...dependentPolicyNames.map((name) => `${name} (Policy)`),
+    ...dependentPolicies.map((policy) =>
+      policy.archived ? `${policy.name} (Archived policy)` : `${policy.name} (Policy)`,
+    ),
     ...dependentPipelineNames.map((name) => `${name} (Pipeline)`),
   ];
 
-  const cascadeBlockedByPermissions = hasDependents && !canCascadeDelete;
+  const cascadeBlockedByPermissions = requiresCascade && !canCascadeDelete;
 
   return (
     <ModalDialog
@@ -92,12 +108,14 @@ export function RemoveSampleDatasetDialog({
         </span>
         <div className="min-w-0">
           <h2 id={titleId} className="text-base font-semibold text-slate-900">
-            {hasDependents ? 'Remove sample dataset and dependents' : 'Remove sample dataset'}
+            {requiresCascade ? 'Remove sample dataset and dependents' : 'Remove sample dataset'}
           </h2>
           <p id={descriptionId} className="mt-1 text-sm leading-relaxed text-slate-600">
             {hasDependents
               ? buildDependentLead(policyCount, pipelineCount)
-              : 'Remove the synthetic sample dataset resources from this workspace.'}
+              : cascadeRecovery
+                ? 'One or more policies or pipelines still reference the sample dataset. Removing the sample dataset will also delete these sample-bound dependents.'
+                : 'Remove the synthetic sample dataset resources from this workspace.'}
           </p>
         </div>
       </div>
@@ -112,19 +130,47 @@ export function RemoveSampleDatasetDialog({
             {sampleResourceItems.length > 0 ? sampleResourceItems.join(', ') : 'Sample dataset'}
           </span>
         </div>
-        {hasDependents && (
-          <div>
-            <span className="font-semibold text-slate-900">
-              Dependent policies &amp; pipelines:{' '}
-            </span>
-            <span>{dependentItems.join(', ')}</span>
+        {dependentsLoading ? (
+          <div className="flex items-center gap-1.5 text-slate-600" role="status">
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" aria-hidden="true" />
+            <span>Checking dependent policies and pipelines…</span>
           </div>
+        ) : (
+          hasDependents && (
+            <div>
+              <span className="font-semibold text-slate-900">
+                Dependent policies &amp; pipelines:{' '}
+              </span>
+              <span>{dependentItems.join(', ')}</span>
+            </div>
+          )
         )}
       </div>
 
       <p className="mt-3 text-xs text-slate-500">
         User-owned connections, sinks, policies, and pipelines will not be affected.
       </p>
+
+      {!dependentsLoading && dependentsError && (
+        <div
+          role="note"
+          className="mt-3 flex items-start justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+        >
+          <div className="min-w-0">
+            <p className="font-semibold">Could not check dependent policies or pipelines.</p>
+            <p className="mt-0.5">{dependentsError}</p>
+          </div>
+          {onRetryDependents && (
+            <OutlinedButton
+              disabled={deleting}
+              onClick={onRetryDependents}
+              className="shrink-0 rounded-full px-3 py-1 text-xs font-medium"
+            >
+              Retry
+            </OutlinedButton>
+          )}
+        </div>
+      )}
 
       {cascadeBlockedByPermissions && (
         <div
@@ -157,12 +203,12 @@ export function RemoveSampleDatasetDialog({
           tone="danger"
           pending={deleting}
           pendingLabel="Removing…"
-          disabled={cascadeBlockedByPermissions}
+          disabled={dependentsLoading || cascadeBlockedByPermissions}
           icon={<Trash2 className="h-4 w-4" aria-hidden="true" />}
           onClick={onConfirm}
           className="rounded-full px-4 py-2 text-sm font-medium"
         >
-          {hasDependents ? 'Remove Sample Data & Dependents' : 'Remove Sample Data'}
+          {requiresCascade ? 'Remove Sample Data & Dependents' : 'Remove Sample Data'}
         </ActionButton>
       </div>
     </ModalDialog>

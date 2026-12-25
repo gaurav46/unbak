@@ -13,6 +13,7 @@ import {
 } from '../components/ConnectorFormFields';
 import { RealtimeConnectionContext, RealtimeProvider } from '../context/RealtimeContext';
 import { SessionProvider } from '../context/SessionContext';
+import { dismissOnboarding } from '../lib/onboarding';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { SECRET_CLICKHOUSE_INGEST, SECRET_PG_CLAIMS } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
@@ -5396,6 +5397,476 @@ describe('ConnectionsSnapshotsScreen', () => {
         /clinical-sandbox-sync.*run-123/i,
       );
       expect(screen.getByTestId('remove-sample-dataset-dialog')).toBeInTheDocument();
+    });
+
+    it('detects archived sample policies via include_archived=true, labels them as archived, and ignores them for onboarding completion', async () => {
+      const user = userEvent.setup();
+      let seeded = true;
+      const policyIncludeArchivedParams: (string | null)[] = [];
+      const deleteRequests: (string | null)[] = [];
+      const sampleConnId = '5a000000-0000-4000-8000-000000000011';
+      const sampleSinkId = '5a000000-0000-4000-8000-000000000012';
+      const sampleSnapId = '5a000000-0000-4000-8000-000000000013';
+      const sampleConnection = {
+        id: sampleConnId,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: sampleSnapId,
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: sampleSinkId,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: sampleSnapId,
+        connection_id: sampleConnId,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const archivedSamplePolicy = {
+        id: 'pol-sample-archived',
+        name: 'clinical-pii-masking',
+        description: 'Archived sample masking policy',
+        connection_id: sampleConnId,
+        sink_id: sampleSinkId,
+        environment: 'lower-env',
+        target_mode: 'lake',
+        created_by: 'u-admin',
+        created_at: '2026-12-01T00:00:00Z',
+        archived_at: '2026-12-02T00:00:00Z',
+        archived_by: 'u-admin',
+      };
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: seeded,
+            has_snapshots: seeded,
+            has_approver: true,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    connection: sampleConnection,
+                    snapshots: [sampleSnapshot],
+                    discovery_jobs: [],
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json(seeded ? [sampleConnection] : []),
+        ),
+        http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+          HttpResponse.json(seeded ? [sampleSnapshot] : []),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
+        http.get(`${API_BASE}/policies`, ({ request }) => {
+          const includeArchived = new URL(request.url).searchParams.get('include_archived');
+          policyIncludeArchivedParams.push(includeArchived);
+          if (!seeded || includeArchived !== 'true') {
+            return HttpResponse.json([]);
+          }
+          return HttpResponse.json([archivedSamplePolicy]);
+        }),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, ({ request }) => {
+          deleteRequests.push(new URL(request.url).searchParams.get('cascade'));
+          seeded = false;
+          return HttpResponse.json({
+            deleted: true,
+            connections_deleted: 1,
+            sinks_deleted: 1,
+            snapshots_deleted: 1,
+            suggestions_deleted: 5,
+            policies_deleted: 1,
+            pipelines_deleted: 0,
+          });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'connections');
+      // Only an archived policy exists, so onboarding remains incomplete (hasPolicies is false).
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      expect(onboarding).toHaveTextContent(/author.*policy/i);
+      expect(policyIncludeArchivedParams).toContain('true');
+
+      await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
+      const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+      expect(dialog).toHaveTextContent(/remove sample dataset and dependents/i);
+      expect(dialog).toHaveTextContent(/1 policy still references the sample dataset/i);
+      expect(dialog).toHaveTextContent(/clinical-pii-masking \(Archived policy\)/i);
+
+      await user.click(
+        within(dialog).getByRole('button', { name: /remove sample data & dependents/i }),
+      );
+      await waitFor(() => {
+        expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+      });
+      expect(deleteRequests).toEqual(['true']);
+    });
+
+    it('disables confirmation while sample dependents are loading and supports retrying failed dependency checks', async () => {
+      const user = userEvent.setup();
+      dismissOnboarding(issueMockSession('casey.admin').user.id);
+      const sampleConnId = '5a000000-0000-4000-8000-000000000021';
+      const sampleSinkId = '5a000000-0000-4000-8000-000000000022';
+      const sampleSnapId = '5a000000-0000-4000-8000-000000000023';
+      const sampleConnection = {
+        id: sampleConnId,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: sampleSnapId,
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: sampleSinkId,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: sampleSnapId,
+        connection_id: sampleConnId,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const archivedSamplePolicy = {
+        id: 'pol-sample-archived-2',
+        name: 'clinical-pii-masking',
+        description: 'Archived sample masking policy',
+        connection_id: sampleConnId,
+        sink_id: sampleSinkId,
+        environment: 'lower-env',
+        target_mode: 'lake',
+        created_by: 'u-admin',
+        created_at: '2026-12-01T00:00:00Z',
+        archived_at: '2026-12-02T00:00:00Z',
+        archived_by: 'u-admin',
+      };
+
+      let resolveFirstPolicies!: () => void;
+      const firstPoliciesGate = new Promise<void>((resolve) => {
+        resolveFirstPolicies = resolve;
+      });
+      let failArchivedPolicies = true;
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: true,
+            has_snapshots: true,
+            has_approver: true,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json([
+            {
+              connection: sampleConnection,
+              snapshots: [sampleSnapshot],
+              discovery_jobs: [],
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/connections`, () => HttpResponse.json([sampleConnection])),
+        http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+          HttpResponse.json([sampleSnapshot]),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json([sampleSink])),
+        http.get(`${API_BASE}/policies`, async ({ request }) => {
+          const includeArchived = new URL(request.url).searchParams.get('include_archived');
+          if (includeArchived !== 'true') {
+            return HttpResponse.json([]);
+          }
+          if (failArchivedPolicies) {
+            await firstPoliciesGate;
+            return HttpResponse.json(
+              { error: { code: 'bad_request', message: 'policy catalog temporarily offline' } },
+              { status: 400 },
+            );
+          }
+          return HttpResponse.json([archivedSamplePolicy]);
+        }),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      );
+
+      renderAppAs('casey.admin', 'connections');
+      const sampleBar = await screen.findByTestId('sample-dataset-bar');
+      await user.click(within(sampleBar).getByRole('button', { name: /remove sample data/i }));
+
+      const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+      expect(dialog).toHaveTextContent(/checking dependent policies and pipelines/i);
+      expect(within(dialog).getByRole('button', { name: /remove sample data/i })).toBeDisabled();
+
+      // Fail the initial /policies fetch and verify the inline warning + Retry control.
+      resolveFirstPolicies();
+      expect(
+        await within(dialog).findByText(/could not check dependent policies or pipelines/i),
+      ).toBeInTheDocument();
+      expect(dialog).toHaveTextContent(/policy catalog temporarily offline/i);
+
+      failArchivedPolicies = false;
+      await user.click(within(dialog).getByRole('button', { name: /^retry$/i }));
+      await waitFor(() => {
+        expect(
+          within(dialog).queryByText(/could not check dependent policies or pipelines/i),
+        ).not.toBeInTheDocument();
+      });
+      expect(dialog).toHaveTextContent(/clinical-pii-masking \(Archived policy\)/i);
+      expect(
+        within(dialog).getByRole('button', { name: /remove sample data & dependents/i }),
+      ).toBeEnabled();
+    });
+
+    it('switches to cascade recovery mode on 409 Conflict for a permitted user and retries with cascade=true', async () => {
+      const user = userEvent.setup();
+      dismissOnboarding(issueMockSession('casey.admin').user.id);
+      let seeded = true;
+      let racePolicyVisible = false;
+      const deleteRequests: (string | null)[] = [];
+      const sampleConnId = '5a000000-0000-4000-8000-000000000031';
+      const sampleSinkId = '5a000000-0000-4000-8000-000000000032';
+      const sampleSnapId = '5a000000-0000-4000-8000-000000000033';
+      const sampleConnection = {
+        id: sampleConnId,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: sampleSnapId,
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: sampleSinkId,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: sampleSnapId,
+        connection_id: sampleConnId,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const raceArchivedPolicy = {
+        id: 'pol-sample-race',
+        name: 'clinical-pii-masking',
+        description: 'Archived concurrently',
+        connection_id: sampleConnId,
+        sink_id: sampleSinkId,
+        environment: 'lower-env',
+        target_mode: 'lake',
+        created_by: 'u-admin',
+        created_at: '2026-12-01T00:00:00Z',
+        archived_at: '2026-12-02T00:00:00Z',
+        archived_by: 'u-admin',
+      };
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: seeded,
+            has_snapshots: seeded,
+            has_approver: true,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    connection: sampleConnection,
+                    snapshots: [sampleSnapshot],
+                    discovery_jobs: [],
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json(seeded ? [sampleConnection] : []),
+        ),
+        http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+          HttpResponse.json(seeded ? [sampleSnapshot] : []),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
+        http.get(`${API_BASE}/policies`, () =>
+          HttpResponse.json(seeded && racePolicyVisible ? [raceArchivedPolicy] : []),
+        ),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, ({ request }) => {
+          const cascade = new URL(request.url).searchParams.get('cascade');
+          deleteRequests.push(cascade);
+          if (cascade !== 'true') {
+            racePolicyVisible = true;
+            return HttpResponse.json(
+              {
+                error: {
+                  code: 'conflict',
+                  message:
+                    'cannot remove sample dataset while referenced by 1 policy(ies) and 0 pipeline(s); pass cascade=true to remove sample-bound dependents',
+                },
+              },
+              { status: 409 },
+            );
+          }
+          seeded = false;
+          return HttpResponse.json({
+            deleted: true,
+            connections_deleted: 1,
+            sinks_deleted: 1,
+            snapshots_deleted: 1,
+            suggestions_deleted: 5,
+            policies_deleted: 1,
+            pipelines_deleted: 0,
+          });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'connections');
+      const sampleBar = await screen.findByTestId('sample-dataset-bar');
+      await user.click(within(sampleBar).getByRole('button', { name: /remove sample data/i }));
+
+      const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+      await user.click(within(dialog).getByRole('button', { name: /^remove sample data$/i }));
+
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(/pass cascade=true/i);
+      expect(
+        await within(dialog).findByText(/clinical-pii-masking \(Archived policy\)/i),
+      ).toBeInTheDocument();
+
+      const cascadeButton = within(dialog).getByRole('button', {
+        name: /remove sample data & dependents/i,
+      });
+      expect(cascadeButton).toBeEnabled();
+      await user.click(cascadeButton);
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+      });
+      expect(deleteRequests).toEqual([null, 'true']);
+    });
+
+    it('blocks cascade recovery with a permission notice on 409 Conflict for a restricted user', async () => {
+      const user = userEvent.setup();
+      dismissOnboarding(issueMockSession('riley.operator').user.id);
+      const deleteRequests: (string | null)[] = [];
+      const sampleConnId = '5a000000-0000-4000-8000-000000000041';
+      const sampleSinkId = '5a000000-0000-4000-8000-000000000042';
+      const sampleSnapId = '5a000000-0000-4000-8000-000000000043';
+      const sampleConnection = {
+        id: sampleConnId,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: sampleSnapId,
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: sampleSinkId,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: sampleSnapId,
+        connection_id: sampleConnId,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: true,
+            has_snapshots: true,
+            has_approver: true,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json([
+            {
+              connection: sampleConnection,
+              snapshots: [sampleSnapshot],
+              discovery_jobs: [],
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/connections`, () => HttpResponse.json([sampleConnection])),
+        http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+          HttpResponse.json([sampleSnapshot]),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json([sampleSink])),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, ({ request }) => {
+          deleteRequests.push(new URL(request.url).searchParams.get('cascade'));
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'conflict',
+                message:
+                  'cannot remove sample dataset while referenced by 1 policy(ies) and 0 pipeline(s); pass cascade=true to remove sample-bound dependents',
+              },
+            },
+            { status: 409 },
+          );
+        }),
+      );
+
+      renderAppAs('riley.operator', 'connections');
+      const sampleBar = await screen.findByTestId('sample-dataset-bar');
+      await user.click(within(sampleBar).getByRole('button', { name: /remove sample data/i }));
+
+      const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+      await user.click(within(dialog).getByRole('button', { name: /^remove sample data$/i }));
+
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(/pass cascade=true/i);
+      expect(within(dialog).getByRole('note')).toHaveTextContent(/policies:author/i);
+      expect(
+        within(dialog).getByRole('button', { name: /remove sample data & dependents/i }),
+      ).toBeDisabled();
+      expect(deleteRequests).toEqual([null]);
     });
   });
 

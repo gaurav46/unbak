@@ -23,7 +23,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { apiCall, errorMessage } from '../api/client';
+import { ApiClientError, apiCall, errorMessage } from '../api/client';
 import {
   CONNECTIONS_HYDRATION_STALE_TIME_MS,
   useCancelDiscovery,
@@ -72,7 +72,10 @@ import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
-import { RemoveSampleDatasetDialog } from '../components/RemoveSampleDatasetDialog';
+import {
+  RemoveSampleDatasetDialog,
+  type SampleDependentPolicy,
+} from '../components/RemoveSampleDatasetDialog';
 import { EmptyState } from '../components/EmptyState';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton } from '../components/FormControls';
@@ -132,7 +135,7 @@ export function ConnectionsSnapshotsScreen({
     enabled: canReadCatalog && overviewQuery.isSuccess,
   });
   const sinksQuery = useSinks({ enabled: canReadCatalog });
-  const policiesQuery = usePolicies(canReadCatalog);
+  const policiesQuery = usePolicies(canReadCatalog, { includeArchived: true });
   const pipelinesQuery = usePipelines(canReadCatalog);
   const systemStatusQuery = useSystemStatus();
   const isEphemeralStorage = systemStatusQuery.data?.ephemeral === true;
@@ -161,6 +164,7 @@ export function ConnectionsSnapshotsScreen({
   const [sampleActionError, setSampleActionError] = useState<string | null>(null);
   const [removeSampleDialogOpen, setRemoveSampleDialogOpen] = useState(false);
   const [removeSampleError, setRemoveSampleError] = useState<string | null>(null);
+  const [removeSampleCascadeRecovery, setRemoveSampleCascadeRecovery] = useState(false);
 
   const connections = useMemo(
     () => connectionsQuery.data ?? overviewQuery.data?.map((entry) => entry.connection) ?? [],
@@ -235,6 +239,19 @@ export function ConnectionsSnapshotsScreen({
       ),
     [pipelines, sampleConnectionIds, sampleSinkIds, dependentSamplePolicyIds],
   );
+  const dependentSamplePolicyItems = useMemo<SampleDependentPolicy[]>(
+    () =>
+      dependentSamplePolicies.map((policy) => ({
+        name: policy.name,
+        archived: policy.archived_at != null,
+      })),
+    [dependentSamplePolicies],
+  );
+  const sampleDependentsLoading = policiesQuery.isLoading || pipelinesQuery.isLoading;
+  const sampleDependentsErrorObject = policiesQuery.error ?? pipelinesQuery.error;
+  const sampleDependentsError = sampleDependentsErrorObject
+    ? errorMessage(sampleDependentsErrorObject)
+    : null;
   const hasSampleDependents =
     dependentSamplePolicies.length > 0 || dependentSamplePipelines.length > 0;
   const canCascadeDeleteSample = canAuthorPolicies && canManagePipelines;
@@ -286,21 +303,35 @@ export function ConnectionsSnapshotsScreen({
   const handleRemoveSampleDataset = () => {
     setSampleActionError(null);
     setRemoveSampleError(null);
+    setRemoveSampleCascadeRecovery(false);
     setRemoveSampleDialogOpen(true);
   };
 
+  const handleRetrySampleDependents = () => {
+    void Promise.all([policiesQuery.refetch(), pipelinesQuery.refetch()]);
+  };
+
   const handleConfirmRemoveSampleDataset = () => {
+    if (sampleDependentsLoading) return;
+    const shouldCascade = hasSampleDependents || removeSampleCascadeRecovery;
     setRemoveSampleError(null);
-    deleteSampleDataset.mutate(hasSampleDependents ? { cascade: true } : undefined, {
+    deleteSampleDataset.mutate(shouldCascade ? { cascade: true } : undefined, {
       onSuccess: () => {
         setRemoveSampleDialogOpen(false);
         setRemoveSampleError(null);
+        setRemoveSampleCascadeRecovery(false);
       },
-      onError: (err) => setRemoveSampleError(errorMessage(err)),
+      onError: (err) => {
+        setRemoveSampleError(errorMessage(err));
+        if (!shouldCascade && err instanceof ApiClientError && err.status === 409) {
+          setRemoveSampleCascadeRecovery(true);
+          void Promise.all([policiesQuery.refetch(), pipelinesQuery.refetch()]);
+        }
+      },
     });
   };
   const hasSnapshots = snapshotQueries.some((q) => (q.data?.length ?? 0) > 0);
-  const hasPolicies = policies.length > 0;
+  const hasPolicies = policies.some((policy) => policy.archived_at == null);
   const hasPipelines = pipelines.length > 0;
   const snapshotsSettled = snapshotQueries.every((q) => !q.isLoading);
   const governanceReadiness = useGovernanceStageReadiness({
@@ -1255,8 +1286,12 @@ export function ConnectionsSnapshotsScreen({
         sampleConnectionNames={sampleConnections.map((conn) => conn.name)}
         sampleSinkNames={sampleSinks.map((sink) => sink.name)}
         sampleSnapshotCount={sampleSnapshotCount}
-        dependentPolicyNames={dependentSamplePolicies.map((policy) => policy.name)}
+        dependentPolicies={dependentSamplePolicyItems}
         dependentPipelineNames={dependentSamplePipelines.map((pipeline) => pipeline.name)}
+        dependentsLoading={sampleDependentsLoading}
+        dependentsError={sampleDependentsError}
+        onRetryDependents={handleRetrySampleDependents}
+        cascadeRecovery={removeSampleCascadeRecovery}
         canCascadeDelete={canCascadeDeleteSample}
         missingCascadePermissionsLabel={missingCascadePermissionsLabel}
         deleting={deleteSampleDataset.isPending}
@@ -1265,6 +1300,7 @@ export function ConnectionsSnapshotsScreen({
         onCancel={() => {
           setRemoveSampleDialogOpen(false);
           setRemoveSampleError(null);
+          setRemoveSampleCascadeRecovery(false);
         }}
         onConfirm={handleConfirmRemoveSampleDataset}
       />
