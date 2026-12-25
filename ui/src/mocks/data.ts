@@ -1423,6 +1423,8 @@ export function validateTransformParams(
   const hasSemiStructured = params.path_rules !== undefined || params.on_parse_error !== undefined;
   const hasCharScrambleOnly = params.preserve_case !== undefined;
   const hasConsistent = params.consistent !== undefined;
+  const hasCategorical = params.max_categories !== undefined;
+  const hasCustomCategorical = params.values !== undefined;
   const hasRegexMask =
     params.regex_rules !== undefined ||
     params.replace_all !== undefined ||
@@ -1460,7 +1462,7 @@ export function validateTransformParams(
   if (hasCharScrambleOnly && action !== 'character_scramble') {
     return `${context}: character_scramble parameter (\`preserve_case\`) is only valid for action \`character_scramble\`, not \`${action}\``;
   }
-  if (hasConsistent && action !== 'character_scramble' && action !== 'noise') {
+  if (hasConsistent && action !== 'character_scramble' && action !== 'noise' && action !== 'categorical' && action !== 'custom_categorical') {
     return `${context}: \`consistent\` parameter is only valid for \`character_scramble\` or \`noise\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {
@@ -1492,6 +1494,15 @@ export function validateTransformParams(
     ) {
       return `${context}: \`noise\` min (${params.min}) cannot exceed max (${params.max})`;
     }
+  }
+  if (hasCategorical && action !== 'categorical') {
+    return `${context}: categorical parameter (\`max_categories\`) is only valid for action \`categorical\`, not \`${action}\``;
+  }
+  if (hasCustomCategorical && action !== 'custom_categorical') {
+    return `${context}: custom_categorical parameter (\`values\`) is only valid for action \`custom_categorical\`, not \`${action}\``;
+  }
+  if (action === 'custom_categorical' && (!params.values || params.values.length === 0)) {
+    return `${context}: \`custom_categorical\` requires at least one category value`;
   }
   if (isSemiStructured) {
     if (!params.path_rules || params.path_rules.length === 0) {

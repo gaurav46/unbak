@@ -172,6 +172,89 @@ pub fn validate_link_group(raw: &str) -> std::result::Result<String, &'static st
     Ok(trimmed.to_owned())
 }
 
+/// Default maximum distinct category values tracked during [`ColumnRule::Categorical`] profiling.
+pub const DEFAULT_MAX_CATEGORICAL_DISTINCT: usize = 10_000;
+
+/// Hard upper bound for `max_categories` on [`ColumnRule::Categorical`].
+pub const MAX_CATEGORICAL_DISTINCT_LIMIT: usize = 100_000;
+
+/// Maximum number of custom category entries allowed in [`ColumnRule::CustomCategorical`].
+pub const MAX_CUSTOM_CATEGORIES: usize = 1_024;
+
+/// A single allowed value with an optional positive integer weight for
+/// [`ColumnRule::CustomCategorical`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomCategoryValue {
+    /// Synthetic category value to emit.
+    pub value: String,
+    /// Optional positive integer sampling weight (defaults to `1` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+}
+
+/// Validate `values` for [`ColumnRule::CustomCategorical`].
+///
+/// Ensures the list is non-empty, contains at most [`MAX_CUSTOM_CATEGORIES`] entries, has no zero
+/// weights, and has a total weight that fits in `u64`.
+///
+/// # Errors
+/// Returns an actionable validation error string when any constraint is violated.
+pub fn validate_custom_categories(
+    values: &[CustomCategoryValue],
+) -> std::result::Result<u64, String> {
+    if values.is_empty() {
+        return Err("`custom_categorical` requires at least one category value".to_owned());
+    }
+    if values.len() > MAX_CUSTOM_CATEGORIES {
+        return Err(format!(
+            "`custom_categorical` exceeds maximum of {MAX_CUSTOM_CATEGORIES} values (got {})",
+            values.len()
+        ));
+    }
+    let mut total_weight: u64 = 0;
+    for (idx, entry) in values.iter().enumerate() {
+        if entry.value.is_empty() {
+            return Err(format!(
+                "`custom_categorical` values[{idx}] must be non-empty"
+            ));
+        }
+        let w = match entry.weight {
+            Some(0) => {
+                return Err(format!(
+                    "`custom_categorical` values[{idx}] weight must be >= 1 (got 0)"
+                ));
+            }
+            Some(w) => u64::from(w),
+            None => 1,
+        };
+        total_weight = total_weight.checked_add(w).ok_or_else(|| {
+            "`custom_categorical` total weight overflows 64-bit integer".to_owned()
+        })?;
+    }
+    Ok(total_weight)
+}
+
+/// Validate optional `max_categories` bound for [`ColumnRule::Categorical`].
+///
+/// # Errors
+/// Returns an actionable validation error string when `max_categories` is `0` or exceeds
+/// [`MAX_CATEGORICAL_DISTINCT_LIMIT`].
+pub fn validate_max_categories(
+    max_categories: Option<usize>,
+) -> std::result::Result<usize, String> {
+    let limit = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
+    if limit == 0 {
+        return Err("`categorical` max_categories must be >= 1 (got 0)".to_owned());
+    }
+    if limit > MAX_CATEGORICAL_DISTINCT_LIMIT {
+        return Err(format!(
+            "`categorical` max_categories must be <= {MAX_CATEGORICAL_DISTINCT_LIMIT} (got {limit})"
+        ));
+    }
+    Ok(limit)
+}
+
 /// Synthetic data category produced by [`ColumnRule::Fake`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,6 +277,20 @@ pub enum FakeKind {
     City,
     /// Synthetic organization/company name.
     Company,
+    /// Synthetic non-issued SSA Social Security Number (`9xx-xx-xxxx`).
+    Ssn,
+    /// Synthetic Luhn-valid 16-digit test credit card number (`400000...`).
+    CreditCard,
+    /// Synthetic RFC 5737 documentation IPv4 address.
+    IpAddress,
+    /// Synthetic RFC 4122 version 4 UUID string.
+    Uuid,
+    /// Synthetic 2-letter US state postal abbreviation.
+    State,
+    /// Synthetic 5-digit US ZIP code.
+    Zip,
+    /// Synthetic ISO 3166-1 country name.
+    Country,
 }
 
 /// Generalization strategy for [`ColumnRule::Generalize`].
@@ -522,6 +619,36 @@ pub enum ColumnRule {
         /// Preserve existing `NULL` values when `true` (default: `true`); overwrite all rows when `false`.
         #[serde(default = "default_true")]
         preserve_nulls: bool,
+    },
+    /// Two-pass frequency-preserving categorical resampling that keeps observed category
+    /// frequencies and exact `NULL` rates while reassigning values across rows.
+    ///
+    /// Forbidden on `phi.direct`, `free_text_possible_phi`, and `secret` columns in `lower-env`
+    /// because resampled outputs retain real observed category strings.
+    Categorical {
+        /// Produce deterministic per-entity output using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Optional maximum number of distinct category values tracked during profiling
+        /// (defaults to [`DEFAULT_MAX_CATEGORICAL_DISTINCT`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_categories: Option<usize>,
+    },
+    /// Single-pass weighted sampling from an approved ordered list of custom category values.
+    CustomCategorical {
+        /// Ordered list of synthetic category values with optional positive integer weights.
+        values: Vec<CustomCategoryValue>,
+        /// Produce deterministic per-entity output using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
     },
 }
 

@@ -14,7 +14,8 @@ pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
 pub use unbak_policy::{
-    FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode, ParseErrorFallback,
+    CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode,
+    ParseErrorFallback,
 };
 use unbak_types::LogicalType;
 
@@ -2303,6 +2304,10 @@ pub enum ColumnAction {
     Noise,
     /// Fixed typed constant literal replacement with optional null preservation.
     Constant,
+    /// Two-pass frequency-preserving categorical resampling over observed column values.
+    Categorical,
+    /// Single-pass deterministic weighted sampling from a steward-configured list of synthetic values.
+    CustomCategorical,
 }
 
 impl ColumnAction {
@@ -2324,6 +2329,8 @@ impl ColumnAction {
             Self::RegexMask => "regex_mask",
             Self::Noise => "noise",
             Self::Constant => "constant",
+            Self::Categorical => "categorical",
+            Self::CustomCategorical => "custom_categorical",
         }
     }
 }
@@ -2542,6 +2549,12 @@ pub struct TransformParams {
     /// Preserve existing `NULL` values (`true`, default) or overwrite/perturb them (`false`) for `noise` and `constant`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve_nulls: Option<bool>,
+    /// Ordered list of custom synthetic category values with optional positive integer weights for `custom_categorical`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<CustomCategoryValue>>,
+    /// Optional upper bound on distinct categories tracked during Pass 1 for `categorical` (default: `10_000`, max: `100_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_categories: Option<usize>,
 }
 
 impl TransformParams {
@@ -2570,6 +2583,8 @@ impl TransformParams {
             && self.max.is_none()
             && self.value.is_none()
             && self.preserve_nulls.is_none()
+            && self.values.is_none()
+            && self.max_categories.is_none()
     }
 }
 

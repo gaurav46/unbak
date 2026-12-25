@@ -94,6 +94,7 @@ export type PathRuleParam = Schemas['PathRuleParam'];
 export type RegexCaptureGroupParam = Schemas['RegexCaptureGroupParam'];
 export type RegexRuleParam = Schemas['RegexRuleParam'];
 export type FakeKind = Schemas['FakeKind'];
+export type CustomCategoryValue = Schemas['CustomCategoryValue'];
 export type GeneralizeMode = Schemas['GeneralizeMode'];
 export type NoiseMode = Schemas['NoiseMode'];
 export type LogicalTypeParam = Schemas['LogicalTypeParam'];

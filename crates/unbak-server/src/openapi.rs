@@ -3410,7 +3410,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "noise", "constant"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "noise", "constant", "categorical", "custom_categorical"] }),
     );
     add(
         "NoiseMode",
@@ -3480,8 +3480,27 @@ fn build_schemas() -> Value {
                 "address",
                 "mrn",
                 "city",
-                "company"
+                "company",
+                "ssn",
+                "credit_card",
+                "ip_address",
+                "uuid",
+                "state",
+                "zip",
+                "country"
             ]
+        }),
+    );
+    add(
+        "CustomCategoryValue",
+        json!({
+            "type": "object",
+            "required": ["value"],
+            "additionalProperties": false,
+            "properties": {
+                "value": { "type": "string" },
+                "weight": { "type": ["integer", "null"], "minimum": 1 }
+            }
         }),
     );
     add(
@@ -3600,7 +3619,19 @@ fn build_schemas() -> Value {
                 "min": { "type": ["number", "null"] },
                 "max": { "type": ["number", "null"] },
                 "value": { "type": ["string", "null"] },
-                "preserve_nulls": { "type": ["boolean", "null"] }
+                "preserve_nulls": { "type": ["boolean", "null"] },
+                "values": {
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 1024,
+                            "items": ref_schema("CustomCategoryValue")
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 100000 }
             }
         }),
     );

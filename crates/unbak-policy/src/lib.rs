@@ -21,11 +21,13 @@ pub use compiler::{
 pub use constant_literal::{ParsedConstant, parse_constant_literal};
 pub use error::{PolicyError, Result};
 pub use model::{
-    ClassificationLabel, ColumnPolicy, ColumnRule, CycleBreakEdge, EntityBinding, EntityType,
-    EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, LookupTableMode, MAX_LINK_GROUP_LEN,
-    NoMatchFallback, NoiseMode, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState,
-    RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
-    VirtualForeignKey, validate_link_group,
+    ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, CycleBreakEdge,
+    DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityBinding, EntityType, EnvironmentTag, FakeKind,
+    FiniteF64, GeneralizeMode, LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT,
+    MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback, NoiseMode, ParseErrorFallback,
+    PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig,
+    TableMode, TablePolicy, VirtualForeignKey, validate_custom_categories, validate_link_group,
+    validate_max_categories,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,

@@ -14,6 +14,8 @@ import {
   compileRustRegexForJs,
   defaultRegexCaptureGroup,
   defaultRegexRules,
+  FAKE_KINDS,
+  formatFakeKind,
   formatTransformParamsForDiff,
   inspectRegexPattern,
   isRegexGroupActionBlockedInLowerEnv,
@@ -805,5 +807,93 @@ describe('policyJson and policyDiff with transform_params', () => {
       ],
     });
     expect(parsePolicyImportJson(badScaleJson).ok).toBe(false);
+  });
+
+  it('supports categorical, custom_categorical, and all 16 fake kinds', () => {
+    expect(FAKE_KINDS).toHaveLength(16);
+    expect(FAKE_KINDS).toContain('ssn');
+    expect(FAKE_KINDS).toContain('credit_card');
+    expect(FAKE_KINDS).toContain('ip_address');
+    expect(FAKE_KINDS).toContain('uuid');
+    expect(FAKE_KINDS).toContain('state');
+    expect(FAKE_KINDS).toContain('zip');
+    expect(FAKE_KINDS).toContain('country');
+    expect(formatFakeKind('ssn')).toBe('SSN');
+    expect(formatFakeKind('ip_address')).toBe('IP address');
+
+    expect(actionSupportsKeyName('categorical')).toBe(false);
+    expect(actionSupportsKeyName('categorical', { consistent: true })).toBe(true);
+    expect(actionSupportsKeyName('custom_categorical')).toBe(false);
+    expect(actionSupportsKeyName('custom_categorical', { consistent: true })).toBe(true);
+
+    const switched = applyRuleActionChange(
+      { key_name: 'k-cat', transform_params: null },
+      'custom_categorical',
+    );
+    expect(switched.action).toBe('custom_categorical');
+    expect(switched.key_name).toBeNull();
+    expect(switched.transform_params?.values).toHaveLength(3);
+
+    expect(
+      summarizeColumnParams({
+        column: 'plan_tier',
+        action: 'custom_categorical',
+        key_name: 'k-cat',
+        transform_params: {
+          values: [
+            { value: 'Gold', weight: 60 },
+            { value: 'Silver', weight: 40 },
+          ],
+          consistent: true,
+        },
+      }),
+    ).toBe('2 values · k-cat · Consistent');
+
+    expect(
+      summarizeColumnParams({
+        column: 'region',
+        action: 'categorical',
+        transform_params: { max_categories: 500 },
+      }),
+    ).toBe('Observed · max 500');
+
+    expect(
+      formatTransformParamsForDiff({
+        values: [{ value: 'Gold', weight: 60 }, { value: 'Silver' }],
+        consistent: true,
+      }),
+    ).toEqual(['consistent=true', 'values=[Gold:60, Silver]']);
+
+    const catJson = JSON.stringify({
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          columns: [
+            {
+              column: 'plan_tier',
+              action: 'custom_categorical',
+              classification: 'phi.quasi',
+              key_name: 'k-cat',
+              transform_params: {
+                values: [
+                  { value: 'Gold', weight: 60 },
+                  { value: 'Silver', weight: 40 },
+                ],
+                consistent: true,
+              },
+            },
+            {
+              column: 'region',
+              action: 'categorical',
+              classification: 'phi.quasi',
+              transform_params: { max_categories: 250 },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    });
+    expect(parsePolicyImportJson(catJson).ok).toBe(true);
   });
 });

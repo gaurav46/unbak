@@ -856,7 +856,7 @@ export function PolicyColumnGrid({
                   </div>
                   {keyNameColumn && (
                     <div role="cell" aria-colindex={keyNameColIndex} className="pr-2 min-w-0">
-                      {col && actionSupportsKeyName(col.action) ? (
+                      {col && actionSupportsKeyName(col.action, col.transform_params) ? (
                         keyNameColumn.canReadKeys ? (
                           <Select
                             aria-label={`Key name for ${ariaLabelName}`}
