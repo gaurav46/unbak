@@ -3533,7 +3533,11 @@ fn build_schemas() -> Value {
                 "entity_type": { "type": ["string", "null"] },
                 "key_name": { "type": ["string", "null"] },
                 "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] },
-                "preset_id": { "type": ["string", "null"], "format": "uuid" }
+                "preset_id": { "type": ["string", "null"], "format": "uuid" },
+                "comment": {
+                    "type": ["string", "null"],
+                    "maxLength": crate::store::MAX_POLICY_COLUMN_COMMENT_LEN
+                }
             }
         }),
     );
@@ -4208,7 +4212,8 @@ fn build_schemas() -> Value {
                 "current_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
                 "recommended_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
                 "detector": { "type": ["string", "null"] },
-                "confidence_score": { "type": ["number", "null"] }
+                "confidence_score": { "type": ["number", "null"] },
+                "policy_comment": { "type": ["string", "null"] }
             }
         }),
     );

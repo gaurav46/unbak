@@ -1279,6 +1279,12 @@
           "logical_type": {
             "type": "string"
           },
+          "policy_comment": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "recommended_action": {
             "anyOf": [
               {
@@ -4222,6 +4228,13 @@
           },
           "column": {
             "type": "string"
+          },
+          "comment": {
+            "maxLength": 500,
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "entity_type": {
             "type": [

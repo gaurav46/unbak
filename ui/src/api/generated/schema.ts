@@ -2279,6 +2279,7 @@ export interface components {
             /** @enum {string} */
             label_source: "approved" | "suggested" | "policy" | "none";
             logical_type: string;
+            policy_comment?: string | null;
             recommended_action: components["schemas"]["ColumnAction"] | null;
             schema_name: string;
             status: components["schemas"]["PrivacyStatus"];
@@ -2993,6 +2994,7 @@ export interface components {
             action: components["schemas"]["ColumnAction"];
             classification?: components["schemas"]["ClassificationLabel"] | null;
             column: string;
+            comment?: string | null;
             entity_type?: string | null;
             key_name?: string | null;
             /** Format: uuid */

@@ -1688,11 +1688,13 @@ mod semi_structured_tests {
                             format_preserving: false,
                         },
                         entity_override: None,
+                        comment: None,
                     },
                     ColumnPolicy {
                         name: col_name.to_owned(),
                         rule,
                         entity_override: None,
+                        comment: None,
                     },
                 ],
                 row_rules: Vec::new(),
