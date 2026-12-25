@@ -5542,6 +5542,727 @@ describe('ConnectionsSnapshotsScreen', () => {
       );
       expect(screen.getByTestId('remove-sample-dataset-dialog')).toBeInTheDocument();
     });
+
+    it('queries archived policies with include_archived=true, labels them Archived Policy, and removes with cascade=true while keeping onboarding based on active policies', async () => {
+      const user = userEvent.setup();
+      let seeded = true;
+      const deleteRequests: (string | null)[] = [];
+      const policyIncludeArchivedQueries: (string | null)[] = [];
+
+      const sampleConnId = '5a000000-0000-4000-8000-000000000001';
+      const sampleSinkId = '5a000000-0000-4000-8000-000000000002';
+      const sampleSnapId = '5a000000-0000-4000-8000-000000000003';
+      const sampleConnection = {
+        id: sampleConnId,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: sampleSnapId,
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: sampleSinkId,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: sampleSnapId,
+        connection_id: sampleConnId,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const archivedPolicy = {
+        id: 'pol-sample-archived-1',
+        name: 'HIPAA Clinical Masking',
+        description: 'Archived sample masking policy',
+        connection_id: sampleConnId,
+        sink_id: sampleSinkId,
+        environment: 'lower-env',
+        target_mode: 'lake',
+        created_by: 'u-admin',
+        created_at: '2026-12-01T00:00:00Z',
+        archived_at: '2026-12-05T12:00:00Z',
+        archived_by: 'u-admin',
+      };
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: seeded,
+            has_snapshots: seeded,
+            has_approver: true,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    connection: sampleConnection,
+                    snapshots: [sampleSnapshot],
+                    discovery_jobs: [],
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json(seeded ? [sampleConnection] : []),
+        ),
+        http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+          HttpResponse.json(seeded ? [sampleSnapshot] : []),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
+        http.get(`${API_BASE}/policies`, ({ request }) => {
+          const includeArchived = new URL(request.url).searchParams.get('include_archived');
+          policyIncludeArchivedQueries.push(includeArchived);
+          if (!seeded) return HttpResponse.json([]);
+          return HttpResponse.json(includeArchived === 'true' ? [archivedPolicy] : []);
+        }),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, ({ request }) => {
+          const cascade = new URL(request.url).searchParams.get('cascade');
+          deleteRequests.push(cascade);
+          seeded = false;
+          return HttpResponse.json({
+            deleted: true,
+            connections_deleted: 1,
+            sinks_deleted: 1,
+            snapshots_deleted: 1,
+            suggestions_deleted: 5,
+            policies_deleted: 1,
+            pipelines_deleted: 0,
+          });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'connections');
+      // Onboarding remains visible because archived policies do not mark the policy step complete.
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      expect(onboarding).toHaveTextContent(/4 of 5 complete/i);
+
+      await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
+      const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+
+      await waitFor(() => {
+        expect(policyIncludeArchivedQueries).toContain('true');
+        expect(dialog).toHaveTextContent(/HIPAA Clinical Masking/);
+        expect(dialog).toHaveTextContent(/Archived Policy/);
+      });
+      expect(dialog).toHaveTextContent(/remove sample dataset and dependents/i);
+
+      await user.click(
+        within(dialog).getByRole('button', { name: /remove sample data & dependents/i }),
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+      });
+      expect(deleteRequests).toEqual(['true']);
+    });
+
+    it('disables confirmation and shows an inline loading message while dependent queries are loading', async () => {
+      const user = userEvent.setup();
+      let resolveArchivedPolicies!: () => void;
+      const archivedPoliciesGate = new Promise<void>((resolve) => {
+        resolveArchivedPolicies = resolve;
+      });
+
+      const sampleConnId = '5a000000-0000-4000-8000-000000000001';
+      const sampleSinkId = '5a000000-0000-4000-8000-000000000002';
+      const sampleSnapId = '5a000000-0000-4000-8000-000000000003';
+      const sampleConnection = {
+        id: sampleConnId,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: sampleSnapId,
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: sampleSinkId,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: sampleSnapId,
+        connection_id: sampleConnId,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const archivedPolicy = {
+        id: 'pol-sample-archived-loading',
+        name: 'HIPAA Clinical Masking',
+        description: 'Archived sample masking policy',
+        connection_id: sampleConnId,
+        sink_id: sampleSinkId,
+        environment: 'lower-env',
+        target_mode: 'lake',
+        created_by: 'u-admin',
+        created_at: '2026-12-01T00:00:00Z',
+        archived_at: '2026-12-05T12:00:00Z',
+        archived_by: 'u-admin',
+      };
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: true,
+            has_snapshots: true,
+            has_approver: true,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json([
+            {
+              connection: sampleConnection,
+              snapshots: [sampleSnapshot],
+              discovery_jobs: [],
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/connections`, () => HttpResponse.json([sampleConnection])),
+        http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+          HttpResponse.json([sampleSnapshot]),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json([sampleSink])),
+        http.get(`${API_BASE}/policies`, async ({ request }) => {
+          const includeArchived = new URL(request.url).searchParams.get('include_archived');
+          if (includeArchived === 'true') {
+            await archivedPoliciesGate;
+            return HttpResponse.json([archivedPolicy]);
+          }
+          return HttpResponse.json([]);
+        }),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      );
+
+      renderAppAs('casey.admin', 'connections');
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
+
+      const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+      expect(within(dialog).getByTestId('remove-sample-dataset-loading')).toHaveTextContent(
+        /checking dependent policies and pipelines/i,
+      );
+      expect(within(dialog).getByRole('button', { name: /remove sample data/i })).toBeDisabled();
+
+      resolveArchivedPolicies();
+
+      await waitFor(() => {
+        expect(
+          within(dialog).queryByTestId('remove-sample-dataset-loading'),
+        ).not.toBeInTheDocument();
+      });
+      expect(dialog).toHaveTextContent(/HIPAA Clinical Masking/);
+      expect(dialog).toHaveTextContent(/Archived Policy/);
+      expect(
+        within(dialog).getByRole('button', { name: /remove sample data & dependents/i }),
+      ).toBeEnabled();
+    });
+
+    it('recovers from a concurrent 409 Conflict without exposing raw cascade=true syntax via Retry with Cascade Removal', async () => {
+      const user = userEvent.setup();
+      let seeded = true;
+      const deleteRequests: (string | null)[] = [];
+
+      const sampleConnId = '5a000000-0000-4000-8000-000000000001';
+      const sampleSinkId = '5a000000-0000-4000-8000-000000000002';
+      const sampleSnapId = '5a000000-0000-4000-8000-000000000003';
+      const sampleConnection = {
+        id: sampleConnId,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: sampleSnapId,
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: sampleSinkId,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: sampleSnapId,
+        connection_id: sampleConnId,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: seeded,
+            has_snapshots: seeded,
+            has_approver: true,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    connection: sampleConnection,
+                    snapshots: [sampleSnapshot],
+                    discovery_jobs: [],
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json(seeded ? [sampleConnection] : []),
+        ),
+        http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+          HttpResponse.json(seeded ? [sampleSnapshot] : []),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, ({ request }) => {
+          const cascade = new URL(request.url).searchParams.get('cascade');
+          deleteRequests.push(cascade);
+          if (cascade !== 'true') {
+            return HttpResponse.json(
+              {
+                error: {
+                  code: 'conflict',
+                  message:
+                    'cannot remove sample dataset while referenced by 1 policy(ies) and 0 pipeline(s); pass cascade=true to remove sample-bound dependents',
+                },
+              },
+              { status: 409 },
+            );
+          }
+          seeded = false;
+          return HttpResponse.json({
+            deleted: true,
+            connections_deleted: 1,
+            sinks_deleted: 1,
+            snapshots_deleted: 1,
+            suggestions_deleted: 5,
+            policies_deleted: 1,
+            pipelines_deleted: 0,
+          });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'connections');
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
+
+      const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+      await user.click(within(dialog).getByRole('button', { name: /^remove sample data$/i }));
+
+      const conflictAlert = await within(dialog).findByTestId('remove-sample-cascade-conflict');
+      expect(conflictAlert).toHaveTextContent(/dependent resources changed before removal/i);
+      expect(dialog.textContent).not.toMatch(/pass cascade=true|cascade=true/i);
+
+      const retryButton = within(conflictAlert).getByRole('button', {
+        name: /retry with cascade removal/i,
+      });
+      await user.click(retryButton);
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+      });
+      expect(deleteRequests).toEqual([null, 'true']);
+    });
+
+    it('shows the missing RBAC permission notice instead of Retry with Cascade Removal on 409 Conflict when unauthorized', async () => {
+      const user = userEvent.setup();
+      const deleteRequests: (string | null)[] = [];
+
+      const sampleConnId = '5a000000-0000-4000-8000-000000000001';
+      const sampleSinkId = '5a000000-0000-4000-8000-000000000002';
+      const sampleSnapId = '5a000000-0000-4000-8000-000000000003';
+      const sampleConnection = {
+        id: sampleConnId,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: sampleSnapId,
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: sampleSinkId,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: sampleSnapId,
+        connection_id: sampleConnId,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: true,
+            has_snapshots: true,
+            has_approver: true,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json([
+            {
+              connection: sampleConnection,
+              snapshots: [sampleSnapshot],
+              discovery_jobs: [],
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/connections`, () => HttpResponse.json([sampleConnection])),
+        http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+          HttpResponse.json([sampleSnapshot]),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json([sampleSink])),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, ({ request }) => {
+          deleteRequests.push(new URL(request.url).searchParams.get('cascade'));
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'conflict',
+                message:
+                  'cannot remove sample dataset while referenced by 1 policy(ies) and 0 pipeline(s); pass cascade=true to remove sample-bound dependents',
+              },
+            },
+            { status: 409 },
+          );
+        }),
+      );
+
+      // riley.operator has connections:manage and pipelines:manage, but lacks policies:author.
+      renderAppAs('riley.operator', 'connections');
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
+
+      const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+      await user.click(within(dialog).getByRole('button', { name: /^remove sample data$/i }));
+
+      const conflictAlert = await within(dialog).findByTestId('remove-sample-cascade-conflict');
+      expect(conflictAlert).toHaveTextContent(/dependent resources changed before removal/i);
+      expect(dialog.textContent).not.toMatch(/pass cascade=true|cascade=true/i);
+      expect(
+        within(dialog).queryByRole('button', { name: /retry with cascade removal/i }),
+      ).not.toBeInTheDocument();
+      expect(within(dialog).getByRole('note')).toHaveTextContent(/policies:author/i);
+      expect(
+        within(dialog).getByRole('button', { name: /remove sample data & dependents/i }),
+      ).toBeDisabled();
+      expect(deleteRequests).toEqual([null]);
+    });
+
+    it('clears inline edits for deleted sample connectors and disarms dirty guard while preserving edits on user-owned connectors', async () => {
+      const user = userEvent.setup();
+      let seeded = true;
+
+      const userConnId = '11111111-1111-4111-8111-111111111111';
+      const sampleConnId = '5a000000-0000-4000-8000-000000000001';
+      const sampleSinkId = '5a000000-0000-4000-8000-000000000002';
+      const sampleSnapId = '5a000000-0000-4000-8000-000000000003';
+      const userConnection = {
+        id: userConnId,
+        name: 'prod-claims-pg',
+        kind: 'postgres',
+        config: {
+          host: 'pg.synthetic.example',
+          port: 5432,
+          database: 'claims',
+          sslmode: 'require',
+        },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: null,
+        is_sample: false,
+      };
+      const sampleConnection = {
+        id: sampleConnId,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: sampleSnapId,
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: sampleSinkId,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: sampleSnapId,
+        connection_id: sampleConnId,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: true,
+            has_snapshots: seeded,
+            has_approver: true,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  { connection: userConnection, snapshots: [], discovery_jobs: [] },
+                  {
+                    connection: sampleConnection,
+                    snapshots: [sampleSnapshot],
+                    discovery_jobs: [],
+                  },
+                ]
+              : [{ connection: userConnection, snapshots: [], discovery_jobs: [] }],
+          ),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json(seeded ? [userConnection, sampleConnection] : [userConnection]),
+        ),
+        http.get(`${API_BASE}/connections/${userConnId}/snapshots`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+          HttpResponse.json(seeded ? [sampleSnapshot] : []),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, () => {
+          seeded = false;
+          return HttpResponse.json({
+            deleted: true,
+            connections_deleted: 1,
+            sinks_deleted: 1,
+            snapshots_deleted: 1,
+            suggestions_deleted: 5,
+            policies_deleted: 0,
+            pipelines_deleted: 0,
+          });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'connections');
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+
+      // Start editing the sample sink and dirty the form.
+      await user.click(
+        within(sinksSection).getByRole('button', { name: /^edit sample-clickhouse-sandbox$/i }),
+      );
+      const sinkEditForm = within(sinksSection).getByRole('form', {
+        name: /edit target sink sample-clickhouse-sandbox/i,
+      });
+      await user.type(within(sinkEditForm).getByLabelText(/sink name/i), '-dirty');
+
+      // Remove sample dataset while the sample sink edit form is dirty.
+      await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
+      const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+      await user.click(within(dialog).getByRole('button', { name: /^remove sample data$/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+      });
+
+      // Navigating away should proceed immediately with zero unsaved-changes prompt.
+      const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+      await user.click(within(nav).getByRole('link', { name: /policy editor|policies/i }));
+      expect(
+        screen.queryByRole('dialog', { name: /unsaved sink changes/i }),
+      ).not.toBeInTheDocument();
+
+      // Re-seed and verify editing a user-owned connection is preserved when removing sample data.
+      seeded = true;
+      await user.click(within(nav).getByRole('link', { name: /connections & snapshots/i }));
+      const sourcesSection2 = await screen.findByRole('region', { name: /source connections/i });
+      await within(sourcesSection2).findByText('sample-clinical-bak');
+
+      await user.click(
+        within(sourcesSection2).getByRole('button', { name: /^edit prod-claims-pg$/i }),
+      );
+      const userConnForm = within(sourcesSection2).getByRole('form', {
+        name: /edit source connection prod-claims-pg/i,
+      });
+      const userConnNameInput = within(userConnForm).getByLabelText(/connection name/i);
+      await user.type(userConnNameInput, '-edited');
+
+      const onboarding2 = await screen.findByRole('region', { name: /getting started/i });
+      await user.click(within(onboarding2).getByRole('button', { name: /remove sample data/i }));
+      const dialog2 = await screen.findByTestId('remove-sample-dataset-dialog');
+      await user.click(within(dialog2).getByRole('button', { name: /^remove sample data$/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+      });
+      expect(userConnNameInput).toHaveValue('prod-claims-pg-edited');
+    });
+
+    it('restores focus to the sample-dataset-bar trigger on cancel and to sourcesHeadingRef after deletion', async () => {
+      const user = userEvent.setup();
+      let seeded = true;
+
+      const sampleConnId = '5a000000-0000-4000-8000-000000000001';
+      const sampleSinkId = '5a000000-0000-4000-8000-000000000002';
+      const sampleSnapId = '5a000000-0000-4000-8000-000000000003';
+      const sampleConnection = {
+        id: sampleConnId,
+        name: 'sample-clinical-bak',
+        kind: 'mssql-bak',
+        config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        latest_snapshot_id: sampleSnapId,
+        is_sample: true,
+      };
+      const sampleSink = {
+        id: sampleSinkId,
+        name: 'sample-clickhouse-sandbox',
+        kind: 'clickhouse',
+        object_store_url: null,
+        config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+        secret_id: null,
+        created_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+      const sampleSnapshot = {
+        id: sampleSnapId,
+        connection_id: sampleConnId,
+        snapshot_key: 'ClinicalDW_full_20261201.bak',
+        database_name: 'ClinicalDW',
+        discovered_at: '2026-12-01T00:00:00Z',
+        is_sample: true,
+      };
+
+      server.use(
+        http.get(`${API_BASE}/governance/readiness`, () =>
+          HttpResponse.json({
+            has_connections: seeded,
+            has_snapshots: seeded,
+            has_approver: true,
+          }),
+        ),
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json(
+            seeded
+              ? [
+                  {
+                    connection: sampleConnection,
+                    snapshots: [sampleSnapshot],
+                    discovery_jobs: [],
+                  },
+                ]
+              : [],
+          ),
+        ),
+        http.get(`${API_BASE}/connections`, () =>
+          HttpResponse.json(seeded ? [sampleConnection] : []),
+        ),
+        http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+          HttpResponse.json(seeded ? [sampleSnapshot] : []),
+        ),
+        http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
+        http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+        http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+        http.delete(`${API_BASE}/onboarding/sample-dataset`, () => {
+          seeded = false;
+          return HttpResponse.json({
+            deleted: true,
+            connections_deleted: 1,
+            sinks_deleted: 1,
+            snapshots_deleted: 1,
+            suggestions_deleted: 5,
+            policies_deleted: 0,
+            pipelines_deleted: 0,
+          });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'connections');
+      // Dismiss Getting Started so the persistent sample-dataset-bar is rendered.
+      const onboarding = await screen.findByRole('region', { name: /getting started/i });
+      await user.click(
+        within(onboarding).getByRole('button', { name: /dismiss getting started/i }),
+      );
+
+      const sampleBar = await screen.findByTestId('sample-dataset-bar');
+      const removeButton = within(sampleBar).getByRole('button', { name: /remove sample data/i });
+      const sourcesHeading = screen.getByRole('heading', {
+        level: 2,
+        name: /source connections/i,
+      });
+
+      // 1. Canceling restores focus to the triggering Remove Sample Data button in sample-dataset-bar.
+      removeButton.focus();
+      await user.keyboard('{Enter}');
+      const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+      await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+        expect(document.activeElement).not.toBe(document.body);
+        expect(removeButton).toHaveFocus();
+      });
+
+      // 2. Confirming deletion unmounts sample-dataset-bar and moves focus to sourcesHeadingRef.
+      await user.keyboard('{Enter}');
+      const dialog2 = await screen.findByTestId('remove-sample-dataset-dialog');
+      await user.click(within(dialog2).getByRole('button', { name: /^remove sample data$/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+        expect(screen.queryByTestId('sample-dataset-bar')).not.toBeInTheDocument();
+        expect(document.activeElement).not.toBe(document.body);
+        expect(sourcesHeading).toHaveFocus();
+      });
+    });
   });
 
   it('highlights the matching Target Sink row when deep-linked via /connections?sinkId=<id>', async () => {
