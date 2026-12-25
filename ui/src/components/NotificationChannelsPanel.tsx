@@ -40,6 +40,8 @@ import {
   usePipelines,
   useRetryNotificationDelivery,
   useTestNotificationChannel,
+  useTestNotificationChannelDraft,
+  useTestWorkspaceSmtpSettings,
   useUpdateNotificationChannel,
   useUpdateWorkspaceSmtpSettings,
   useWorkspaceSmtpSettings,
@@ -52,6 +54,8 @@ import type {
   PolicyEnvironment,
   RealtimeEventKind,
   SmtpTlsMode,
+  TestNotificationChannelDraftResponse,
+  TestWorkspaceSmtpSettingsResponse,
 } from '../api/types';
 import { AsyncSection } from './AsyncSection';
 import { CreateSecretDialog, type SecretPurposeValue } from './CreateSecretDialog';
@@ -304,10 +308,12 @@ export function NotificationChannelsPanel({
 
   const updateSmtpSettings = useUpdateWorkspaceSmtpSettings();
   const clearSmtpSettings = useClearWorkspaceSmtpSettings();
+  const testSmtpSettings = useTestWorkspaceSmtpSettings();
   const createChannel = useCreateNotificationChannel();
   const updateChannel = useUpdateNotificationChannel();
   const deleteChannel = useDeleteNotificationChannel();
   const testChannel = useTestNotificationChannel();
+  const testChannelDraft = useTestNotificationChannelDraft();
   const retryDelivery = useRetryNotificationDelivery();
 
   const nameInputRef = useRef<HTMLInputElement | null>(null);
@@ -367,12 +373,17 @@ export function NotificationChannelsPanel({
   const [smtpFromAddress, setSmtpFromAddress] = useState('');
   const [smtpUsername, setSmtpUsername] = useState('');
   const [smtpSecretId, setSmtpSecretId] = useState('');
+  const [smtpTestRecipient, setSmtpTestRecipient] = useState('');
   const [smtpFieldErrors, setSmtpFieldErrors] = useState<{
     host?: string;
     port?: string;
     fromAddress?: string;
+    testRecipient?: string;
   }>({});
-  const [smtpDialogError, setSmtpDialogError] = useState<string | null>(null);
+  const [smtpDialogFeedback, setSmtpDialogFeedback] = useState<{
+    kind: 'ok' | 'err';
+    text: string;
+  } | null>(null);
 
   const deliveries = deliveriesQuery.data ?? [];
   const secrets = keysQuery.data ?? [];
@@ -424,18 +435,137 @@ export function NotificationChannelsPanel({
     setSmtpFromAddress(smtpSettings?.from_address ?? '');
     setSmtpUsername(smtpSettings?.username ?? '');
     setSmtpSecretId(smtpSettings?.secret_id ?? '');
+    setSmtpTestRecipient('');
     setSmtpFieldErrors({});
-    setSmtpDialogError(null);
+    setSmtpDialogFeedback(null);
     setSmtpDialogOpen(true);
   }, [isSmtpQuerySuccess, smtpSettings]);
 
-  const handleSaveSmtpSettings = async (ev: SubmitEvent<HTMLFormElement>) => {
-    ev.preventDefault();
-    setSmtpDialogError(null);
+  const formatSmtpTestFeedback = (
+    res: TestWorkspaceSmtpSettingsResponse,
+    testRecipient?: string,
+  ): { kind: 'ok' | 'err'; text: string } => {
+    if (res.status === 'delivered') {
+      const codeLabel = res.smtp_status ? ` (${res.smtp_status} OK)` : '';
+      const targetSuffix = res.mode === 'test_email' && testRecipient ? ` to ${testRecipient}` : '';
+      return {
+        kind: 'ok',
+        text: `SMTP relay verified: ${res.detail}${targetSuffix} in ${res.latency_ms} ms${codeLabel}`,
+      };
+    }
+    const statusLabel = res.status === 'blocked' ? 'blocked' : 'failed';
+    const codeLabel = res.smtp_status ? ` (SMTP ${res.smtp_status})` : '';
+    return {
+      kind: 'err',
+      text: `SMTP relay test ${statusLabel}${codeLabel}: ${res.detail}`,
+    };
+  };
+
+  const formatDraftChannelTestFeedback = (
+    res: TestNotificationChannelDraftResponse,
+  ): { kind: 'ok' | 'err'; text: string } => {
+    if (res.status === 'delivered') {
+      const protocol = res.channel_kind === 'email' ? 'SMTP' : 'HTTP';
+      const fallbackCode = res.channel_kind === 'email' ? 250 : 200;
+      const code = res.http_status ?? fallbackCode;
+      return {
+        kind: 'ok',
+        text: `Draft test delivered: ${protocol} ${code} OK in ${res.latency_ms} ms (not yet saved)`,
+      };
+    }
+    return {
+      kind: 'err',
+      text: `Draft test ${res.status}${res.error_detail ? `: ${res.error_detail}` : ''} (not yet saved)`,
+    };
+  };
+
+  const handleTestSavedSmtp = async () => {
+    if (
+      !smtpSettings?.configured ||
+      !smtpSettings.host ||
+      !smtpSettings.port ||
+      !smtpSettings.from_address
+    ) {
+      return;
+    }
+    setSmtpFeedback(null);
+    try {
+      const res = await testSmtpSettings.mutateAsync({
+        host: smtpSettings.host,
+        port: smtpSettings.port,
+        tls_mode: smtpSettings.tls_mode ?? 'starttls',
+        from_address: smtpSettings.from_address,
+        username: smtpSettings.username ?? null,
+        secret_id: smtpSettings.secret_id ?? null,
+        test_recipient: null,
+      });
+      setSmtpFeedback(formatSmtpTestFeedback(res));
+    } catch (err) {
+      setSmtpFeedback({ kind: 'err', text: errorMessage(err) });
+    }
+  };
+
+  const handleTestDraftSmtp = async () => {
+    setSmtpDialogFeedback(null);
     const trimmedHost = smtpHost.trim();
     const parsedPort = Number.parseInt(smtpPort.trim(), 10);
     const trimmedFrom = smtpFromAddress.trim();
-    const nextErrors: { host?: string; port?: string; fromAddress?: string } = {};
+    const trimmedRecipient = smtpTestRecipient.trim();
+    const nextErrors: {
+      host?: string;
+      port?: string;
+      fromAddress?: string;
+      testRecipient?: string;
+    } = {};
+    if (!trimmedHost) {
+      nextErrors.host = 'SMTP relay host is required.';
+    }
+    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
+      nextErrors.port = 'Port must be an integer between 1 and 65535.';
+    }
+    if (!isValidEmailAddress(trimmedFrom)) {
+      nextErrors.fromAddress = 'Enter a valid RFC 5322 sender email address.';
+    }
+    if (trimmedRecipient && !isValidEmailAddress(trimmedRecipient)) {
+      nextErrors.testRecipient = 'Enter a valid RFC 5322 test recipient email address.';
+    }
+    if (nextErrors.host || nextErrors.port || nextErrors.fromAddress || nextErrors.testRecipient) {
+      setSmtpFieldErrors(nextErrors);
+      if (nextErrors.host) focusFieldById('smtp-relay-host');
+      else if (nextErrors.port) focusFieldById('smtp-relay-port');
+      else if (nextErrors.fromAddress) focusFieldById('smtp-relay-from');
+      else focusFieldById('smtp-relay-test-recipient');
+      return;
+    }
+    setSmtpFieldErrors({});
+    try {
+      const res = await testSmtpSettings.mutateAsync({
+        host: trimmedHost,
+        port: parsedPort,
+        tls_mode: smtpTlsMode,
+        from_address: trimmedFrom,
+        username: smtpUsername.trim() ? smtpUsername.trim() : null,
+        secret_id: trimmedSmtpSecretId ? trimmedSmtpSecretId : null,
+        test_recipient: trimmedRecipient ? trimmedRecipient : null,
+      });
+      setSmtpDialogFeedback(formatSmtpTestFeedback(res, trimmedRecipient || undefined));
+    } catch (err) {
+      setSmtpDialogFeedback({ kind: 'err', text: errorMessage(err) });
+    }
+  };
+
+  const handleSaveSmtpSettings = async (ev: SubmitEvent<HTMLFormElement>) => {
+    ev.preventDefault();
+    setSmtpDialogFeedback(null);
+    const trimmedHost = smtpHost.trim();
+    const parsedPort = Number.parseInt(smtpPort.trim(), 10);
+    const trimmedFrom = smtpFromAddress.trim();
+    const nextErrors: {
+      host?: string;
+      port?: string;
+      fromAddress?: string;
+      testRecipient?: string;
+    } = {};
     if (!trimmedHost) {
       nextErrors.host = 'SMTP relay host is required.';
     }
@@ -468,12 +598,12 @@ export function NotificationChannelsPanel({
         text: `Saved workspace SMTP relay (${saved.host}:${saved.port}, ${smtpTlsModeLabel(saved.tls_mode)}).`,
       });
     } catch (err) {
-      setSmtpDialogError(errorMessage(err));
+      setSmtpDialogFeedback({ kind: 'err', text: errorMessage(err) });
     }
   };
 
   const handleClearSmtpSettings = async () => {
-    setSmtpDialogError(null);
+    setSmtpDialogFeedback(null);
     try {
       await clearSmtpSettings.mutateAsync();
       setSmtpDialogOpen(false);
@@ -482,7 +612,7 @@ export function NotificationChannelsPanel({
         text: 'Cleared workspace SMTP relay configuration.',
       });
     } catch (err) {
-      setSmtpDialogError(errorMessage(err));
+      setSmtpDialogFeedback({ kind: 'err', text: errorMessage(err) });
     }
   };
 
@@ -883,6 +1013,55 @@ export function NotificationChannelsPanel({
     }
   };
 
+  const handleSendDraftTest = async () => {
+    setFormFeedback(null);
+    const trimmedUrl = url.trim();
+    const nextFieldErrors: {
+      url?: string;
+      recipients?: string;
+    } = {};
+    let effectiveRecipients = recipients;
+    if (kind === 'email') {
+      const committed = commitRecipientDraft(recipientDraft);
+      effectiveRecipients = committed.next;
+      if (committed.next.length !== recipients.length) {
+        setRecipients(committed.next);
+      }
+      if (committed.remainingDraft !== recipientDraft) {
+        setRecipientDraft(committed.remainingDraft);
+      }
+      if (committed.error) {
+        nextFieldErrors.recipients = committed.error;
+      } else if (effectiveRecipients.length === 0) {
+        nextFieldErrors.recipients = 'Add at least one valid recipient email address.';
+      }
+    } else if (!trimmedUrl.startsWith('https://')) {
+      nextFieldErrors.url =
+        'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
+    }
+    if (nextFieldErrors.url || nextFieldErrors.recipients) {
+      setFieldErrors((prev) => ({ ...prev, ...nextFieldErrors }));
+      if (nextFieldErrors.url) focusFieldById('notif-channel-url');
+      else focusFieldById('notif-channel-recipients');
+      return;
+    }
+    setFieldErrors((prev) => ({ ...prev, url: undefined, recipients: undefined }));
+    try {
+      const res = await testChannelDraft.mutateAsync({
+        name: name.trim(),
+        kind,
+        url: kind === 'email' ? '' : trimmedUrl,
+        recipients: kind === 'email' ? effectiveRecipients : [],
+        events: selectedEvents,
+        secret_id: kind === 'generic_webhook' && trimmedSecretId ? trimmedSecretId : null,
+        channel_id: editingId ?? null,
+      });
+      setFormFeedback(formatDraftChannelTestFeedback(res));
+    } catch (err) {
+      setFormFeedback({ kind: 'err', text: errorMessage(err) });
+    }
+  };
+
   const handleToggleEnabled = async (channel: NotificationChannel) => {
     setChannelFeedback(null);
     setTogglingChannelId(channel.id);
@@ -1031,20 +1210,32 @@ export function NotificationChannelsPanel({
               </>
             )}
           </div>
-          <OutlinedButton
-            onClick={openSmtpDialog}
-            disabled={smtpQuery.isLoading || smtpQuery.isError}
-            title={
-              smtpQuery.isError
-                ? 'Retry loading workspace SMTP relay settings before configuring'
-                : smtpQuery.isLoading
-                  ? 'Waiting for workspace SMTP relay settings to load'
-                  : undefined
-            }
-            className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
-          >
-            Configure SMTP
-          </OutlinedButton>
+          <div className="flex items-center gap-2 shrink-0">
+            {smtpSettings?.configured && (
+              <OutlinedButton
+                onClick={() => void handleTestSavedSmtp()}
+                disabled={testSmtpSettings.isPending || smtpQuery.isLoading || smtpQuery.isError}
+                className="inline-flex items-center gap-1.5 shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
+              >
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                {testSmtpSettings.isPending && !smtpDialogOpen ? 'Testing…' : 'Test SMTP'}
+              </OutlinedButton>
+            )}
+            <OutlinedButton
+              onClick={openSmtpDialog}
+              disabled={smtpQuery.isLoading || smtpQuery.isError}
+              title={
+                smtpQuery.isError
+                  ? 'Retry loading workspace SMTP relay settings before configuring'
+                  : smtpQuery.isLoading
+                    ? 'Waiting for workspace SMTP relay settings to load'
+                    : undefined
+              }
+              className="shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed"
+            >
+              Configure SMTP
+            </OutlinedButton>
+          </div>
         </div>
 
         <LiveStatusRegion
@@ -1781,16 +1972,24 @@ export function NotificationChannelsPanel({
               onDismiss={() => setFormFeedback(null)}
             />
 
-            <div className="flex items-center justify-end gap-2 pt-1">
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
               {editingId && (
                 <OutlinedButton className="rounded-lg px-3.5 py-2 text-xs" onClick={resetFormToNew}>
                   Cancel
                 </OutlinedButton>
               )}
+              <OutlinedButton
+                onClick={() => void handleSendDraftTest()}
+                disabled={testChannelDraft.isPending || isSaving}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold"
+              >
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                {testChannelDraft.isPending ? 'Testing…' : 'Send test'}
+              </OutlinedButton>
               <ActionButton
                 type="submit"
                 className="rounded-lg px-4 py-2 text-xs"
-                disabled={isSaving}
+                disabled={isSaving || testChannelDraft.isPending}
               >
                 {isSaving
                   ? editingId
@@ -2156,16 +2355,32 @@ export function NotificationChannelsPanel({
                 />
               )}
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <OutlinedButton
                 onClick={() => setSmtpDialogOpen(false)}
                 className="rounded-lg px-3.5 py-1.5 text-xs"
               >
                 Cancel
               </OutlinedButton>
+              <OutlinedButton
+                onClick={() => void handleTestDraftSmtp()}
+                disabled={
+                  testSmtpSettings.isPending ||
+                  updateSmtpSettings.isPending ||
+                  clearSmtpSettings.isPending
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs font-semibold"
+              >
+                <Send className="h-3.5 w-3.5" aria-hidden="true" />
+                {testSmtpSettings.isPending ? 'Testing…' : 'Test SMTP'}
+              </OutlinedButton>
               <ActionButton
                 type="submit"
-                disabled={updateSmtpSettings.isPending || clearSmtpSettings.isPending}
+                disabled={
+                  updateSmtpSettings.isPending ||
+                  clearSmtpSettings.isPending ||
+                  testSmtpSettings.isPending
+                }
                 className="rounded-lg px-4 py-1.5 text-xs"
               >
                 {updateSmtpSettings.isPending ? 'Saving…' : 'Save SMTP settings'}
@@ -2436,11 +2651,36 @@ export function NotificationChannelsPanel({
             </FormField>
           )}
 
+          <FormField
+            id="smtp-relay-test-recipient"
+            label="Test Recipient (optional)"
+            labelClassName="block text-xs font-semibold text-slate-700"
+            hint="Leave blank to verify TLS/STARTTLS handshake and SMTP AUTH only, or enter an address to send a synthetic test email before saving."
+            error={smtpFieldErrors.testRecipient}
+            className="space-y-1.5"
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                type="email"
+                value={smtpTestRecipient}
+                onChange={(ev) => {
+                  setSmtpTestRecipient(ev.target.value);
+                  if (smtpFieldErrors.testRecipient) {
+                    setSmtpFieldErrors((prev) => ({ ...prev, testRecipient: undefined }));
+                  }
+                }}
+                placeholder="secops@example.com"
+                className="w-full rounded-lg px-3 py-2 text-xs font-mono"
+              />
+            )}
+          </FormField>
+
           <LiveStatusRegion
-            message={smtpDialogError}
-            tone="error"
+            message={smtpDialogFeedback?.text ?? null}
+            tone={smtpDialogFeedback?.kind === 'err' ? 'error' : 'success'}
             className="text-xs"
-            onDismiss={() => setSmtpDialogError(null)}
+            onDismiss={() => setSmtpDialogFeedback(null)}
           />
         </div>
       </ModalDialog>

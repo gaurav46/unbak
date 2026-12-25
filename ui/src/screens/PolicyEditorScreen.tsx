@@ -225,6 +225,50 @@ export interface PolicyEditorScreenProps {
   onNavigate?: (route: AppRoute) => boolean;
 }
 
+function mergeColumnRulePatch(
+  current: PolicyColumnRule,
+  patch: Partial<PolicyColumnRule>,
+): PolicyColumnRule {
+  const merged: PolicyColumnRule = { ...current, ...patch };
+  if ('comment' in patch) {
+    const trimmed = typeof patch.comment === 'string' ? patch.comment.trim() : '';
+    if (trimmed.length > 0) {
+      merged.comment = trimmed;
+    } else {
+      delete merged.comment;
+    }
+  }
+  return merged;
+}
+
+function enrichPrivacySummaryComments(
+  summary: Parameters<typeof formatPrivacyReportCsv>[0],
+  definition: PolicyDefinition | null | undefined,
+): Parameters<typeof formatPrivacyReportCsv>[0] {
+  if (!definition) return summary;
+  const commentByKey = new Map<string, string>();
+  for (const table of definition.tables) {
+    const tKey = tableKey(table);
+    for (const col of table.columns) {
+      const trimmed = col.comment?.trim();
+      if (trimmed) {
+        commentByKey.set(`${tKey}.${col.column}`, trimmed);
+      }
+    }
+  }
+  return {
+    ...summary,
+    columns: summary.columns.map((col) => {
+      const key = `${col.table_ref}.${col.column_name}`;
+      const policyComment = commentByKey.get(key) ?? col.policy_comment?.trim() ?? null;
+      return {
+        ...col,
+        policy_comment: policyComment,
+      };
+    }),
+  };
+}
+
 export function PolicyEditorScreen({
   selectedPolicyId: routePolicyId = null,
   selectedTable = null,
@@ -3200,8 +3244,10 @@ function PolicyVersionEditor({
         onExportCsv={() => {
           if (!resolvedPrivacySummary) return;
           const { summary, versionLabel, isDraft } = resolvedPrivacySummary;
+          const activeDef = isViewingHistory ? viewedDefinition : dirty ? draft : latestDefinition;
+          const summaryForExport = enrichPrivacySummaryComments(summary, activeDef);
           triggerBlobDownload(
-            formatPrivacyReportCsv(summary, {
+            formatPrivacyReportCsv(summaryForExport, {
               policyName: policy.name,
               versionLabel,
               isDraft,
@@ -3213,8 +3259,10 @@ function PolicyVersionEditor({
         onExportJson={() => {
           if (!resolvedPrivacySummary) return;
           const { summary, versionLabel, isDraft } = resolvedPrivacySummary;
+          const activeDef = isViewingHistory ? viewedDefinition : dirty ? draft : latestDefinition;
+          const summaryForExport = enrichPrivacySummaryComments(summary, activeDef);
           triggerBlobDownload(
-            formatPrivacyReportJson(summary, {
+            formatPrivacyReportJson(summaryForExport, {
               policyName: policy.name,
               versionLabel,
               isDraft,
@@ -3777,6 +3825,7 @@ function TableRuleEditor({
   const [classificationFilter, setClassificationFilter] = useState<ClassificationFilterValue>('');
   const [allowStateFilter, setAllowStateFilter] = useState<AllowStateFilter>('all');
   const [actionFilter, setActionFilter] = useState<ActionFilterValue>('');
+  const [hasCommentOnly, setHasCommentOnly] = useState(false);
 
   const [selectedColumns, setSelectedColumns] = useState<Set<string>>(() => new Set());
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
@@ -3818,8 +3867,19 @@ function TableRuleEditor({
         false,
         atRiskOnly,
         isRowAtRisk,
+        false,
+        hasCommentOnly,
       ),
-    [rows, filter, classificationFilter, allowStateFilter, actionFilter, atRiskOnly, isRowAtRisk],
+    [
+      rows,
+      filter,
+      classificationFilter,
+      allowStateFilter,
+      actionFilter,
+      atRiskOnly,
+      isRowAtRisk,
+      hasCommentOnly,
+    ],
   );
 
   const visibleNameSet = useMemo(() => new Set(visible.map((r) => r.name)), [visible]);
@@ -3834,7 +3894,8 @@ function TableRuleEditor({
     filter.trim().length > 0 ||
     classificationFilter !== '' ||
     allowStateFilter !== 'all' ||
-    actionFilter !== '';
+    actionFilter !== '' ||
+    hasCommentOnly;
 
   const pruneSelectionToVisible = (nextVisible: ReadonlySet<string>) => {
     setSelectedColumns((prev) => {
@@ -3854,6 +3915,7 @@ function TableRuleEditor({
     nextCls: ClassificationFilterValue,
     nextAllow: AllowStateFilter,
     nextAct: ActionFilterValue,
+    nextHasComment = hasCommentOnly,
   ) => {
     if (selectedColumns.size === 0) return;
     const nextVisible = new Set(
@@ -3867,6 +3929,8 @@ function TableRuleEditor({
         false,
         atRiskOnly,
         isRowAtRisk,
+        false,
+        nextHasComment,
       ).map((r) => r.name),
     );
     pruneSelectionToVisible(nextVisible);
@@ -3886,6 +3950,8 @@ function TableRuleEditor({
         false,
         atRiskOnly,
         isRowAtRisk,
+        false,
+        hasCommentOnly,
       ).map((r) => r.name),
     );
     pruneSelectionToVisible(nextVisible);
@@ -3896,6 +3962,7 @@ function TableRuleEditor({
     setClassificationFilter('');
     setAllowStateFilter('all');
     setActionFilter('');
+    setHasCommentOnly(false);
   };
 
   const toggleSelectColumn = (name: string) => {
@@ -3938,7 +4005,9 @@ function TableRuleEditor({
   const patchColumn = (name: string, patch: Partial<PolicyColumnRule>) => {
     const current = rule.columns.find((c) => c.column === name);
     if (!current) return;
-    const nextColumns = rule.columns.map((c) => (c.column === name ? { ...c, ...patch } : c));
+    const nextColumns = rule.columns.map((c) =>
+      c.column === name ? mergeColumnRulePatch(c, patch) : c,
+    );
     pruneSelectionForColumns(nextColumns);
     pruneRuleColumn(nextColumns);
     onChange({ ...rule, columns: nextColumns });
@@ -4382,6 +4451,17 @@ function TableRuleEditor({
                   onChangeActionFilter={(next) => {
                     setActionFilter(next);
                     pruneSelectionForFilters(filter, classificationFilter, allowStateFilter, next);
+                  }}
+                  hasCommentOnly={hasCommentOnly}
+                  onChangeHasCommentOnly={(next) => {
+                    setHasCommentOnly(next);
+                    pruneSelectionForFilters(
+                      filter,
+                      classificationFilter,
+                      allowStateFilter,
+                      actionFilter,
+                      next,
+                    );
                   }}
                   hasActiveFilters={hasActiveFilters}
                   onClearFilters={clearFilters}
@@ -4874,6 +4954,7 @@ function AllColumnsRuleEditor({
   const [actionFilter, setActionFilter] = useState<ActionFilterValue>('');
   const [includedTablesOnly, setIncludedTablesOnly] = useState(false);
   const [hidePreservedTables, setHidePreservedTables] = useState(false);
+  const [hasCommentOnly, setHasCommentOnly] = useState(false);
 
   const [selectedRowKeys, setSelectedRowKeys] = useState<Set<string>>(() => new Set());
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
@@ -4912,6 +4993,7 @@ function AllColumnsRuleEditor({
         atRiskOnly,
         isCrossTableRowAtRisk,
         hidePreservedTables,
+        hasCommentOnly,
       ),
     [
       rows,
@@ -4924,6 +5006,7 @@ function AllColumnsRuleEditor({
       atRiskOnly,
       isCrossTableRowAtRisk,
       hidePreservedTables,
+      hasCommentOnly,
     ],
   );
 
@@ -4954,7 +5037,8 @@ function AllColumnsRuleEditor({
     allowStateFilter !== 'all' ||
     actionFilter !== '' ||
     includedTablesOnly ||
-    hidePreservedTables;
+    hidePreservedTables ||
+    hasCommentOnly;
 
   const pruneSelectionToVisible = (nextVisible: ReadonlySet<string>) => {
     setSelectedRowKeys((prev) => {
@@ -4977,6 +5061,7 @@ function AllColumnsRuleEditor({
     nextAct: ActionFilterValue,
     nextIncludedOnly: boolean,
     nextHidePreserved: boolean,
+    nextHasComment = hasCommentOnly,
   ) => {
     if (selectedRowKeys.size === 0) return;
     const nextVisible = new Set(
@@ -4991,6 +5076,7 @@ function AllColumnsRuleEditor({
         atRiskOnly,
         isCrossTableRowAtRisk,
         nextHidePreserved,
+        nextHasComment,
       ).map((r) => r.rowKey),
     );
     pruneSelectionToVisible(nextVisible);
@@ -5016,6 +5102,7 @@ function AllColumnsRuleEditor({
         atRiskOnly,
         isCrossTableRowAtRisk,
         hidePreservedTables,
+        hasCommentOnly,
       ).map((r) => r.rowKey),
     );
     pruneSelectionToVisible(nextVisible);
@@ -5029,6 +5116,7 @@ function AllColumnsRuleEditor({
     setActionFilter('');
     setIncludedTablesOnly(false);
     setHidePreservedTables(false);
+    setHasCommentOnly(false);
   };
 
   const toggleSelectRow = (rowKey: string) => {
@@ -5071,7 +5159,7 @@ function AllColumnsRuleEditor({
       if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
       return {
         ...t,
-        columns: t.columns.map((c) => (c.column === colName ? { ...c, ...patch } : c)),
+        columns: t.columns.map((c) => (c.column === colName ? mergeColumnRulePatch(c, patch) : c)),
       };
     });
     pruneSelectionForNextTables(nextTables);
@@ -5081,7 +5169,9 @@ function AllColumnsRuleEditor({
           if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
           return {
             ...t,
-            columns: t.columns.map((c) => (c.column === colName ? { ...c, ...patch } : c)),
+            columns: t.columns.map((c) =>
+              c.column === colName ? mergeColumnRulePatch(c, patch) : c,
+            ),
           };
         }),
       null,
@@ -5518,6 +5608,20 @@ function AllColumnsRuleEditor({
               </label>
             </>
           }
+          hasCommentOnly={hasCommentOnly}
+          onChangeHasCommentOnly={(next) => {
+            setHasCommentOnly(next);
+            pruneSelectionForFilters(
+              filter,
+              tableFilter,
+              classificationFilter,
+              allowStateFilter,
+              actionFilter,
+              includedTablesOnly,
+              hidePreservedTables,
+              next,
+            );
+          }}
           hasActiveFilters={hasActiveFilters}
           onClearFilters={clearFilters}
           clearFocusReturnRef={filterInputRef}

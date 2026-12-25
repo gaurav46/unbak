@@ -175,6 +175,7 @@ export function formatPrivacyReportCsv(
     'detector',
     'confidence_score',
     'rationale',
+    'policy_comment',
   ] as const;
 
   const baseCells: readonly CsvCellValue[] = [
@@ -208,8 +209,9 @@ export function formatPrivacyReportCsv(
           col.detector ?? '',
           col.confidence_score ?? '',
           rationaleByColumn.get(`${col.table_ref}.${col.column_name}`) ?? '',
+          col.policy_comment?.trim() ?? '',
         ])
-      : [[...baseCells, '', '', '', '', '', '', '', '', '', '', '', '', '', '']];
+      : [[...baseCells, '', '', '', '', '', '', '', '', '', '', '', '', '', '', '']];
 
   return toCsv(headers, rows);
 }
@@ -221,6 +223,14 @@ export function formatPrivacyReportJson(
   summary: PolicyPrivacySummaryResponse,
   metadata: PrivacyReportMetadata,
 ): string {
+  const columns = summary.columns.map((col) =>
+    'policy_comment' in col
+      ? {
+          ...col,
+          policy_comment: col.policy_comment?.trim() || null,
+        }
+      : col,
+  );
   return `${JSON.stringify(
     {
       policy_id: summary.policy_id,
@@ -238,7 +248,7 @@ export function formatPrivacyReportJson(
       not_sensitive_pct: summary.not_sensitive_pct,
       total_recommendations: summary.total_recommendations,
       tables: summary.tables,
-      columns: summary.columns,
+      columns,
       recommendation_groups: summary.recommendation_groups,
     },
     null,
