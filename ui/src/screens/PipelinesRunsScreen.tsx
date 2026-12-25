@@ -40,7 +40,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { apiCall, errorMessage } from '../api/client';
+import { ApiClientError, apiCall, errorMessage } from '../api/client';
 import {
   computePipelineTagUsageCounts,
   InlinePipelineTagPicker,
@@ -170,6 +170,7 @@ import {
   formatBytes,
   formatDuration,
   formatNumber,
+  formatQualifiedTableName,
   formatShortHash,
   formatTimestamp,
 } from '../lib/format';
@@ -360,6 +361,7 @@ export function PipelinesRunsScreen({
   const [runOptionsTarget, setRunOptionsTarget] = useState<{
     pipeline: Pipeline;
     initialSelectedTables?: readonly string[];
+    initialSnapshotId?: string | null;
   } | null>(null);
   const [pendingBulkAction, setPendingBulkAction] = useState<'pause' | 'resume' | null>(null);
   const [bulkScheduleResult, setBulkScheduleResult] = useState<{
@@ -2194,8 +2196,12 @@ export function PipelinesRunsScreen({
               pipelines={pipelines}
               canExecute={canStart}
               onRunStarted={selectNewRun}
-              onRefreshTable={(pipeline, tableKey) => {
-                setRunOptionsTarget({ pipeline, initialSelectedTables: [tableKey] });
+              onOpenRunOptions={(pipeline, options) => {
+                setRunOptionsTarget({
+                  pipeline,
+                  initialSelectedTables: options.initialSelectedTables,
+                  initialSnapshotId: options.initialSnapshotId,
+                });
               }}
               copiedId={copiedId}
               onCopyValue={(value) => {
@@ -2253,11 +2259,12 @@ export function PipelinesRunsScreen({
       <RunOptionsModal
         key={
           runOptionsTarget
-            ? `run-options-${runOptionsTarget.pipeline.id}-${runOptionsTarget.initialSelectedTables?.join(',') ?? 'all'}`
+            ? `run-options-${runOptionsTarget.pipeline.id}-${runOptionsTarget.initialSnapshotId ?? 'latest'}-${runOptionsTarget.initialSelectedTables?.join(',') ?? 'all'}`
             : 'run-options-closed'
         }
         pipeline={runOptionsTarget?.pipeline ?? null}
         initialSelectedTables={runOptionsTarget?.initialSelectedTables}
+        initialSnapshotId={runOptionsTarget?.initialSnapshotId}
         isSubmitting={
           runOptionsTarget !== null && pendingStartIds.has(runOptionsTarget.pipeline.id)
         }
@@ -2308,16 +2315,29 @@ function validatePartitionCountInput(raw: string): {
   return { valid: true, value: parsed };
 }
 
-function formatQualifiedTableName(schemaName: string, tableName: string): string {
-  return schemaName ? `${schemaName}.${tableName}` : tableName;
-}
-
-function formatRunTableScope(run: Run): string | null {
+function getStrictSubsetSelectedTables(run: Run): readonly string[] | null {
   const selected = run.selected_tables;
   if (!selected || selected.length === 0) return null;
   const total = run.policy_tables_total;
+  if (typeof total === 'number' && total > 0 && selected.length >= total) {
+    return null;
+  }
+  return selected;
+}
+
+function isUnknownSelectedTableError(error: unknown): boolean {
+  return (
+    error instanceof ApiClientError &&
+    error.status === 400 &&
+    /unknown table in selected_tables/i.test(error.message)
+  );
+}
+
+function formatRunTableScope(run: Run): string | null {
+  const selected = getStrictSubsetSelectedTables(run);
+  if (!selected) return null;
+  const total = run.policy_tables_total;
   if (typeof total === 'number' && total > 0) {
-    if (selected.length >= total) return null;
     return `${selected.length} of ${total} tables`;
   }
   return `${selected.length} ${selected.length === 1 ? 'table' : 'tables'}`;
@@ -2326,12 +2346,14 @@ function formatRunTableScope(run: Run): string | null {
 function RunOptionsModal({
   pipeline,
   initialSelectedTables,
+  initialSnapshotId,
   isSubmitting,
   onClose,
   onSubmit,
 }: {
   pipeline: Pipeline | null;
   initialSelectedTables?: readonly string[];
+  initialSnapshotId?: string | null;
   isSubmitting: boolean;
   onClose: () => void;
   onSubmit: (pipeline: Pipeline, body: StartRunRequest, onError: (message: string) => void) => void;
@@ -2344,13 +2366,23 @@ function RunOptionsModal({
   );
   const policyVersionData = policyVersionQuery.data;
 
-  const [snapshotId, setSnapshotId] = useState('');
+  const [snapshotId, setSnapshotId] = useState(() => initialSnapshotId ?? '');
   const [partitionCount, setPartitionCount] = useState(String(DEFAULT_PARTITION_COUNT));
   const [tableSearch, setTableSearch] = useState('');
+  const [unlockedFullPipeline, setUnlockedFullPipeline] = useState(false);
   const [selectedTablesOverride, setSelectedTablesOverride] = useState<ReadonlySet<string> | null>(
-    () => (initialSelectedTables ? new Set(initialSelectedTables) : null),
+    () =>
+      initialSelectedTables && initialSelectedTables.length > 0
+        ? new Set(initialSelectedTables)
+        : null,
   );
   const [submitError, setSubmitError] = useState<string | null>(null);
+
+  const initialRequestedTables = useMemo(
+    () => (initialSelectedTables ? Array.from(new Set(initialSelectedTables)) : []),
+    [initialSelectedTables],
+  );
+  const isLockedToRequestedTables = initialRequestedTables.length > 0 && !unlockedFullPipeline;
 
   const policyVersionTables = policyVersionData?.version.definition.tables;
   const policyTableNames = useMemo(
@@ -2376,6 +2408,25 @@ function RunOptionsModal({
     return next;
   }, [selectedTablesOverride, policyTableNames]);
 
+  const unmatchedPreselectedTables = useMemo(() => {
+    if (
+      policyVersionQuery.isLoading ||
+      policyVersionQuery.isError ||
+      policyTableNames.length === 0 ||
+      !isLockedToRequestedTables
+    ) {
+      return [];
+    }
+    const allowed = new Set(policyTableNames);
+    return initialRequestedTables.filter((table) => !allowed.has(table));
+  }, [
+    policyVersionQuery.isLoading,
+    policyVersionQuery.isError,
+    policyTableNames,
+    isLockedToRequestedTables,
+    initialRequestedTables,
+  ]);
+
   const normalizedSearch = tableSearch.trim().toLowerCase();
   const filteredTables = useMemo(() => {
     if (!normalizedSearch) return policyTableNames;
@@ -2386,21 +2437,26 @@ function RunOptionsModal({
 
   const partitionValidation = validatePartitionCountInput(partitionCount);
   const hasSnapshots = snapshots.length > 0;
-  const snapshotSelectDisabled = snapshotsQuery.isLoading || !hasSnapshots;
+  const hasMissingInitialSnapshot =
+    Boolean(snapshotId) && !snapshots.some((snap) => snap.id === snapshotId);
+  const hasSelectableSnapshot = hasSnapshots || hasMissingInitialSnapshot;
+  const snapshotSelectDisabled = snapshotsQuery.isLoading || !hasSelectableSnapshot;
   const totalTableCount = policyTableNames.length;
   const selectedCount = effectiveSelectedTables.size;
-  const hasLoadedTables = !policyVersionQuery.isLoading && totalTableCount > 0;
+  const hasLoadedTables =
+    !policyVersionQuery.isLoading && !policyVersionQuery.isError && totalTableCount > 0;
   const noTablesSelected = hasLoadedTables && selectedCount === 0;
   const isStrictSubset = hasLoadedTables && selectedCount > 0 && selectedCount < totalTableCount;
+  const isAwaitingPolicyTables =
+    isLockedToRequestedTables && (policyVersionQuery.isLoading || policyVersionQuery.isError);
   const effectivePartitionCount =
     partitionValidation.valid && partitionValidation.value !== undefined
       ? partitionValidation.value
       : DEFAULT_PARTITION_COUNT;
   const plannedPartitionsTotal = selectedCount * effectivePartitionCount;
-  const submitDisabled =
-    !partitionValidation.valid ||
-    noTablesSelected ||
-    (policyVersionQuery.isLoading && Boolean(initialSelectedTables?.length));
+  const submitDisabled = !partitionValidation.valid || noTablesSelected || isAwaitingPolicyTables;
+  const showSelectiveSubmitLabel =
+    isStrictSubset || (!hasLoadedTables && isLockedToRequestedTables);
 
   const toggleTable = (tableName: string) => {
     const next = new Set(effectiveSelectedTables);
@@ -2433,7 +2489,7 @@ function RunOptionsModal({
     setSubmitError(null);
 
     const body: StartRunRequest = {};
-    if (snapshotId && hasSnapshots) {
+    if (snapshotId && hasSelectableSnapshot) {
       body.snapshot_id = snapshotId;
     }
     if (
@@ -2486,7 +2542,7 @@ function RunOptionsModal({
             </label>
             <Select
               id="run-options-snapshot"
-              value={hasSnapshots ? snapshotId : ''}
+              value={hasSelectableSnapshot ? snapshotId : ''}
               disabled={snapshotSelectDisabled || isSubmitting}
               onChange={(e) => {
                 setSnapshotId(e.target.value);
@@ -2495,6 +2551,9 @@ function RunOptionsModal({
               className="w-full rounded-md px-2.5 py-1.5"
             >
               <option value="">Latest snapshot (default)</option>
+              {hasMissingInitialSnapshot && (
+                <option value={snapshotId}>Snapshot {snapshotId}</option>
+              )}
               {snapshots.map((snap) => (
                 <option key={snap.id} value={snap.id}>
                   {snap.snapshot_key} ({formatTimestamp(snap.discovered_at)})
@@ -2606,32 +2665,95 @@ function RunOptionsModal({
               )}
             </div>
 
+            {!hasLoadedTables && isLockedToRequestedTables && (
+              <p className="text-[11px] text-slate-600">
+                Locked to requested {initialRequestedTables.length === 1 ? 'table' : 'tables'}:{' '}
+                <span className="font-mono font-medium text-slate-900">
+                  {initialRequestedTables.join(', ')}
+                </span>
+              </p>
+            )}
+
             {policyVersionQuery.isLoading && (
               <p className="text-[11px] text-slate-500">Loading policy tables…</p>
             )}
 
-            {policyVersionQuery.isError && (
-              <div
-                role="alert"
-                className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
-              >
-                <span>
-                  Unable to load policy tables: {errorMessage(policyVersionQuery.error)}. You can
-                  still start a full-pipeline run.
-                </span>
-                <OutlinedButton
-                  type="button"
-                  disabled={policyVersionQuery.isFetching || isSubmitting}
-                  onClick={() => void policyVersionQuery.refetch()}
-                  className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+            {policyVersionQuery.isError &&
+              (isLockedToRequestedTables ? (
+                <div className="space-y-2">
+                  <div
+                    role="alert"
+                    className="flex items-start justify-between gap-2.5 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
+                  >
+                    <span>
+                      Unable to load policy tables: {errorMessage(policyVersionQuery.error)}.
+                      Selective run is paused to prevent an accidental full-pipeline run.
+                    </span>
+                    <OutlinedButton
+                      type="button"
+                      disabled={policyVersionQuery.isFetching || isSubmitting}
+                      onClick={() => void policyVersionQuery.refetch()}
+                      className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                    >
+                      Retry
+                    </OutlinedButton>
+                  </div>
+                  <div>
+                    <button
+                      type="button"
+                      disabled={isSubmitting}
+                      onClick={() => {
+                        setUnlockedFullPipeline(true);
+                        setSelectedTablesOverride(null);
+                        setSubmitError(null);
+                      }}
+                      className="text-[11px] font-medium text-slate-700 underline underline-offset-2 hover:text-slate-900 focus-ring-visible rounded disabled:opacity-50"
+                    >
+                      Switch to full-pipeline run
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div
+                  role="alert"
+                  className="flex items-center justify-between gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-900"
                 >
-                  Retry
-                </OutlinedButton>
-              </div>
-            )}
+                  <span>
+                    Unable to load policy tables: {errorMessage(policyVersionQuery.error)}. You can
+                    still start a full-pipeline run.
+                  </span>
+                  <OutlinedButton
+                    type="button"
+                    disabled={policyVersionQuery.isFetching || isSubmitting}
+                    onClick={() => void policyVersionQuery.refetch()}
+                    className="shrink-0 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+                  >
+                    Retry
+                  </OutlinedButton>
+                </div>
+              ))}
 
             {hasLoadedTables && (
               <>
+                {unmatchedPreselectedTables.length > 0 && (
+                  <div
+                    data-testid="run-options-missing-tables-warning"
+                    className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
+                  >
+                    <AlertTriangle
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      Requested {unmatchedPreselectedTables.length === 1 ? 'table' : 'tables'}{' '}
+                      <span className="font-mono font-semibold">
+                        {unmatchedPreselectedTables.join(', ')}
+                      </span>{' '}
+                      {unmatchedPreselectedTables.length === 1 ? 'is' : 'are'} no longer in the
+                      active policy version.
+                    </span>
+                  </div>
+                )}
                 <div className="relative">
                   <Search
                     className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
@@ -2720,7 +2842,9 @@ function RunOptionsModal({
               ? selectedCount > 0
                 ? `${plannedPartitionsTotal} ${plannedPartitionsTotal === 1 ? 'partition' : 'partitions'} planned across ${selectedCount} ${selectedCount === 1 ? 'table' : 'tables'}`
                 : '0 partitions planned'
-              : ''}
+              : isLockedToRequestedTables
+                ? 'Waiting for policy tables'
+                : ''}
           </span>
           <div className="flex items-center gap-2">
             <OutlinedButton
@@ -2739,7 +2863,7 @@ function RunOptionsModal({
               icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
               className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
             >
-              {isStrictSubset ? 'Start Selective Run' : 'Start Run'}
+              {showSelectiveSubmitLabel ? 'Start Selective Run' : 'Start Run'}
             </ActionButton>
           </div>
         </div>
@@ -5452,7 +5576,13 @@ interface RunDetailProps {
   pipelines: readonly Pipeline[];
   canExecute: boolean;
   onRunStarted: (runId: string) => void;
-  onRefreshTable: (pipeline: Pipeline, tableKey: string) => void;
+  onOpenRunOptions: (
+    pipeline: Pipeline,
+    options: {
+      initialSelectedTables?: readonly string[];
+      initialSnapshotId?: string | null;
+    },
+  ) => void;
   copiedId: string | null;
   onCopyValue: (value: string) => void;
   onCopyId: (runId: string) => void;
@@ -5463,7 +5593,7 @@ function RunDetail({
   pipelines,
   canExecute,
   onRunStarted,
-  onRefreshTable,
+  onOpenRunOptions,
   copiedId,
   onCopyValue,
   onCopyId,
@@ -5626,19 +5756,40 @@ function RunDetail({
   });
   const isLinkCopied = copiedId === runLinkUrl;
 
+  const rerunSelectedTables = getStrictSubsetSelectedTables(run);
+
   const handleRerun = () => {
     if (!run.pipeline_id) return;
     setRerunError(null);
+    const body: StartRunRequest = {};
+    if (run.snapshot_id) {
+      body.snapshot_id = run.snapshot_id;
+    }
+    if (rerunSelectedTables) {
+      body.selected_tables = [...rerunSelectedTables];
+    }
     rerun.mutate(
       {
         pipelineId: run.pipeline_id,
-        body: run.snapshot_id ? { snapshot_id: run.snapshot_id } : {},
+        body,
       },
       {
         onSuccess: (created) => {
           onRunStarted(created.id);
         },
-        onError: (err) => setRerunError(errorMessage(err)),
+        onError: (err) => {
+          if (rerunSelectedTables && isUnknownSelectedTableError(err)) {
+            const parentPipeline = pipelines.find((p) => p.id === run.pipeline_id);
+            if (parentPipeline) {
+              onOpenRunOptions(parentPipeline, {
+                initialSelectedTables: rerunSelectedTables,
+                initialSnapshotId: run.snapshot_id ?? null,
+              });
+              return;
+            }
+          }
+          setRerunError(errorMessage(err));
+        },
       },
     );
   };
@@ -5825,7 +5976,9 @@ function RunDetail({
                 icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
-                Re-run Pipeline
+                {rerunSelectedTables
+                  ? `Re-run Selected Tables (${rerunSelectedTables.length})`
+                  : 'Re-run Pipeline'}
               </ActionButton>
             )}
             {canRetryFailed && (
@@ -6202,7 +6355,9 @@ function RunDetail({
                                             disabledReason={refreshDisabledReason}
                                             onClick={() => {
                                               if (parentPipeline) {
-                                                onRefreshTable(parentPipeline, table.tableKey);
+                                                onOpenRunOptions(parentPipeline, {
+                                                  initialSelectedTables: [table.tableKey],
+                                                });
                                               }
                                             }}
                                             aria-label={`Refresh table ${table.tableKey}`}

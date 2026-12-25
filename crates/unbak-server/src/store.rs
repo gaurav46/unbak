@@ -4708,16 +4708,10 @@ pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
         return s.to_owned();
     }
     if max_bytes < 3 {
-        let mut end = max_bytes;
-        while end > 0 && !s.is_char_boundary(end) {
-            end -= 1;
-        }
+        let end = s.floor_char_boundary(max_bytes);
         return s.get(..end).unwrap_or("").to_owned();
     }
-    let mut end = max_bytes - 3;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = s.floor_char_boundary(max_bytes - 3);
     let mut out = String::with_capacity(end + 3);
     out.push_str(s.get(..end).unwrap_or(""));
     out.push_str("...");
@@ -8760,5 +8754,50 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn truncate_utf8_bytes_handles_small_budgets_and_multibyte_boundaries() {
+        // Within budget: returned unchanged.
+        assert_eq!(truncate_utf8_bytes("hello", 5), "hello");
+        assert_eq!(truncate_utf8_bytes("é", 2), "é");
+        assert_eq!(truncate_utf8_bytes("", 0), "");
+
+        // max_bytes = 0, 1, 2 (no ellipsis budget).
+        assert_eq!(truncate_utf8_bytes("abcdef", 0), "");
+        assert_eq!(truncate_utf8_bytes("abcdef", 1), "a");
+        assert_eq!(truncate_utf8_bytes("abcdef", 2), "ab");
+        // First character wider than max_bytes produces empty string.
+        assert_eq!(truncate_utf8_bytes("éx", 0), "");
+        assert_eq!(truncate_utf8_bytes("éx", 1), "");
+        assert_eq!(truncate_utf8_bytes("éx", 2), "é");
+        assert_eq!(truncate_utf8_bytes("😀x", 1), "");
+        assert_eq!(truncate_utf8_bytes("😀x", 2), "");
+        // ASCII followed by 2-byte char with budget 2 keeps only the ASCII prefix.
+        assert_eq!(truncate_utf8_bytes("aé", 2), "a");
+
+        // max_bytes = 3 when input exceeds 3 bytes yields only "...".
+        assert_eq!(truncate_utf8_bytes("abcd", 3), "...");
+        assert_eq!(truncate_utf8_bytes("éé", 3), "...");
+        assert_eq!(truncate_utf8_bytes("😀", 3), "...");
+
+        // Multi-byte characters straddling max_bytes - 3 step back cleanly.
+        // "a" (1) + "é" (2) + "😀" (4) + "z" (1) = 8 bytes.
+        let mixed = "aé😀z";
+        // max_bytes = 4 -> prefix budget 1 -> "a..." (4 bytes).
+        assert_eq!(truncate_utf8_bytes(mixed, 4), "a...");
+        // max_bytes = 5 -> prefix budget 2 -> cuts inside "é" -> steps back to 1 -> "a...".
+        assert_eq!(truncate_utf8_bytes(mixed, 5), "a...");
+        // max_bytes = 6 -> prefix budget 3 -> lands cleanly after "é" -> "aé...".
+        assert_eq!(truncate_utf8_bytes(mixed, 6), "aé...");
+        // max_bytes = 7 -> prefix budget 4 -> cuts inside "😀" -> steps back to 3 -> "aé...".
+        assert_eq!(truncate_utf8_bytes(mixed, 7), "aé...");
+        // max_bytes = 8 -> fits without truncation.
+        assert_eq!(truncate_utf8_bytes(mixed, 8), mixed);
+
+        // 3-byte CJK character straddling prefix budget.
+        // "ab" (2) + "漢" (3) + "cd" (2) = 7 bytes.
+        let cjk = "ab漢cd";
+        assert_eq!(truncate_utf8_bytes(cjk, 6), "ab...");
     }
 }

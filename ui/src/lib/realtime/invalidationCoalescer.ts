@@ -199,21 +199,31 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         auditTarget(),
       ];
     case 'run_started':
-    case 'run_updated':
+    case 'run_updated': {
+      const syncSummaryKey = event.parent_id
+        ? (['pipeline-sync-summary', event.parent_id] as const)
+        : (['pipeline-sync-summary'] as const);
       return [
         opTarget(['runs', event.resource_id], { exact: true }),
         opTarget(['runs', event.resource_id, 'logs']),
         opTarget(['runs', 'list']),
+        opTarget(syncSummaryKey),
         auditTarget(),
       ];
+    }
     case 'run_committed':
     case 'run_failed':
-    case 'run_aborted':
+    case 'run_aborted': {
+      const syncSummaryKey = event.parent_id
+        ? (['pipeline-sync-summary', event.parent_id] as const)
+        : (['pipeline-sync-summary'] as const);
       return [
         opTarget(['runs', event.resource_id], { exact: false, immediate: true }),
         opTarget(['runs', 'list'], { immediate: true }),
+        opTarget(syncSummaryKey, { immediate: true }),
         auditTarget(true),
       ];
+    }
     case 'user_created':
     case 'user_updated':
     case 'user_deleted':

@@ -1078,4 +1078,77 @@ describe('canUserReceiveEvent RBAC parity', () => {
       expect(keys).toContainEqual(['audit']);
     }
   });
+
+  it('invalidates pipeline-sync-summary on run lifecycle events and marks terminal events immediate', () => {
+    const pipelineId = 'pipe-sync-1';
+
+    for (const kind of ['run_started', 'run_updated'] as const) {
+      const scoped = resolveRealtimeInvalidations(
+        makeEvent({
+          kind,
+          screen: 'pipelines',
+          resource_kind: 'run',
+          resource_id: 'run-1',
+          parent_id: pipelineId,
+        }),
+      );
+      const syncTarget = scoped.find(
+        (t) =>
+          Array.isArray(t.filter.queryKey) &&
+          t.filter.queryKey[0] === 'pipeline-sync-summary' &&
+          t.filter.queryKey[1] === pipelineId,
+      );
+      expect(syncTarget).toBeDefined();
+      expect(syncTarget?.immediate).toBeFalsy();
+
+      const fallback = resolveRealtimeInvalidations(
+        makeEvent({
+          kind,
+          screen: 'pipelines',
+          resource_kind: 'run',
+          resource_id: 'run-1',
+          parent_id: null,
+        }),
+      );
+      expect(fallback.map((t) => t.filter.queryKey)).toContainEqual(['pipeline-sync-summary']);
+    }
+
+    for (const kind of ['run_committed', 'run_failed', 'run_aborted'] as const) {
+      const scoped = resolveRealtimeInvalidations(
+        makeEvent({
+          kind,
+          screen: 'pipelines',
+          resource_kind: 'run',
+          resource_id: 'run-1',
+          parent_id: pipelineId,
+        }),
+      );
+      const syncTarget = scoped.find(
+        (t) =>
+          Array.isArray(t.filter.queryKey) &&
+          t.filter.queryKey[0] === 'pipeline-sync-summary' &&
+          t.filter.queryKey[1] === pipelineId,
+      );
+      expect(syncTarget).toBeDefined();
+      expect(syncTarget?.immediate).toBe(true);
+
+      const fallback = resolveRealtimeInvalidations(
+        makeEvent({
+          kind,
+          screen: 'pipelines',
+          resource_kind: 'run',
+          resource_id: 'run-1',
+          parent_id: null,
+        }),
+      );
+      const fallbackTarget = fallback.find(
+        (t) =>
+          Array.isArray(t.filter.queryKey) &&
+          t.filter.queryKey.length === 1 &&
+          t.filter.queryKey[0] === 'pipeline-sync-summary',
+      );
+      expect(fallbackTarget).toBeDefined();
+      expect(fallbackTarget?.immediate).toBe(true);
+    }
+  });
 });
