@@ -1408,6 +1408,218 @@ async fn build_regex_mask_multi_rule_transform(
         .expect("build regex_mask multi-rule transform")
 }
 
+fn build_nested_50node_json_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "json_multi_rule_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Utf8, false),
+            col_meta(1, "payload_json", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("payload_json", DataType::Utf8, false),
+    ]));
+    let ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:08}")).collect();
+    let docs: Vec<String> = (0..rows)
+        .map(|i| {
+            let ssn = format!("900-{:02}-{:04}", 10 + (i % 89), i % 10_000);
+            let mrn = format!("{:08}", 10_000_000 + i);
+            let zip = format!("{:05}", 10_000 + (i % 89_000));
+            let phone = format!("555-{:03}-{:04}", 200 + (i % 700), i % 10_000);
+            format!(
+                r#"{{"encounter":{{"id":"ENC-{i:06}","facility":"F-01","dept":"CARD","status":"FINAL","patient":{{"mrn":"{mrn}","ssn":"{ssn}","first_name":"SynthFirst{i}","last_name":"SynthLast{i}","dob":"1984-03-19","email":"p{i}@example.test","phone":"{phone}","address":{{"line1":"{i} Oak St","city":"Metropolis","state":"NY","zip":"{zip}"}},"contacts":[{{"kind":"home","phone":"{phone}","email":"c1-{i}@example.test","name":"ContactA{i}"}},{{"kind":"work","phone":"{phone}","email":"c2-{i}@example.test","name":"ContactB{i}"}}]}},"provider":{{"npi":"1234567890","name":"Dr Synth{i}","phone":"{phone}","email":"dr{i}@example.test","clinic":"North","tax_id":"99-{i:07}"}},"claims":[{{"claim_id":"CLM-{i:06}-1","member_id":"MEM-{i:06}","ssn":"{ssn}","amount":"125.00","code":"J06.9","note":"routine"}},{{"claim_id":"CLM-{i:06}-2","member_id":"MEM-{i:06}","ssn":"{ssn}","amount":"250.00","code":"I10","note":"followup"}}],"meta":{{"source":"ehr","version":"2","region":"east","batch":"b1","tag":"t1","audit_id":"AUD-{i:06}"}}}}}}"#
+            )
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(ids)),
+            Arc::new(StringArray::from(docs)),
+        ],
+    )
+    .expect("json multi-rule batch");
+    (meta, batch)
+}
+
+fn build_nested_50node_xml_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "xml_multi_rule_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Utf8, false),
+            col_meta(1, "payload_xml", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("payload_xml", DataType::Utf8, false),
+    ]));
+    let ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:08}")).collect();
+    let docs: Vec<String> = (0..rows)
+        .map(|i| {
+            let ssn = format!("900-{:02}-{:04}", 10 + (i % 89), i % 10_000);
+            let mrn = format!("{:08}", 10_000_000 + i);
+            let zip = format!("{:05}", 10_000 + (i % 89_000));
+            let phone = format!("555-{:03}-{:04}", 200 + (i % 700), i % 10_000);
+            format!(
+                r#"<?xml version="1.0"?><encounter id="ENC-{i:06}" facility="F-01" dept="CARD" status="FINAL"><patient mrn="{mrn}" ssn="{ssn}"><first_name>SynthFirst{i}</first_name><last_name>SynthLast{i}</last_name><dob>1984-03-19</dob><email>p{i}@example.test</email><phone>{phone}</phone><address><line1>{i} Oak St</line1><city>Metropolis</city><state>NY</state><zip>{zip}</zip></address><contacts><contact kind="home"><phone>{phone}</phone><email>c1-{i}@example.test</email><name>ContactA{i}</name></contact><contact kind="work"><phone>{phone}</phone><email>c2-{i}@example.test</email><name>ContactB{i}</name></contact></contacts></patient><provider npi="1234567890"><name>Dr Synth{i}</name><phone>{phone}</phone><email>dr{i}@example.test</email><clinic>North</clinic><tax_id>99-{i:07}</tax_id></provider><claims><claim id="CLM-{i:06}-1"><member_id>MEM-{i:06}</member_id><ssn>{ssn}</ssn><amount>125.00</amount><code>J06.9</code><note>routine</note></claim><claim id="CLM-{i:06}-2"><member_id>MEM-{i:06}</member_id><ssn>{ssn}</ssn><amount>250.00</amount><code>I10</code><note>followup</note></claim></claims><meta><source>ehr</source><version>2</version><region>east</region><batch>b1</batch><tag>t1</tag><audit_id>AUD-{i:06}</audit_id></meta></encounter>"#
+            )
+        })
+        .collect();
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(ids)),
+            Arc::new(StringArray::from(docs)),
+        ],
+    )
+    .expect("xml multi-rule batch");
+    (meta, batch)
+}
+
+fn build_mixed_json_rules(rule_count: usize) -> Vec<PathMaskRule> {
+    let base_paths = [
+        "$.encounter.patient.ssn",
+        "$..ssn",
+        "$..phone",
+        "$.encounter.claims[*].member_id",
+        "$.encounter.patient.contacts[*].email",
+        "$.encounter.patient.mrn",
+        "$..tax_id",
+        "$.encounter.patient.address.zip",
+    ];
+    let mut rules = Vec::with_capacity(rule_count);
+    for idx in 0..rule_count {
+        let path = if idx < base_paths.len() {
+            base_paths[idx].to_owned()
+        } else {
+            match idx % 3 {
+                0 => format!("$..ext_secret_{idx}"),
+                1 => format!("$.encounter.claims[*].ext_field_{idx}"),
+                _ => format!("$.encounter.patient.ext_direct_{idx}"),
+            }
+        };
+        rules.push(PathMaskRule {
+            path,
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 4,
+            }),
+        });
+    }
+    rules
+}
+
+fn build_mixed_xml_rules(rule_count: usize) -> Vec<PathMaskRule> {
+    let base_paths = [
+        "/encounter/patient/@ssn",
+        "//ssn",
+        "//phone",
+        "/encounter/claims/*/member_id",
+        "//contact/email",
+        "/encounter/patient/@mrn",
+        "//tax_id",
+        "/encounter/patient/address/zip",
+    ];
+    let mut rules = Vec::with_capacity(rule_count);
+    for idx in 0..rule_count {
+        let path = if idx < base_paths.len() {
+            base_paths[idx].to_owned()
+        } else {
+            match idx % 3 {
+                0 => format!("//ext_secret_{idx}"),
+                1 => format!("/encounter/claims/*/ext_field_{idx}"),
+                _ => format!("/encounter/patient/ext_direct_{idx}"),
+            }
+        };
+        rules.push(PathMaskRule {
+            path,
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 4,
+            }),
+        });
+    }
+    rules
+}
+
+async fn build_multi_rule_semi_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    is_json: bool,
+    rule_count: usize,
+) -> DeidTransform {
+    let col_name = if is_json {
+        "payload_json"
+    } else {
+        "payload_xml"
+    };
+    let rule = if is_json {
+        ColumnRule::JsonMask {
+            path_rules: build_mixed_json_rules(rule_count),
+            on_parse_error: ParseErrorFallback::FailRun,
+        }
+    } else {
+        ColumnRule::XmlMask {
+            path_rules: build_mixed_xml_rules(rule_count),
+            on_parse_error: ParseErrorFallback::FailRun,
+        }
+    };
+    let policy = PolicySpec {
+        subsetting: None,
+        id: format!("pol-bench-multi-{col_name}-{rule_count}"),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: meta.id.clone(),
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                ColumnPolicy::new(col_name, rule),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::Public),
+        (col_name.to_owned(), ClassificationLabel::PhiDirect),
+    ]);
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build multi-rule semi transform")
+}
+
+async fn run_multi_rule_semi_structured_benches(keys: &EnvelopeKeyProvider) {
+    let (meta_json, batch_json) = build_nested_50node_json_batch(ROWS_PER_BATCH);
+    for rule_count in [1_usize, 8, 32, 64] {
+        let t = build_multi_rule_semi_transform(&meta_json, keys, true, rule_count).await;
+        let label = format!("json_mask_nested50_{rule_count}rules");
+        bench_scenario(&label, &t, &batch_json);
+    }
+
+    let (meta_xml, batch_xml) = build_nested_50node_xml_batch(ROWS_PER_BATCH);
+    for rule_count in [1_usize, 8, 32, 64] {
+        let t = build_multi_rule_semi_transform(&meta_xml, keys, false, rule_count).await;
+        let label = format!("xml_mask_nested50_{rule_count}rules");
+        bench_scenario(&label, &t, &batch_xml);
+    }
+}
+
 fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {
     for _ in 0..WARMUP_ITERS {
         let out = transform.apply(batch.clone()).expect("warmup apply");
@@ -1620,5 +1832,8 @@ fn main() {
             &t_rm_multi,
             &batch_rm_multi,
         );
+
+        // 8. Multi-rule (1, 8, 32, 64) nested ~50-node JSON and XML path-trie benchmarks (4,096 rows).
+        run_multi_rule_semi_structured_benches(&keys).await;
     });
 }

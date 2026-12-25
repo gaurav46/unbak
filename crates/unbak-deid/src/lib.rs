@@ -19,6 +19,7 @@ pub mod date_shift;
 pub mod entity;
 pub mod error;
 pub mod fake;
+mod path_automaton;
 pub mod redact;
 pub mod regex_mask;
 pub mod semi_structured;
