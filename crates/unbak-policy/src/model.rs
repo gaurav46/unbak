@@ -172,6 +172,89 @@ pub fn validate_link_group(raw: &str) -> std::result::Result<String, &'static st
     Ok(trimmed.to_owned())
 }
 
+/// Default maximum distinct category values tracked during [`ColumnRule::Categorical`] profiling.
+pub const DEFAULT_MAX_CATEGORICAL_DISTINCT: usize = 10_000;
+
+/// Hard upper bound for `max_categories` on [`ColumnRule::Categorical`].
+pub const MAX_CATEGORICAL_DISTINCT_LIMIT: usize = 100_000;
+
+/// Maximum number of custom category entries allowed in [`ColumnRule::CustomCategorical`].
+pub const MAX_CUSTOM_CATEGORIES: usize = 1_024;
+
+/// A single allowed value with an optional positive integer weight for
+/// [`ColumnRule::CustomCategorical`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomCategoryValue {
+    /// Synthetic category value to emit.
+    pub value: String,
+    /// Optional positive integer sampling weight (defaults to `1` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weight: Option<u32>,
+}
+
+/// Validate `values` for [`ColumnRule::CustomCategorical`].
+///
+/// Ensures the list is non-empty, contains at most [`MAX_CUSTOM_CATEGORIES`] entries, has no zero
+/// weights, and has a total weight that fits in `u64`.
+///
+/// # Errors
+/// Returns an actionable validation error string when any constraint is violated.
+pub fn validate_custom_categories(
+    values: &[CustomCategoryValue],
+) -> std::result::Result<u64, String> {
+    if values.is_empty() {
+        return Err("`custom_categorical` requires at least one category value".to_owned());
+    }
+    if values.len() > MAX_CUSTOM_CATEGORIES {
+        return Err(format!(
+            "`custom_categorical` exceeds maximum of {MAX_CUSTOM_CATEGORIES} values (got {})",
+            values.len()
+        ));
+    }
+    let mut total_weight: u64 = 0;
+    for (idx, entry) in values.iter().enumerate() {
+        if entry.value.is_empty() {
+            return Err(format!(
+                "`custom_categorical` values[{idx}] must be non-empty"
+            ));
+        }
+        let w = match entry.weight {
+            Some(0) => {
+                return Err(format!(
+                    "`custom_categorical` values[{idx}] weight must be >= 1 (got 0)"
+                ));
+            }
+            Some(w) => u64::from(w),
+            None => 1,
+        };
+        total_weight = total_weight.checked_add(w).ok_or_else(|| {
+            "`custom_categorical` total weight overflows 64-bit integer".to_owned()
+        })?;
+    }
+    Ok(total_weight)
+}
+
+/// Validate optional `max_categories` bound for [`ColumnRule::Categorical`].
+///
+/// # Errors
+/// Returns an actionable validation error string when `max_categories` is `0` or exceeds
+/// [`MAX_CATEGORICAL_DISTINCT_LIMIT`].
+pub fn validate_max_categories(
+    max_categories: Option<usize>,
+) -> std::result::Result<usize, String> {
+    let limit = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
+    if limit == 0 {
+        return Err("`categorical` max_categories must be >= 1 (got 0)".to_owned());
+    }
+    if limit > MAX_CATEGORICAL_DISTINCT_LIMIT {
+        return Err(format!(
+            "`categorical` max_categories must be <= {MAX_CATEGORICAL_DISTINCT_LIMIT} (got {limit})"
+        ));
+    }
+    Ok(limit)
+}
+
 /// Synthetic data category produced by [`ColumnRule::Fake`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,6 +277,20 @@ pub enum FakeKind {
     City,
     /// Synthetic organization/company name.
     Company,
+    /// Synthetic non-issued SSA Social Security Number (`9xx-xx-xxxx`).
+    Ssn,
+    /// Synthetic Luhn-valid 16-digit test credit card number (`400000...`).
+    CreditCard,
+    /// Synthetic RFC 5737 documentation IPv4 address.
+    IpAddress,
+    /// Synthetic RFC 4122 version 4 UUID string.
+    Uuid,
+    /// Synthetic 2-letter US state postal abbreviation.
+    State,
+    /// Synthetic 5-digit US ZIP code.
+    Zip,
+    /// Synthetic ISO 3166-1 country name.
+    Country,
 }
 
 /// Generalization strategy for [`ColumnRule::Generalize`].
@@ -206,6 +303,101 @@ pub enum GeneralizeMode {
     YearOnly,
     /// Floor-bucket integer or floating-point values to multiples of the positive bucket width.
     Bucket(i64),
+}
+
+/// Perturbation mode for [`ColumnRule::Noise`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseMode {
+    /// Add a uniform offset in `[-scale, +scale]` to each numeric value.
+    #[default]
+    Additive,
+    /// Multiply each numeric value by `1.0 + u` where `u` is uniform in `[-scale, +scale]`.
+    Multiplicative,
+}
+
+impl NoiseMode {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Additive => "additive",
+            Self::Multiplicative => "multiplicative",
+        }
+    }
+}
+
+/// Finite, canonicalized IEEE 754 `f64` supporting deterministic `Eq`, `Ord`, `Hash`, and JSON
+/// number serialization (`-0.0` is normalized to `+0.0`; `NaN` and infinities are rejected).
+#[derive(Debug, Clone, Copy)]
+pub struct FiniteF64(f64);
+
+impl FiniteF64 {
+    /// Construct a [`FiniteF64`] if `value` is finite (`-0.0` is canonicalized to `+0.0`).
+    #[must_use]
+    pub const fn new(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        Some(Self(if value == 0.0 { 0.0 } else { value }))
+    }
+
+    /// Return the underlying finite `f64` value.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl PartialEq for FiniteF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for FiniteF64 {}
+
+impl std::hash::Hash for FiniteF64 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl PartialOrd for FiniteF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FiniteF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl fmt::Display for FiniteF64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Serialize for FiniteF64 {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for FiniteF64 {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let v = f64::deserialize(deserializer)?;
+        Self::new(v)
+            .ok_or_else(|| serde::de::Error::custom("expected finite floating-point number"))
+    }
 }
 
 /// Fallback behavior when a row's JSON or XML payload fails to parse during
@@ -395,6 +587,69 @@ pub enum ColumnRule {
         #[serde(default)]
         on_no_match: NoMatchFallback,
     },
+    /// Numeric perturbation (`additive` or `multiplicative`) preserving realistic distributions
+    /// on integer, floating-point, and `Decimal` columns.
+    Noise {
+        /// Perturbation strategy (`additive` or `multiplicative`).
+        #[serde(default)]
+        mode: NoiseMode,
+        /// Strictly positive perturbation magnitude (`> 0.0`).
+        scale: FiniteF64,
+        /// Optional lower clamp bound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<FiniteF64>,
+        /// Optional upper clamp bound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<FiniteF64>,
+        /// Derive deterministic offsets via HMAC-SHA256 using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Preserve existing `NULL` values when `true` (default: `true`); perturb `0` when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+    },
+    /// Replace column values with a fixed typed constant literal.
+    Constant {
+        /// Typed literal parsed and validated against the column's [`LogicalType`].
+        value: String,
+        /// Preserve existing `NULL` values when `true` (default: `true`); overwrite all rows when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+    },
+    /// Two-pass frequency-preserving categorical resampling that keeps observed category
+    /// frequencies and exact `NULL` rates while reassigning values across rows.
+    ///
+    /// Forbidden on `phi.direct`, `free_text_possible_phi`, and `secret` columns in `lower-env`
+    /// because resampled outputs retain real observed category strings.
+    Categorical {
+        /// Produce deterministic per-entity output using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Optional maximum number of distinct category values tracked during profiling
+        /// (defaults to [`DEFAULT_MAX_CATEGORICAL_DISTINCT`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_categories: Option<usize>,
+    },
+    /// Single-pass weighted sampling from an approved ordered list of custom category values.
+    CustomCategorical {
+        /// Ordered list of synthetic category values with optional positive integer weights.
+        values: Vec<CustomCategoryValue>,
+        /// Produce deterministic per-entity output using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+    },
 }
 
 /// Row-level filtering or conditional column override rule (plan §3.3).
@@ -441,6 +696,9 @@ pub struct ColumnPolicy {
     /// `patient_id` and `member_id`).
     #[serde(default)]
     pub entity_override: Option<EntityType>,
+    /// Optional steward or reviewer comment documenting the masking rationale for this column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 impl ColumnPolicy {
@@ -451,6 +709,7 @@ impl ColumnPolicy {
             name: name.into(),
             rule,
             entity_override: None,
+            comment: None,
         }
     }
 
@@ -458,6 +717,15 @@ impl ColumnPolicy {
     #[must_use]
     pub fn with_entity(mut self, entity: EntityType) -> Self {
         self.entity_override = Some(entity);
+        self
+    }
+
+    /// Attach an optional column comment documenting masking rationale.
+    #[must_use]
+    pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
+        let trimmed = comment.into();
+        let trimmed = trimmed.trim();
+        self.comment = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         self
     }
 }
@@ -868,5 +1136,35 @@ pub mod logical_type_serde {
             LogicalTypeDto::Uuid => LogicalType::Uuid,
         };
         Ok(ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_policy_comment_serde_roundtrip_and_backcompat() {
+        let with_comment = ColumnPolicy::new("mrn", ColumnRule::Keep)
+            .with_comment("  Shared patient key for cohort joins  ");
+        assert_eq!(
+            with_comment.comment.as_deref(),
+            Some("Shared patient key for cohort joins")
+        );
+
+        let json = serde_json::to_string(&with_comment).expect("serialize");
+        assert!(json.contains("\"comment\":\"Shared patient key for cohort joins\""));
+        let decoded: ColumnPolicy = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, with_comment);
+
+        let without_comment = ColumnPolicy::new("id", ColumnRule::Keep).with_comment("   \t\n  ");
+        assert_eq!(without_comment.comment, None);
+        let json_none = serde_json::to_string(&without_comment).expect("serialize");
+        assert!(!json_none.contains("comment"));
+
+        let legacy_json = r#"{"name":"ssn","rule":{"redact":{"mask_char":"*","keep_last":4}}}"#;
+        let legacy: ColumnPolicy = serde_json::from_str(legacy_json).expect("deserialize legacy");
+        assert_eq!(legacy.name, "ssn");
+        assert_eq!(legacy.comment, None);
     }
 }

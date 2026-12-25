@@ -13,7 +13,10 @@ use uuid::Uuid;
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
-pub use unbak_policy::{FakeKind, GeneralizeMode, NoMatchFallback, ParseErrorFallback};
+pub use unbak_policy::{
+    CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode,
+    ParseErrorFallback,
+};
 use unbak_types::LogicalType;
 
 /// Granular control-plane permissions evaluated deny-by-default (ADR 0006 & ADR 0012).
@@ -668,6 +671,9 @@ pub struct UserProfile {
     pub username: String,
     /// Human-readable display name.
     pub display_name: String,
+    /// Optional contact email address for invitations and self-service password recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
     /// Assigned RBAC role slugs (built-in or custom).
     pub roles: Vec<String>,
     /// Server-resolved effective granular permissions (`(role_perms U grants) \ denies`).
@@ -696,6 +702,9 @@ pub struct CreateUserRequest {
     pub username: String,
     /// Human-readable display name.
     pub display_name: String,
+    /// Optional contact email address.
+    #[serde(default)]
+    pub email: Option<String>,
     /// Optional plaintext password over TLS (redacted in logs).
     #[serde(default)]
     pub password: Option<String>,
@@ -714,6 +723,7 @@ impl fmt::Debug for CreateUserRequest {
         f.debug_struct("CreateUserRequest")
             .field("username", &self.username)
             .field("display_name", &self.display_name)
+            .field("email", &self.email)
             .field("password", &"<redacted>")
             .field(
                 "pqc_encrypted_password",
@@ -730,12 +740,289 @@ impl fmt::Debug for CreateUserRequest {
 pub struct UpdateUserRequest {
     /// Updated display name.
     pub display_name: Option<String>,
+    /// Updated email address (pass empty string to clear).
+    #[serde(default)]
+    pub email: Option<String>,
     /// Activate or deactivate account (deactivating revokes all active sessions immediately).
     pub active: Option<bool>,
     /// Replacement assigned RBAC role slugs.
     pub roles: Option<Vec<String>>,
     /// Replacement per-user permission overrides.
     pub permission_overrides: Option<Vec<PermissionOverride>>,
+}
+
+/// Default expiry window for email user invitations (72 hours).
+pub const DEFAULT_INVITATION_EXPIRY_HOURS: u32 = 72;
+
+/// Maximum configurable expiry window for email user invitations (168 hours / 7 days).
+pub const MAX_INVITATION_EXPIRY_HOURS: u32 = 168;
+
+/// Fixed expiry window for self-service password reset links (1 hour).
+pub const PASSWORD_RESET_EXPIRY_SECS: i64 = 60 * 60;
+
+/// Lifecycle state of a user invitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationStatus {
+    /// Open and awaiting self-service activation by the recipient.
+    Pending,
+    /// Redeemed by the recipient to create and activate their account.
+    Redeemed,
+    /// Cancelled by an administrator before redemption.
+    Revoked,
+    /// Past its expiry timestamp without being redeemed.
+    Expired,
+}
+
+/// Delivery state of a user invitation's activation link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationDeliveryStatus {
+    /// Invitation email was accepted by the workspace SMTP relay.
+    EmailSent,
+    /// Workspace SMTP relay is not configured; admin must share the generated link manually.
+    ManualLink,
+    /// SMTP delivery failed; admin can share the generated link manually or resend after fixing SMTP.
+    EmailFailed,
+}
+
+/// Public representation of a workspace user invitation (never includes raw token material).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserInvitation {
+    /// Unique invitation identifier.
+    pub id: Uuid,
+    /// Recipient email address.
+    pub email: String,
+    /// Assigned login username for the invited user.
+    pub username: String,
+    /// Human-readable display name for the invited user.
+    pub display_name: String,
+    /// Assigned RBAC role slugs.
+    pub roles: Vec<String>,
+    /// Explicit per-user permission overrides applied upon activation.
+    #[serde(default)]
+    pub permission_overrides: Vec<PermissionOverride>,
+    /// Current lifecycle state (`pending`, `redeemed`, `revoked`, `expired`).
+    pub status: InvitationStatus,
+    /// Email delivery outcome (`email_sent`, `manual_link`, `email_failed`).
+    pub delivery_status: InvitationDeliveryStatus,
+    /// Sanitized SMTP delivery failure detail when `delivery_status` is `email_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_error: Option<String>,
+    /// Administrator user ID who created the invitation.
+    pub invited_by_user_id: Uuid,
+    /// Administrator username who created the invitation.
+    pub invited_by_username: String,
+    /// Invitation creation timestamp.
+    pub created_at: Timestamp,
+    /// Expiration timestamp after which the invitation cannot be redeemed.
+    pub expires_at: Timestamp,
+    /// Timestamp of the last successful SMTP send attempt, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sent_at: Option<Timestamp>,
+    /// Timestamp when the invitation was redeemed, if redeemed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redeemed_at: Option<Timestamp>,
+    /// Timestamp when the invitation was revoked, if revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<Timestamp>,
+}
+
+/// Request body for `POST /api/users/invitations`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateUserInvitationRequest {
+    /// Recipient email address (RFC 5322 validated).
+    pub email: String,
+    /// Unique login username (`^[a-zA-Z0-9._-]{2,64}$`).
+    pub username: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Assigned RBAC role slugs (at least one role required).
+    pub roles: Vec<String>,
+    /// Optional explicit per-user permission overrides.
+    #[serde(default)]
+    pub permission_overrides: Vec<PermissionOverride>,
+    /// Optional expiry window in hours (defaults to 72; must be between 1 and 168).
+    #[serde(default)]
+    pub expires_in_hours: Option<u32>,
+}
+
+/// Response returned ONLY on initial `POST /api/users/invitations` creation or
+/// `POST /api/users/invitations/{id}/resend`.
+///
+/// Subsequent `GET /api/users/invitations` list calls never return raw invite tokens.
+/// Custom [`fmt::Debug`] redacts `invite_path` and `invite_url`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateUserInvitationResponse {
+    /// Created or refreshed invitation metadata.
+    pub invitation: UserInvitation,
+    /// Relative Governance Console activation path (`/invite/<token>`), shown once.
+    pub invite_path: String,
+    /// Absolute Governance Console activation URL when the caller origin is known, shown once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_url: Option<String>,
+    /// Whether workspace SMTP relay was configured at send time.
+    pub smtp_configured: bool,
+}
+
+impl fmt::Debug for CreateUserInvitationResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateUserInvitationResponse")
+            .field("invitation", &self.invitation)
+            .field("invite_path", &"<redacted>")
+            .field(
+                "invite_url",
+                &self.invite_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("smtp_configured", &self.smtp_configured)
+            .finish()
+    }
+}
+
+/// Response returned by `GET /api/users/invitations`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListUserInvitationsResponse {
+    /// Workspace invitations (never contains raw tokens).
+    pub invitations: Vec<UserInvitation>,
+    /// Whether workspace SMTP relay is currently configured.
+    pub smtp_configured: bool,
+    /// Default invitation expiry window in hours (`72`).
+    pub default_expiry_hours: u32,
+}
+
+/// Response returned by `POST /api/users/invitations/{id}/revoke`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeUserInvitationResponse {
+    /// Updated revoked invitation record.
+    pub invitation: UserInvitation,
+}
+
+/// Public response returned by `GET /api/invitations/{token}` when validating an activation link.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidateInvitationResponse {
+    /// Always `true` when returned with HTTP 200.
+    pub valid: bool,
+    /// Invitation UUID (used as AAD scope for PQC password encryption).
+    pub invitation_id: Uuid,
+    /// Recipient email address.
+    pub email: String,
+    /// Pre-assigned login username.
+    pub username: String,
+    /// Pre-assigned display name.
+    pub display_name: String,
+    /// Assigned RBAC role slugs.
+    pub roles: Vec<String>,
+    /// Invitation expiry timestamp.
+    pub expires_at: Timestamp,
+    /// Username of the administrator who sent the invitation.
+    pub invited_by_username: String,
+}
+
+/// Public request body for `POST /api/invitations/{token}/accept`.
+///
+/// Accepts either `pqc_encrypted_password` (ML-KEM-768 + AES-256-GCM) or plaintext `password`
+/// over TLS. Custom [`fmt::Debug`] redacts all credential fields.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptInvitationRequest {
+    /// Optional plaintext password over TLS (redacted in logs).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_password: Option<PqcEncryptedEnvelope>,
+}
+
+impl fmt::Debug for AcceptInvitationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptInvitationRequest")
+            .field("password", &"<redacted>")
+            .field(
+                "pqc_encrypted_password",
+                &self.pqc_encrypted_password.as_ref().map(|e| &e.key_id),
+            )
+            .finish()
+    }
+}
+
+/// Public response returned by `GET /api/auth/password-reset/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasswordResetStatusResponse {
+    /// Whether workspace SMTP relay is configured for self-service password reset emails.
+    pub smtp_configured: bool,
+}
+
+/// Public request body for `POST /api/auth/password-reset/request`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestPasswordResetRequest {
+    /// Account email address or login username.
+    pub identifier: String,
+}
+
+/// Public response returned by `POST /api/auth/password-reset/request`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestPasswordResetResponse {
+    /// `true` when SMTP is configured and the request was processed; `false` when SMTP is disabled.
+    pub accepted: bool,
+    /// Whether workspace SMTP relay is configured.
+    pub smtp_configured: bool,
+    /// Safe user-facing status or guidance message (never reveals whether an account exists).
+    pub message: String,
+}
+
+/// Public response returned by `GET /api/auth/password-reset/{token}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidatePasswordResetResponse {
+    /// Always `true` when returned with HTTP 200.
+    pub valid: bool,
+    /// Reset request UUID (used as AAD scope for PQC password encryption).
+    pub reset_id: Uuid,
+    /// Login username of the account being recovered.
+    pub username: String,
+    /// Display name of the account being recovered.
+    pub display_name: String,
+    /// Reset token expiry timestamp.
+    pub expires_at: Timestamp,
+}
+
+/// Public request body for `POST /api/auth/password-reset/{token}/confirm`.
+///
+/// Accepts either `pqc_encrypted_password` (ML-KEM-768 + AES-256-GCM) or plaintext `password`
+/// over TLS. Custom [`fmt::Debug`] redacts all credential fields.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmPasswordResetRequest {
+    /// Optional plaintext password over TLS (redacted in logs).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_password: Option<PqcEncryptedEnvelope>,
+}
+
+impl fmt::Debug for ConfirmPasswordResetRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfirmPasswordResetRequest")
+            .field("password", &"<redacted>")
+            .field(
+                "pqc_encrypted_password",
+                &self.pqc_encrypted_password.as_ref().map(|e| &e.key_id),
+            )
+            .finish()
+    }
+}
+
+/// Public response returned by `POST /api/auth/password-reset/{token}/confirm`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfirmPasswordResetResponse {
+    /// Always `true` on success.
+    pub reset: bool,
+    /// Login username whose password was updated.
+    pub username: String,
+    /// Number of prior active sessions revoked by the password reset.
+    pub revoked_sessions: u32,
 }
 
 /// Request body for `POST /api/users/{id}/reset-password` (Admin-only).
@@ -1906,6 +2193,58 @@ pub struct ApplyDriftColumnOverride {
     pub transform_params: Option<TransformParams>,
 }
 
+/// Request body for `POST /api/schema-changes/preview-draft`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewSchemaChangesForDraftRequest {
+    /// Target policy UUID whose baseline definition and environment govern the preview.
+    pub policy_id: Uuid,
+    /// Non-empty list of schema change UUIDs from the same source connection to preview.
+    pub schema_change_ids: Vec<Uuid>,
+}
+
+/// Authoritative preview row for a single schema drift change (or expanded table column)
+/// returned by `POST /api/schema-changes/preview-draft`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DriftPreviewRow {
+    /// Origin schema change UUID.
+    pub schema_change_id: Uuid,
+    /// Source schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Source column name (`None` for table-level rows such as `table_removed` or empty `table_added`).
+    pub column_name: Option<String>,
+    /// Display type hint (native type preferred, falling back to logical type).
+    pub type_hint: Option<String>,
+    /// Schema drift kind (`column_added`, `column_removed`, `table_added`, `table_removed`, etc.).
+    pub change_kind: SchemaChangeKind,
+    /// Authoritative resolved classification label (`None` when unclassified).
+    pub classification: Option<ClassificationLabel>,
+    /// Server-computed default action for editable rows (`None` for removal or non-editable rows).
+    pub default_action: Option<ColumnAction>,
+    /// Actions forbidden by server governance rules (such as `lower-env` guardrails) for this row.
+    pub forbidden_actions: Vec<ColumnAction>,
+    /// Existing rule in the target policy's base version, if present.
+    pub existing_rule: Option<PolicyColumnRule>,
+    /// Whether the operator can choose or override a transform action for this row.
+    pub editable: bool,
+}
+
+/// Response returned by `POST /api/schema-changes/preview-draft`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviewSchemaChangesForDraftResponse {
+    /// Target policy UUID.
+    pub policy_id: Uuid,
+    /// Target policy display name.
+    pub policy_name: String,
+    /// Target policy environment (`lower-env` or `prod-analytics`).
+    pub environment: PolicyEnvironment,
+    /// Policy version number whose definition serves as the baseline, if any.
+    pub base_version: Option<u32>,
+    /// Ordered list of server-resolved preview rows.
+    pub rows: Vec<DriftPreviewRow>,
+}
+
 /// Request body for `POST /api/schema-changes/apply-to-draft`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApplySchemaChangesToDraftRequest {
@@ -2245,6 +2584,14 @@ pub enum ColumnAction {
     CharacterScramble,
     /// Ordered regular expression masking with per-capture-group leaf sub-generators.
     RegexMask,
+    /// Numeric perturbation (`additive` or `multiplicative`) with optional bounds and keyed consistency.
+    Noise,
+    /// Fixed typed constant literal replacement with optional null preservation.
+    Constant,
+    /// Two-pass frequency-preserving categorical resampling over observed column values.
+    Categorical,
+    /// Single-pass deterministic weighted sampling from a steward-configured list of synthetic values.
+    CustomCategorical,
 }
 
 impl ColumnAction {
@@ -2264,6 +2611,10 @@ impl ColumnAction {
             Self::XmlMask => "xml_mask",
             Self::CharacterScramble => "character_scramble",
             Self::RegexMask => "regex_mask",
+            Self::Noise => "noise",
+            Self::Constant => "constant",
+            Self::Categorical => "categorical",
+            Self::CustomCategorical => "custom_categorical",
         }
     }
 }
@@ -2410,6 +2761,8 @@ pub struct RegexRuleParam {
 /// - `json_mask` / `xml_mask`: `path_rules`, `on_parse_error`
 /// - `character_scramble`: `preserve_case`, `consistent`
 /// - `regex_mask`: `regex_rules`, `replace_all`, `on_no_match`
+/// - `noise`: `noise_mode`, `scale`, `min`, `max`, `consistent`, `preserve_nulls`
+/// - `constant`: `value`, `preserve_nulls`
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TransformParams {
@@ -2462,6 +2815,30 @@ pub struct TransformParams {
     /// Fallback behavior when no ordered rule in `regex_rules` matches a non-null cell (default: `null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_no_match: Option<NoMatchFallback>,
+    /// Perturbation mode for `noise` (`additive` or `multiplicative`, default: `additive`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_mode: Option<NoiseMode>,
+    /// Strictly positive perturbation magnitude (`> 0.0`) for `noise`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<FiniteF64>,
+    /// Optional lower clamp bound for `noise`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<FiniteF64>,
+    /// Optional upper clamp bound for `noise`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<FiniteF64>,
+    /// Fixed typed literal value for `constant`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Preserve existing `NULL` values (`true`, default) or overwrite/perturb them (`false`) for `noise` and `constant`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_nulls: Option<bool>,
+    /// Ordered list of custom synthetic category values with optional positive integer weights for `custom_categorical`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<CustomCategoryValue>>,
+    /// Optional upper bound on distinct categories tracked during Pass 1 for `categorical` (default: `10_000`, max: `100_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_categories: Option<usize>,
 }
 
 impl TransformParams {
@@ -2484,6 +2861,14 @@ impl TransformParams {
             && self.regex_rules.is_none()
             && self.replace_all.is_none()
             && self.on_no_match.is_none()
+            && self.noise_mode.is_none()
+            && self.scale.is_none()
+            && self.min.is_none()
+            && self.max.is_none()
+            && self.value.is_none()
+            && self.preserve_nulls.is_none()
+            && self.values.is_none()
+            && self.max_categories.is_none()
     }
 }
 
@@ -2581,6 +2966,9 @@ pub struct PolicyColumnRule {
     /// Optional informational metadata recording which workspace preset was applied as a template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<Uuid>,
+    /// Optional steward or reviewer comment documenting the masking rationale for this column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 /// Parameterized conditional column override specification within a [`PolicyRowRule`].
@@ -3134,6 +3522,18 @@ pub const MAX_PREVIEW_SAMPLES: usize = 10;
 /// Maximum number of row-aligned sample tuples cached per table and returned by `POST /api/policies/{id}/preview`.
 pub const MAX_PREVIEW_ROWS: usize = 25;
 
+/// Maximum UTF-8 byte length for a single sampled text cell captured during worker discovery
+/// or accepted by `POST /api/worker/discovery/{job_id}/complete`.
+pub const MAX_SAMPLE_CELL_BYTES: usize = 256;
+
+/// Maximum estimated serialized JSON byte budget for a single table's [`ReportedTableSampleRows`].
+pub const MAX_TABLE_SAMPLE_BYTES: usize = 64 * 1024;
+
+/// Maximum total estimated serialized JSON byte budget across all `table_samples` in a
+/// [`CompleteDiscoveryJobRequest`], leaving ample headroom for catalog metadata and suggestions
+/// under the server's 2 MiB default HTTP body limit.
+pub const MAX_DISCOVERY_TABLE_SAMPLES_BYTES: usize = 1024 * 1024;
+
 /// Maximum number of columns allowed in a single `POST /api/policies/{id}/preview` request.
 pub const MAX_PREVIEW_COLUMNS: usize = 64;
 
@@ -3449,6 +3849,9 @@ pub struct ColumnPrivacyStatus {
     pub detector: Option<String>,
     /// Detector confidence score in `[0.0, 1.0]`, if backed by a classification suggestion.
     pub confidence_score: Option<f64>,
+    /// Optional steward or reviewer comment attached to the column's active policy rule.
+    #[serde(default)]
+    pub policy_comment: Option<String>,
 }
 
 /// Policy-wide Privacy Hub coverage summary and grouped rule recommendations returned by
@@ -3856,6 +4259,91 @@ const fn default_pre_run_freshness_limit_secs() -> u32 {
     DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS
 }
 
+/// Maximum allowed character length of a workspace pipeline tag name.
+pub const MAX_PIPELINE_TAG_NAME_LEN: usize = 40;
+
+/// Maximum number of tags that may be assigned to a single pipeline.
+pub const MAX_TAGS_PER_PIPELINE: usize = 10;
+
+/// Preset accessible color token for workspace pipeline tags.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineTagColor {
+    /// Blue accent palette.
+    Blue,
+    /// Purple accent palette.
+    Purple,
+    /// Emerald green palette.
+    Emerald,
+    /// Amber warning/warm palette.
+    Amber,
+    /// Rose red palette.
+    Rose,
+    /// Neutral slate palette.
+    Slate,
+}
+
+impl PipelineTagColor {
+    /// Canonical lowercase token name for serialization and SQL storage.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Emerald => "emerald",
+            Self::Amber => "amber",
+            Self::Rose => "rose",
+            Self::Slate => "slate",
+        }
+    }
+}
+
+/// Workspace-managed color-coded tag assignable to pipelines.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineTag {
+    /// Unique tag ID.
+    pub id: Uuid,
+    /// Trimmed workspace-unique (case-insensitive) tag name (`1..=40` chars).
+    pub name: String,
+    /// Preset accessible color token.
+    pub color: PipelineTagColor,
+    /// Creator user ID.
+    pub created_by: Uuid,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+}
+
+/// Request body for `POST /api/pipeline-tags`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePipelineTagRequest {
+    /// Workspace-unique (case-insensitive) tag name (`1..=40` chars after trimming).
+    pub name: String,
+    /// Preset accessible color token.
+    pub color: PipelineTagColor,
+}
+
+/// Request body for `PATCH /api/pipeline-tags/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePipelineTagRequest {
+    /// Optional updated tag name (`1..=40` chars after trimming; omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional updated color token (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<PipelineTagColor>,
+}
+
+/// Response returned by `DELETE /api/pipeline-tags/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeletePipelineTagResponse {
+    /// Deleted tag ID.
+    pub tag_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pipeline {
@@ -3958,6 +4446,9 @@ pub struct Pipeline {
     /// Optional prefix prepended to every destination table name written by this pipeline.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Workspace-managed tags assigned to this pipeline.
+    #[serde(default)]
+    pub tags: Vec<PipelineTag>,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -4020,6 +4511,9 @@ pub struct CreatePipelineRequest {
     /// Optional destination table name prefix.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Optional workspace tag IDs to assign to this pipeline (max 10).
+    #[serde(default)]
+    pub tag_ids: Vec<Uuid>,
 }
 
 /// Request body for `PATCH /api/pipelines/{id}`.
@@ -4098,6 +4592,9 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub destination_table_prefix: Option<Option<String>>,
+    /// Optional updated list of workspace tag IDs assigned to this pipeline (omitted leaves unchanged; max 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_ids: Option<Vec<Uuid>>,
 }
 
 /// Response returned by `DELETE /api/pipelines/{id}`.
@@ -4274,6 +4771,9 @@ pub struct ClonePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub destination_table_prefix: Option<Option<String>>,
+    /// Optional workspace tag IDs override (omitted inherits source pipeline tags; max 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_ids: Option<Vec<Uuid>>,
 }
 
 /// Request body for `POST /api/pipelines/bulk-schedule`.
@@ -4560,6 +5060,9 @@ pub struct Run {
     /// Total number of tables in the approved policy version snapshotted at run start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_tables_total: Option<u32>,
+    /// Whether this run clears destination tables without reading source data.
+    #[serde(default)]
+    pub clear_only: bool,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -4668,6 +5171,14 @@ pub struct StartRunRequest {
     /// Optional partition count override for deterministic planning (default: 4).
     pub partition_count: Option<u32>,
     /// Optional subset of qualified `schema.table` identifiers to process (omit for all policy tables).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected_tables: Option<Vec<String>>,
+}
+
+/// Request body for `POST /api/pipelines/{id}/clear`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClearPipelineRequest {
+    /// Optional subset of qualified `schema.table` identifiers to clear (omit for all policy tables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_tables: Option<Vec<String>>,
 }
@@ -5139,6 +5650,210 @@ impl fmt::Debug for ReportedTableSampleRows {
     }
 }
 
+/// Truncate `value` to at most `max_bytes` bytes strictly on a valid UTF-8 code-point boundary.
+///
+/// Never panics on multi-byte UTF-8 characters.
+#[must_use]
+pub fn truncate_utf8_bytes(value: &str, max_bytes: usize) -> &str {
+    if value.len() <= max_bytes {
+        return value;
+    }
+    let end = value.floor_char_boundary(max_bytes);
+    &value[..end]
+}
+
+/// Exact serialized JSON byte length of a UTF-8 string (including enclosing quotes and escapes).
+#[must_use]
+pub fn estimated_json_string_bytes(value: &str) -> usize {
+    let mut bytes = 2usize; // enclosing quotes
+    for b in value.bytes() {
+        let char_bytes = match b {
+            b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+            0x00..=0x1f => 6, // \u00XX
+            _ => 1,
+        };
+        bytes = bytes.saturating_add(char_bytes);
+    }
+    bytes
+}
+
+/// Exact serialized JSON byte length of one sample row array (`[cell0,cell1,...]`).
+#[must_use]
+pub fn estimated_sample_row_json_bytes(row: &[Option<String>]) -> usize {
+    let mut bytes = 2usize; // `[]`
+    for (idx, cell) in row.iter().enumerate() {
+        if idx > 0 {
+            bytes = bytes.saturating_add(1); // `,`
+        }
+        let cell_bytes = cell.as_deref().map_or(4, estimated_json_string_bytes); // `null` is 4 bytes
+        bytes = bytes.saturating_add(cell_bytes);
+    }
+    bytes
+}
+
+/// Exact serialized JSON framing byte length of [`ReportedTableSampleRows`] excluding row entries.
+#[must_use]
+pub fn estimated_table_sample_header_json_bytes(table_ref: &str, columns: &[String]) -> usize {
+    // `{"table_ref":,"columns":[],"masked_rows":[]}` = 43 bytes
+    let mut bytes = 43usize.saturating_add(estimated_json_string_bytes(table_ref));
+    for (idx, col) in columns.iter().enumerate() {
+        if idx > 0 {
+            bytes = bytes.saturating_add(1);
+        }
+        bytes = bytes.saturating_add(estimated_json_string_bytes(col));
+    }
+    bytes
+}
+
+/// Apply per-cell UTF-8 byte truncation, row count cap, and per-table JSON byte budget to a
+/// [`ReportedTableSampleRows`] payload.
+///
+/// Returns `None` if `columns` is empty or no rows fit within `max_table_bytes`.
+#[must_use]
+pub fn bound_reported_table_sample_rows(
+    reported: ReportedTableSampleRows,
+    max_rows: usize,
+    max_cell_bytes: usize,
+    max_table_bytes: usize,
+) -> Option<ReportedTableSampleRows> {
+    if reported.columns.is_empty() || reported.masked_rows.is_empty() || max_rows == 0 {
+        return None;
+    }
+    let mut used_bytes =
+        estimated_table_sample_header_json_bytes(&reported.table_ref, &reported.columns);
+    if used_bytes > max_table_bytes {
+        return None;
+    }
+    let mut bounded_rows: Vec<Vec<Option<String>>> = Vec::new();
+    for row in reported.masked_rows.into_iter().take(max_rows) {
+        let truncated_row: Vec<Option<String>> = row
+            .into_iter()
+            .map(|cell| {
+                cell.map(|s| {
+                    if s.len() <= max_cell_bytes {
+                        s
+                    } else {
+                        truncate_utf8_bytes(&s, max_cell_bytes).to_owned()
+                    }
+                })
+            })
+            .collect();
+        let row_bytes = estimated_sample_row_json_bytes(&truncated_row)
+            .saturating_add(usize::from(!bounded_rows.is_empty()));
+        if used_bytes.saturating_add(row_bytes) > max_table_bytes {
+            break;
+        }
+        used_bytes = used_bytes.saturating_add(row_bytes);
+        bounded_rows.push(truncated_row);
+    }
+    if bounded_rows.is_empty() {
+        None
+    } else {
+        Some(ReportedTableSampleRows {
+            table_ref: reported.table_ref,
+            columns: reported.columns,
+            masked_rows: bounded_rows,
+        })
+    }
+}
+
+/// Enforce a total serialized JSON byte budget across a list of [`ReportedTableSampleRows`].
+///
+/// If the input already fits within `max_total_bytes`, it is returned unchanged. Otherwise, rows
+/// are retained in deterministic round-robin order across tables (row 0 of every table, then row 1,
+/// etc.) so every table receives bounded sample rows while total serialized bytes stay within
+/// `max_total_bytes`.
+#[must_use]
+pub fn bound_discovery_table_samples(
+    table_samples: Vec<ReportedTableSampleRows>,
+    max_total_bytes: usize,
+) -> Vec<ReportedTableSampleRows> {
+    if table_samples.is_empty() || max_total_bytes < 2 {
+        return Vec::new();
+    }
+
+    let headers: Vec<usize> = table_samples
+        .iter()
+        .map(|t| estimated_table_sample_header_json_bytes(&t.table_ref, &t.columns))
+        .collect();
+
+    let mut total_bytes = 2usize; // outer `[]`
+    for (idx, table) in table_samples.iter().enumerate() {
+        if idx > 0 {
+            total_bytes = total_bytes.saturating_add(1);
+        }
+        total_bytes = total_bytes.saturating_add(headers[idx]);
+        for (r_idx, row) in table.masked_rows.iter().enumerate() {
+            if r_idx > 0 {
+                total_bytes = total_bytes.saturating_add(1);
+            }
+            total_bytes = total_bytes.saturating_add(estimated_sample_row_json_bytes(row));
+        }
+    }
+
+    if total_bytes <= max_total_bytes {
+        return table_samples;
+    }
+
+    let n = table_samples.len();
+    let mut table_meta: Vec<(String, Vec<String>)> = Vec::with_capacity(n);
+    let mut queues: Vec<std::collections::VecDeque<Vec<Option<String>>>> = Vec::with_capacity(n);
+    for t in table_samples {
+        table_meta.push((t.table_ref, t.columns));
+        queues.push(std::collections::VecDeque::from(t.masked_rows));
+    }
+
+    let mut kept_rows: Vec<Vec<Vec<Option<String>>>> = vec![Vec::new(); n];
+    let mut used_bytes = 2usize; // outer `[]`
+    let mut included_tables = 0usize;
+
+    loop {
+        let mut added_any = false;
+        for i in 0..n {
+            let Some(next_row) = queues[i].front() else {
+                continue;
+            };
+            let row_bytes = estimated_sample_row_json_bytes(next_row);
+            let additional_bytes = if kept_rows[i].is_empty() {
+                headers[i]
+                    .saturating_add(row_bytes)
+                    .saturating_add(usize::from(included_tables > 0))
+            } else {
+                row_bytes.saturating_add(1)
+            };
+            if used_bytes.saturating_add(additional_bytes) <= max_total_bytes
+                && let Some(row) = queues[i].pop_front()
+            {
+                if kept_rows[i].is_empty() {
+                    included_tables = included_tables.saturating_add(1);
+                }
+                kept_rows[i].push(row);
+                used_bytes = used_bytes.saturating_add(additional_bytes);
+                added_any = true;
+            }
+        }
+        if !added_any {
+            break;
+        }
+    }
+
+    table_meta
+        .into_iter()
+        .zip(kept_rows)
+        .filter_map(|((table_ref, columns), masked_rows)| {
+            if masked_rows.is_empty() {
+                None
+            } else {
+                Some(ReportedTableSampleRows {
+                    table_ref,
+                    columns,
+                    masked_rows,
+                })
+            }
+        })
+        .collect()
+}
+
 /// Request body for `POST /api/worker/discovery/{job_id}/complete`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompleteDiscoveryJobRequest {
@@ -5601,6 +6316,138 @@ pub struct UpdateWorkspaceSmtpSettingsRequest {
     pub secret_id: Option<Uuid>,
 }
 
+/// Execution mode performed by `POST /api/notifications/smtp/test`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTestMode {
+    /// Verified TCP connect, TLS/STARTTLS handshake, optional SMTP AUTH, and `NOOP` without
+    /// sending an email message.
+    ConnectionCheck,
+    /// Sent a synthetic metadata-only test email to `test_recipient`.
+    TestEmail,
+}
+
+/// Request body for `POST /api/notifications/smtp/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestWorkspaceSmtpSettingsRequest {
+    /// Draft or saved SMTP relay hostname (validated against `ProbePolicy` before any socket opens).
+    pub host: String,
+    /// Draft or saved SMTP relay TCP port (`1..=65535`).
+    pub port: u16,
+    /// TLS transport security mode (`starttls` or `tls`).
+    #[serde(default)]
+    pub tls_mode: SmtpTlsMode,
+    /// Validated RFC 5322 sender email address used in the `From:` header.
+    pub from_address: String,
+    /// Optional SMTP AUTH username.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional envelope-encrypted `smtp_credential` secret reference ID (`keys:manage` required to
+    /// attach/change or redirect host/port while a secret is bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+    /// Optional RFC 5322 recipient email address. When provided, sends a synthetic metadata-only
+    /// test email; when omitted, performs a TLS/STARTTLS handshake and SMTP AUTH check only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_recipient: Option<String>,
+}
+
+/// Diagnostic response body for `POST /api/notifications/smtp/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestWorkspaceSmtpSettingsResponse {
+    /// Outcome status (`delivered`, `failed`, or `blocked`).
+    pub status: NotificationDeliveryStatus,
+    /// Whether the probe ran a connection/AUTH check or sent a synthetic test email.
+    pub mode: SmtpTestMode,
+    /// TLS transport mode verified during the test.
+    pub tls_mode: SmtpTlsMode,
+    /// Whether SMTP AUTH credentials were presented during the test.
+    pub authenticated: bool,
+    /// Wall-clock duration of the SMTP probe in milliseconds.
+    pub latency_ms: u64,
+    /// SMTP reply code observed from the relay (for example `250` or `535`), if received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_status: Option<u16>,
+    /// Human-readable sanitized diagnostic summary (never contains credentials or secrets).
+    pub detail: String,
+    /// Sanitized, bounded SMTP server response snippet, if received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_snippet: Option<String>,
+    /// UTC timestamp when the SMTP test completed.
+    pub tested_at: Timestamp,
+}
+
+/// Request body for `POST /api/notifications/channels/test` (pre-save draft channel test).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TestNotificationChannelDraftRequest {
+    /// Optional channel display name (defaults to `"Draft alert channel"` when blank).
+    #[serde(default)]
+    pub name: String,
+    /// Target format (`generic_webhook`, `slack_webhook`, or `email`).
+    pub kind: NotificationChannelKind,
+    /// Target HTTPS endpoint URL (required for webhook channels; omit or leave empty for `email`).
+    #[serde(default)]
+    pub url: String,
+    /// Validated RFC 5322 recipient email addresses (required 1..=20 for `email`; omit for webhooks).
+    #[serde(default)]
+    pub recipients: Vec<String>,
+    /// Optional subscribed event kinds (first event is used for the synthetic test; defaults to
+    /// `run_failed` when omitted).
+    #[serde(default)]
+    pub events: Vec<crate::events::RealtimeEventKind>,
+    /// Optional envelope-encrypted `webhook_signing` secret ID for `generic_webhook` channels
+    /// (`keys:manage` required to attach/change or redirect URL while signed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+    /// Optional existing channel UUID when testing in-place edits so RBAC secret-binding checks
+    /// compare against the saved channel's `(url, secret_id)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<Uuid>,
+}
+
+impl fmt::Debug for TestNotificationChannelDraftRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestNotificationChannelDraftRequest")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &redact_webhook_url_for_debug(&self.url))
+            .field("recipients", &self.recipients)
+            .field("events", &self.events)
+            .field("secret_id", &self.secret_id)
+            .field("channel_id", &self.channel_id)
+            .finish()
+    }
+}
+
+/// Diagnostic response body for `POST /api/notifications/channels/test`.
+///
+/// Draft tests never persist the channel or write to `notification_deliveries`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestNotificationChannelDraftResponse {
+    /// Delivery outcome (`delivered`, `failed`, or `blocked`).
+    pub status: NotificationDeliveryStatus,
+    /// Target transport format tested.
+    pub channel_kind: NotificationChannelKind,
+    /// Synthetic domain event kind used for the test payload.
+    pub event_kind: crate::events::RealtimeEventKind,
+    /// Last HTTP or SMTP status code observed from the remote endpoint, if received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Wall-clock duration of the single delivery attempt in milliseconds.
+    pub latency_ms: u64,
+    /// Sanitized error or policy message when `status != delivered`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+    /// Redacted, metadata-only JSON preview of the outbound request payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_payload_preview: Option<String>,
+    /// Sanitized, bounded snippet of the remote receiver's response body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body_snippet: Option<String>,
+    /// UTC timestamp when the draft test completed.
+    pub tested_at: Timestamp,
+}
+
 fn default_notification_enabled() -> bool {
     true
 }
@@ -5904,6 +6751,7 @@ mod tests {
         let create_user_req = CreateUserRequest {
             username: "new_u".to_owned(),
             display_name: "New User".to_owned(),
+            email: None,
             password: Some("CANARY_CREATE_PW_456".to_owned()),
             pqc_encrypted_password: None,
             roles: vec!["viewer".to_owned()],
@@ -5932,6 +6780,7 @@ mod tests {
                 id: Uuid::new_v4(),
                 username: "op".to_owned(),
                 display_name: "Op".to_owned(),
+                email: None,
                 roles: vec!["operator".to_owned()],
                 permissions: Role::Operator.default_permissions().to_vec(),
                 permission_overrides: vec![],
