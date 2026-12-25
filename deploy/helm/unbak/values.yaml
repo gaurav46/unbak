@@ -171,6 +171,11 @@ server:
   # flags to unbak-server (empty = same-origin only).
   corsOrigins: []
 
+  # Optional explicit public console origin (e.g. "https://console.example.com")
+  # passed to unbak-server as --public-url=<publicUrl> for absolute links in
+  # invitation and password-reset emails (empty = fall back to HTTP Origin header).
+  publicUrl: ""
+
   service:
     type: ClusterIP
     port: 8080

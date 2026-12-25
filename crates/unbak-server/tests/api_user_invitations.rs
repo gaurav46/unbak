@@ -275,9 +275,13 @@ async fn configure_mock_smtp(app: &Router, admin_token: &str, port: u16) {
     assert_eq!(status, StatusCode::OK, "configure smtp failed: {body}");
 }
 
+fn unfold_quoted_printable(raw_email: &str) -> String {
+    raw_email.replace("=\r\n", "").replace("=\n", "")
+}
+
 fn extract_token_from_email(raw_email: &str, prefix: &str) -> String {
     // Normalize quoted-printable soft line breaks if present in the MIME body.
-    let unfolded = raw_email.replace("=\r\n", "").replace("=\n", "");
+    let unfolded = unfold_quoted_printable(raw_email);
     let start = unfolded
         .find(prefix)
         .expect("expected token prefix in email body");
@@ -1018,6 +1022,303 @@ async fn self_service_password_reset_smtp_and_pqc_confirm() {
             .iter()
             .any(|e| e.action == "auth.password_reset.confirm")
     );
+
+    smtp_handle.abort();
+}
+
+#[tokio::test]
+async fn public_url_generates_absolute_links_and_html_cta_without_origin_and_overrides_spoofed_origin()
+ {
+    let (smtp_addr, captured, smtp_handle) = spawn_mock_smtp_server().await;
+
+    let store = Arc::new(InMemoryStore::new());
+    let mut notif_cfg =
+        NotificationDispatcherConfig::production(ProbePolicy::allow_loopback_for_tests());
+    notif_cfg.allow_insecure_smtp_tls_for_tests = true;
+    let app = build_router(
+        AppState::new(store.clone())
+            .with_notification_config(notif_cfg)
+            .with_public_url("https://console.acme.io/"),
+    );
+    let admin_pw = format!("pw-{}", Uuid::new_v4());
+    bootstrap_admin(&store, "casey.admin", &admin_pw).await;
+
+    let keys = fetch_pqc_keys(&app).await;
+    let admin_login = login_user(&app, &keys, "casey.admin", &admin_pw).await;
+    configure_mock_smtp(&app, &admin_login.access_token, smtp_addr.port()).await;
+
+    // 1. Create invitation without Origin header -> absolute invite_url and Activate account CTA.
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/users/invitations",
+        Some(&admin_login.access_token),
+        Some(json!({
+            "email": "nina.patel@acme.io",
+            "display_name": "Nina Patel",
+            "username": "nina.patel",
+            "roles": ["approver"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "invite failed: {body}");
+    let created: CreateUserInvitationResponse =
+        serde_json::from_value(body).expect("parse create resp");
+    assert_eq!(
+        created.invitation.delivery_status,
+        InvitationDeliveryStatus::EmailSent
+    );
+    let expected_invite_url = format!("https://console.acme.io{}", created.invite_path);
+    assert_eq!(
+        created.invite_url.as_deref(),
+        Some(expected_invite_url.as_str())
+    );
+    {
+        let msgs = captured.lock().await;
+        assert_eq!(msgs.len(), 1);
+        let unfolded = unfold_quoted_printable(&msgs[0].data);
+        assert!(unfolded.contains(&expected_invite_url));
+        assert!(
+            unfolded.contains(">Activate account</a>"),
+            "expected HTML Activate account CTA button in invitation email:\n{unfolded}"
+        );
+    }
+
+    // 2. Resend invitation without Origin header -> absolute invite_url and Activate account CTA.
+    let (status, resend_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/users/invitations/{}/resend", created.invitation.id),
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "resend failed: {resend_body}");
+    let resent: CreateUserInvitationResponse =
+        serde_json::from_value(resend_body).expect("parse resend resp");
+    let expected_resend_url = format!("https://console.acme.io{}", resent.invite_path);
+    assert_eq!(
+        resent.invite_url.as_deref(),
+        Some(expected_resend_url.as_str())
+    );
+    let active_invite_token = {
+        let msgs = captured.lock().await;
+        assert_eq!(msgs.len(), 2);
+        let unfolded = unfold_quoted_printable(&msgs[1].data);
+        assert!(unfolded.contains(&expected_resend_url));
+        assert!(
+            unfolded.contains(">Activate account</a>"),
+            "expected HTML Activate account CTA button in resent invitation email:\n{unfolded}"
+        );
+        extract_token_from_email(&msgs[1].data, "/invite/")
+    };
+
+    // Activate Nina so we can test password reset emails without Origin.
+    let (status, val_body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/invitations/{active_invite_token}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "validate invite failed: {val_body}");
+    let validated: ValidateInvitationResponse =
+        serde_json::from_value(val_body).expect("parse validate invite");
+    let nina_pw = format!("NinaPass-{}!", Uuid::new_v4());
+    let pqc_env = seal_password_pqc(
+        &app,
+        &keys,
+        &format!("auth.invite.accept:{}", validated.invitation_id),
+        &nina_pw,
+    )
+    .await;
+    let (status, accept_body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/invitations/{active_invite_token}/accept"),
+        None,
+        Some(json!({ "pqc_encrypted_password": pqc_env })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "accept invite failed: {accept_body}"
+    );
+
+    // 3. Password reset without Origin header -> absolute reset link and Reset password CTA.
+    let (status, reset_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/password-reset/request",
+        None,
+        Some(json!({ "identifier": "nina.patel@acme.io" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reset request failed: {reset_body}");
+    {
+        let msgs = captured.lock().await;
+        assert_eq!(msgs.len(), 3);
+        let unfolded = unfold_quoted_printable(&msgs[2].data);
+        assert!(unfolded.contains("https://console.acme.io/reset-password/unbak_rst_"));
+        assert!(
+            unfolded.contains(">Reset password</a>"),
+            "expected HTML Reset password CTA button in password reset email:\n{unfolded}"
+        );
+    }
+
+    // 4. Configured public_url must override a spoofed Origin header on all three endpoints.
+    let (status, spoof_invite_body) = send_json_with_origin(
+        &app,
+        Method::POST,
+        "/api/users/invitations",
+        Some(&admin_login.access_token),
+        "https://evil.example.net",
+        Some(json!({
+            "email": "omar.lin@acme.io",
+            "display_name": "Omar Lin",
+            "username": "omar.lin",
+            "roles": ["viewer"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let spoof_invite: CreateUserInvitationResponse =
+        serde_json::from_value(spoof_invite_body).expect("parse spoof invite");
+    assert_eq!(
+        spoof_invite.invite_url.as_deref(),
+        Some(format!("https://console.acme.io{}", spoof_invite.invite_path).as_str())
+    );
+
+    let (status, spoof_resend_body) = send_json_with_origin(
+        &app,
+        Method::POST,
+        &format!(
+            "/api/users/invitations/{}/resend",
+            spoof_invite.invitation.id
+        ),
+        Some(&admin_login.access_token),
+        "https://evil.example.net",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let spoof_resend: CreateUserInvitationResponse =
+        serde_json::from_value(spoof_resend_body).expect("parse spoof resend");
+    assert_eq!(
+        spoof_resend.invite_url.as_deref(),
+        Some(format!("https://console.acme.io{}", spoof_resend.invite_path).as_str())
+    );
+
+    let (status, _) = send_json_with_origin(
+        &app,
+        Method::POST,
+        "/api/auth/password-reset/request",
+        None,
+        "https://evil.example.net",
+        Some(json!({ "identifier": "nina.patel@acme.io" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    {
+        let msgs = captured.lock().await;
+        assert_eq!(msgs.len(), 6);
+        for msg in &msgs[3..6] {
+            let unfolded = unfold_quoted_printable(&msg.data);
+            assert!(
+                !unfolded.contains("evil.example.net"),
+                "configured public_url must override spoofed Origin header:\n{unfolded}"
+            );
+            assert!(
+                unfolded.contains("https://console.acme.io/"),
+                "expected configured public_url in email:\n{unfolded}"
+            );
+        }
+    }
+
+    smtp_handle.abort();
+}
+
+#[tokio::test]
+async fn unset_public_url_falls_back_to_origin_and_never_uses_proxy_headers() {
+    let (smtp_addr, captured, smtp_handle) = spawn_mock_smtp_server().await;
+
+    let store = Arc::new(InMemoryStore::new());
+    let mut notif_cfg =
+        NotificationDispatcherConfig::production(ProbePolicy::allow_loopback_for_tests());
+    notif_cfg.allow_insecure_smtp_tls_for_tests = true;
+    let app = build_router(AppState::new(store.clone()).with_notification_config(notif_cfg));
+    let admin_pw = format!("pw-{}", Uuid::new_v4());
+    bootstrap_admin(&store, "casey.admin", &admin_pw).await;
+
+    let keys = fetch_pqc_keys(&app).await;
+    let admin_login = login_user(&app, &keys, "casey.admin", &admin_pw).await;
+    configure_mock_smtp(&app, &admin_login.access_token, smtp_addr.port()).await;
+
+    // With Origin present and public_url unset -> falls back to Origin header.
+    let (status, origin_body) = send_json_with_origin(
+        &app,
+        Method::POST,
+        "/api/users/invitations",
+        Some(&admin_login.access_token),
+        "https://origin.acme.io",
+        Some(json!({
+            "email": "origin.user@acme.io",
+            "display_name": "Origin User",
+            "username": "origin.user",
+            "roles": ["viewer"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let origin_resp: CreateUserInvitationResponse =
+        serde_json::from_value(origin_body).expect("parse origin invite");
+    assert_eq!(
+        origin_resp.invite_url.as_deref(),
+        Some(format!("https://origin.acme.io{}", origin_resp.invite_path).as_str())
+    );
+
+    // Without Origin (even with X-Forwarded-Host / X-Forwarded-Proto / Host) -> invite_url is None.
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/users/invitations")
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::HOST, "spoofed-host.example.net")
+        .header("x-forwarded-host", "spoofed-proxy.example.net")
+        .header("x-forwarded-proto", "https")
+        .body(Body::from(
+            json!({
+                "email": "no-origin.user@acme.io",
+                "display_name": "No Origin User",
+                "username": "no-origin.user",
+                "roles": ["viewer"]
+            })
+            .to_string(),
+        ))
+        .expect("build request");
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("read body");
+    let no_origin_resp: CreateUserInvitationResponse =
+        serde_json::from_slice(&bytes).expect("parse no-origin invite");
+    assert!(no_origin_resp.invite_url.is_none());
+
+    {
+        let msgs = captured.lock().await;
+        assert_eq!(msgs.len(), 2);
+        assert!(msgs[0].data.contains(">Activate account</a>"));
+        assert!(!msgs[1].data.contains("spoofed-host.example.net"));
+        assert!(!msgs[1].data.contains("spoofed-proxy.example.net"));
+        assert!(!msgs[1].data.contains(">Activate account</a>"));
+    }
 
     smtp_handle.abort();
 }
