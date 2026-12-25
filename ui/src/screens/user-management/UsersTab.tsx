@@ -325,6 +325,10 @@ export function UsersTab({
     isVisible: hasActiveFilters,
     returnFocusRef: searchInputRef,
   });
+  const armDeletedUserDismissFocus = useDismissFocusRestore({
+    isVisible: isEditingUserDeletedByOtherAdmin,
+    returnFocusRef: searchInputRef,
+  });
 
   const handleResetFilters = () => {
     armFilterResetFocus();
@@ -588,6 +592,9 @@ export function UsersTab({
                   if (next && isEditing) return;
                   if (!next && !isEditing) return;
                   guardAction(() => {
+                    if (!next && isDeletedCard) {
+                      armDeletedUserDismissFocus();
+                    }
                     setEditingUserId(next ? u.id : null);
                     setIsEditingDirty(false);
                     if (next) {
@@ -792,12 +799,12 @@ export function UsersTab({
                             onRetryRoles={() => void rolesQuery.refetch()}
                             deletedByOtherAdmin={isDeletedCard}
                             onDismissDeletedUser={() => {
+                              armDeletedUserDismissFocus();
                               setEditingUserId(null);
                               setIsEditingDirty(false);
                               setLastEditingUser(null);
                               onRegisterDirtyGuard?.(null);
                             }}
-                            deletedBannerReturnFocusRef={searchInputRef}
                             permissions={permissions}
                             callerPermissions={callerPermissions}
                             pending={updateUser.isPending}
@@ -816,6 +823,9 @@ export function UsersTab({
                             }}
                             onCancel={() => {
                               guardAction(() => {
+                                if (isDeletedCard) {
+                                  armDeletedUserDismissFocus();
+                                }
                                 setEditingUserId(null);
                                 setIsEditingDirty(false);
                               });
@@ -1587,7 +1597,6 @@ interface EditUserAccessPanelProps {
   onRetryRoles: () => void;
   deletedByOtherAdmin?: boolean;
   onDismissDeletedUser?: () => void;
-  deletedBannerReturnFocusRef?: RefObject<HTMLElement | null>;
   permissions: readonly PermissionInfo[];
   callerPermissions: readonly Permission[];
   pending: boolean;
@@ -1611,7 +1620,6 @@ function EditUserAccessPanel({
   onRetryRoles,
   deletedByOtherAdmin = false,
   onDismissDeletedUser,
-  deletedBannerReturnFocusRef,
   permissions,
   callerPermissions,
   pending,
@@ -1639,11 +1647,6 @@ function EditUserAccessPanel({
   const displayNameInputRef = useRef<HTMLInputElement | null>(null);
   const announce = useLiveAnnounce();
   const announcedDeletedRef = useRef(false);
-  const armDeletedBannerFocus = useDismissFocusRestore({
-    isVisible: deletedByOtherAdmin,
-    returnFocusRef: deletedBannerReturnFocusRef,
-    restoreOnUnmount: true,
-  });
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
 
   const isDirty =
@@ -1960,10 +1963,7 @@ function EditUserAccessPanel({
           </div>
           {onDismissDeletedUser && (
             <OutlinedButton
-              onClick={() => {
-                armDeletedBannerFocus();
-                onDismissDeletedUser();
-              }}
+              onClick={onDismissDeletedUser}
               className="min-h-8 rounded-full border-amber-400! bg-white! px-3.5 py-1 text-xs font-semibold text-amber-950! hover:bg-amber-100!"
             >
               Return to users
