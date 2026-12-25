@@ -73,12 +73,13 @@ class PruneMainCachesTest(unittest.TestCase):
     def test_buildkit_index_and_recent_blobs_preserved_while_stale_deleted(self) -> None:
         cutoff = prune_main_caches.parse_iso_timestamp("2026-12-23T20:00:00Z")
         raw = [
-            # Shared index revisions: keep newest (21), delete older (20)
-            _make_cache(20, "index-ci-containers", "2026-12-23T18:00:00Z"),
-            _make_cache(21, "index-ci-containers", "2026-12-23T20:10:00Z"),
-            # Legacy per-target indexes: deleted once index-ci-containers exists
-            _make_cache(22, "index-ci-unbak-server", "2026-12-23T17:00:00Z"),
-            _make_cache(23, "index-ci-unbak-worker", "2026-12-23T17:05:00Z"),
+            # Per-target index revisions: keep newest per scope (21, 23), delete older (20, 22)
+            _make_cache(20, "index-ci-unbak-server-1-aaaa#1", "2026-12-23T18:00:00Z"),
+            _make_cache(21, "index-ci-unbak-server-1-bbbb#2", "2026-12-23T20:10:00Z"),
+            _make_cache(22, "index-ci-unbak-worker-1-cccc#1", "2026-12-23T18:05:00Z"),
+            _make_cache(23, "index-ci-unbak-worker-1-dddd#2", "2026-12-23T20:12:00Z"),
+            # Legacy shared index: deleted once both active per-target indexes exist
+            _make_cache(24, "index-ci-containers-1-f921bd05#16", "2026-12-23T17:00:00Z"),
             # Blobs:
             # 30: created earlier, accessed during latest container build -> KEEP
             _make_cache(
@@ -107,32 +108,53 @@ class PruneMainCachesTest(unittest.TestCase):
 
         kept_ids = {e.id for e in plan.keep}
         deleted_ids = {e.id for e in plan.delete}
-        self.assertEqual(kept_ids, {21, 30, 31})
-        self.assertEqual(deleted_ids, {20, 22, 23, 32})
+        self.assertEqual(kept_ids, {21, 23, 30, 31})
+        self.assertEqual(deleted_ids, {20, 22, 24, 32})
 
     def test_skips_buildkit_blob_pruning_without_index_or_cutoff(self) -> None:
         cutoff = prune_main_caches.parse_iso_timestamp("2026-12-23T20:00:00Z")
-        raw_no_index = [
-            _make_cache(1, "index-ci-unbak-server", "2026-12-23T17:00:00Z"),
+        # Neither active target index present: keep legacy index and blobs
+        raw_no_active_index = [
+            _make_cache(1, "index-ci-containers-1-f921bd05#16", "2026-12-23T17:00:00Z"),
             _make_cache(2, "buildkit-blob-1-sha256:old", "2026-12-23T10:00:00Z"),
         ]
         plan_no_index = prune_main_caches.plan_prune(
-            prune_main_caches.parse_cache_entries(raw_no_index),
+            prune_main_caches.parse_cache_entries(raw_no_active_index),
             buildkit_cutoff=cutoff,
         )
         self.assertEqual({e.id for e in plan_no_index.keep}, {1, 2})
         self.assertEqual(plan_no_index.delete, [])
         self.assertTrue(plan_no_index.skipped_reasons)
 
+        # Only one active target index present: prune older revision of present scope,
+        # but retain legacy index-ci-containers and all blobs until both scopes exist.
+        raw_missing_worker = [
+            _make_cache(3, "index-ci-unbak-server", "2026-12-23T18:00:00Z"),
+            _make_cache(4, "index-ci-unbak-server", "2026-12-23T20:05:00Z"),
+            _make_cache(5, "index-ci-containers", "2026-12-23T17:00:00Z"),
+            _make_cache(6, "buildkit-blob-1-sha256:old", "2026-12-23T10:00:00Z"),
+        ]
+        plan_missing_worker = prune_main_caches.plan_prune(
+            prune_main_caches.parse_cache_entries(raw_missing_worker),
+            buildkit_cutoff=cutoff,
+        )
+        self.assertEqual({e.id for e in plan_missing_worker.keep}, {4, 5, 6})
+        self.assertEqual({e.id for e in plan_missing_worker.delete}, {3})
+        self.assertTrue(
+            any("index-ci-unbak-worker" in reason for reason in plan_missing_worker.skipped_reasons)
+        )
+
+        # Both active target indexes present, but no cutoff timestamp: skip blob pruning.
         raw_no_cutoff = [
-            _make_cache(10, "index-ci-containers", "2026-12-23T20:00:00Z"),
-            _make_cache(11, "buildkit-blob-1-sha256:old", "2026-12-23T10:00:00Z"),
+            _make_cache(10, "index-ci-unbak-server", "2026-12-23T20:00:00Z"),
+            _make_cache(11, "index-ci-unbak-worker", "2026-12-23T20:02:00Z"),
+            _make_cache(12, "buildkit-blob-1-sha256:old", "2026-12-23T10:00:00Z"),
         ]
         plan_no_cutoff = prune_main_caches.plan_prune(
             prune_main_caches.parse_cache_entries(raw_no_cutoff),
             buildkit_cutoff=None,
         )
-        self.assertEqual({e.id for e in plan_no_cutoff.keep}, {10, 11})
+        self.assertEqual({e.id for e in plan_no_cutoff.keep}, {10, 11, 12})
         self.assertEqual(plan_no_cutoff.delete, [])
         self.assertTrue(plan_no_cutoff.skipped_reasons)
 
@@ -205,13 +227,15 @@ class PruneMainCachesTest(unittest.TestCase):
         def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
             if "/actions/caches?" in url:
                 return {
-                    "total_count": 6,
+                    "total_count": 9,
                     "actions_caches": [
                         _make_cache(1, "v0-rust-rust-workspace-1", "2026-12-23T10:00:00Z"),
                         _make_cache(2, "v0-rust-rust-workspace-2", "2026-12-23T11:00:00Z"),
                         _make_cache(3, "v0-rust-rust-workspace-3", "2026-12-23T12:00:00Z"),
-                        _make_cache(10, "index-ci-containers", "2026-12-23T19:00:00Z"),
-                        _make_cache(11, "index-ci-containers", "2026-12-23T21:10:00Z"),
+                        _make_cache(10, "index-ci-unbak-server", "2026-12-23T19:00:00Z"),
+                        _make_cache(11, "index-ci-unbak-server", "2026-12-23T21:10:00Z"),
+                        _make_cache(12, "index-ci-unbak-worker", "2026-12-23T21:12:00Z"),
+                        _make_cache(13, "index-ci-containers", "2026-12-23T18:30:00Z"),
                         _make_cache(
                             20,
                             "buildkit-blob-1-sha256:stale",
@@ -236,14 +260,9 @@ class PruneMainCachesTest(unittest.TestCase):
                 return {
                     "jobs": [
                         {
-                            "name": "Containers · build (unbak-server)",
+                            "name": "Containers · build",
                             "conclusion": "success",
                             "started_at": "2026-12-23T21:00:00Z",
-                        },
-                        {
-                            "name": "Containers · build (unbak-worker)",
-                            "conclusion": "success",
-                            "started_at": "2026-12-23T21:00:15Z",
                         },
                     ]
                 }
@@ -263,9 +282,9 @@ class PruneMainCachesTest(unittest.TestCase):
             fetcher=fake_fetch,
             deleter=fake_delete,
         )
-        self.assertEqual({e.id for e in plan.delete}, {1, 10, 20})
-        self.assertEqual(set(deleted_ids), {1, 20})
-        self.assertEqual(len(delete_calls), 3)
+        self.assertEqual({e.id for e in plan.delete}, {1, 10, 13, 20})
+        self.assertEqual(set(deleted_ids), {1, 13, 20})
+        self.assertEqual(len(delete_calls), 4)
         self.assertTrue(any("404" in w for w in warnings))
         self.assertEqual(errors, [])
 
