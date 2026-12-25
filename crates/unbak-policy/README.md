@@ -7,16 +7,23 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
 ## Purpose
 
 - Defines the canonical policy model (`PolicySpec`, `TablePolicy`, `TableMode` (`de_identify`,
-  `truncate`), `ColumnPolicy`, `ColumnRule` including `ColumnRule::Fake { link_group, .. }`,
-  `ColumnRule::JsonMask`, and `ColumnRule::XmlMask`, `PathMaskRule`, `ParseErrorFallback`,
-  `RowRule`, `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`, `SubsettingConfig`,
-  `LookupTableMode` (`full`, `referenced_only`), `CycleBreakEdge`, and `VirtualForeignKey`) and
-  re-exports `ClassificationLabel` from `unbak-core`, with deterministic JSON and YAML serialization.
+  `truncate`, `preserve_destination` / `TableMode::PreserveDestination`), `ColumnPolicy`,
+  `ColumnRule` including `ColumnRule::CharacterScramble`, `ColumnRule::Fake { link_group, .. }`,
+  `ColumnRule::JsonMask`, `ColumnRule::XmlMask`, and `ColumnRule::RegexMask`, `PathMaskRule`,
+  `ParseErrorFallback`, `RegexMaskRule`, `NoMatchFallback`, `RowRule`, `EntityBinding`,
+  `EnvironmentTag`, `EntityType`, `PolicyState`, `SubsettingConfig`, `LookupTableMode` (`full`,
+  `referenced_only`), `CycleBreakEdge`, and `VirtualForeignKey`) and re-exports
+  `ClassificationLabel` from `unbak-core`, with deterministic JSON and YAML serialization.
 - Implements bounded semi-structured path parsing (`path.rs`: `JsonPath` and `XPath`, capping
   recursive descent at `MAX_RECURSIVE_DESCENT_SEGMENTS` (`3`) and rejecting consecutive recursive
   wildcards — `..*..*` in `JsonPath::parse` and `//*//*` in `XPath::parse`) and shared stateless
   validation helpers (`semi_structured.rs`, re-exported from `lib.rs` for `unbak-policy` and
   `unbak-server`) for path-targeted `ColumnRule::JsonMask` and `ColumnRule::XmlMask` rules.
+- Implements shared stateless `regex_mask` validation helpers (`regex_mask.rs`, re-exported from
+  `lib.rs` for `unbak-policy` and `unbak-server`) enforcing `MAX_REGEX_RULES` (`32`),
+  `MAX_REGEX_PATTERN_BYTES` (`1024`), `MAX_REGEX_COMPILED_SIZE_BYTES` (`1 << 20`), and
+  `MAX_REGEX_CAPTURE_GROUPS` (`32`), along with linear-time `regex` compilation, top-level unnamed
+  capture-group analysis, leaf-action nesting checks, and `lower-env` guardrails.
 - Implements a bounded, recursive-descent `RowPredicate` parser and Arrow `RecordBatch` evaluator
   supporting `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`,
   `IN (...)`, `NOT IN (...)`, and ReDoS-safe `RLIKE 'regex'` (finite-automaton `regex` with strict
@@ -46,6 +53,11 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   enforces the same posture on `on_parse_error` (`ParseErrorFallback::Keep` forbidden on
   `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and `ParseErrorFallback::Redact` additionally
   forbidden on `Secret`) and on each leaf `PathMaskRule`.
+  For `ColumnRule::RegexMask`, `is_lower_env_regex_mask_forbidden` (delegating to
+  `validate_lower_env_regex_mask_rule`) enforces the same posture on `on_no_match`
+  (`NoMatchFallback::Keep` forbidden on `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and
+  `NoMatchFallback::Redact` additionally forbidden on `Secret`) and on each capture-group leaf rule
+  inside `RegexMaskRule::group_rules`.
 - **Hidden helper columns**: entity key columns and row-predicate columns not explicitly selected
   for output are added to `Selection::projection` for transform execution and recorded in
   `CompiledTablePlan::hidden_columns` so the transform drops them before emitting.
