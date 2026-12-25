@@ -83,7 +83,8 @@ use crate::models::{
     MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
     NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
     PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
-    PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PlannedReadMode,
+    PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness,
+    PipelineTimelineCategory, PipelineTimelineItem, PipelineTimelineResponse, PlannedReadMode,
     Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
     PolicyExport, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
     PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
@@ -117,22 +118,24 @@ use crate::sample_dataset::{
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
     AuditSortOrder, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT,
-    DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT, DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
-    DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
-    MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT, DEFAULT_PIPELINE_TIMELINE_LIMIT,
+    DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
+    MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT,
+    MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS, MAX_NOTIFICATION_CHANNELS,
+    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
-    MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES,
-    MAX_RUN_LOG_BYTES_PER_RUN, MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
+    MAX_PIPELINE_TIMELINE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
+    MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
+    MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MetadataStore, NewUser,
     NotificationRoutingSnapshot, NotificationRoutingSubscription, PasswordChangeRevocations,
-    PipelineListParams, RunListParams, RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS,
-    SchemaChangeListParams, SecretTargetBinding, SessionClientMetadata, WORKER_EVICTION_TTL_SECS,
-    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
-    allowed_credential_secret_purposes_for_target, builtin_classification_rule_packs,
-    builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
-    extract_secret_target_binding, extract_tls_client_secret_id, format_schema_drift_warning,
-    has_full_admin_permissions, hash_policy_definition,
+    PipelineListParams, PipelineTimelineParams, RunListParams, RunLogListParams,
+    SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SecretTargetBinding,
+    SessionClientMetadata, WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS,
+    WORKER_STALE_THRESHOLD_SECS, allowed_credential_secret_purposes_for_target,
+    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
+    connector_supports_ssh_tunnel, extract_secret_target_binding, extract_tls_client_secret_id,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
     is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
     is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
     is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
@@ -14459,6 +14462,681 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
+    async fn get_pipeline_timeline(
+        &self,
+        pipeline_id: Uuid,
+        params: PipelineTimelineParams,
+    ) -> Result<PipelineTimelineResponse> {
+        let params = params.normalized()?;
+        let effective_limit = params
+            .limit
+            .unwrap_or(DEFAULT_PIPELINE_TIMELINE_LIMIT)
+            .clamp(1, MAX_PIPELINE_TIMELINE_LIMIT);
+        let offset = params.offset.unwrap_or(0);
+        let allowed_categories: Option<BTreeSet<PipelineTimelineCategory>> = params
+            .event_types
+            .filter(|v| !v.is_empty())
+            .map(|v| v.into_iter().collect());
+
+        let want_category = |cat: PipelineTimelineCategory| -> bool {
+            allowed_categories
+                .as_ref()
+                .is_none_or(|set| set.contains(&cat))
+        };
+
+        struct RunTimelineSnapshot {
+            run_id: Uuid,
+            status: RunStatus,
+            started_at: Timestamp,
+            finished_at: Option<Timestamp>,
+            duration_secs: Option<u64>,
+            rows_out: u64,
+            tables_total: u32,
+            tables_synced: u32,
+            tables_failed: u32,
+            error_kind: Option<String>,
+        }
+
+        let (pipeline_policy_id, run_snapshots, schema_changes, user_names) = {
+            let guard = self.read()?;
+            let pipeline = guard
+                .pipelines
+                .get(&pipeline_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "pipeline",
+                    id: pipeline_id.to_string(),
+                })?;
+
+            let mut run_snapshots: HashMap<Uuid, RunTimelineSnapshot> = HashMap::new();
+            if let Some(index) = guard.runs_by_pipeline.get(&pipeline_id) {
+                for (_, run_id) in index.iter() {
+                    let Some(run) = guard.runs.get(run_id) else {
+                        continue;
+                    };
+                    let mut per_table: BTreeMap<(&str, &str), (u32, u32, u32)> = BTreeMap::new();
+                    let mut first_error_kind: Option<String> = None;
+                    for part in guard.run_partitions_iter(run.id) {
+                        let entry = per_table
+                            .entry((part.table_schema.as_str(), part.table_name.as_str()))
+                            .or_default();
+                        entry.0 = entry.0.saturating_add(1);
+                        match part.status {
+                            PartitionStatus::Completed => {
+                                entry.1 = entry.1.saturating_add(1);
+                            }
+                            PartitionStatus::Failed => {
+                                entry.2 = entry.2.saturating_add(1);
+                                if first_error_kind.is_none() {
+                                    first_error_kind.clone_from(&part.error_kind);
+                                }
+                            }
+                            PartitionStatus::Pending | PartitionStatus::Leased => {}
+                        }
+                    }
+                    let mut tables_total: u32 = 0;
+                    let mut tables_synced: u32 = 0;
+                    let mut tables_failed: u32 = 0;
+                    for (total_parts, completed_parts, failed_parts) in per_table.into_values() {
+                        tables_total = tables_total.saturating_add(1);
+                        if failed_parts > 0 {
+                            tables_failed = tables_failed.saturating_add(1);
+                        } else if total_parts > 0 && completed_parts == total_parts {
+                            tables_synced = tables_synced.saturating_add(1);
+                        }
+                    }
+                    let duration_secs = run.finished_at.map(|fin| {
+                        let diff = fin.as_second().saturating_sub(run.started_at.as_second());
+                        u64::try_from(diff.max(0)).unwrap_or(0)
+                    });
+                    run_snapshots.insert(
+                        run.id,
+                        RunTimelineSnapshot {
+                            run_id: run.id,
+                            status: run.status,
+                            started_at: run.started_at,
+                            finished_at: run.finished_at,
+                            duration_secs,
+                            rows_out: run.rows_out,
+                            tables_total,
+                            tables_synced,
+                            tables_failed,
+                            error_kind: first_error_kind,
+                        },
+                    );
+                }
+            }
+
+            let mut matching_schema_changes: Vec<SchemaChange> = Vec::new();
+            if want_category(PipelineTimelineCategory::SchemaChange)
+                && let Some(keys) = guard
+                    .schema_changes_by_connection
+                    .get(&pipeline.connection_id)
+            {
+                let pv = guard
+                    .policy_versions
+                    .get(&(pipeline.policy_id, pipeline.policy_version));
+                let target_index = pv.and_then(|v| guard.policy_version_targets.get(&v.id));
+                let policy_tables: BTreeSet<(&str, &str)> = pv
+                    .map(|v| {
+                        v.definition
+                            .tables
+                            .iter()
+                            .map(|t| (t.schema_name.as_str(), t.table_name.as_str()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+
+                for key in keys {
+                    let Some(change) = guard.schema_changes.get(&key.5) else {
+                        continue;
+                    };
+                    let in_policy = change.affected_policy_ids.contains(&pipeline.policy_id)
+                        || policy_tables
+                            .contains(&(change.schema_name.as_str(), change.table_name.as_str()))
+                        || pv.is_some_and(|v| {
+                            StoreInner::references_change_with_index(target_index, v, change)
+                        });
+                    if in_policy {
+                        matching_schema_changes.push(change.clone());
+                    }
+                }
+            }
+
+            let user_names: HashMap<Uuid, String> = guard
+                .users
+                .iter()
+                .map(|(uid, u)| (*uid, u.username.clone()))
+                .collect();
+
+            (
+                pipeline.policy_id,
+                run_snapshots,
+                matching_schema_changes,
+                user_names,
+            )
+        };
+
+        let pipeline_id_str = pipeline_id.to_string();
+        let policy_id_str = pipeline_policy_id.to_string();
+        let mut items: Vec<PipelineTimelineItem> = Vec::new();
+
+        // 1. Policy-scoped schema changes detected on the pipeline's source connection.
+        if want_category(PipelineTimelineCategory::SchemaChange) {
+            for change in schema_changes {
+                let target = match change.column_name.as_deref() {
+                    Some(col) => format!("{}.{} ({})", change.schema_name, change.table_name, col),
+                    None => format!("{}.{}", change.schema_name, change.table_name),
+                };
+                let severity_prefix = match change.severity {
+                    SchemaChangeSeverity::Breaking => "Breaking schema change detected on",
+                    SchemaChangeSeverity::NonBreaking => "Schema change detected on",
+                };
+                let summary = if change.details.trim().is_empty() {
+                    format!("{severity_prefix} {target}")
+                } else {
+                    format!(
+                        "{severity_prefix} {}.{} ({})",
+                        change.schema_name, change.table_name, change.details
+                    )
+                };
+                items.push(PipelineTimelineItem {
+                    id: format!("schema_change:{}", change.id),
+                    occurred_at: change.detected_at,
+                    category: PipelineTimelineCategory::SchemaChange,
+                    action: "schema_change.detected".to_owned(),
+                    summary,
+                    actor_display: "System".to_owned(),
+                    actor_role: Some("system".to_owned()),
+                    run_id: None,
+                    schema_change_id: Some(change.id),
+                    metadata: json!({
+                        "schema_name": change.schema_name,
+                        "table_name": change.table_name,
+                        "column_name": change.column_name,
+                        "change_kind": change.change_kind,
+                        "severity": change.severity,
+                        "status": change.status,
+                    }),
+                });
+            }
+        }
+
+        // 2. Pipeline-scoped audit events across runs, config/schedule, auto-pause, and schema_change.apply_to_draft.
+        let mut runs_with_any_audit: BTreeSet<Uuid> = BTreeSet::new();
+        let mut runs_with_start_actor: HashMap<Uuid, (String, Option<String>)> = HashMap::new();
+        {
+            let log = self.audit_read()?;
+            for entry in &log.entries {
+                let actor_display = entry
+                    .actor_id
+                    .and_then(|uid| user_names.get(&uid).cloned())
+                    .unwrap_or_else(|| "System".to_owned());
+                let actor_role = if entry.actor_role.trim().is_empty() {
+                    None
+                } else {
+                    Some(entry.actor_role.clone())
+                };
+
+                match entry.action.as_str() {
+                    "run.start"
+                    | "run.commit"
+                    | "run.commit_rejected"
+                    | "run.abort"
+                    | "run.retry_failed" => {
+                        if entry.resource_kind != "run" {
+                            continue;
+                        }
+                        let parsed_run_id = Uuid::parse_str(&entry.resource_id).ok();
+                        let matches_pipeline = parsed_run_id
+                            .is_some_and(|rid| run_snapshots.contains_key(&rid))
+                            || entry
+                                .metadata
+                                .get("pipeline_id")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|pid| pid == pipeline_id_str);
+                        if !matches_pipeline {
+                            continue;
+                        }
+                        if let Some(rid) = parsed_run_id {
+                            runs_with_any_audit.insert(rid);
+                            if entry.action == "run.start" {
+                                runs_with_start_actor
+                                    .insert(rid, (actor_display.clone(), actor_role.clone()));
+                            }
+                        }
+                        if !want_category(PipelineTimelineCategory::Run) {
+                            continue;
+                        }
+                        let short_id = parsed_run_id.map_or_else(
+                            || entry.resource_id.clone(),
+                            |rid| format!("run-{}", &rid.to_string()[..6]),
+                        );
+                        let run_snap = parsed_run_id.and_then(|rid| run_snapshots.get(&rid));
+                        let (summary, meta) = match entry.action.as_str() {
+                            "run.start" => {
+                                let parts = entry
+                                    .metadata
+                                    .get("partition_count")
+                                    .and_then(serde_json::Value::as_u64);
+                                let summary = match parts {
+                                    Some(n) => format!("Run {short_id} started ({n} partitions)"),
+                                    None => format!("Run {short_id} started"),
+                                };
+                                let mut m = serde_json::Map::new();
+                                if let Some(n) = parts {
+                                    m.insert("partition_count".to_owned(), json!(n));
+                                }
+                                (summary, serde_json::Value::Object(m))
+                            }
+                            "run.commit" => {
+                                let rows_out = entry
+                                    .metadata
+                                    .get("rows_out")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .or_else(|| run_snap.map(|s| s.rows_out))
+                                    .unwrap_or(0);
+                                let tables_total = run_snap.map_or(0, |s| s.tables_total);
+                                let duration = run_snap.and_then(|s| s.duration_secs);
+                                let summary = if tables_total > 0 {
+                                    match duration {
+                                        Some(secs) => format!(
+                                            "Run {short_id} committed ({tables_total} tables, {rows_out} rows in {secs}s)"
+                                        ),
+                                        None => format!(
+                                            "Run {short_id} committed ({tables_total} tables, {rows_out} rows)"
+                                        ),
+                                    }
+                                } else {
+                                    format!("Run {short_id} committed ({rows_out} rows)")
+                                };
+                                let mut m = serde_json::Map::new();
+                                m.insert("rows_out".to_owned(), json!(rows_out));
+                                if tables_total > 0 {
+                                    m.insert("tables_total".to_owned(), json!(tables_total));
+                                }
+                                if let Some(secs) = duration {
+                                    m.insert("duration_secs".to_owned(), json!(secs));
+                                }
+                                (summary, serde_json::Value::Object(m))
+                            }
+                            "run.commit_rejected" => {
+                                let reason = entry
+                                    .metadata
+                                    .get("reason")
+                                    .and_then(serde_json::Value::as_str)
+                                    .unwrap_or("compliance gate rejected commit");
+                                let summary = format!("Run {short_id} commit rejected ({reason})");
+                                (summary, json!({ "reason": reason }))
+                            }
+                            "run.abort" => {
+                                let reason = entry
+                                    .metadata
+                                    .get("reason")
+                                    .and_then(serde_json::Value::as_str);
+                                let summary = match reason {
+                                    Some(r) if !r.trim().is_empty() => {
+                                        format!("Run {short_id} aborted ({r})")
+                                    }
+                                    _ => format!("Run {short_id} aborted"),
+                                };
+                                let mut m = serde_json::Map::new();
+                                if let Some(r) = reason {
+                                    m.insert("reason".to_owned(), json!(r));
+                                }
+                                (summary, serde_json::Value::Object(m))
+                            }
+                            "run.retry_failed" => {
+                                let requeued = entry
+                                    .metadata
+                                    .get("requeued_pending_count")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(0);
+                                let summary = format!(
+                                    "Run {short_id} retried failed partitions ({requeued} requeued)"
+                                );
+                                (summary, json!({ "requeued_pending_count": requeued }))
+                            }
+                            _ => continue,
+                        };
+
+                        items.push(PipelineTimelineItem {
+                            id: format!("audit:{}", entry.id),
+                            occurred_at: entry.occurred_at,
+                            category: PipelineTimelineCategory::Run,
+                            action: entry.action.clone(),
+                            summary,
+                            actor_display,
+                            actor_role,
+                            run_id: parsed_run_id,
+                            schema_change_id: None,
+                            metadata: meta,
+                        });
+                    }
+                    "pipeline.create"
+                    | "pipeline.clone"
+                    | "pipeline.update"
+                    | "pipeline.schedule.update"
+                    | "pipeline.schedule.deferred"
+                    | "pipeline.schedule.skipped"
+                    | "pipeline.post_job_script.create"
+                    | "pipeline.post_job_script.update"
+                    | "pipeline.post_job_script.delete" => {
+                        if !want_category(PipelineTimelineCategory::ConfigSchedule) {
+                            continue;
+                        }
+                        let matches_pipeline = (entry.resource_kind == "pipeline"
+                            && entry.resource_id == pipeline_id_str)
+                            || entry
+                                .metadata
+                                .get("pipeline_id")
+                                .and_then(serde_json::Value::as_str)
+                                .is_some_and(|pid| pid == pipeline_id_str);
+                        if !matches_pipeline {
+                            continue;
+                        }
+                        let (summary, meta) =
+                            summarize_pipeline_config_audit(&entry.action, &entry.metadata);
+                        items.push(PipelineTimelineItem {
+                            id: format!("audit:{}", entry.id),
+                            occurred_at: entry.occurred_at,
+                            category: PipelineTimelineCategory::ConfigSchedule,
+                            action: entry.action.clone(),
+                            summary,
+                            actor_display,
+                            actor_role,
+                            run_id: None,
+                            schema_change_id: None,
+                            metadata: meta,
+                        });
+                    }
+                    "pipeline.schedule.bulk_update" => {
+                        if !want_category(PipelineTimelineCategory::ConfigSchedule) {
+                            continue;
+                        }
+                        let included = entry
+                            .metadata
+                            .get("updated_ids")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|arr| {
+                                arr.iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .any(|id| id == pipeline_id_str)
+                            });
+                        if !included {
+                            continue;
+                        }
+                        let enabled = entry
+                            .metadata
+                            .get("schedule_enabled")
+                            .and_then(serde_json::Value::as_bool);
+                        let summary = match enabled {
+                            Some(true) => "Schedule resumed via bulk schedule update".to_owned(),
+                            Some(false) => "Schedule paused via bulk schedule update".to_owned(),
+                            None => "Schedule updated via bulk schedule update".to_owned(),
+                        };
+                        let mut m = serde_json::Map::new();
+                        if let Some(en) = enabled {
+                            m.insert("schedule_enabled".to_owned(), json!(en));
+                        }
+                        items.push(PipelineTimelineItem {
+                            id: format!("audit:{}", entry.id),
+                            occurred_at: entry.occurred_at,
+                            category: PipelineTimelineCategory::ConfigSchedule,
+                            action: entry.action.clone(),
+                            summary,
+                            actor_display,
+                            actor_role,
+                            run_id: None,
+                            schema_change_id: None,
+                            metadata: serde_json::Value::Object(m),
+                        });
+                    }
+                    "pipeline.schedule.auto_disabled" => {
+                        if !want_category(PipelineTimelineCategory::AutoPause) {
+                            continue;
+                        }
+                        if entry.resource_kind != "pipeline" || entry.resource_id != pipeline_id_str
+                        {
+                            continue;
+                        }
+                        let reason = entry
+                            .metadata
+                            .get("reason")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| {
+                                let count = entry
+                                    .metadata
+                                    .get("consecutive_failures")
+                                    .and_then(serde_json::Value::as_u64)
+                                    .unwrap_or(0);
+                                if count > 0 {
+                                    format!(
+                                        "Schedule auto-paused after {count} consecutive failures"
+                                    )
+                                } else {
+                                    "Schedule auto-paused after consecutive failures".to_owned()
+                                }
+                            });
+                        let run_id = entry
+                            .metadata
+                            .get("run_id")
+                            .and_then(serde_json::Value::as_str)
+                            .and_then(|s| Uuid::parse_str(s).ok());
+                        let mut m = serde_json::Map::new();
+                        if let Some(count) = entry
+                            .metadata
+                            .get("consecutive_failures")
+                            .and_then(serde_json::Value::as_u64)
+                        {
+                            m.insert("consecutive_failures".to_owned(), json!(count));
+                        }
+                        if let Some(err_kind) = entry
+                            .metadata
+                            .get("error_kind")
+                            .and_then(serde_json::Value::as_str)
+                        {
+                            m.insert("error_kind".to_owned(), json!(err_kind));
+                        }
+                        if let Some(window) = entry
+                            .metadata
+                            .get("window_hours")
+                            .and_then(serde_json::Value::as_u64)
+                        {
+                            m.insert("window_hours".to_owned(), json!(window));
+                        }
+                        items.push(PipelineTimelineItem {
+                            id: format!("audit:{}", entry.id),
+                            occurred_at: entry.occurred_at,
+                            category: PipelineTimelineCategory::AutoPause,
+                            action: entry.action.clone(),
+                            summary: reason,
+                            actor_display,
+                            actor_role,
+                            run_id,
+                            schema_change_id: None,
+                            metadata: serde_json::Value::Object(m),
+                        });
+                    }
+                    "schema_change.apply_to_draft" => {
+                        if !want_category(PipelineTimelineCategory::SchemaChange) {
+                            continue;
+                        }
+                        let matches_policy = entry
+                            .metadata
+                            .get("policy_id")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|pid| pid == policy_id_str);
+                        if !matches_policy {
+                            continue;
+                        }
+                        let version = entry
+                            .metadata
+                            .get("version")
+                            .and_then(serde_json::Value::as_u64);
+                        let change_ids: Vec<String> = entry
+                            .metadata
+                            .get("schema_change_ids")
+                            .and_then(serde_json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(serde_json::Value::as_str)
+                                    .map(str::to_owned)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let first_change_id =
+                            change_ids.first().and_then(|s| Uuid::parse_str(s).ok());
+                        let count = change_ids.len();
+                        let summary = match version {
+                            Some(v) => format!(
+                                "Applied {count} schema change{} to policy draft v{v}",
+                                if count == 1 { "" } else { "s" }
+                            ),
+                            None => format!(
+                                "Applied {count} schema change{} to policy draft",
+                                if count == 1 { "" } else { "s" }
+                            ),
+                        };
+                        let mut m = serde_json::Map::new();
+                        if let Some(v) = version {
+                            m.insert("version".to_owned(), json!(v));
+                        }
+                        m.insert("schema_change_count".to_owned(), json!(count));
+                        items.push(PipelineTimelineItem {
+                            id: format!("audit:{}", entry.id),
+                            occurred_at: entry.occurred_at,
+                            category: PipelineTimelineCategory::SchemaChange,
+                            action: entry.action.clone(),
+                            summary,
+                            actor_display,
+                            actor_role,
+                            run_id: None,
+                            schema_change_id: first_change_id,
+                            metadata: serde_json::Value::Object(m),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 3. Synthesize run-level terminal/failure entries from runs_by_pipeline when not already
+        // represented by a terminal audit entry (for example failed runs where fail_partition does
+        // not emit a run.fail audit entry, or runs without any audit entries).
+        if want_category(PipelineTimelineCategory::Run) {
+            for snap in run_snapshots.values() {
+                let short_id = format!("run-{}", &snap.run_id.to_string()[..6]);
+                let (actor_display, actor_role) = runs_with_start_actor
+                    .get(&snap.run_id)
+                    .cloned()
+                    .unwrap_or_else(|| ("System".to_owned(), Some("system".to_owned())));
+
+                if snap.status == RunStatus::Failed {
+                    let occurred_at = snap.finished_at.unwrap_or(snap.started_at);
+                    let err_suffix = snap
+                        .error_kind
+                        .as_deref()
+                        .map(|k| format!(", {k}"))
+                        .unwrap_or_default();
+                    let summary = if snap.tables_total > 0 {
+                        format!(
+                            "Run {short_id} failed ({} of {} tables committed{err_suffix})",
+                            snap.tables_synced, snap.tables_total
+                        )
+                    } else if let Some(err) = snap.error_kind.as_deref() {
+                        format!("Run {short_id} failed ({err})")
+                    } else {
+                        format!("Run {short_id} failed")
+                    };
+                    let mut m = serde_json::Map::new();
+                    m.insert("status".to_owned(), json!(snap.status));
+                    m.insert("tables_total".to_owned(), json!(snap.tables_total));
+                    m.insert("tables_synced".to_owned(), json!(snap.tables_synced));
+                    m.insert("tables_failed".to_owned(), json!(snap.tables_failed));
+                    if let Some(err) = &snap.error_kind {
+                        m.insert("error_kind".to_owned(), json!(err));
+                    }
+                    items.push(PipelineTimelineItem {
+                        id: format!("run-failed:{}", snap.run_id),
+                        occurred_at,
+                        category: PipelineTimelineCategory::Run,
+                        action: "run.failed".to_owned(),
+                        summary,
+                        actor_display,
+                        actor_role,
+                        run_id: Some(snap.run_id),
+                        schema_change_id: None,
+                        metadata: serde_json::Value::Object(m),
+                    });
+                } else if !runs_with_any_audit.contains(&snap.run_id) {
+                    let occurred_at = snap.finished_at.unwrap_or(snap.started_at);
+                    let (action, summary) = match snap.status {
+                        RunStatus::Committed => (
+                            "run.commit",
+                            format!(
+                                "Run {short_id} committed ({} tables, {} rows)",
+                                snap.tables_total, snap.rows_out
+                            ),
+                        ),
+                        RunStatus::Aborted => ("run.abort", format!("Run {short_id} aborted")),
+                        RunStatus::Running
+                        | RunStatus::Planned
+                        | RunStatus::Committing
+                        | RunStatus::PostJob => ("run.start", format!("Run {short_id} started")),
+                        RunStatus::Failed => unreachable!(),
+                    };
+                    items.push(PipelineTimelineItem {
+                        id: format!("run:{}", snap.run_id),
+                        occurred_at,
+                        category: PipelineTimelineCategory::Run,
+                        action: action.to_owned(),
+                        summary,
+                        actor_display,
+                        actor_role,
+                        run_id: Some(snap.run_id),
+                        schema_change_id: None,
+                        metadata: json!({
+                            "status": snap.status,
+                            "tables_total": snap.tables_total,
+                            "rows_out": snap.rows_out,
+                        }),
+                    });
+                }
+            }
+        }
+
+        // Apply time-range filters.
+        if params.from.is_some() || params.to.is_some() {
+            items.retain(|item| {
+                params.from.is_none_or(|from| item.occurred_at >= from)
+                    && params.to.is_none_or(|to| item.occurred_at <= to)
+            });
+        }
+
+        // Sort newest-first with deterministic tie-breaker on id.
+        items.sort_by(|a, b| {
+            b.occurred_at
+                .cmp(&a.occurred_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+
+        let total_usize = items.len();
+        let start = offset.min(total_usize);
+        let end = start.saturating_add(effective_limit).min(total_usize);
+        let page = items[start..end].to_vec();
+        let has_more = end < total_usize;
+
+        Ok(PipelineTimelineResponse {
+            pipeline_id,
+            items: page,
+            total: u64::try_from(total_usize).unwrap_or(u64::MAX),
+            limit: u64::try_from(effective_limit).unwrap_or(u64::MAX),
+            offset: u64::try_from(offset).unwrap_or(u64::MAX),
+            has_more,
+        })
+    }
+
     async fn start_run(
         &self,
         actor: &AuthUser,
@@ -15732,186 +16410,225 @@ impl MetadataStore for InMemoryStore {
             now,
         );
 
-        let mut guard = self.write()?;
-        let (retry_initial_delay_secs, retry_max_delay_secs, retry_backoff_multiplier) = {
-            let run_id_for_policy = guard.partitions.get(&partition_row_id).map(|p| p.run_id);
-            run_id_for_policy
-                .and_then(|rid| guard.runs.get(&rid))
-                .and_then(|run| run.pipeline_id)
-                .and_then(|pid| guard.pipelines.get(&pid))
-                .map_or(
-                    (
-                        DEFAULT_RETRY_INITIAL_DELAY_SECS,
-                        DEFAULT_RETRY_MAX_DELAY_SECS,
-                        DEFAULT_RETRY_BACKOFF_MULTIPLIER,
-                    ),
-                    |p| {
+        let auto_disabled_audit_permit = self.reserve_audit_slot().await?;
+        let mut auto_disabled_audit_rx = None;
+
+        let outcome = {
+            let mut guard = self.write()?;
+            let (retry_initial_delay_secs, retry_max_delay_secs, retry_backoff_multiplier) = {
+                let run_id_for_policy = guard.partitions.get(&partition_row_id).map(|p| p.run_id);
+                run_id_for_policy
+                    .and_then(|rid| guard.runs.get(&rid))
+                    .and_then(|run| run.pipeline_id)
+                    .and_then(|pid| guard.pipelines.get(&pid))
+                    .map_or(
                         (
-                            p.retry_initial_delay_secs,
-                            p.retry_max_delay_secs,
-                            p.retry_backoff_multiplier,
-                        )
-                    },
-                )
-        };
-        let (
-            run_id,
-            old_exp,
-            new_status,
-            next_attempt_at,
-            terminal_failure,
-            safe_error_kind,
-            updated,
-        ) = {
-            let part =
-                guard
-                    .partitions
-                    .get_mut(&partition_row_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "run_partition",
-                        id: partition_row_id.to_string(),
-                    })?;
-            if part.status != PartitionStatus::Leased
-                || part.lease_owner.as_deref() != Some(req.worker_id.as_str())
-            {
-                return Err(ServerError::Conflict(
-                    "partition lease is not owned by this worker".to_owned(),
-                ));
-            }
-            let old_exp = part.lease_expires_at;
-            let can_retry = req.retryable && part.attempts < part.max_attempts;
-            let (new_status, scheduled_next_attempt) = if can_retry {
-                let delay_secs = compute_retry_backoff_secs(
-                    part.attempts,
-                    retry_initial_delay_secs,
-                    retry_max_delay_secs,
-                    retry_backoff_multiplier,
-                    partition_row_id,
-                    now,
-                );
-                (
-                    PartitionStatus::Pending,
-                    Some(now + SignedDuration::from_secs(delay_secs)),
-                )
-            } else {
-                (PartitionStatus::Failed, None)
+                            DEFAULT_RETRY_INITIAL_DELAY_SECS,
+                            DEFAULT_RETRY_MAX_DELAY_SECS,
+                            DEFAULT_RETRY_BACKOFF_MULTIPLIER,
+                        ),
+                        |p| {
+                            (
+                                p.retry_initial_delay_secs,
+                                p.retry_max_delay_secs,
+                                p.retry_backoff_multiplier,
+                            )
+                        },
+                    )
             };
-            part.status = new_status;
-            part.lease_owner = None;
-            part.lease_expires_at = None;
-            part.next_attempt_at = scheduled_next_attempt;
-            let safe_kind = crate::store::sanitize_error_detail(&req.error_kind);
-            part.error_kind = Some(req.error_kind);
-            part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
-            if !can_retry {
-                part.next_attempt_at = None;
-                part.finished_at.get_or_insert(now);
-            }
-            (
-                part.run_id,
+            let (
+                run_id,
                 old_exp,
                 new_status,
-                scheduled_next_attempt,
-                !can_retry,
-                safe_kind,
-                part.clone(),
-            )
+                next_attempt_at,
+                terminal_failure,
+                safe_error_kind,
+                updated,
+            ) = {
+                let part =
+                    guard
+                        .partitions
+                        .get_mut(&partition_row_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "run_partition",
+                            id: partition_row_id.to_string(),
+                        })?;
+                if part.status != PartitionStatus::Leased
+                    || part.lease_owner.as_deref() != Some(req.worker_id.as_str())
+                {
+                    return Err(ServerError::Conflict(
+                        "partition lease is not owned by this worker".to_owned(),
+                    ));
+                }
+                let old_exp = part.lease_expires_at;
+                let can_retry = req.retryable && part.attempts < part.max_attempts;
+                let (new_status, scheduled_next_attempt) = if can_retry {
+                    let delay_secs = compute_retry_backoff_secs(
+                        part.attempts,
+                        retry_initial_delay_secs,
+                        retry_max_delay_secs,
+                        retry_backoff_multiplier,
+                        partition_row_id,
+                        now,
+                    );
+                    (
+                        PartitionStatus::Pending,
+                        Some(now + SignedDuration::from_secs(delay_secs)),
+                    )
+                } else {
+                    (PartitionStatus::Failed, None)
+                };
+                part.status = new_status;
+                part.lease_owner = None;
+                part.lease_expires_at = None;
+                part.next_attempt_at = scheduled_next_attempt;
+                let safe_kind = crate::store::sanitize_error_detail(&req.error_kind);
+                part.error_kind = Some(req.error_kind);
+                part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
+                if !can_retry {
+                    part.next_attempt_at = None;
+                    part.finished_at.get_or_insert(now);
+                }
+                (
+                    part.run_id,
+                    old_exp,
+                    new_status,
+                    scheduled_next_attempt,
+                    !can_retry,
+                    safe_kind,
+                    part.clone(),
+                )
+            };
+
+            guard.record_partition_status_transition(
+                run_id,
+                Some(PartitionStatus::Leased),
+                new_status,
+            );
+            if let Some(exp) = old_exp {
+                guard.lease_expiries.remove(&(exp, partition_row_id));
+            }
+
+            let mut pipeline_alert = None;
+
+            if terminal_failure {
+                let transitioned_pipeline_id = if let Some(run) = guard.runs.get_mut(&run_id) {
+                    let already_failed = run.status == RunStatus::Failed;
+                    run.finished_at = Some(now);
+                    if already_failed {
+                        None
+                    } else {
+                        run.pipeline_id
+                    }
+                } else {
+                    None
+                };
+                guard.set_run_status(run_id, RunStatus::Failed);
+                guard.deactivate_run_indexes(run_id);
+
+                if let Some(pid) = transitioned_pipeline_id {
+                    pipeline_alert = guard
+                        .mutate_pipeline(pid, |pipeline| {
+                            let mut alert = None;
+                            if pipeline.consecutive_failures == 0
+                                || pipeline.first_failure_at.is_none()
+                            {
+                                pipeline.first_failure_at = Some(now);
+                            }
+                            pipeline.consecutive_failures =
+                                pipeline.consecutive_failures.saturating_add(1);
+
+                            if pipeline.schedule_cron.is_some()
+                                && pipeline.schedule_enabled
+                                && let Some(first_at) = pipeline.first_failure_at
+                            {
+                                let elapsed_secs =
+                                    now.as_second().saturating_sub(first_at.as_second());
+                                let mut auto_disabled = false;
+
+                                if let Some(disable_count) = pipeline.failure_auto_disable_count {
+                                    let required_secs =
+                                        i64::from(pipeline.failure_auto_disable_window_hours)
+                                            .saturating_mul(3600);
+                                    if pipeline.consecutive_failures >= disable_count
+                                        && elapsed_secs >= required_secs
+                                    {
+                                        pipeline.schedule_enabled = false;
+                                        pipeline.next_run_at = None;
+                                        pipeline.auto_disabled_at = Some(now);
+                                        pipeline.auto_disable_reason =
+                                            Some(format_auto_disable_reason(
+                                                pipeline.consecutive_failures,
+                                                pipeline.failure_auto_disable_window_hours,
+                                                &safe_error_kind,
+                                            ));
+                                        auto_disabled = true;
+                                        alert = Some(PipelineFailureAlert::AutoDisabled {
+                                            pipeline: pipeline.clone(),
+                                        });
+                                    }
+                                }
+
+                                if !auto_disabled
+                                    && pipeline.failure_warning_sent_at.is_none()
+                                    && let Some(warn_count) = pipeline.failure_warning_count
+                                {
+                                    let required_secs =
+                                        i64::from(pipeline.failure_warning_window_hours)
+                                            .saturating_mul(3600);
+                                    if pipeline.consecutive_failures >= warn_count
+                                        && elapsed_secs >= required_secs
+                                    {
+                                        pipeline.failure_warning_sent_at = Some(now);
+                                        alert = Some(PipelineFailureAlert::Warning {
+                                            pipeline: pipeline.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                            alert
+                        })
+                        .flatten();
+
+                    if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) =
+                        pipeline_alert
+                    {
+                        auto_disabled_audit_rx =
+                            Some(auto_disabled_audit_permit.enqueue(AuditEvent {
+                                actor_id: None,
+                                actor_role: "system:scheduler".to_owned(),
+                                action: "pipeline.schedule.auto_disabled".to_owned(),
+                                resource_kind: "pipeline".to_owned(),
+                                resource_id: pid.to_string(),
+                                metadata: json!({
+                                    "pipeline_id": pid,
+                                    "name": pipeline.name,
+                                    "run_id": run_id,
+                                    "consecutive_failures": pipeline.consecutive_failures,
+                                    "window_hours": pipeline.failure_auto_disable_window_hours,
+                                    "error_kind": safe_error_kind,
+                                    "reason": pipeline.auto_disable_reason,
+                                }),
+                            }));
+                    }
+                }
+            } else if guard.is_run_active(run_id)
+                && let Some(next_at) = next_attempt_at
+            {
+                guard.delayed_retries.insert((next_at, partition_row_id));
+            }
+
+            FailPartitionOutcome {
+                partition: updated,
+                pipeline_alert,
+            }
         };
 
-        guard.record_partition_status_transition(run_id, Some(PartitionStatus::Leased), new_status);
-        if let Some(exp) = old_exp {
-            guard.lease_expiries.remove(&(exp, partition_row_id));
+        if let Some(audit_rx) = auto_disabled_audit_rx {
+            await_audit_entry(audit_rx).await?;
         }
 
-        let mut pipeline_alert = None;
-
-        if terminal_failure {
-            let transitioned_pipeline_id = if let Some(run) = guard.runs.get_mut(&run_id) {
-                let already_failed = run.status == RunStatus::Failed;
-                run.finished_at = Some(now);
-                if already_failed {
-                    None
-                } else {
-                    run.pipeline_id
-                }
-            } else {
-                None
-            };
-            guard.set_run_status(run_id, RunStatus::Failed);
-            guard.deactivate_run_indexes(run_id);
-
-            if let Some(pid) = transitioned_pipeline_id {
-                pipeline_alert = guard
-                    .mutate_pipeline(pid, |pipeline| {
-                        let mut alert = None;
-                        if pipeline.consecutive_failures == 0 || pipeline.first_failure_at.is_none()
-                        {
-                            pipeline.first_failure_at = Some(now);
-                        }
-                        pipeline.consecutive_failures =
-                            pipeline.consecutive_failures.saturating_add(1);
-
-                        if pipeline.schedule_cron.is_some()
-                            && pipeline.schedule_enabled
-                            && let Some(first_at) = pipeline.first_failure_at
-                        {
-                            let elapsed_secs = now.as_second().saturating_sub(first_at.as_second());
-                            let mut auto_disabled = false;
-
-                            if let Some(disable_count) = pipeline.failure_auto_disable_count {
-                                let required_secs =
-                                    i64::from(pipeline.failure_auto_disable_window_hours)
-                                        .saturating_mul(3600);
-                                if pipeline.consecutive_failures >= disable_count
-                                    && elapsed_secs >= required_secs
-                                {
-                                    pipeline.schedule_enabled = false;
-                                    pipeline.next_run_at = None;
-                                    pipeline.auto_disabled_at = Some(now);
-                                    pipeline.auto_disable_reason =
-                                        Some(format_auto_disable_reason(
-                                            pipeline.consecutive_failures,
-                                            pipeline.failure_auto_disable_window_hours,
-                                            &safe_error_kind,
-                                        ));
-                                    auto_disabled = true;
-                                    alert = Some(PipelineFailureAlert::AutoDisabled {
-                                        pipeline: pipeline.clone(),
-                                    });
-                                }
-                            }
-
-                            if !auto_disabled
-                                && pipeline.failure_warning_sent_at.is_none()
-                                && let Some(warn_count) = pipeline.failure_warning_count
-                            {
-                                let required_secs =
-                                    i64::from(pipeline.failure_warning_window_hours)
-                                        .saturating_mul(3600);
-                                if pipeline.consecutive_failures >= warn_count
-                                    && elapsed_secs >= required_secs
-                                {
-                                    pipeline.failure_warning_sent_at = Some(now);
-                                    alert = Some(PipelineFailureAlert::Warning {
-                                        pipeline: pipeline.clone(),
-                                    });
-                                }
-                            }
-                        }
-                        alert
-                    })
-                    .flatten();
-            }
-        } else if guard.is_run_active(run_id)
-            && let Some(next_at) = next_attempt_at
-        {
-            guard.delayed_retries.insert((next_at, partition_row_id));
-        }
-
-        Ok(FailPartitionOutcome {
-            partition: updated,
-            pipeline_alert,
-        })
+        Ok(outcome)
     }
 
     async fn push_partition_logs(
@@ -18564,6 +19281,158 @@ fn format_auto_disable_reason(
         format!(
             "Schedule auto-paused after {consecutive_failures} consecutive failures over {window_label} (last error: {kind})."
         )
+    }
+}
+
+fn summarize_pipeline_config_audit(
+    action: &str,
+    metadata: &serde_json::Value,
+) -> (String, serde_json::Value) {
+    let mut safe = serde_json::Map::new();
+    match action {
+        "pipeline.create" => {
+            let name = metadata
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("pipeline");
+            let policy_ver = metadata
+                .get("policy_version")
+                .and_then(serde_json::Value::as_u64);
+            safe.insert("name".to_owned(), json!(name));
+            if let Some(v) = policy_ver {
+                safe.insert("policy_version".to_owned(), json!(v));
+            }
+            if let Some(cron) = metadata
+                .get("schedule_cron")
+                .and_then(serde_json::Value::as_str)
+            {
+                safe.insert("schedule_cron".to_owned(), json!(cron));
+            }
+            let summary = match policy_ver {
+                Some(v) => format!("Pipeline {name} created (policy v{v})"),
+                None => format!("Pipeline {name} created"),
+            };
+            (summary, serde_json::Value::Object(safe))
+        }
+        "pipeline.clone" => {
+            let name = metadata
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("pipeline");
+            safe.insert("name".to_owned(), json!(name));
+            (
+                format!("Pipeline {name} cloned"),
+                serde_json::Value::Object(safe),
+            )
+        }
+        "pipeline.update" => {
+            let name = metadata.get("name").and_then(serde_json::Value::as_str);
+            if let Some(n) = name {
+                safe.insert("name".to_owned(), json!(n));
+            }
+            if let Some(v) = metadata
+                .get("policy_version")
+                .and_then(serde_json::Value::as_u64)
+            {
+                safe.insert("policy_version".to_owned(), json!(v));
+            }
+            if let Some(dp) = metadata
+                .get("drift_policy")
+                .and_then(serde_json::Value::as_str)
+            {
+                safe.insert("drift_policy".to_owned(), json!(dp));
+            }
+            let summary = match name {
+                Some(n) => format!("Pipeline configuration updated for {n}"),
+                None => "Pipeline configuration updated".to_owned(),
+            };
+            (summary, serde_json::Value::Object(safe))
+        }
+        "pipeline.schedule.update" => {
+            let cron = metadata
+                .get("schedule_cron")
+                .and_then(serde_json::Value::as_str);
+            let tz = metadata
+                .get("schedule_timezone")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("UTC");
+            let enabled = metadata
+                .get("schedule_enabled")
+                .and_then(serde_json::Value::as_bool);
+            if let Some(c) = cron {
+                safe.insert("schedule_cron".to_owned(), json!(c));
+            }
+            safe.insert("schedule_timezone".to_owned(), json!(tz));
+            if let Some(en) = enabled {
+                safe.insert("schedule_enabled".to_owned(), json!(en));
+            }
+            let summary = match (cron, enabled) {
+                (Some(c), Some(true)) => format!("Schedule updated to {c} ({tz})"),
+                (Some(c), Some(false)) => format!("Schedule paused ({c} {tz})"),
+                (Some(c), None) => format!("Schedule updated to {c} ({tz})"),
+                (None, _) => "Schedule cleared".to_owned(),
+            };
+            (summary, serde_json::Value::Object(safe))
+        }
+        "pipeline.schedule.deferred" => {
+            let reason = metadata
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("pre-run freshness discovery");
+            safe.insert("reason".to_owned(), json!(reason));
+            (
+                format!("Scheduled run deferred ({reason})"),
+                serde_json::Value::Object(safe),
+            )
+        }
+        "pipeline.schedule.skipped" => {
+            let reason = metadata
+                .get("reason")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("schedule gate");
+            safe.insert("reason".to_owned(), json!(reason));
+            (
+                format!("Scheduled run skipped ({reason})"),
+                serde_json::Value::Object(safe),
+            )
+        }
+        "pipeline.post_job_script.create" => {
+            let script = metadata
+                .get("script_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("script");
+            safe.insert("script_name".to_owned(), json!(script));
+            (
+                format!("Post-job script {script} added"),
+                serde_json::Value::Object(safe),
+            )
+        }
+        "pipeline.post_job_script.update" => {
+            let script = metadata
+                .get("script_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("script");
+            safe.insert("script_name".to_owned(), json!(script));
+            (
+                format!("Post-job script {script} updated"),
+                serde_json::Value::Object(safe),
+            )
+        }
+        "pipeline.post_job_script.delete" => {
+            let script = metadata
+                .get("script_name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("script");
+            safe.insert("script_name".to_owned(), json!(script));
+            (
+                format!("Post-job script {script} removed"),
+                serde_json::Value::Object(safe),
+            )
+        }
+        _ => (
+            format!("Pipeline event: {action}"),
+            serde_json::Value::Object(safe),
+        ),
     }
 }
 

@@ -56,21 +56,22 @@ use crate::models::{
     LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutOtherSessionsResponse,
     LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
     PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
-    PipelineSyncSummaryResponse, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ResetPasswordRequest,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
-    RunLogsResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
-    TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    PipelineSyncSummaryResponse, PipelineTimelineCategory, PipelineTimelineResponse, Policy,
+    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus,
+    ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, ResetPasswordRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionResponse, RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
+    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SystemStatusResponse, TestConnectionRequest, TestSinkRequest, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
     WorkerStatus, WorkspaceSmtpSettings,
 };
@@ -88,9 +89,10 @@ use crate::sample_dataset::{SAMPLE_CONNECTION_ID, SAMPLE_SINK_ID};
 use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
     AuditListParams, AuditSortOrder, MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, RunListParams, RunLogListParams,
-    SchemaChangeListParams, SessionClientMetadata, extract_secret_target_binding,
-    extract_tls_client_secret_id, parse_ssh_tunnel_config, validate_password_strength,
+    MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams, PipelineTimelineParams,
+    RunListParams, RunLogListParams, SchemaChangeListParams, SessionClientMetadata,
+    extract_secret_target_binding, extract_tls_client_secret_id, parse_ssh_tunnel_config,
+    validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -652,6 +654,7 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/pipelines/{id}/sync-summary",
             get(get_pipeline_sync_summary),
         )
+        .route("/api/pipelines/{id}/timeline", get(get_pipeline_timeline))
         .route("/api/pipelines/{id}/runs", post(start_run))
         .route("/api/runs", get(list_runs))
         .route("/api/runs/{id}", get(get_run))
@@ -3419,6 +3422,66 @@ async fn get_pipeline_sync_summary(
         state
             .store
             .get_pipeline_sync_summary(pipeline_id, query.limit)
+            .await?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PipelineTimelineQuery {
+    event_types: Option<String>,
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+async fn get_pipeline_timeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<PipelineTimelineQuery>,
+) -> Result<Json<PipelineTimelineResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let event_types = match query.event_types.as_deref() {
+        None => None,
+        Some(raw) => {
+            let mut parsed = Vec::new();
+            for token in raw.split(',') {
+                let trimmed = token.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let category =
+                    PipelineTimelineCategory::parse_query_token(trimmed).ok_or_else(|| {
+                        ServerError::BadRequest(format!(
+                            "unsupported timeline event_type `{trimmed}`; expected one of `run`, `config_schedule`, `auto_pause`, `schema_change`"
+                        ))
+                    })?;
+                if !parsed.contains(&category) {
+                    parsed.push(category);
+                }
+            }
+            if parsed.is_empty() {
+                None
+            } else {
+                Some(parsed)
+            }
+        }
+    };
+    Ok(Json(
+        state
+            .store
+            .get_pipeline_timeline(
+                pipeline_id,
+                PipelineTimelineParams {
+                    event_types,
+                    from: query.from,
+                    to: query.to,
+                    limit: query.limit,
+                    offset: query.offset,
+                },
+            )
             .await?,
     ))
 }

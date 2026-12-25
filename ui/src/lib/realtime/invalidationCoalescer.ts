@@ -106,6 +106,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         opTarget(['schema-changes']),
         opTarget(['snapshots']),
         opTarget(['connections'], { exact: true }),
+        opTarget(['pipeline-timeline']),
         auditTarget(),
       ];
     case 'catalog_doc_updated':
@@ -182,19 +183,25 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'pipeline_created':
     case 'pipeline_updated':
     case 'pipeline_failure_warning':
-    case 'pipeline_auto_disabled':
+    case 'pipeline_auto_disabled': {
+      const timelineKey = event.resource_id
+        ? (['pipeline-timeline', event.resource_id] as const)
+        : (['pipeline-timeline'] as const);
       return [
         opTarget(['pipelines']),
         opTarget(['connections'], { exact: true }),
         opTarget(['sinks']),
+        opTarget(timelineKey, { immediate: event.kind === 'pipeline_auto_disabled' }),
         auditTarget(),
       ];
+    }
     case 'pipeline_deleted':
       return [
         opTarget(['pipelines']),
         opTarget(['connections'], { exact: true }),
         opTarget(['sinks']),
         opTarget(['runs', 'list']),
+        opTarget(['pipeline-timeline']),
         auditTarget(),
       ];
     case 'run_started':
@@ -202,11 +209,15 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       const syncSummaryKey = event.parent_id
         ? (['pipeline-sync-summary', event.parent_id] as const)
         : (['pipeline-sync-summary'] as const);
+      const timelineKey = event.parent_id
+        ? (['pipeline-timeline', event.parent_id] as const)
+        : (['pipeline-timeline'] as const);
       return [
         opTarget(['runs', event.resource_id], { exact: true }),
         opTarget(['runs', event.resource_id, 'logs']),
         opTarget(['runs', 'list']),
         opTarget(syncSummaryKey),
+        opTarget(timelineKey),
         auditTarget(),
       ];
     }
@@ -216,10 +227,14 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       const syncSummaryKey = event.parent_id
         ? (['pipeline-sync-summary', event.parent_id] as const)
         : (['pipeline-sync-summary'] as const);
+      const timelineKey = event.parent_id
+        ? (['pipeline-timeline', event.parent_id] as const)
+        : (['pipeline-timeline'] as const);
       return [
         opTarget(['runs', event.resource_id], { exact: false, immediate: true }),
         opTarget(['runs', 'list'], { immediate: true }),
         opTarget(syncSummaryKey, { immediate: true }),
+        opTarget(timelineKey, { immediate: true }),
         auditTarget(true),
       ];
     }

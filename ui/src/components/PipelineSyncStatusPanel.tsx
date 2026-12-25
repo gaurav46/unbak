@@ -1,7 +1,24 @@
-import { useId, useState, type KeyboardEvent } from 'react';
-import { Activity, RefreshCw } from 'lucide-react';
-import { isRunActive, usePipelineSyncSummary } from '../api/hooks';
-import type { PipelineSyncRunPoint, PipelineTableFreshness, TableSyncStatus } from '../api/types';
+import { useId, useMemo, useState, type KeyboardEvent } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  CheckCircle2,
+  Clock,
+  GitBranch,
+  PauseCircle,
+  PlayCircle,
+  RefreshCw,
+  SlidersHorizontal,
+  XCircle,
+} from 'lucide-react';
+import { isRunActive, usePipelineSyncSummary, usePipelineTimeline } from '../api/hooks';
+import type {
+  PipelineSyncRunPoint,
+  PipelineTableFreshness,
+  PipelineTimelineCategory,
+  PipelineTimelineItem,
+  TableSyncStatus,
+} from '../api/types';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import type { RealtimeConnectionState } from '../lib/realtime/types';
 import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
@@ -235,40 +252,541 @@ function handleBarKeyDown(
   }
 }
 
+type PanelTab = 'sync_status' | 'timeline';
+type TimelineTimeframe = '24h' | '7d' | '30d' | 'all';
+
+const TIMELINE_PAGE_SIZE = 25;
+
+const TIMELINE_CATEGORY_CHIPS: readonly {
+  key: 'all' | PipelineTimelineCategory;
+  label: string;
+  value: PipelineTimelineCategory | null;
+}[] = [
+  { key: 'all', label: 'All', value: null },
+  { key: 'run', label: 'Runs', value: 'run' },
+  { key: 'config_schedule', label: 'Config & Schedule', value: 'config_schedule' },
+  { key: 'auto_pause', label: 'Auto-Pause', value: 'auto_pause' },
+  { key: 'schema_change', label: 'Schema Changes', value: 'schema_change' },
+];
+
+const TIMELINE_TIMEFRAME_OPTIONS: readonly {
+  value: TimelineTimeframe;
+  label: string;
+  durationMs: number | null;
+}[] = [
+  { value: '24h', label: 'Last 24h', durationMs: 24 * 60 * 60 * 1000 },
+  { value: '7d', label: 'Last 7d', durationMs: 7 * 24 * 60 * 60 * 1000 },
+  { value: '30d', label: 'Last 30d', durationMs: 30 * 24 * 60 * 60 * 1000 },
+  { value: 'all', label: 'All time', durationMs: null },
+];
+
+function formatTimelineActor(actorDisplay: string, actorRole: string | null | undefined): string {
+  const display = actorDisplay.trim() || 'System';
+  if (!actorRole) return display;
+  const trimmedRole = actorRole.trim();
+  if (!trimmedRole) return display;
+  if (trimmedRole === 'system:scheduler') {
+    return display.toLowerCase() === 'system' ? 'Scheduler (System)' : `${display} (Scheduler)`;
+  }
+  if (trimmedRole.startsWith('system:')) {
+    const suffix = trimmedRole.slice('system:'.length).replace(/[_-]+/g, ' ').trim();
+    if (!suffix || display.toLowerCase() === 'system') return 'System';
+    return `${display} (${suffix.charAt(0).toUpperCase() + suffix.slice(1)})`;
+  }
+  const formattedRole = trimmedRole
+    .replace(/[_-]+/g, ' ')
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  if (display.toLowerCase() === formattedRole.toLowerCase()) return display;
+  return `${display} (${formattedRole})`;
+}
+
+function formatTimelineTimestamp(iso: string, nowMs: number): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  const hh = String(date.getUTCHours()).padStart(2, '0');
+  const mm = String(date.getUTCMinutes()).padStart(2, '0');
+  const utcTime = `${hh}:${mm} UTC`;
+
+  const nowDate = new Date(nowMs);
+  const startOfTodayUtc = Date.UTC(
+    nowDate.getUTCFullYear(),
+    nowDate.getUTCMonth(),
+    nowDate.getUTCDate(),
+  );
+  const startOfEventUtc = Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate());
+  const dayDiff = Math.round((startOfTodayUtc - startOfEventUtc) / (24 * 60 * 60 * 1000));
+  if (dayDiff === 0) return `Today ${utcTime}`;
+  if (dayDiff === 1) return `Yesterday ${utcTime}`;
+  return `${SHORT_MONTHS[date.getUTCMonth()]} ${date.getUTCDate()}, ${utcTime}`;
+}
+
+function getTimelineEventVisual(item: PipelineTimelineItem): {
+  icon: typeof PauseCircle;
+  circleClass: string;
+} {
+  switch (item.category) {
+    case 'auto_pause':
+      return {
+        icon: PauseCircle,
+        circleClass: 'border-rose-200 bg-rose-50 text-rose-700',
+      };
+    case 'schema_change':
+      return {
+        icon: GitBranch,
+        circleClass: 'border-amber-200 bg-amber-50 text-amber-700',
+      };
+    case 'config_schedule':
+      return {
+        icon: SlidersHorizontal,
+        circleClass: 'border-indigo-200 bg-indigo-50 text-indigo-700',
+      };
+    case 'run':
+    default: {
+      if (item.action === 'run.failed') {
+        return {
+          icon: XCircle,
+          circleClass: 'border-rose-200 bg-rose-50 text-rose-700',
+        };
+      }
+      if (item.action === 'run.aborted') {
+        return {
+          icon: AlertTriangle,
+          circleClass: 'border-amber-200 bg-amber-50 text-amber-700',
+        };
+      }
+      if (item.action === 'run.committed') {
+        return {
+          icon: CheckCircle2,
+          circleClass: 'border-emerald-200 bg-emerald-50 text-emerald-700',
+        };
+      }
+      return {
+        icon: PlayCircle,
+        circleClass: 'border-indigo-200 bg-indigo-50 text-indigo-700',
+      };
+    }
+  }
+}
+
 export function PipelineSyncStatusPanel({
   pipelineId,
   pipelineName,
   selectedRunId,
   onSelectRun,
 }: PipelineSyncStatusPanelProps) {
+  const [activeTab, setActiveTab] = useState<PanelTab>('sync_status');
+  const [selectedCategory, setSelectedCategory] = useState<PipelineTimelineCategory | null>(null);
+  const [timeframe, setTimeframe] = useState<TimelineTimeframe>('7d');
+  const [timeframeAnchorMs, setTimeframeAnchorMs] = useState<number>(() => Date.now());
+  const [timelineOffset, setTimelineOffset] = useState(0);
+
   const summaryQuery = usePipelineSyncSummary(pipelineId, { enabled: true, limit: 8 });
+  const timelineFrom = useMemo(() => {
+    const option = TIMELINE_TIMEFRAME_OPTIONS.find((opt) => opt.value === timeframe);
+    if (!option || option.durationMs === null) return undefined;
+    return new Date(timeframeAnchorMs - option.durationMs).toISOString();
+  }, [timeframe, timeframeAnchorMs]);
+
+  const timelineQuery = usePipelineTimeline(
+    pipelineId,
+    {
+      event_types: selectedCategory ? [selectedCategory] : undefined,
+      from: timelineFrom,
+      limit: TIMELINE_PAGE_SIZE,
+      offset: timelineOffset,
+    },
+    { enabled: activeTab === 'timeline' },
+  );
+
   const connectionState = useRealtimeConnectionState();
-  const liveNowMs = useLiveClock(summaryQuery.dataUpdatedAt > 0, 1_000);
+  const activeUpdatedAt =
+    activeTab === 'timeline' ? timelineQuery.dataUpdatedAt : summaryQuery.dataUpdatedAt;
+  const activeIsFetching =
+    activeTab === 'timeline' ? timelineQuery.isFetching : summaryQuery.isFetching;
+  const liveNowMs = useLiveClock(activeUpdatedAt > 0, 1_000);
   const [hoveredStreamsIndex, setHoveredStreamsIndex] = useState<number | null>(null);
   const [hoveredRowsIndex, setHoveredRowsIndex] = useState<number | null>(null);
   const patternBaseId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const failedHatchPatternId = `rows-failed-hatch-${patternBaseId}`;
+  const syncTabId = `pipeline-sync-tab-${patternBaseId}`;
+  const timelineTabId = `pipeline-timeline-tab-${patternBaseId}`;
+  const syncPanelId = `pipeline-sync-tabpanel-${patternBaseId}`;
+  const timelinePanelId = `pipeline-timeline-tabpanel-${patternBaseId}`;
 
   const handleManualRefresh = () => {
     refreshLiveClock(1_000);
-    void summaryQuery.refetch();
+    if (activeTab === 'timeline') {
+      setTimeframeAnchorMs(Date.now());
+      void timelineQuery.refetch();
+    } else {
+      void summaryQuery.refetch();
+    }
   };
+
+  const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      e.preventDefault();
+      setActiveTab((prev) => (prev === 'sync_status' ? 'timeline' : 'sync_status'));
+    }
+  };
+
+  const handleCategoryChange = (category: PipelineTimelineCategory | null) => {
+    setSelectedCategory(category);
+    setTimelineOffset(0);
+  };
+
+  const handleTimeframeChange = (nextTimeframe: TimelineTimeframe) => {
+    setTimeframe(nextTimeframe);
+    setTimeframeAnchorMs(Date.now());
+    setTimelineOffset(0);
+  };
+
+  const summary = summaryQuery.data;
+  const hasActiveRun = summary ? summary.runs.some(isRunActive) : false;
+  const liveMode = getLiveModeMeta(connectionState, hasActiveRun);
+  const effectiveNowMs = Math.max(liveNowMs ?? timeframeAnchorMs, activeUpdatedAt);
+  const updatedAgoLabel =
+    activeUpdatedAt > 0 ? formatUpdatedAgo(activeUpdatedAt, effectiveNowMs) : null;
+
+  const showStatusStrip =
+    activeTab === 'timeline'
+      ? !timelineQuery.isPending && !timelineQuery.isError
+      : !summaryQuery.isPending && !summaryQuery.isError;
+
+  const panelHeader = (
+    <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+      <div
+        role="tablist"
+        aria-label={`Status and history views for ${pipelineName}`}
+        className="flex items-center gap-5 -mb-3"
+      >
+        <button
+          id={syncTabId}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'sync_status'}
+          aria-controls={
+            activeTab === 'sync_status' && !summaryQuery.isPending && !summaryQuery.isError
+              ? syncPanelId
+              : undefined
+          }
+          data-testid={`pipeline-sync-tab-${pipelineId}`}
+          onClick={() => setActiveTab('sync_status')}
+          onKeyDown={handleTabKeyDown}
+          className={`pb-3 text-xs transition-colors border-b-2 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+            activeTab === 'sync_status'
+              ? 'border-indigo-700 font-semibold text-indigo-800'
+              : 'border-transparent font-medium text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          Sync Status
+        </button>
+        <button
+          id={timelineTabId}
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'timeline'}
+          aria-controls={activeTab === 'timeline' ? timelinePanelId : undefined}
+          data-testid={`pipeline-timeline-tab-${pipelineId}`}
+          onClick={() => setActiveTab('timeline')}
+          onKeyDown={handleTabKeyDown}
+          className={`pb-3 text-xs transition-colors border-b-2 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+            activeTab === 'timeline'
+              ? 'border-indigo-700 font-semibold text-indigo-800'
+              : 'border-transparent font-medium text-slate-600 hover:text-slate-900'
+          }`}
+        >
+          Timeline
+        </button>
+      </div>
+
+      {showStatusStrip && (
+        <div
+          data-testid={`pipeline-sync-summary-status-${pipelineId}`}
+          className="flex flex-wrap items-center gap-3"
+        >
+          <div className="flex items-center gap-2 text-xs text-slate-600">
+            <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+              {liveMode.pulse && (
+                <span
+                  className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-60 ${liveMode.dotClass}`}
+                />
+              )}
+              <span className={`relative inline-flex rounded-full h-2 w-2 ${liveMode.dotClass}`} />
+            </span>
+            <span className="font-medium text-slate-700">{liveMode.label}</span>
+            {updatedAgoLabel && (
+              <>
+                <span aria-hidden="true" className="text-slate-400">
+                  ·
+                </span>
+                <span>
+                  Updated{' '}
+                  <span className="tabular-nums font-medium text-slate-800">{updatedAgoLabel}</span>
+                </span>
+              </>
+            )}
+          </div>
+          <button
+            type="button"
+            data-testid={`pipeline-sync-summary-refresh-${pipelineId}`}
+            onClick={handleManualRefresh}
+            disabled={activeIsFetching}
+            aria-busy={activeIsFetching}
+            aria-label={
+              activeIsFetching
+                ? `Refreshing ${activeTab === 'timeline' ? 'timeline' : 'sync summary'} for ${pipelineName}`
+                : `Refresh ${activeTab === 'timeline' ? 'timeline' : 'sync summary'} for ${pipelineName}`
+            }
+            className="inline-flex items-center gap-1.5 rounded-lg border border-outline bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-60 disabled:cursor-not-allowed transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+          >
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${activeIsFetching ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            <span>{activeIsFetching ? 'Refreshing…' : 'Refresh'}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
+  if (activeTab === 'timeline') {
+    const timelineData = timelineQuery.data;
+    const timelineItems = timelineData?.items ?? [];
+    const totalEvents = timelineData?.total ?? 0;
+    const rangeStart = totalEvents === 0 ? 0 : timelineOffset + 1;
+    const rangeEnd = Math.min(timelineOffset + timelineItems.length, totalEvents);
+    const hasActiveFilters = selectedCategory !== null || timeframe !== 'all';
+
+    return (
+      <div
+        data-testid={`pipeline-timeline-panel-${pipelineId}`}
+        className="border-t border-slate-200 pt-4 space-y-4"
+      >
+        {panelHeader}
+
+        <div
+          id={timelinePanelId}
+          role="tabpanel"
+          aria-labelledby={timelineTabId}
+          className="space-y-4"
+        >
+          {/* Filter toolbar: category chips + timeframe selector */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="group"
+              aria-label={`Filter timeline events for ${pipelineName}`}
+              className="flex flex-wrap items-center gap-1.5"
+            >
+              {TIMELINE_CATEGORY_CHIPS.map((chip) => {
+                const isSelected = selectedCategory === chip.value;
+                return (
+                  <button
+                    key={chip.key}
+                    type="button"
+                    aria-pressed={isSelected}
+                    data-testid={`pipeline-timeline-filter-${chip.key}-${pipelineId}`}
+                    onClick={() => handleCategoryChange(chip.value)}
+                    className={`rounded-full border px-3 py-1 text-xs transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
+                      isSelected
+                        ? 'border-indigo-300 bg-indigo-50 font-semibold text-indigo-800'
+                        : 'border-outline bg-white font-medium text-slate-700 hover:bg-slate-50'
+                    }`}
+                  >
+                    {chip.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <label htmlFor={`timeline-timeframe-${patternBaseId}`} className="sr-only">
+                Timeline timeframe
+              </label>
+              <select
+                id={`timeline-timeframe-${patternBaseId}`}
+                aria-label="Timeline timeframe"
+                data-testid={`pipeline-timeline-timeframe-${pipelineId}`}
+                value={timeframe}
+                onChange={(e) => handleTimeframeChange(e.target.value as TimelineTimeframe)}
+                className="rounded-lg border border-outline bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
+                {TIMELINE_TIMEFRAME_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          </div>
+
+          {timelineQuery.isPending ? (
+            <LoadingStatus
+              testId={`pipeline-timeline-loading-${pipelineId}`}
+              className="py-6 text-xs text-slate-600 flex items-center gap-2"
+            >
+              <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-700" aria-hidden="true" />
+              <span>Loading timeline for {pipelineName}…</span>
+            </LoadingStatus>
+          ) : timelineQuery.isError ? (
+            <QueryErrorBanner
+              title="Unable to load pipeline timeline."
+              error={timelineQuery.error}
+              onRetry={() => void timelineQuery.refetch()}
+              isRetrying={timelineQuery.isFetching}
+              testId={`pipeline-timeline-error-${pipelineId}`}
+            />
+          ) : timelineItems.length === 0 ? (
+            <div
+              data-testid={`pipeline-timeline-empty-${pipelineId}`}
+              className="rounded-lg border border-dashed border-outline bg-slate-50/60 px-4 py-8 text-center space-y-2"
+            >
+              <div className="mx-auto flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-slate-500">
+                <Clock className="h-4 w-4" aria-hidden="true" />
+              </div>
+              <p className="text-sm font-semibold text-slate-900">
+                {hasActiveFilters ? 'No matching timeline events' : 'No timeline events yet'}
+              </p>
+              <p className="text-xs text-slate-600 max-w-md mx-auto">
+                {hasActiveFilters
+                  ? 'Try widening the timeframe or selecting a different event category.'
+                  : `Runs, schedule updates, auto-pauses, and schema changes for ${pipelineName} will appear here.`}
+              </p>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedCategory(null);
+                    setTimeframe('all');
+                    setTimelineOffset(0);
+                  }}
+                  className="inline-flex items-center rounded-lg border border-outline bg-white px-3 py-1 text-xs font-medium text-indigo-800 hover:bg-slate-50 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                >
+                  Show all events
+                </button>
+              )}
+            </div>
+          ) : (
+            <>
+              {/* Vertical connector-rail event feed */}
+              <ol aria-label={`Timeline events for ${pipelineName}`} className="relative space-y-0">
+                {timelineItems.map((item, idx) => {
+                  const visual = getTimelineEventVisual(item);
+                  const Icon = visual.icon;
+                  const isLast = idx === timelineItems.length - 1;
+                  const actorLabel = formatTimelineActor(item.actor_display, item.actor_role);
+                  const timeLabel = formatTimelineTimestamp(item.occurred_at, effectiveNowMs);
+
+                  return (
+                    <li
+                      key={item.id}
+                      data-testid={`timeline-item-${item.id}`}
+                      className="relative flex items-start justify-between gap-4 pb-5 last:pb-1"
+                    >
+                      {!isLast && (
+                        <span
+                          aria-hidden="true"
+                          className="absolute left-4 top-8 bottom-0 w-px bg-slate-200"
+                        />
+                      )}
+                      <div className="flex items-start gap-3 min-w-0">
+                        <span
+                          aria-hidden="true"
+                          className={`relative z-10 flex h-8 w-8 shrink-0 items-center justify-center rounded-full border ${visual.circleClass}`}
+                        >
+                          <Icon className="h-4 w-4" />
+                        </span>
+                        <div className="min-w-0 pt-0.5 space-y-0.5">
+                          <p className="text-sm font-medium text-slate-900 wrap-break-word">
+                            {item.summary}
+                          </p>
+                          <p className="text-xs text-slate-600 flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
+                            <span>{actorLabel}</span>
+                            <span aria-hidden="true" className="text-slate-400">
+                              ·
+                            </span>
+                            <time dateTime={item.occurred_at} title={item.occurred_at}>
+                              {timeLabel}
+                            </time>
+                          </p>
+                        </div>
+                      </div>
+
+                      {item.run_id && (
+                        <button
+                          type="button"
+                          data-testid={`timeline-view-run-${item.id}`}
+                          onClick={() => onSelectRun(item.run_id!)}
+                          aria-label={`View run ${formatShortRunId(item.run_id)}`}
+                          className="shrink-0 pt-1 text-xs font-semibold text-indigo-800 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
+                        >
+                          View run
+                        </button>
+                      )}
+                    </li>
+                  );
+                })}
+              </ol>
+
+              {/* Pagination footer */}
+              <div
+                data-testid={`pipeline-timeline-pagination-${pipelineId}`}
+                className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-3"
+              >
+                <p className="text-xs text-slate-600 tabular-nums">
+                  Showing {rangeStart}–{rangeEnd} of {totalEvents}{' '}
+                  {totalEvents === 1 ? 'event' : 'events'}
+                </p>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    data-testid={`pipeline-timeline-prev-${pipelineId}`}
+                    disabled={timelineOffset === 0 || timelineQuery.isFetching}
+                    onClick={() =>
+                      setTimelineOffset((cur) => Math.max(0, cur - TIMELINE_PAGE_SIZE))
+                    }
+                    className="rounded-lg border border-outline bg-white px-3 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    data-testid={`pipeline-timeline-next-${pipelineId}`}
+                    disabled={!timelineData?.has_more || timelineQuery.isFetching}
+                    onClick={() => setTimelineOffset((cur) => cur + TIMELINE_PAGE_SIZE)}
+                    className="rounded-lg border border-outline bg-white px-3 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 disabled:cursor-not-allowed transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                  >
+                    Next
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
 
   if (summaryQuery.isPending) {
     return (
-      <LoadingStatus
-        testId={`pipeline-sync-summary-loading-${pipelineId}`}
-        className="border-t border-slate-200 pt-4 text-xs text-slate-600 flex items-center gap-2"
-      >
-        <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-700" aria-hidden="true" />
-        <span>Loading sync summary for {pipelineName}…</span>
-      </LoadingStatus>
+      <div className="border-t border-slate-200 pt-4 space-y-4">
+        {panelHeader}
+        <LoadingStatus
+          testId={`pipeline-sync-summary-loading-${pipelineId}`}
+          className="text-xs text-slate-600 flex items-center gap-2"
+        >
+          <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-700" aria-hidden="true" />
+          <span>Loading sync summary for {pipelineName}…</span>
+        </LoadingStatus>
+      </div>
     );
   }
 
   if (summaryQuery.isError) {
     return (
-      <div className="border-t border-slate-200 pt-4">
+      <div className="border-t border-slate-200 pt-4 space-y-4">
+        {panelHeader}
         <QueryErrorBanner
           title="Unable to load sync summary."
           error={summaryQuery.error}
@@ -280,72 +798,19 @@ export function PipelineSyncStatusPanel({
     );
   }
 
-  const summary = summaryQuery.data;
-  const hasActiveRun = summary ? summary.runs.some(isRunActive) : false;
-  const liveMode = getLiveModeMeta(connectionState, hasActiveRun);
-  const effectiveNowMs = Math.max(liveNowMs ?? 0, summaryQuery.dataUpdatedAt);
-  const updatedAgoLabel =
-    summaryQuery.dataUpdatedAt > 0
-      ? formatUpdatedAgo(summaryQuery.dataUpdatedAt, effectiveNowMs)
-      : null;
-
-  const statusStrip = (
-    <div
-      data-testid={`pipeline-sync-summary-status-${pipelineId}`}
-      className="flex flex-wrap items-center justify-between gap-3"
-    >
-      <div className="flex items-center gap-2 text-xs text-slate-600">
-        <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
-          {liveMode.pulse && (
-            <span
-              className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-60 ${liveMode.dotClass}`}
-            />
-          )}
-          <span className={`relative inline-flex rounded-full h-2 w-2 ${liveMode.dotClass}`} />
-        </span>
-        <span className="font-medium text-slate-700">{liveMode.label}</span>
-        {updatedAgoLabel && (
-          <>
-            <span aria-hidden="true" className="text-slate-400">
-              ·
-            </span>
-            <span>
-              Updated{' '}
-              <span className="tabular-nums font-medium text-slate-800">{updatedAgoLabel}</span>
-            </span>
-          </>
-        )}
-      </div>
-      <button
-        type="button"
-        data-testid={`pipeline-sync-summary-refresh-${pipelineId}`}
-        onClick={handleManualRefresh}
-        disabled={summaryQuery.isFetching}
-        aria-busy={summaryQuery.isFetching}
-        aria-label={
-          summaryQuery.isFetching
-            ? `Refreshing sync summary for ${pipelineName}`
-            : `Refresh sync summary for ${pipelineName}`
-        }
-        className="inline-flex items-center gap-1.5 rounded-lg border border-outline bg-white px-2.5 py-1 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-60 disabled:cursor-not-allowed transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-      >
-        <RefreshCw
-          className={`h-3.5 w-3.5 ${summaryQuery.isFetching ? 'animate-spin' : ''}`}
-          aria-hidden="true"
-        />
-        <span>{summaryQuery.isFetching ? 'Refreshing…' : 'Refresh'}</span>
-      </button>
-    </div>
-  );
-
   if (!summary || summary.runs.length === 0) {
     return (
       <div
         data-testid={`pipeline-sync-summary-empty-${pipelineId}`}
         className="border-t border-slate-200 pt-4 space-y-4"
       >
-        {statusStrip}
-        <div className="rounded-lg border border-dashed border-outline bg-slate-50/60 px-4 py-6 text-center space-y-1.5">
+        {panelHeader}
+        <div
+          id={syncPanelId}
+          role="tabpanel"
+          aria-labelledby={syncTabId}
+          className="rounded-lg border border-dashed border-outline bg-slate-50/60 px-4 py-6 text-center space-y-1.5"
+        >
           <div className="mx-auto flex h-8 w-8 items-center justify-center rounded-full bg-slate-100 text-slate-500">
             <Activity className="h-4 w-4" aria-hidden="true" />
           </div>
@@ -388,458 +853,464 @@ export function PipelineSyncStatusPanel({
       data-testid={`pipeline-sync-summary-panel-${pipelineId}`}
       className="border-t border-slate-200 pt-4 space-y-5"
     >
-      {statusStrip}
+      {panelHeader}
 
-      {/* Side-by-side inline SVG bar charts */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Left Chart: Streams status (last N syncs) */}
-        <div className="rounded-lg border border-outline bg-slate-50/50 p-4 relative">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <h4 className="text-sm font-semibold text-slate-900">
-              Streams status (last {summary.limit} syncs)
-            </h4>
-            <div className="flex items-center gap-3 text-[11px] font-medium text-slate-600">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-xs bg-indigo-700" aria-hidden="true" />
-                Synced
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-xs bg-rose-700" aria-hidden="true" />
-                Failed
-              </span>
-            </div>
-          </div>
-
-          <div className="relative pt-9">
-            {activeStreamsRun && (
-              <div
-                role="tooltip"
-                data-testid={`streams-chart-tooltip-${pipelineId}`}
-                style={{
-                  left: `${streamsTooltipAnchorPct}%`,
-                  transform: `translateX(-${streamsTooltipAnchorPct}%)`,
-                }}
-                className="pointer-events-none absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
-              >
-                <span>{formatShortRunId(activeStreamsRun.run_id)}</span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {activeStreamsRun.tables_synced}/{activeStreamsRun.tables_total} synced
-                </span>
-                {activeStreamsRun.tables_failed > 0 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-rose-300">{activeStreamsRun.tables_failed} failed</span>
-                  </>
-                )}
-                <span aria-hidden="true">·</span>
-                <span>{formatDurationCompact(activeStreamsRun.duration_secs)}</span>
-                <span aria-hidden="true">·</span>
-                <span className="text-primary-container">Click to open</span>
-              </div>
-            )}
-
-            <svg
-              viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-              className="w-full h-36 overflow-visible"
-              role="group"
-              aria-label={`Streams status across last ${runs.length} syncs for ${pipelineName}`}
-            >
-              <line
-                x1={8}
-                y1={plotBottom}
-                x2={svgWidth - 8}
-                y2={plotBottom}
-                className="stroke-slate-300"
-                strokeWidth={1}
-              />
-              {runs.map((run, idx) => {
-                const cx = slotWidth * idx + slotWidth / 2;
-                const x = cx - barWidth / 2;
-                const total = run.tables_total;
-                const isSelected = selectedRunId === run.run_id;
-                const isHovered = hoveredStreamsIndex === idx;
-
-                const barTotalHeight = plotHeight;
-                const syncedHeight = total > 0 ? (run.tables_synced / total) * barTotalHeight : 0;
-                const failedHeight = total > 0 ? (run.tables_failed / total) * barTotalHeight : 0;
-                const otherHeight = Math.max(0, barTotalHeight - syncedHeight - failedHeight);
-
-                const syncedY = plotBottom - syncedHeight;
-                const failedY = syncedY - failedHeight;
-                const otherY = plotTop;
-
-                const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.tables_synced} of ${total} tables synced, ${run.tables_failed} failed, status ${run.status}. Click to open run details.`;
-
-                return (
-                  <g
-                    key={run.run_id}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={isSelected}
-                    aria-label={ariaLabel}
-                    data-testid={`streams-bar-${run.run_id}`}
-                    className="cursor-pointer focus-ring-visible"
-                    onClick={() => onSelectRun(run.run_id)}
-                    onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
-                    onMouseEnter={() => setHoveredStreamsIndex(idx)}
-                    onMouseLeave={() => setHoveredStreamsIndex((cur) => (cur === idx ? null : cur))}
-                    onFocus={() => setHoveredStreamsIndex(idx)}
-                    onBlur={() => setHoveredStreamsIndex((cur) => (cur === idx ? null : cur))}
-                  >
-                    {(isHovered || isSelected) && (
-                      <rect
-                        x={x - 3}
-                        y={plotTop - 3}
-                        width={barWidth + 6}
-                        height={barTotalHeight + 6}
-                        rx={5}
-                        fill="none"
-                        className={isSelected ? 'stroke-indigo-700' : 'stroke-indigo-500'}
-                        strokeWidth={2}
-                      />
-                    )}
-                    {total === 0 ? (
-                      <rect
-                        x={x}
-                        y={plotBottom - 16}
-                        width={barWidth}
-                        height={16}
-                        rx={3}
-                        className={run.status === 'failed' ? 'fill-rose-700' : 'fill-slate-400'}
-                      />
-                    ) : (
-                      <>
-                        {otherHeight > 0 && (
-                          <rect
-                            x={x}
-                            y={otherY}
-                            width={barWidth}
-                            height={otherHeight}
-                            rx={3}
-                            className="fill-outline"
-                          />
-                        )}
-                        {failedHeight > 0 && (
-                          <rect
-                            x={x}
-                            y={failedY}
-                            width={barWidth}
-                            height={failedHeight}
-                            rx={otherHeight === 0 ? 3 : 0}
-                            className="fill-rose-700"
-                          />
-                        )}
-                        {syncedHeight > 0 && (
-                          <rect
-                            x={x}
-                            y={syncedY}
-                            width={barWidth}
-                            height={syncedHeight}
-                            rx={failedHeight === 0 && otherHeight === 0 ? 3 : 0}
-                            className="fill-indigo-700"
-                          />
-                        )}
-                      </>
-                    )}
-                    <text
-                      x={cx}
-                      y={plotBottom + 18}
-                      textAnchor="middle"
-                      className={`fill-slate-600 font-mono text-[10px] ${
-                        isSelected || isHovered ? 'font-semibold fill-slate-900' : ''
-                      }`}
-                    >
-                      {formatShortUtcDate(run.started_at)}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-          </div>
-        </div>
-
-        {/* Right Chart: Rows loaded (last N syncs) */}
-        <div className="rounded-lg border border-outline bg-slate-50/50 p-4 relative">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <h4 className="text-sm font-semibold text-slate-900">
-              Rows loaded (last {summary.limit} syncs)
-            </h4>
-            <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-600">
-              <div
-                data-testid={`rows-chart-legend-${pipelineId}`}
-                className="flex items-center gap-3"
-              >
+      <div id={syncPanelId} role="tabpanel" aria-labelledby={syncTabId} className="space-y-5">
+        {/* Side-by-side inline SVG bar charts */}
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* Left Chart: Streams status (last N syncs) */}
+          <div className="rounded-lg border border-outline bg-slate-50/50 p-4 relative">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <h4 className="text-sm font-semibold text-slate-900">
+                Streams status (last {summary.limit} syncs)
+              </h4>
+              <div className="flex items-center gap-3 text-[11px] font-medium text-slate-600">
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2.5 w-2.5 rounded-xs bg-indigo-600" aria-hidden="true" />
+                  <span className="h-2.5 w-2.5 rounded-xs bg-indigo-700" aria-hidden="true" />
                   Synced
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <svg
-                    viewBox="0 0 10 10"
-                    className="h-2.5 w-2.5 rounded-xs shrink-0"
-                    aria-hidden="true"
-                  >
-                    <rect width="10" height="10" className="fill-rose-800" />
-                    <path
-                      d="M-2 8 L8 -2 M0 12 L12 0 M6 12 L12 6"
-                      className="stroke-white/80"
-                      strokeWidth={1.6}
-                    />
-                  </svg>
+                  <span className="h-2.5 w-2.5 rounded-xs bg-rose-700" aria-hidden="true" />
                   Failed
                 </span>
               </div>
-              <span className="font-mono text-[11px] text-slate-600 tabular-nums">
-                {formatRowsRange(runs)}
-              </span>
+            </div>
+
+            <div className="relative pt-9">
+              {activeStreamsRun && (
+                <div
+                  role="tooltip"
+                  data-testid={`streams-chart-tooltip-${pipelineId}`}
+                  style={{
+                    left: `${streamsTooltipAnchorPct}%`,
+                    transform: `translateX(-${streamsTooltipAnchorPct}%)`,
+                  }}
+                  className="pointer-events-none absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
+                >
+                  <span>{formatShortRunId(activeStreamsRun.run_id)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {activeStreamsRun.tables_synced}/{activeStreamsRun.tables_total} synced
+                  </span>
+                  {activeStreamsRun.tables_failed > 0 && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-rose-300">{activeStreamsRun.tables_failed} failed</span>
+                    </>
+                  )}
+                  <span aria-hidden="true">·</span>
+                  <span>{formatDurationCompact(activeStreamsRun.duration_secs)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-primary-container">Click to open</span>
+                </div>
+              )}
+
+              <svg
+                viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+                className="w-full h-36 overflow-visible"
+                role="group"
+                aria-label={`Streams status across last ${runs.length} syncs for ${pipelineName}`}
+              >
+                <line
+                  x1={8}
+                  y1={plotBottom}
+                  x2={svgWidth - 8}
+                  y2={plotBottom}
+                  className="stroke-slate-300"
+                  strokeWidth={1}
+                />
+                {runs.map((run, idx) => {
+                  const cx = slotWidth * idx + slotWidth / 2;
+                  const x = cx - barWidth / 2;
+                  const total = run.tables_total;
+                  const isSelected = selectedRunId === run.run_id;
+                  const isHovered = hoveredStreamsIndex === idx;
+
+                  const barTotalHeight = plotHeight;
+                  const syncedHeight = total > 0 ? (run.tables_synced / total) * barTotalHeight : 0;
+                  const failedHeight = total > 0 ? (run.tables_failed / total) * barTotalHeight : 0;
+                  const otherHeight = Math.max(0, barTotalHeight - syncedHeight - failedHeight);
+
+                  const syncedY = plotBottom - syncedHeight;
+                  const failedY = syncedY - failedHeight;
+                  const otherY = plotTop;
+
+                  const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.tables_synced} of ${total} tables synced, ${run.tables_failed} failed, status ${run.status}. Click to open run details.`;
+
+                  return (
+                    <g
+                      key={run.run_id}
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={isSelected}
+                      aria-label={ariaLabel}
+                      data-testid={`streams-bar-${run.run_id}`}
+                      className="cursor-pointer focus-ring-visible"
+                      onClick={() => onSelectRun(run.run_id)}
+                      onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
+                      onMouseEnter={() => setHoveredStreamsIndex(idx)}
+                      onMouseLeave={() =>
+                        setHoveredStreamsIndex((cur) => (cur === idx ? null : cur))
+                      }
+                      onFocus={() => setHoveredStreamsIndex(idx)}
+                      onBlur={() => setHoveredStreamsIndex((cur) => (cur === idx ? null : cur))}
+                    >
+                      {(isHovered || isSelected) && (
+                        <rect
+                          x={x - 3}
+                          y={plotTop - 3}
+                          width={barWidth + 6}
+                          height={barTotalHeight + 6}
+                          rx={5}
+                          fill="none"
+                          className={isSelected ? 'stroke-indigo-700' : 'stroke-indigo-500'}
+                          strokeWidth={2}
+                        />
+                      )}
+                      {total === 0 ? (
+                        <rect
+                          x={x}
+                          y={plotBottom - 16}
+                          width={barWidth}
+                          height={16}
+                          rx={3}
+                          className={run.status === 'failed' ? 'fill-rose-700' : 'fill-slate-400'}
+                        />
+                      ) : (
+                        <>
+                          {otherHeight > 0 && (
+                            <rect
+                              x={x}
+                              y={otherY}
+                              width={barWidth}
+                              height={otherHeight}
+                              rx={3}
+                              className="fill-outline"
+                            />
+                          )}
+                          {failedHeight > 0 && (
+                            <rect
+                              x={x}
+                              y={failedY}
+                              width={barWidth}
+                              height={failedHeight}
+                              rx={otherHeight === 0 ? 3 : 0}
+                              className="fill-rose-700"
+                            />
+                          )}
+                          {syncedHeight > 0 && (
+                            <rect
+                              x={x}
+                              y={syncedY}
+                              width={barWidth}
+                              height={syncedHeight}
+                              rx={failedHeight === 0 && otherHeight === 0 ? 3 : 0}
+                              className="fill-indigo-700"
+                            />
+                          )}
+                        </>
+                      )}
+                      <text
+                        x={cx}
+                        y={plotBottom + 18}
+                        textAnchor="middle"
+                        className={`fill-slate-600 font-mono text-[10px] ${
+                          isSelected || isHovered ? 'font-semibold fill-slate-900' : ''
+                        }`}
+                      >
+                        {formatShortUtcDate(run.started_at)}
+                      </text>
+                    </g>
+                  );
+                })}
+              </svg>
             </div>
           </div>
 
-          <div className="relative pt-9">
-            {activeRowsRun && (
-              <div
-                role="tooltip"
-                data-testid={`rows-chart-tooltip-${pipelineId}`}
-                style={{
-                  left: `${rowsTooltipAnchorPct}%`,
-                  transform: `translateX(-${rowsTooltipAnchorPct}%)`,
-                }}
-                className="pointer-events-none absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
-              >
-                <span>{formatShortRunId(activeRowsRun.run_id)}</span>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">{activeRowsRun.rows_out.toLocaleString()} rows</span>
-                {activeRowsRun.status === 'failed' && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-rose-300">Failed</span>
-                  </>
-                )}
-                <span aria-hidden="true">·</span>
-                <span>{formatDurationCompact(activeRowsRun.duration_secs)}</span>
-                <span aria-hidden="true">·</span>
-                <span className="text-primary-container">Click to open</span>
-              </div>
-            )}
-
-            <svg
-              viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-              className="w-full h-36 overflow-visible"
-              role="group"
-              aria-label={`Rows loaded across last ${runs.length} syncs for ${pipelineName}`}
-            >
-              <defs>
-                <pattern
-                  id={failedHatchPatternId}
-                  width={5}
-                  height={5}
-                  patternUnits="userSpaceOnUse"
-                  patternTransform="rotate(45)"
+          {/* Right Chart: Rows loaded (last N syncs) */}
+          <div className="rounded-lg border border-outline bg-slate-50/50 p-4 relative">
+            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+              <h4 className="text-sm font-semibold text-slate-900">
+                Rows loaded (last {summary.limit} syncs)
+              </h4>
+              <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-600">
+                <div
+                  data-testid={`rows-chart-legend-${pipelineId}`}
+                  className="flex items-center gap-3"
                 >
-                  <line
-                    x1={0}
-                    y1={0}
-                    x2={0}
-                    y2={5}
-                    className="stroke-white/75"
-                    strokeWidth={1.75}
-                  />
-                </pattern>
-              </defs>
-              <line
-                x1={8}
-                y1={plotBottom}
-                x2={svgWidth - 8}
-                y2={plotBottom}
-                className="stroke-slate-300"
-                strokeWidth={1}
-              />
-              {runs.map((run, idx) => {
-                const cx = slotWidth * idx + slotWidth / 2;
-                const x = cx - barWidth / 2;
-                const isSelected = selectedRunId === run.run_id;
-                const isHovered = hoveredRowsIndex === idx;
-                const isFailed = run.status === 'failed';
-                const ratio = maxRows > 0 ? run.rows_out / maxRows : 0;
-                const barHeight = Math.max(6, Math.round(ratio * plotHeight));
-                const y = plotBottom - barHeight;
-
-                const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.rows_out.toLocaleString()} rows loaded, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`;
-
-                return (
-                  <g
-                    key={run.run_id}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={isSelected}
-                    aria-label={ariaLabel}
-                    data-testid={`rows-bar-${run.run_id}`}
-                    className="cursor-pointer focus-ring-visible"
-                    onClick={() => onSelectRun(run.run_id)}
-                    onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
-                    onMouseEnter={() => setHoveredRowsIndex(idx)}
-                    onMouseLeave={() => setHoveredRowsIndex((cur) => (cur === idx ? null : cur))}
-                    onFocus={() => setHoveredRowsIndex(idx)}
-                    onBlur={() => setHoveredRowsIndex((cur) => (cur === idx ? null : cur))}
-                  >
-                    {(isHovered || isSelected) && (
-                      <rect
-                        x={x - 3}
-                        y={y - 3}
-                        width={barWidth + 6}
-                        height={barHeight + 6}
-                        rx={5}
-                        fill="none"
-                        className={isSelected ? 'stroke-indigo-700' : 'stroke-indigo-500'}
-                        strokeWidth={2}
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-2.5 w-2.5 rounded-xs bg-indigo-600" aria-hidden="true" />
+                    Synced
+                  </span>
+                  <span className="inline-flex items-center gap-1.5">
+                    <svg
+                      viewBox="0 0 10 10"
+                      className="h-2.5 w-2.5 rounded-xs shrink-0"
+                      aria-hidden="true"
+                    >
+                      <rect width="10" height="10" className="fill-rose-800" />
+                      <path
+                        d="M-2 8 L8 -2 M0 12 L12 0 M6 12 L12 6"
+                        className="stroke-white/80"
+                        strokeWidth={1.6}
                       />
-                    )}
-                    <rect
-                      x={x}
-                      y={y}
-                      width={barWidth}
-                      height={barHeight}
-                      rx={3}
-                      className={
-                        isFailed
-                          ? isHovered || isSelected
-                            ? 'fill-rose-900'
-                            : 'fill-rose-800'
-                          : isHovered || isSelected
-                            ? 'fill-indigo-700'
-                            : 'fill-indigo-600'
-                      }
+                    </svg>
+                    Failed
+                  </span>
+                </div>
+                <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+                  {formatRowsRange(runs)}
+                </span>
+              </div>
+            </div>
+
+            <div className="relative pt-9">
+              {activeRowsRun && (
+                <div
+                  role="tooltip"
+                  data-testid={`rows-chart-tooltip-${pipelineId}`}
+                  style={{
+                    left: `${rowsTooltipAnchorPct}%`,
+                    transform: `translateX(-${rowsTooltipAnchorPct}%)`,
+                  }}
+                  className="pointer-events-none absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
+                >
+                  <span>{formatShortRunId(activeRowsRun.run_id)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="tabular-nums">
+                    {activeRowsRun.rows_out.toLocaleString()} rows
+                  </span>
+                  {activeRowsRun.status === 'failed' && (
+                    <>
+                      <span aria-hidden="true">·</span>
+                      <span className="text-rose-300">Failed</span>
+                    </>
+                  )}
+                  <span aria-hidden="true">·</span>
+                  <span>{formatDurationCompact(activeRowsRun.duration_secs)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="text-primary-container">Click to open</span>
+                </div>
+              )}
+
+              <svg
+                viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+                className="w-full h-36 overflow-visible"
+                role="group"
+                aria-label={`Rows loaded across last ${runs.length} syncs for ${pipelineName}`}
+              >
+                <defs>
+                  <pattern
+                    id={failedHatchPatternId}
+                    width={5}
+                    height={5}
+                    patternUnits="userSpaceOnUse"
+                    patternTransform="rotate(45)"
+                  >
+                    <line
+                      x1={0}
+                      y1={0}
+                      x2={0}
+                      y2={5}
+                      className="stroke-white/75"
+                      strokeWidth={1.75}
                     />
-                    {isFailed && (
+                  </pattern>
+                </defs>
+                <line
+                  x1={8}
+                  y1={plotBottom}
+                  x2={svgWidth - 8}
+                  y2={plotBottom}
+                  className="stroke-slate-300"
+                  strokeWidth={1}
+                />
+                {runs.map((run, idx) => {
+                  const cx = slotWidth * idx + slotWidth / 2;
+                  const x = cx - barWidth / 2;
+                  const isSelected = selectedRunId === run.run_id;
+                  const isHovered = hoveredRowsIndex === idx;
+                  const isFailed = run.status === 'failed';
+                  const ratio = maxRows > 0 ? run.rows_out / maxRows : 0;
+                  const barHeight = Math.max(6, Math.round(ratio * plotHeight));
+                  const y = plotBottom - barHeight;
+
+                  const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.rows_out.toLocaleString()} rows loaded, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`;
+
+                  return (
+                    <g
+                      key={run.run_id}
+                      role="button"
+                      tabIndex={0}
+                      aria-pressed={isSelected}
+                      aria-label={ariaLabel}
+                      data-testid={`rows-bar-${run.run_id}`}
+                      className="cursor-pointer focus-ring-visible"
+                      onClick={() => onSelectRun(run.run_id)}
+                      onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
+                      onMouseEnter={() => setHoveredRowsIndex(idx)}
+                      onMouseLeave={() => setHoveredRowsIndex((cur) => (cur === idx ? null : cur))}
+                      onFocus={() => setHoveredRowsIndex(idx)}
+                      onBlur={() => setHoveredRowsIndex((cur) => (cur === idx ? null : cur))}
+                    >
+                      {(isHovered || isSelected) && (
+                        <rect
+                          x={x - 3}
+                          y={y - 3}
+                          width={barWidth + 6}
+                          height={barHeight + 6}
+                          rx={5}
+                          fill="none"
+                          className={isSelected ? 'stroke-indigo-700' : 'stroke-indigo-500'}
+                          strokeWidth={2}
+                        />
+                      )}
                       <rect
                         x={x}
                         y={y}
                         width={barWidth}
                         height={barHeight}
                         rx={3}
-                        fill={`url(#${failedHatchPatternId})`}
-                        pointerEvents="none"
-                        aria-hidden="true"
+                        className={
+                          isFailed
+                            ? isHovered || isSelected
+                              ? 'fill-rose-900'
+                              : 'fill-rose-800'
+                            : isHovered || isSelected
+                              ? 'fill-indigo-700'
+                              : 'fill-indigo-600'
+                        }
                       />
-                    )}
-                    {isFailed && barHeight <= 12 && (
+                      {isFailed && (
+                        <rect
+                          x={x}
+                          y={y}
+                          width={barWidth}
+                          height={barHeight}
+                          rx={3}
+                          fill={`url(#${failedHatchPatternId})`}
+                          pointerEvents="none"
+                          aria-hidden="true"
+                        />
+                      )}
+                      {isFailed && barHeight <= 12 && (
+                        <text
+                          x={cx}
+                          y={y - 5}
+                          textAnchor="middle"
+                          aria-hidden="true"
+                          className="fill-rose-800 font-mono text-[9px] font-bold"
+                        >
+                          !
+                        </text>
+                      )}
                       <text
                         x={cx}
-                        y={y - 5}
+                        y={plotBottom + 18}
                         textAnchor="middle"
-                        aria-hidden="true"
-                        className="fill-rose-800 font-mono text-[9px] font-bold"
+                        className={`fill-slate-600 font-mono text-[10px] ${
+                          isSelected || isHovered ? 'font-semibold fill-slate-900' : ''
+                        }`}
                       >
-                        !
+                        {formatShortUtcDate(run.started_at)}
                       </text>
-                    )}
-                    <text
-                      x={cx}
-                      y={plotBottom + 18}
-                      textAnchor="middle"
-                      className={`fill-slate-600 font-mono text-[10px] ${
-                        isSelected || isHovered ? 'font-semibold fill-slate-900' : ''
-                      }`}
-                    >
-                      {formatShortUtcDate(run.started_at)}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
+                    </g>
+                  );
+                })}
+              </svg>
+            </div>
           </div>
         </div>
-      </div>
 
-      {/* Per-table freshness table */}
-      <div className="space-y-2.5">
-        <h4 className="text-sm font-semibold text-slate-900">Table freshness</h4>
-        {tables.length === 0 ? (
-          <p className="text-xs text-slate-600">
-            No table partitions were recorded in the recent runs for this pipeline.
-          </p>
-        ) : (
-          <div className="rounded-lg border border-outline bg-white overflow-hidden">
-            <ScrollableRegion ariaLabel={`Table freshness for ${pipelineName}`}>
-              <table
-                className="min-w-full text-left text-xs border-collapse"
-                aria-label={`Table freshness for ${pipelineName}`}
-              >
-                <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-                  <tr>
-                    <th scope="col" className="px-4 py-2.5">
-                      Table
-                    </th>
-                    <th scope="col" className="px-4 py-2.5">
-                      Latest status
-                    </th>
-                    <th scope="col" className="px-4 py-2.5">
-                      Last synced
-                    </th>
-                    <th scope="col" className="px-4 py-2.5 text-right">
-                      Rows (last run)
-                    </th>
-                    <th scope="col" className="px-4 py-2.5 text-right">
-                      Run
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200/80">
-                  {tables.map((table) => {
-                    const badge = statusBadgeStyle(table.latest_status);
-                    const fullTableName = formatTableName(table.table_schema, table.table_name);
-                    const errorLabel = formatErrorKind(table.error_kind);
-                    return (
-                      <tr
-                        key={`${table.table_schema}\0${table.table_name}`}
-                        className="hover:bg-indigo-50/40 transition-colors"
-                      >
-                        <td className="px-4 py-2.5 font-mono text-xs text-slate-900 whitespace-nowrap">
-                          {fullTableName}
-                        </td>
-                        <td className="px-4 py-2.5 whitespace-nowrap">
-                          <div className="inline-flex items-center gap-2">
-                            <span
-                              className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${badge.className}`}
-                            >
-                              {badge.label}
-                            </span>
-                            {errorLabel && (
+        {/* Per-table freshness table */}
+        <div className="space-y-2.5">
+          <h4 className="text-sm font-semibold text-slate-900">Table freshness</h4>
+          {tables.length === 0 ? (
+            <p className="text-xs text-slate-600">
+              No table partitions were recorded in the recent runs for this pipeline.
+            </p>
+          ) : (
+            <div className="rounded-lg border border-outline bg-white overflow-hidden">
+              <ScrollableRegion ariaLabel={`Table freshness for ${pipelineName}`}>
+                <table
+                  className="min-w-full text-left text-xs border-collapse"
+                  aria-label={`Table freshness for ${pipelineName}`}
+                >
+                  <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                    <tr>
+                      <th scope="col" className="px-4 py-2.5">
+                        Table
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Latest status
+                      </th>
+                      <th scope="col" className="px-4 py-2.5">
+                        Last synced
+                      </th>
+                      <th scope="col" className="px-4 py-2.5 text-right">
+                        Rows (last run)
+                      </th>
+                      <th scope="col" className="px-4 py-2.5 text-right">
+                        Run
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-200/80">
+                    {tables.map((table) => {
+                      const badge = statusBadgeStyle(table.latest_status);
+                      const fullTableName = formatTableName(table.table_schema, table.table_name);
+                      const errorLabel = formatErrorKind(table.error_kind);
+                      return (
+                        <tr
+                          key={`${table.table_schema}\0${table.table_name}`}
+                          className="hover:bg-indigo-50/40 transition-colors"
+                        >
+                          <td className="px-4 py-2.5 font-mono text-xs text-slate-900 whitespace-nowrap">
+                            {fullTableName}
+                          </td>
+                          <td className="px-4 py-2.5 whitespace-nowrap">
+                            <div className="inline-flex items-center gap-2">
                               <span
-                                title={table.error_kind ?? undefined}
-                                className="text-xs text-slate-600"
+                                className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${badge.className}`}
                               >
-                                {errorLabel}
+                                {badge.label}
                               </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-4 py-2.5 text-xs text-slate-600 whitespace-nowrap">
-                          {formatLastSynced(table.last_committed_at)}
-                        </td>
-                        <td className="px-4 py-2.5 font-mono text-xs text-slate-900 text-right tabular-nums whitespace-nowrap">
-                          {table.rows_out.toLocaleString()}
-                        </td>
-                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => onSelectRun(table.latest_run_id)}
-                            title={table.latest_run_id}
-                            aria-label={`Open run ${formatShortRunId(table.latest_run_id)} for ${fullTableName}`}
-                            className="font-mono text-xs font-semibold text-indigo-800 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
-                          >
-                            {formatShortRunId(table.latest_run_id)}
-                          </button>
-                        </td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </ScrollableRegion>
-          </div>
-        )}
+                              {errorLabel && (
+                                <span
+                                  title={table.error_kind ?? undefined}
+                                  className="text-xs text-slate-600"
+                                >
+                                  {errorLabel}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                          <td className="px-4 py-2.5 text-xs text-slate-600 whitespace-nowrap">
+                            {formatLastSynced(table.last_committed_at)}
+                          </td>
+                          <td className="px-4 py-2.5 font-mono text-xs text-slate-900 text-right tabular-nums whitespace-nowrap">
+                            {table.rows_out.toLocaleString()}
+                          </td>
+                          <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => onSelectRun(table.latest_run_id)}
+                              title={table.latest_run_id}
+                              aria-label={`Open run ${formatShortRunId(table.latest_run_id)} for ${fullTableName}`}
+                              className="font-mono text-xs font-semibold text-indigo-800 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
+                            >
+                              {formatShortRunId(table.latest_run_id)}
+                            </button>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </ScrollableRegion>
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );

@@ -52,21 +52,22 @@ use crate::models::{
     LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest,
     LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse,
     LogoutResponse, NotificationChannel, NotificationDelivery, Permission, PermissionOverride,
-    Pipeline, PipelineScheduleStatus, PipelineSyncSummaryResponse, Policy, PolicyDecisionResponse,
-    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyVersion, PolicyVersionState,
-    PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
-    ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    TransformParams, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    Pipeline, PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTimelineCategory,
+    PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
+    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
+    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
+    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
     WorkerFleetSummary, WorkerFleetTransition, WorkerStatus, WorkspaceSmtpSettings,
 };
@@ -1765,6 +1766,41 @@ pub const DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT: usize = 8;
 /// Maximum number of recent runs returned by `GET /api/pipelines/{id}/sync-summary`.
 pub const MAX_PIPELINE_SYNC_SUMMARY_LIMIT: usize = 30;
 
+/// Default number of entries returned by `GET /api/pipelines/{id}/timeline` when `limit` is omitted.
+pub const DEFAULT_PIPELINE_TIMELINE_LIMIT: usize = 25;
+
+/// Maximum number of entries returned by a single `GET /api/pipelines/{id}/timeline` page request.
+pub const MAX_PIPELINE_TIMELINE_LIMIT: usize = 100;
+
+/// Filter and pagination parameters for [`MetadataStore::get_pipeline_timeline`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelineTimelineParams {
+    /// Optional set of categories to include (`None` or empty means all categories).
+    pub event_types: Option<Vec<PipelineTimelineCategory>>,
+    /// Optional inclusive UTC lower bound on `occurred_at`.
+    pub from: Option<Timestamp>,
+    /// Optional inclusive UTC upper bound on `occurred_at`.
+    pub to: Option<Timestamp>,
+    /// Maximum number of timeline items to return (clamped to `1..=MAX_PIPELINE_TIMELINE_LIMIT`).
+    pub limit: Option<usize>,
+    /// Zero-based pagination offset.
+    pub offset: Option<usize>,
+}
+
+impl PipelineTimelineParams {
+    /// Validate time-range bounds.
+    pub fn normalized(&self) -> Result<Self> {
+        if let (Some(from), Some(to)) = (self.from, self.to)
+            && from > to
+        {
+            return Err(ServerError::Validation(
+                "`from` timestamp must be less than or equal to `to`".to_owned(),
+            ));
+        }
+        Ok(self.clone())
+    }
+}
+
 /// Filter and pagination parameters for [`MetadataStore::list_schema_changes`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SchemaChangeListParams {
@@ -2393,6 +2429,14 @@ pub trait MetadataStore: Send + Sync {
         pipeline_id: Uuid,
         limit: Option<usize>,
     ) -> Result<PipelineSyncSummaryResponse>;
+
+    /// Return a normalized, newest-first, pipeline-scoped timeline merging runs, config/schedule
+    /// edits, auto-pause events, and policy-scoped schema changes.
+    async fn get_pipeline_timeline(
+        &self,
+        pipeline_id: Uuid,
+        params: PipelineTimelineParams,
+    ) -> Result<PipelineTimelineResponse>;
 
     /// Start a run, emit deterministic `run_partitions`, and append an audit entry.
     async fn start_run(

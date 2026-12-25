@@ -1228,6 +1228,58 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/pipelines/{id}/timeline",
+        json!({
+            "get": op(
+                "getPipelineTimeline",
+                "pipelines",
+                "Return a normalized, newest-first timeline of pipeline runs, config/schedule edits, auto-pause events, and policy-scoped schema changes (catalog:read)",
+                true,
+                json!([
+                    id_param.clone(),
+                    {
+                        "name": "event_types",
+                        "in": "query",
+                        "required": false,
+                        "description": "Comma-separated timeline categories to include (`run`, `config_schedule`, `auto_pause`, `schema_change`)",
+                        "schema": { "type": "string" }
+                    },
+                    {
+                        "name": "from",
+                        "in": "query",
+                        "required": false,
+                        "description": "Inclusive UTC RFC 3339 lower bound on `occurred_at`",
+                        "schema": { "type": "string", "format": "date-time" }
+                    },
+                    {
+                        "name": "to",
+                        "in": "query",
+                        "required": false,
+                        "description": "Inclusive UTC RFC 3339 upper bound on `occurred_at`",
+                        "schema": { "type": "string", "format": "date-time" }
+                    },
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of timeline entries to return (default 25, maximum 100)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 }
+                    },
+                    {
+                        "name": "offset",
+                        "in": "query",
+                        "required": false,
+                        "description": "Zero-based pagination offset (default 0)",
+                        "schema": { "type": "integer", "minimum": 0, "default": 0 }
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("PipelineTimelineResponse"),
+            )
+        }),
+    );
+    add(
         "/api/pipelines/{id}/runs",
         json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (runs:execute)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
     );
@@ -5246,6 +5298,57 @@ fn build_schemas() -> Value {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
                 "runs": { "type": "array", "items": ref_schema("PipelineSyncRunPoint") },
                 "tables": { "type": "array", "items": ref_schema("PipelineTableFreshness") }
+            }
+        }),
+    );
+    add(
+        "PipelineTimelineCategory",
+        json!({
+            "type": "string",
+            "enum": ["run", "config_schedule", "auto_pause", "schema_change"]
+        }),
+    );
+    add(
+        "PipelineTimelineItem",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "id",
+                "occurred_at",
+                "category",
+                "action",
+                "summary",
+                "actor_display",
+                "metadata"
+            ],
+            "properties": {
+                "id": { "type": "string" },
+                "occurred_at": { "type": "string", "format": "date-time" },
+                "category": ref_schema("PipelineTimelineCategory"),
+                "action": { "type": "string" },
+                "summary": { "type": "string" },
+                "actor_display": { "type": "string" },
+                "actor_role": { "type": ["string", "null"] },
+                "run_id": { "type": ["string", "null"], "format": "uuid" },
+                "schema_change_id": { "type": ["string", "null"], "format": "uuid" },
+                "metadata": { "type": "object", "additionalProperties": true }
+            }
+        }),
+    );
+    add(
+        "PipelineTimelineResponse",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pipeline_id", "items", "total", "limit", "offset", "has_more"],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "items": { "type": "array", "items": ref_schema("PipelineTimelineItem") },
+                "total": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "has_more": { "type": "boolean" }
             }
         }),
     );

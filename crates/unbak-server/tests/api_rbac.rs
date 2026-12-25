@@ -6055,3 +6055,374 @@ async fn pipeline_sync_summary_enforces_rbac_computes_trends_and_deduplicates_ta
     assert_eq!(single_runs.len(), 1);
     assert_eq!(single_runs[0]["run_id"], run2_id);
 }
+
+#[tokio::test]
+async fn pipeline_timeline_enforces_rbac_merges_sources_filters_and_preserves_auto_pause() {
+    let h = setup_harness().await;
+    let missing_id = Uuid::new_v4();
+
+    // Unauthenticated callers get 401.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/pipelines/{missing_id}/timeline"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // Operator is denied GET /api/audit (403) because Role::Operator lacks Permission::AuditRead.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/audit",
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Unknown pipeline returns 404.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/pipelines/{missing_id}/timeline"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
+    // Provision connection, sink, policy v1, and scheduled pipeline with auto-disable threshold = 1.
+    let (st, conn) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/connections",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "timeline-conn",
+            "kind": "mssql-bak",
+            "config": { "bucket": "synthetic-baks" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn id");
+
+    let (st, sink) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "timeline-sink",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://ch.local:8123", "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink id");
+
+    let (st, policy) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/policies",
+        Some(&h.steward_tok),
+        Some(json!({
+            "name": "timeline-policy",
+            "description": "Policy for timeline test",
+            "environment": "lower-env",
+            "target_mode": "raw",
+            "connection_id": conn_id,
+            "sink_id": sink_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id = policy["id"].as_str().expect("policy id");
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [
+                    {
+                        "schema_name": "dbo",
+                        "table_name": "orders",
+                        "columns": [
+                            { "column": "order_id", "classification": "public", "action": "keep" }
+                        ],
+                        "rows": []
+                    }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&h.steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&h.approver_tok),
+        Some(json!({ "comment": "Approved for timeline test" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Create pipeline with schedule enabled and auto-disable after 1 failure (window 0h).
+    let (st, pipe) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&h.operator_tok),
+        Some(json!({
+            "name": "timeline-pipe",
+            "connection_id": conn_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "sink_id": sink_id,
+            "target_mode": "raw",
+            "schedule_cron": "0 */6 * * *",
+            "schedule_enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let pipe_id = pipe["id"].as_str().expect("pipe id");
+
+    // Update schedule to trigger auto-disable on 2 failures over 1h window.
+    let (st, sched_body) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{pipe_id}/schedule"),
+        Some(&h.operator_tok),
+        Some(json!({
+            "schedule_cron": "0 */4 * * *",
+            "schedule_enabled": true,
+            "failure_warning_count": null,
+            "failure_auto_disable_count": 2,
+            "failure_auto_disable_window_hours": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "schedule update failed: {sched_body}");
+
+    // Start run 1 and fail its partition at t0.
+    let (st, run1) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run1_id = run1["id"].as_str().expect("run1 id");
+
+    let (st, leased1) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&h.operator_tok),
+        Some(json!({ "worker_id": "timeline-worker-1", "lease_secs": 120 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let part1_id = Uuid::parse_str(leased1["partition"]["id"].as_str().expect("part1 id")).unwrap();
+
+    let t0 = jiff::Timestamp::now();
+    h.store
+        .fail_partition_at(
+            part1_id,
+            unbak_server::models::FailPartitionRequest {
+                worker_id: "timeline-worker-1".to_owned(),
+                error_kind: "schema_drift".to_owned(),
+                error_detail: "column missing".to_owned(),
+                retryable: false,
+                log_entries: Vec::new(),
+            },
+            t0,
+        )
+        .await
+        .expect("fail_partition 1");
+
+    // Start run 2 and fail its partition 2 hours later to trigger auto-pause.
+    let (st, run) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipe_id}/runs"),
+        Some(&h.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let run_id = run["id"].as_str().expect("run id");
+
+    let (st, leased2) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&h.operator_tok),
+        Some(json!({ "worker_id": "timeline-worker-1", "lease_secs": 120 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let part2_id = Uuid::parse_str(leased2["partition"]["id"].as_str().expect("part2 id")).unwrap();
+
+    let t2 = t0 + jiff::SignedDuration::from_hours(2);
+    let fail_outcome = h
+        .store
+        .fail_partition_at(
+            part2_id,
+            unbak_server::models::FailPartitionRequest {
+                worker_id: "timeline-worker-1".to_owned(),
+                error_kind: "schema_drift".to_owned(),
+                error_detail: "column missing".to_owned(),
+                retryable: false,
+                log_entries: Vec::new(),
+            },
+            t2,
+        )
+        .await
+        .expect("fail_partition 2");
+    assert!(matches!(
+        fail_outcome.pipeline_alert,
+        Some(unbak_server::models::PipelineFailureAlert::AutoDisabled { .. })
+    ));
+
+    // Reset and Resume schedule — pipeline.auto_disabled_at is cleared, but timeline must keep auto_disabled event!
+    let (st, _) = send_json(
+        &h.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{pipe_id}/schedule"),
+        Some(&h.operator_tok),
+        Some(json!({
+            "schedule_enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Operator gets HTTP 200 from GET /api/pipelines/{id}/timeline and HTTP 403 from GET /api/audit.
+    let (st, tl) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/pipelines/{pipe_id}/timeline"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tl["pipeline_id"], pipe_id);
+    assert_eq!(tl["limit"], 25);
+    assert_eq!(tl["offset"], 0);
+    assert_eq!(tl["has_more"], false);
+
+    let items = tl["items"].as_array().expect("items");
+    assert_eq!(tl["total"], items.len());
+    assert!(
+        items.len() >= 5,
+        "expected create, schedule updates, run start, run failed, auto_disabled; got {items:#?}"
+    );
+
+    // Verify newest-first ordering and absence of raw audit hash-chain / global fields.
+    let mut prev_ts: Option<&str> = None;
+    let mut saw_auto_pause = false;
+    let mut saw_run_failed = false;
+    let mut saw_config = false;
+    for item in items {
+        let obj = item.as_object().expect("item object");
+        assert!(!obj.contains_key("prev_hash"));
+        assert!(!obj.contains_key("entry_hash"));
+        assert!(!obj.contains_key("pqc_signature_b64"));
+        let ts = item["occurred_at"].as_str().expect("occurred_at");
+        if let Some(prev) = prev_ts {
+            assert!(
+                prev >= ts,
+                "timeline must be sorted newest-first: {prev} < {ts}"
+            );
+        }
+        prev_ts = Some(ts);
+        match item["action"].as_str() {
+            Some("pipeline.schedule.auto_disabled") => {
+                saw_auto_pause = true;
+                assert_eq!(item["category"], "auto_pause");
+                assert_eq!(item["actor_display"], "System");
+            }
+            Some("run.failed") => {
+                assert_eq!(item["category"], "run");
+                let rid = item["run_id"].as_str().expect("run_id");
+                assert!(rid == run_id || rid == run1_id, "unexpected run_id {rid}");
+                if rid == run_id {
+                    saw_run_failed = true;
+                }
+            }
+            Some("pipeline.schedule.update") => {
+                saw_config = true;
+                assert_eq!(item["category"], "config_schedule");
+            }
+            _ => {}
+        }
+    }
+    assert!(
+        saw_auto_pause,
+        "auto_disabled event must persist after Reset & Resume"
+    );
+    assert!(saw_run_failed, "failed run event must appear in timeline");
+    assert!(saw_config, "schedule update event must appear in timeline");
+
+    // Verify category filtering (auto_pause only).
+    let (st, only_auto) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/pipelines/{pipe_id}/timeline?event_types=auto_pause"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let auto_items = only_auto["items"].as_array().expect("items");
+    assert_eq!(auto_items.len(), 1);
+    assert_eq!(auto_items[0]["action"], "pipeline.schedule.auto_disabled");
+
+    // Verify pagination (limit=2, offset=0 -> has_more=true).
+    let (st, page1) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/pipelines/{pipe_id}/timeline?limit=2&offset=0"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(page1["items"].as_array().expect("items").len(), 2);
+    assert_eq!(page1["has_more"], true);
+
+    // Invalid event_type returns 400.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/pipelines/{pipe_id}/timeline?event_types=invalid_cat"),
+        Some(&h.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}

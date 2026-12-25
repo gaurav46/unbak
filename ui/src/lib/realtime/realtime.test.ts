@@ -1151,4 +1151,64 @@ describe('canUserReceiveEvent RBAC parity', () => {
       expect(fallbackTarget?.immediate).toBe(true);
     }
   });
+
+  it('invalidates pipeline-timeline on pipeline, run, and schema drift realtime events', () => {
+    const pipelineId = 'pipe-timeline-1';
+
+    const autoDisabled = resolveRealtimeInvalidations(
+      makeEvent({
+        kind: 'pipeline_auto_disabled',
+        screen: 'pipelines',
+        resource_kind: 'pipeline',
+        resource_id: pipelineId,
+      }),
+    );
+    const autoDisabledTarget = autoDisabled.find(
+      (t) =>
+        Array.isArray(t.filter.queryKey) &&
+        t.filter.queryKey[0] === 'pipeline-timeline' &&
+        t.filter.queryKey[1] === pipelineId,
+    );
+    expect(autoDisabledTarget).toBeDefined();
+    expect(autoDisabledTarget?.immediate).toBe(true);
+
+    const updated = resolveRealtimeInvalidations(
+      makeEvent({
+        kind: 'pipeline_updated',
+        screen: 'pipelines',
+        resource_kind: 'pipeline',
+        resource_id: pipelineId,
+      }),
+    );
+    expect(updated.map((t) => t.filter.queryKey)).toContainEqual(['pipeline-timeline', pipelineId]);
+
+    const runCommitted = resolveRealtimeInvalidations(
+      makeEvent({
+        kind: 'run_committed',
+        screen: 'pipelines',
+        resource_kind: 'run',
+        resource_id: 'run-1',
+        parent_id: pipelineId,
+      }),
+    );
+    const runTimelineTarget = runCommitted.find(
+      (t) =>
+        Array.isArray(t.filter.queryKey) &&
+        t.filter.queryKey[0] === 'pipeline-timeline' &&
+        t.filter.queryKey[1] === pipelineId,
+    );
+    expect(runTimelineTarget).toBeDefined();
+    expect(runTimelineTarget?.immediate).toBe(true);
+
+    const schemaDrift = resolveRealtimeInvalidations(
+      makeEvent({
+        kind: 'schema_drift_detected',
+        screen: 'connections',
+        resource_kind: 'schema_change',
+        resource_id: 'sc-1',
+        parent_id: 'conn-1',
+      }),
+    );
+    expect(schemaDrift.map((t) => t.filter.queryKey)).toContainEqual(['pipeline-timeline']);
+  });
 });

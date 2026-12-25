@@ -43,6 +43,7 @@ import type {
   PolicyExport,
   PolicyPreviewRequest,
   PolicyPreviewResponse,
+  PipelineTimelineCategory,
   PolicyPrivacySummaryRequest,
   PolicySubsetEstimateRequest,
   PolicyVersionState,
@@ -1346,7 +1347,11 @@ export function useBulkUpdatePipelineSchedule() {
   return useMutation({
     mutationFn: (body: BulkPipelineScheduleRequest) =>
       apiCall('post', '/pipelines/bulk-schedule', { body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+    onSuccess: () =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+        queryClient.invalidateQueries({ queryKey: ['pipeline-timeline'] }),
+      ]),
   });
 }
 
@@ -1355,8 +1360,9 @@ export function useUpdatePipeline() {
   return useMutation({
     mutationFn: ({ pipelineId, body }: { pipelineId: string; body: UpdatePipelineRequest }) =>
       apiCall('patch', '/pipelines/{id}', { path: { id: pipelineId }, body }),
-    onSuccess: () => {
+    onSuccess: (_data, variables) => {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline', variables.pipelineId] });
       void invalidateConnectionsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['sinks'] });
     },
@@ -1387,7 +1393,11 @@ export function useUpdatePipelineSchedule() {
       pipelineId: string;
       body: UpdatePipelineScheduleRequest;
     }) => apiCall('patch', '/pipelines/{id}/schedule', { path: { id: pipelineId }, body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+    onSuccess: (_data, variables) =>
+      Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+        queryClient.invalidateQueries({ queryKey: ['pipeline-timeline', variables.pipelineId] }),
+      ]),
   });
 }
 
@@ -1420,6 +1430,54 @@ export function usePipelineSyncSummary(
   });
 }
 
+export interface PipelineTimelineFilters {
+  event_types?: PipelineTimelineCategory[];
+  from?: string;
+  to?: string;
+  limit?: number;
+  offset?: number;
+}
+
+export function usePipelineTimeline(
+  pipelineId: string | null,
+  filters: PipelineTimelineFilters = {},
+  options?: { enabled?: boolean },
+) {
+  const eventTypesParam =
+    filters.event_types && filters.event_types.length > 0
+      ? filters.event_types.join(',')
+      : undefined;
+  const limit = filters.limit ?? 25;
+  const offset = filters.offset ?? 0;
+  return useQuery({
+    queryKey: [
+      'pipeline-timeline',
+      pipelineId,
+      {
+        event_types: eventTypesParam ?? null,
+        from: filters.from ?? null,
+        to: filters.to ?? null,
+        limit,
+        offset,
+      },
+    ],
+    enabled: Boolean(pipelineId) && (options?.enabled ?? false),
+    placeholderData: keepPreviousData,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/pipelines/{id}/timeline', {
+        path: { id: pipelineId ?? '' },
+        query: {
+          event_types: eventTypesParam,
+          from: filters.from,
+          to: filters.to,
+          limit,
+          offset,
+        },
+        signal,
+      }),
+  });
+}
+
 export interface RunListFilters {
   pipeline_id?: string;
   status?: RunStatus;
@@ -1440,6 +1498,7 @@ export function useStartRun() {
       queryClient.setQueryData(['runs', run.id], run);
       void invalidateRunsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline'] });
     },
   });
 }
@@ -1514,6 +1573,7 @@ export function useAbortRun() {
       void invalidateRunsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['runs', run.id, 'logs'] });
       void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline'] });
     },
   });
 }
@@ -1528,6 +1588,7 @@ export function useRetryFailedPartitions() {
       void invalidateRunsList(queryClient);
       void queryClient.invalidateQueries({ queryKey: ['runs', run.id, 'logs'] });
       void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline'] });
     },
   });
 }

@@ -936,6 +936,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pipelines/{id}/timeline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Return a normalized, newest-first timeline of pipeline runs, config/schedule edits, auto-pause events, and policy-scoped schema changes (catalog:read) */
+        get: operations["getPipelineTimeline"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/policies": {
         parameters: {
             query?: never;
@@ -2963,6 +2980,34 @@ export interface components {
             rows_out: number;
             table_name: string;
             table_schema: string;
+        };
+        /** @enum {string} */
+        PipelineTimelineCategory: "run" | "config_schedule" | "auto_pause" | "schema_change";
+        PipelineTimelineItem: {
+            action: string;
+            actor_display: string;
+            actor_role?: string | null;
+            category: components["schemas"]["PipelineTimelineCategory"];
+            id: string;
+            metadata: {
+                [key: string]: unknown;
+            };
+            /** Format: date-time */
+            occurred_at: string;
+            /** Format: uuid */
+            run_id?: string | null;
+            /** Format: uuid */
+            schema_change_id?: string | null;
+            summary: string;
+        };
+        PipelineTimelineResponse: {
+            has_more: boolean;
+            items: components["schemas"]["PipelineTimelineItem"][];
+            limit: number;
+            offset: number;
+            /** Format: uuid */
+            pipeline_id: string;
+            total: number;
         };
         /** @enum {string} */
         PlannedReadMode: "streaming" | "selective" | "columnstore";
@@ -9218,6 +9263,92 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PipelineSyncSummaryResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getPipelineTimeline: {
+        parameters: {
+            query?: {
+                /** @description Comma-separated timeline categories to include (`run`, `config_schedule`, `auto_pause`, `schema_change`) */
+                event_types?: string;
+                /** @description Inclusive UTC RFC 3339 lower bound on `occurred_at` */
+                from?: string;
+                /** @description Inclusive UTC RFC 3339 upper bound on `occurred_at` */
+                to?: string;
+                /** @description Maximum number of timeline entries to return (default 25, maximum 100) */
+                limit?: number;
+                /** @description Zero-based pagination offset (default 0) */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PipelineTimelineResponse"];
                 };
             };
             /** @description Unauthorized */
