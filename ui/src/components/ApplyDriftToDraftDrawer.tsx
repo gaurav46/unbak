@@ -23,6 +23,7 @@ import type {
   SchemaChange,
 } from '../api/types';
 import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { ActionButton, OutlinedButton, Select } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
@@ -272,6 +273,17 @@ function ApplyDriftToDraftDrawerContent({
     !previewQuery.isFetching &&
     !applyMutation.isPending;
 
+  const armRetryFocusRestore = useDismissFocusRestore({
+    isVisible: previewQuery.isError,
+    returnFocusRef: closeBtnRef,
+  });
+
+  const handleRetryPreview = () => {
+    if (previewQuery.isFetching) return;
+    armRetryFocusRestore();
+    void previewQuery.refetch();
+  };
+
   const handleActionOverrideChange = useCallback((rowKey: string, action: ColumnAction) => {
     setActionOverrides((prev) => ({
       ...prev,
@@ -481,8 +493,9 @@ function ApplyDriftToDraftDrawerContent({
             <div className="pl-6">
               <OutlinedButton
                 tone="danger"
-                disabled={previewQuery.isFetching}
-                onClick={() => void previewQuery.refetch()}
+                aria-disabled={previewQuery.isFetching}
+                aria-busy={previewQuery.isFetching}
+                onClick={handleRetryPreview}
                 className="inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-semibold"
               >
                 <RefreshCw

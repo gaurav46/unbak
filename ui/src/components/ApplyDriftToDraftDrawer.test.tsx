@@ -639,4 +639,54 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
       labelSpy.mockRestore();
     }
   });
+
+  it('keeps retry preview button focusable while retrying, ignores duplicate clicks, and restores focus to close button on recovery', async () => {
+    const user = userEvent.setup();
+    let attempt = 0;
+    let releaseRetry: (() => void) | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        attempt += 1;
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        if (attempt === 1) {
+          return HttpResponse.json(
+            {
+              error: { code: 'internal_error', message: 'preview backend temporarily unavailable' },
+            },
+            { status: 500 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          releaseRetry = resolve;
+        });
+        return HttpResponse.json(buildServerPreview(LOWER_POLICY, body.schema_change_ids));
+      }),
+    );
+
+    renderDrawer({ changes: [SAMPLE_CHANGES[0]!] });
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const errorBanner = await within(dialog).findByTestId('apply-drift-preview-error');
+    const retryBtn = within(errorBanner).getByRole('button', { name: /retry preview/i });
+
+    await user.click(retryBtn);
+
+    // Retry button stays in focus with aria-disabled/aria-busy instead of dropping focus.
+    expect(retryBtn).toHaveFocus();
+    expect(retryBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+    expect(retryBtn).not.toBeDisabled();
+    expect(attempt).toBe(2);
+
+    // Duplicate click while in flight is ignored.
+    await user.click(retryBtn);
+    expect(attempt).toBe(2);
+
+    // Resolve retry and verify focus restores to the drawer close button.
+    releaseRetry!();
+    expect(
+      await within(dialog).findByLabelText(/^default transform for public\.patients\.ssn$/i),
+    ).toHaveValue('tokenize');
+    expect(within(dialog).getByRole('button', { name: /close drawer/i })).toHaveFocus();
+  });
 });
