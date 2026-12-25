@@ -100,9 +100,18 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     (`1.0..=10.0`, default `2.0`). `PATCH /api/pipelines/{id}` also
     accepts optional `drift_policy` updates on `UpdatePipelineRequest` (omitted leaves unchanged).
     Operators can also duplicate existing
-    pipelines via `POST /api/pipelines/{id}/clone` (`pipelines:manage`, emitting `pipeline_created`)
-    and pause or resume schedules across multiple pipelines via `POST /api/pipelines/bulk-schedule`
-    (`pipelines:manage`, emitting `pipeline_updated`).
+    pipelines via `POST /api/pipelines/{id}/clone` (`pipelines:manage`, emitting `pipeline_created`),
+    pause or resume schedules across multiple pipelines via `POST /api/pipelines/bulk-schedule`
+    (`pipelines:manage`, emitting `pipeline_updated`), organize pipelines with reusable tags via
+    `GET /api/pipeline-tags` (`catalog:read`) and `POST /api/pipeline-tags`,
+    `PATCH /api/pipeline-tags/{id}`, and `DELETE /api/pipeline-tags/{id}` (`pipelines:manage`,
+    emitting `pipeline_updated`), inspect chronological run, schedule/config, auto-pause, and
+    schema-change history via `GET /api/pipelines/{id}/timeline` (`catalog:read`, with optional
+    `event_types` (`run`, `config_schedule`, `auto_pause`, `schema_change`), `from`, `to`, `limit`,
+    and `offset` filters), and queue destination clear-only runs via `POST /api/pipelines/{id}/clear`
+    (`runs:execute`, HTTP `201`, accepting an optional `ClearPipelineRequest` with `selected_tables`
+    to target a subset of qualified `schema.table` identifiers or omitting it to clear all policy
+    tables, emitting `run_started`).
   - `unbak-server` spawns a background Tokio scheduler loop (`DEFAULT_SCHEDULER_TICK_INTERVAL = 15 s`).
     On each tick, `run_scheduler_tick` calls `reap_expired_pending_discovery_jobs` to fail unleased
     `pending` discovery jobs older than `DISCOVERY_JOB_PENDING_TTL_SECS` (`300` seconds) and
@@ -180,6 +189,31 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     sessions while preserving the current session and personal API tokens (recording
     `auth.sessions_revoked_other`); both revocation routes broadcast `UserSessionsRevoked`
     realtime events.
+  - **User invitations & self-service password resets:**
+    - `GET /api/users/invitations` and `POST /api/users/invitations` (`users:manage`, HTTP `201`),
+      `POST /api/users/invitations/{id}/resend` (`users:manage`), and
+      `POST /api/users/invitations/{id}/revoke` (`users:manage`) manage pending user invitations
+      (emitting `user_updated`). Creation and resend attempt transactional delivery via
+      `send_transactional_email` over workspace SMTP (`email_sent` / `email_failed`) and fall back
+      to `manual_link` delivery with the one-time invite path/URL when workspace SMTP is
+      unconfigured.
+    - Public `GET /api/invitations/{token}` and `POST /api/invitations/{token}/accept` validate and
+      redeem invitation tokens (returning a `LoginResponse` and emitting `user_created`); accept
+      binds the PQC-encrypted password to AAD `auth.invite.accept:<invitation_id>:<challenge>`,
+      hashes it through `Argon2Limiter`, and is gated by `login_semaphore` (HTTP `429` when
+      saturated).
+    - Public `GET /api/auth/password-reset/status`, `POST /api/auth/password-reset/request`,
+      `GET /api/auth/password-reset/{token}`, and `POST /api/auth/password-reset/{token}/confirm`
+      implement self-service password resets. `GET /api/auth/password-reset/status` reports whether
+      workspace SMTP is configured; `POST /api/auth/password-reset/request` returns
+      `accepted: false` (`smtp_configured: false`) when workspace SMTP is unconfigured and otherwise
+      dispatches a 1-hour reset link via `send_transactional_email` without exposing account
+      existence; `POST /api/auth/password-reset/{token}/confirm` binds the new PQC-encrypted
+      password to AAD `auth.password-reset.confirm:<reset_id>:<challenge>`, hashes it through
+      `Argon2Limiter`, and is gated by `login_semaphore` (HTTP `429` when saturated).
+    - All six public invitation and password-reset routes share the `LOGIN_MAX_BODY_BYTES`
+      (`16 KiB`) body cap and `DEFAULT_LOGIN_REQUEST_TIMEOUT` (`10 s`) timeout with
+      `POST /api/auth/login`.
 - **Bounded Argon2id concurrency, login load shedding & HTTP timeouts:**
   - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
     `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`
@@ -217,7 +251,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Stateless column transform previews (`POST /api/policies/{id}/preview`):** executes real
   `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array_with_link_group`,
   `redact_array`, `generalize_array`, `null_array`, `cast_array`, `mask_semi_structured_array`,
-  `character_scramble_array`, `regex_mask_array`) on `tokio::task::spawn_blocking` with
+  `character_scramble_array`, `regex_mask_array`, `noise_array`, `constant_array`,
+  `categorical_array`, `custom_categorical_array`) on `tokio::task::spawn_blocking` with
   deterministic ephemeral keys derived via `unbak-keys` (never touching production key material) over
   cached `masked_samples` (capped at 10 values per column, 64 columns per request, 128 KiB request
   body, and deterministic type-matched synthetic fallback when a column has no suggestion). Cached
@@ -249,7 +284,14 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `redact` (`mask_char`, `keep_last`), `character_scramble` (`preserve_case`, `consistent`),
   `tokenize` (`format_preserving`), `fake` (`kind`, `link_group`), `date_shift` (`max_days`,
   `generalize_over_89`), `generalize` (`mode`), `cast` (`target_type`), `json_mask` / `xml_mask`
-  (`path_rules`, `on_parse_error`), and `regex_mask` (`regex_rules`, `replace_all`, `on_no_match`).
+  (`path_rules`, `on_parse_error`), `regex_mask` (`regex_rules`, `replace_all`, `on_no_match`),
+  `noise` (`noise_mode`, `scale`, `min`, `max`, `preserve_nulls`), `constant` (`value`,
+  `preserve_nulls`), `categorical` (`max_categories`), and `custom_categorical` (`values`).
+- **Schema-change draft preview (`POST /api/schema-changes/preview-draft`):** requires
+  `policies:author` and returns authoritative `DriftPreviewRow` entries (resolved catalog
+  classifications, server-computed default actions, forbidden lower-env actions, and existing
+  policy rules) for selected schema changes against a target policy before staging them via
+  `POST /api/schema-changes/apply-to-draft`.
 - **Policy-binding validation:** `validate_policy_bindings` requires pipeline `connection_id`,
   `sink_id`, and `target_mode` to match the bound policy.
 - **Lineage edge deduplication:** lineage edges are deduplicated per run on
@@ -390,7 +432,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     optional fields (`secret_id`, `object_store_url`), trim stored `name`/`kind`, enforce ADR 0008
     inline-credential rejection, and emit audit entries (`connection.update`, `connection.delete`,
     `sink.update`, `sink.delete`) and realtime events (`connection_updated`, `connection_deleted`,
-    `sink_updated`, `sink_deleted`). Deletion returns HTTP `409 Conflict` when snapshots, pipelines,
+    `sink_updated`, `sink_deleted`). `GET /api/sinks/{id}/policy-tables` (`catalog:read`) returns a
+    compact list of `SinkPolicyTablesEntry` records (bound policy ID, version, state, and selected
+    source schema/table names) for pipelines targeting a sink. Deletion returns HTTP `409 Conflict` when snapshots, pipelines,
     or policies reference the resource. For `DELETE /api/connections/{id}`, the server also reaps
     expired `pending` discovery jobs, auto-cancels remaining `pending` discovery jobs to
     `cancelled`, and returns HTTP `409 Conflict` only for `leased` discovery jobs. `Connection`
@@ -460,16 +504,23 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Outbound notification channels, SMTP relay & delivery retry (`notifications:manage`):**
   - `GET` / `PUT` / `DELETE /api/notifications/smtp` (`notifications:manage`) inspect, configure,
     and clear workspace SMTP relay settings (`WorkspaceSmtpSettings`), storing SMTP passwords
-    envelope-encrypted at rest under purpose `smtp_credential`, for outbound
-    `NotificationChannelKind::Email` (`email`) alert channels alongside `generic_webhook` and
-    `slack_webhook` channels.
+    envelope-encrypted at rest under purpose `smtp_credential`. Workspace SMTP powers both outbound
+    `NotificationChannelKind::Email` (`email`) alert channels (alongside `generic_webhook` and
+    `slack_webhook` channels) and synchronous transactional user invitation and password reset
+    emails sent via `send_transactional_email` (`TransactionalEmailOutcome`, applying the same
+    `ProbePolicy` SSRF and TLS validation). `POST /api/notifications/smtp/test`
+    (`notifications:manage`) validates draft SMTP settings, `keys:manage` secret-binding rules, and
+    `ProbePolicy` SSRF checks before running a TLS/STARTTLS/AUTH `NOOP` connection check (or
+    sending a metadata-only synthetic test email when `test_recipient` is supplied).
   - `GET` / `POST /api/notifications/channels`, `PATCH` / `DELETE /api/notifications/channels/{id}`,
-    `POST /api/notifications/channels/{id}/test`, `GET /api/notifications/deliveries`, and
-    `POST /api/notifications/deliveries/{id}/retry` manage scoped alert channels across
-    `NotificationChannelKind` (`generic_webhook`, `slack_webhook`, and `email` for metadata-only
-    email alerts delivered via the workspace SMTP relay), test delivery, inspect delivery history,
-    and replay failed deliveries.
-  - Outbound test and retry requests (`POST /api/notifications/channels/{id}/test` and
+    `POST /api/notifications/channels/test` (draft channel pre-save test with `keys:manage`
+    secret-binding validation), `POST /api/notifications/channels/{id}/test`,
+    `GET /api/notifications/deliveries`, and `POST /api/notifications/deliveries/{id}/retry` manage
+    scoped alert channels across `NotificationChannelKind` (`generic_webhook`, `slack_webhook`, and
+    `email` for metadata-only email alerts delivered via the workspace SMTP relay), test delivery,
+    inspect delivery history, and replay failed deliveries.
+  - Outbound test and retry requests (`POST /api/notifications/smtp/test`,
+    `POST /api/notifications/channels/test`, `POST /api/notifications/channels/{id}/test`, and
     `POST /api/notifications/deliveries/{id}/retry`) are bounded by `probe_semaphore` (returning
     HTTP `429 Too Many Requests` when saturated), SSRF-checked against `ProbePolicy`, and recorded
     in the signed audit log (including `notification.delivery.retry`).
