@@ -2401,6 +2401,7 @@ describe('PipelinesRunsScreen', () => {
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
         destination_namespace_mode: 'destination_defined',
+        tags: [],
         created_at: '2026-11-19T09:00:00Z',
       },
       {
@@ -2434,6 +2435,7 @@ describe('PipelinesRunsScreen', () => {
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
         destination_namespace_mode: 'destination_defined',
+        tags: [],
         created_at: '2026-11-14T09:00:00Z',
       },
     ];
@@ -7544,6 +7546,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        tags: [],
         created_by: '00000000-0000-4000-8001-000000000002',
         created_at: '2026-11-19T09:00:00Z',
       },
@@ -7646,6 +7649,7 @@ describe('PipelinesRunsScreen', () => {
       retry_initial_delay_secs: 10,
       retry_max_delay_secs: 300,
       retry_backoff_multiplier: 2,
+      tags: [],
       created_by: '00000000-0000-4000-8001-000000000002',
       created_at: '2026-11-19T09:00:00Z',
     };
@@ -7860,6 +7864,7 @@ describe('PipelinesRunsScreen', () => {
       retry_initial_delay_secs: 10,
       retry_max_delay_secs: 300,
       retry_backoff_multiplier: 2,
+      tags: [],
       created_by: '00000000-0000-4000-8001-000000000002',
       created_at: '2026-11-19T09:00:00Z',
     };
@@ -8784,6 +8789,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        tags: [],
         created_by: '00000000-0000-4000-8001-000000000002',
         created_at: '2026-11-18T09:00:00Z',
       },
@@ -8823,6 +8829,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        tags: [],
         created_by: '00000000-0000-4000-8001-000000000002',
         created_at: '2026-11-19T09:00:00Z',
       },
@@ -9090,13 +9097,14 @@ describe('PipelinesRunsScreen', () => {
     });
     expect(switchBtn).toBeEnabled();
 
-    // 1. Explicit "Switch to full-pipeline run" unlocks Start Run and submits without selected_tables.
+    // 1. Explicit "Switch to full-pipeline run" unlocks Start Run, restores focus to Start Run, and submits without selected_tables.
     await user.click(switchBtn);
     expect(
       within(dialog).getByText(/you can still start a full-pipeline run/i),
     ).toBeInTheDocument();
     const fullRunSubmit = within(dialog).getByRole('button', { name: /^start run$/i });
     expect(fullRunSubmit).toBeEnabled();
+    expect(fullRunSubmit).toHaveFocus();
     await user.click(fullRunSubmit);
 
     await waitFor(() => {
@@ -9104,7 +9112,36 @@ describe('PipelinesRunsScreen', () => {
     });
     expect(startRequests[0]).toEqual({});
 
-    // 2. Re-open Refresh table under error and click Retry after recovery: dbo.Patients remains selected.
+    // 2. When partition count is invalid, unlocking moves focus to Cancel so focus stays inside the modal.
+    const committedRowInvalid = within(await screen.findByRole('table', { name: /run history/i }))
+      .getAllByRole('row')
+      .find((row) => /committed/i.test(row.textContent ?? ''));
+    expect(committedRowInvalid).toBeDefined();
+    await user.click(within(committedRowInvalid!).getAllByRole('button')[0]!);
+
+    const refreshBtnInvalid = await screen.findByRole('button', {
+      name: /^refresh table dbo\.Patients$/i,
+    });
+    await user.click(refreshBtnInvalid);
+
+    const invalidDialog = await screen.findByRole('dialog', { name: /run with options/i });
+    const switchBtnInvalid = await within(invalidDialog).findByRole('button', {
+      name: /switch to full-pipeline run/i,
+    });
+    const partitionInput = within(invalidDialog).getByLabelText(/partition count/i);
+    await user.clear(partitionInput);
+    await user.paste('0');
+    await user.click(switchBtnInvalid);
+
+    const disabledFullRunSubmit = within(invalidDialog).getByRole('button', {
+      name: /^start run$/i,
+    });
+    const cancelBtnInvalid = within(invalidDialog).getByRole('button', { name: /^cancel$/i });
+    expect(disabledFullRunSubmit).toBeDisabled();
+    expect(cancelBtnInvalid).toHaveFocus();
+    await user.click(cancelBtnInvalid);
+
+    // 3. Re-open Refresh table under error and click Retry after recovery: dbo.Patients remains selected.
     const committedRowAgain = within(await screen.findByRole('table', { name: /run history/i }))
       .getAllByRole('row')
       .find((row) => /committed/i.test(row.textContent ?? ''));
@@ -9281,6 +9318,10 @@ describe('PipelinesRunsScreen', () => {
     expect(within(checklist).getByRole('checkbox', { name: /^users/i })).toBeChecked();
     expect(within(checklist).getByRole('checkbox', { name: /dbo\.Patients/i })).not.toBeChecked();
     expect(within(dialog).queryByTestId('run-options-missing-tables-warning')).toBeNull();
+    const emptyStatusRegion = within(dialog).getByRole('status');
+    expect(emptyStatusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(emptyStatusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(emptyStatusRegion).toBeEmptyDOMElement();
 
     await user.click(within(dialog).getByRole('button', { name: /start selective run/i }));
     await waitFor(() => {
@@ -9297,6 +9338,10 @@ describe('PipelinesRunsScreen', () => {
 
     const removedDialog = await screen.findByRole('dialog', { name: /run with options/i });
     const warning = await within(removedDialog).findByTestId('run-options-missing-tables-warning');
+    const statusRegion = warning.closest('[role="status"]');
+    expect(statusRegion).not.toBeNull();
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
     expect(warning.textContent).toMatch(/dbo\.RemovedLegacy/);
     expect(warning.textContent).toMatch(/no longer in the active policy version/i);
     expect(within(removedDialog).getByRole('button', { name: /^start run$/i })).toBeDisabled();
@@ -9462,5 +9507,461 @@ describe('PipelinesRunsScreen', () => {
 
     const snapshotSelect = within(fallbackDialog).getByLabelText(/source snapshot/i);
     expect(snapshotSelect).toHaveValue(snapshotId);
+  });
+
+  it('opens Clear Destination modal from pipeline card and Table freshness row, validates confirmation, surfaces errors, and respects RBAC', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // 1. Open from pipeline card -> defaults to All policy tables; submit disabled until checkbox checked.
+    const clearCardBtn = screen.getByTestId(`clear-destination-btn-${PIPELINE_CLINICAL}`);
+    expect(clearCardBtn).toBeEnabled();
+    await user.click(clearCardBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /clear destination/i });
+    const submitBtn = within(dialog).getByTestId('clear-destination-submit');
+    const confirmCheckbox = within(dialog).getByTestId('clear-destination-confirm-checkbox');
+    expect(submitBtn).toBeDisabled();
+
+    // First verify inline server error display inside the modal.
+    server.use(
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clear`, () =>
+        HttpResponse.json(
+          { error: { code: 'conflict', message: 'destination clear blocked by maintenance lock' } },
+          { status: 409 },
+        ),
+      ),
+    );
+    await user.click(confirmCheckbox);
+    expect(submitBtn).toBeEnabled();
+    await user.click(submitBtn);
+    expect(await within(dialog).findByTestId('clear-destination-error')).toHaveTextContent(
+      /destination clear blocked by maintenance lock/i,
+    );
+
+    // Restore handlers and submit full destination clear.
+    server.resetHandlers();
+    let capturedBody: Record<string, unknown> | null = null;
+    server.use(
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clear`, async ({ request }) => {
+        capturedBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8040-000000009901',
+            pipeline_id: PIPELINE_CLINICAL,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: 2,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: [],
+            destination_targets: [],
+            selected_tables: null,
+            policy_tables_total: 2,
+            clear_only: true,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-20T12:00:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    await user.click(submitBtn);
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: /clear destination/i })).not.toBeInTheDocument(),
+    );
+    expect(capturedBody).toEqual({});
+
+    // 2. Expand Status & History -> click per-table Clear button -> modal pre-selects that single table.
+    server.resetHandlers();
+    const mockSyncSummary = {
+      pipeline_id: PIPELINE_CLINICAL,
+      limit: 8,
+      runs: [
+        {
+          run_id: '00000000-0000-4000-8040-000000000001',
+          status: 'committed',
+          started_at: '2026-12-20T10:00:00Z',
+          finished_at: '2026-12-20T10:00:30Z',
+          duration_secs: 30,
+          rows_in: 1000,
+          rows_out: 1000,
+          bytes_written: 65536,
+          tables_total: 2,
+          tables_synced: 2,
+          tables_failed: 0,
+        },
+      ],
+      tables: [
+        {
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          latest_status: 'committed',
+          last_committed_at: '2026-12-20T10:00:30Z',
+          latest_run_id: '00000000-0000-4000-8040-000000000001',
+          rows_out: 1000,
+          bytes_written: 65536,
+          error_kind: null,
+        },
+      ],
+    };
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/sync-summary`, () =>
+        HttpResponse.json(mockSyncSummary),
+      ),
+    );
+    const statusToggle = screen.getByRole('button', {
+      name: /status & history for clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(statusToggle);
+    const tableClearBtn = await screen.findByTestId('clear-table-btn-dbo.Patients');
+    await user.click(tableClearBtn);
+
+    const tableDialog = await screen.findByRole('dialog', { name: /clear destination/i });
+    const tableList = await within(tableDialog).findByTestId('clear-destination-table-list');
+    expect(within(tableList).getByText('dbo.Patients')).toBeInTheDocument();
+
+    let capturedScopedBody: Record<string, unknown> | null = null;
+    server.use(
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clear`, async ({ request }) => {
+        capturedScopedBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8040-000000009902',
+            pipeline_id: PIPELINE_CLINICAL,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: 1,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: [],
+            destination_targets: [],
+            selected_tables: ['dbo.Patients'],
+            policy_tables_total: 2,
+            clear_only: true,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-20T12:01:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    await user.click(within(tableDialog).getByTestId('clear-destination-confirm-checkbox'));
+    await user.click(within(tableDialog).getByTestId('clear-destination-submit'));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: /clear destination/i })).not.toBeInTheDocument(),
+    );
+    expect(capturedScopedBody).toEqual({ selected_tables: ['dbo.Patients'] });
+  });
+
+  it('disables Clear Destination and per-table Clear buttons for viewers without runs:execute', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/sync-summary`, () =>
+        HttpResponse.json({
+          pipeline_id: PIPELINE_CLINICAL,
+          limit: 8,
+          runs: [
+            {
+              run_id: '00000000-0000-4000-8040-000000000001',
+              status: 'committed',
+              started_at: '2026-12-20T10:00:00Z',
+              finished_at: '2026-12-20T10:00:30Z',
+              duration_secs: 30,
+              rows_in: 1000,
+              rows_out: 1000,
+              bytes_written: 65536,
+              tables_total: 2,
+              tables_synced: 2,
+              tables_failed: 0,
+            },
+          ],
+          tables: [
+            {
+              table_schema: 'dbo',
+              table_name: 'Patients',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: '00000000-0000-4000-8040-000000000001',
+              rows_out: 1000,
+              bytes_written: 65536,
+              error_kind: null,
+            },
+          ],
+        }),
+      ),
+    );
+    renderAppAs('pat.viewer', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    const clearCardBtn = screen.getByTestId(`clear-destination-btn-${PIPELINE_CLINICAL}`);
+    expect(clearCardBtn).toBeDisabled();
+    expect(clearCardBtn).toHaveAttribute(
+      'title',
+      'Clearing destination tables requires the Operator or Admin role.',
+    );
+
+    const statusToggle = screen.getByRole('button', {
+      name: /status & history for clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(statusToggle);
+    const tableClearBtn = await screen.findByTestId('clear-table-btn-dbo.Patients');
+    expect(tableClearBtn).toBeDisabled();
+    expect(tableClearBtn).toHaveAttribute(
+      'title',
+      'Clearing destination tables requires the Operator or Admin role.',
+    );
+  });
+
+  it('shows degraded unverified warning with Retry when GET /pipelines fails in Create, Edit, and Clone forms without blocking submission', async () => {
+    const user = userEvent.setup();
+    let failUnfilteredPipelines = true;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, ({ request }) => {
+        const url = new URL(request.url);
+        if (failUnfilteredPipelines && !url.searchParams.has('q')) {
+          return HttpResponse.json({ error: 'pipelines outage' }, { status: 400 });
+        }
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    // 1. CreatePipelineForm: unfiltered /pipelines fails -> amber warning, no green badge, Create enabled, Retry recovers.
+    await user.click(await screen.findByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+
+    expect(
+      await within(createForm).findByText(/Unable to load sibling pipelines/i),
+    ).toBeInTheDocument();
+    expect(within(createForm).queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+    expect(within(createForm).getByRole('button', { name: /^create pipeline$/i })).toBeEnabled();
+
+    failUnfilteredPipelines = false;
+    await user.click(within(createForm).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(
+        within(createForm).queryByText(/Unable to load sibling pipelines/i),
+      ).not.toBeInTheDocument();
+    });
+
+    // Filter pipeline list so Edit and Clone cards remain mounted while unfiltered /pipelines fails again.
+    const searchInput = screen.getByLabelText(/search pipelines/i);
+    await user.click(searchInput);
+    await user.paste('clinical');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    failUnfilteredPipelines = true;
+    act(() => {
+      publishMockRealtimePacket({
+        event: {
+          id: '00000000-0000-4000-800e-000000009901',
+          seq: 201,
+          kind: 'pipeline_updated',
+          resource_id: PIPELINE_CLINICAL,
+          resource_kind: 'pipeline',
+          screen: 'pipelines',
+          severity: 'info',
+          actor_id: null,
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          summary: 'Pipeline updated',
+          occurred_at: '2026-12-25T10:00:00Z',
+        },
+      });
+    });
+
+    // 2. EditPipelineForm: degraded unverified warning, no green badge, Save Changes enabled, Retry recovers.
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    expect(
+      await within(editForm).findByText(/Unable to load sibling pipelines/i),
+    ).toBeInTheDocument();
+    expect(within(editForm).queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+    expect(within(editForm).getByRole('button', { name: /save changes/i })).toBeEnabled();
+
+    // 3. ClonePipelineModal: degraded unverified warning, no green badge, Clone Pipeline enabled, Retry recovers.
+    await user.click(
+      screen.getByRole('button', { name: /clone clinical-lowerenv-to-clickhouse/i }),
+    );
+    const cloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    expect(
+      await within(cloneDialog).findByText(/Unable to load sibling pipelines/i),
+    ).toBeInTheDocument();
+    expect(within(cloneDialog).queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+    expect(within(cloneDialog).getByRole('button', { name: /^clone pipeline$/i })).toBeEnabled();
+
+    failUnfilteredPipelines = false;
+    await user.click(within(cloneDialog).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(
+        within(cloneDialog).queryByText(/Unable to load sibling pipelines/i),
+      ).not.toBeInTheDocument();
+    });
+    expect(
+      within(editForm).queryByText(/Unable to load sibling pipelines/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows unavailable sink state without locking Iceberg policies to ClickHouse defaults when GET /sinks fails and recovers via Retry', async () => {
+    const user = userEvent.setup();
+    let failSinks = true;
+    const createdPayloads: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.get(`${API_BASE}/sinks`, () => {
+        if (failSinks) {
+          return HttpResponse.json({ error: 'sinks outage' }, { status: 400 });
+        }
+        return undefined;
+      }),
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        createdPayloads.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8007-000000009999',
+            name: body.name,
+            connection_id: body.connection_id,
+            policy_id: body.policy_id,
+            policy_version: body.policy_version,
+            sink_id: body.sink_id,
+            target_mode: body.target_mode,
+            drift_policy: body.drift_policy ?? 'warn',
+            destination_namespace_mode: body.destination_namespace_mode ?? 'source_defined',
+            destination_namespace_format: body.destination_namespace_format ?? null,
+            destination_table_prefix: body.destination_table_prefix ?? null,
+            pre_run_freshness_check_enabled: false,
+            pre_run_freshness_limit_secs: 900,
+            pending_freshness_discovery_job_id: null,
+            pending_freshness_scheduled_for: null,
+            pending_freshness_snapshot_at: null,
+            schedule_cron: null,
+            schedule_timezone: null,
+            schedule_enabled: false,
+            next_run_at: null,
+            last_scheduled_at: null,
+            consecutive_failures: 0,
+            first_failure_at: null,
+            failure_warning_sent_at: null,
+            auto_disabled_at: null,
+            auto_disable_reason: null,
+            failure_warning_count: 20,
+            failure_warning_window_hours: 96,
+            failure_auto_disable_count: 30,
+            failure_auto_disable_window_hours: 168,
+            post_job_scripts: [],
+            retry_max_attempts: 5,
+            retry_initial_delay_secs: 10,
+            retry_max_delay_secs: 300,
+            retry_backoff_multiplier: 2,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-25T10:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    // 1. EditPipelineForm shows sink: unavailable + Destination target while keeping Save Changes enabled.
+    await user.click(screen.getByRole('button', { name: /edit claims-to-iceberg-lake/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline claims-to-iceberg-lake/i,
+    });
+    expect(await within(editForm).findByText('sink: unavailable')).toBeInTheDocument();
+    expect(within(editForm).getByText('Destination target')).toBeInTheDocument();
+    expect(within(editForm).queryByText('ClickHouse target')).not.toBeInTheDocument();
+    expect(within(editForm).getByText(/Sink metadata unavailable/i)).toBeInTheDocument();
+    expect(within(editForm).getByRole('button', { name: /save changes/i })).toBeEnabled();
+    await user.click(within(editForm).getByRole('button', { name: /^cancel$/i }));
+
+    // 2. ClonePipelineModal shows sink: unavailable + Destination target while keeping Clone enabled.
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+    const cloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    expect(await within(cloneDialog).findByText('sink: unavailable')).toBeInTheDocument();
+    expect(within(cloneDialog).getByText('Destination target')).toBeInTheDocument();
+    expect(within(cloneDialog).getByText(/Sink metadata unavailable/i)).toBeInTheDocument();
+    expect(within(cloneDialog).getByRole('button', { name: /^clone pipeline$/i })).toBeEnabled();
+    await user.click(within(cloneDialog).getByRole('button', { name: /^cancel$/i }));
+
+    // 3. CreatePipelineForm on an Iceberg policy: shows sink: unavailable + Destination target,
+    // does NOT lock into ClickHouse destination_defined, and Retry recovers to Iceberg defaults.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = screen.getByRole('form', { name: /create pipeline/i });
+    const claimsOption = await within(createForm).findByRole('option', { name: /claims/i });
+    await user.selectOptions(
+      within(createForm).getByLabelText(/^policy$/i),
+      claimsOption.getAttribute('value') ?? '',
+    );
+
+    expect(await within(createForm).findByText('sink: unavailable')).toBeInTheDocument();
+    expect(within(createForm).getByText('Destination target')).toBeInTheDocument();
+    expect(within(createForm).queryByText('ClickHouse target')).not.toBeInTheDocument();
+    expect(within(createForm).getByText(/Sink metadata unavailable/i)).toBeInTheDocument();
+    expect(within(createForm).getByRole('radio', { name: 'Sink default' })).toHaveAttribute(
+      'aria-checked',
+      'false',
+    );
+    expect(within(createForm).queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+
+    // Submit while sinks are degraded: payload must omit destination_namespace_mode instead of forcing destination_defined.
+    const nameInput = within(createForm).getByLabelText(/pipeline name/i);
+    await user.click(nameInput);
+    await user.paste('iceberg-during-outage');
+    await user.click(within(createForm).getByRole('button', { name: /^create pipeline$/i }));
+    await waitFor(() => expect(createdPayloads).toHaveLength(1));
+    expect(createdPayloads[0]?.destination_namespace_mode).toBeUndefined();
+
+    // Reopen CreatePipelineForm, recover /sinks via Retry -> transitions to Iceberg target & Mirror source schema.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm2 = screen.getByRole('form', { name: /create pipeline/i });
+    const claimsOption2 = await within(createForm2).findByRole('option', { name: /claims/i });
+    await user.selectOptions(
+      within(createForm2).getByLabelText(/^policy$/i),
+      claimsOption2.getAttribute('value') ?? '',
+    );
+    expect(await within(createForm2).findByText('sink: unavailable')).toBeInTheDocument();
+
+    failSinks = false;
+    await user.click(within(createForm2).getByRole('button', { name: /^retry$/i }));
+    expect(await within(createForm2).findByText('Iceberg target')).toBeInTheDocument();
+    expect(
+      within(createForm2).getByRole('radio', { name: 'Mirror source schema' }),
+    ).toHaveAttribute('aria-checked', 'true');
   });
 });

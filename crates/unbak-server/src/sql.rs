@@ -247,6 +247,54 @@ pub const MIGRATION_0023_UP: &str =
 pub const MIGRATION_0023_DOWN: &str =
     include_str!("../../../migrations/0023_pipeline_destination_naming.down.sql");
 
+/// Embedded SQL for `migrations/0024_pipeline_tags.up.sql`.
+pub const MIGRATION_0024_UP: &str = include_str!("../../../migrations/0024_pipeline_tags.up.sql");
+
+/// Embedded SQL for `migrations/0024_pipeline_tags.down.sql`.
+pub const MIGRATION_0024_DOWN: &str =
+    include_str!("../../../migrations/0024_pipeline_tags.down.sql");
+
+/// List all workspace-managed pipeline tags in deterministic case-insensitive name order.
+pub const LIST_PIPELINE_TAGS_SQL: &str = r#"
+SELECT id, name, color, created_by, created_at
+FROM pipeline_tags
+ORDER BY LOWER(name) ASC, id ASC;
+"#;
+
+/// Insert a workspace-managed pipeline tag.
+pub const INSERT_PIPELINE_TAG_SQL: &str = r#"
+INSERT INTO pipeline_tags (id, name, color, created_by, created_at)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING id, name, color, created_by, created_at;
+"#;
+
+/// Update a workspace-managed pipeline tag's name and color.
+pub const UPDATE_PIPELINE_TAG_SQL: &str = r#"
+UPDATE pipeline_tags
+SET name = $2, color = $3
+WHERE id = $1
+RETURNING id, name, color, created_by, created_at;
+"#;
+
+/// Delete a workspace-managed pipeline tag (cascades to `pipeline_tag_assignments`).
+pub const DELETE_PIPELINE_TAG_SQL: &str = r#"
+DELETE FROM pipeline_tags
+WHERE id = $1;
+"#;
+
+/// Assign a workspace tag to a pipeline (idempotent).
+pub const ASSIGN_PIPELINE_TAG_SQL: &str = r#"
+INSERT INTO pipeline_tag_assignments (pipeline_id, tag_id)
+VALUES ($1, $2)
+ON CONFLICT (pipeline_id, tag_id) DO NOTHING;
+"#;
+
+/// Clear all workspace tag assignments for a pipeline prior to replacing them in a transaction.
+pub const CLEAR_PIPELINE_TAGS_SQL: &str = r#"
+DELETE FROM pipeline_tag_assignments
+WHERE pipeline_id = $1;
+"#;
+
 /// List all persisted custom workspace transform presets in deterministic creation order.
 pub const LIST_TRANSFORM_PRESETS_SQL: &str = r#"
 SELECT id, name, description, action, key_name, transform_params,
@@ -1204,6 +1252,17 @@ mod tests {
         assert!(MIGRATION_0023_UP.contains("ADD COLUMN IF NOT EXISTS destination_namespace_mode"));
         assert!(MIGRATION_0023_UP.contains("ADD COLUMN IF NOT EXISTS destination_targets"));
         assert!(MIGRATION_0023_DOWN.contains("DROP COLUMN IF EXISTS destination_targets"));
+
+        // Migration 0024: workspace-managed pipeline tags and pipeline-tag associations.
+        assert!(MIGRATION_0024_UP.contains("CREATE TABLE IF NOT EXISTS pipeline_tags"));
+        assert!(
+            MIGRATION_0024_UP
+                .contains("CREATE UNIQUE INDEX IF NOT EXISTS idx_pipeline_tags_name_lower")
+        );
+        assert!(MIGRATION_0024_UP.contains("CREATE TABLE IF NOT EXISTS pipeline_tag_assignments"));
+        assert!(MIGRATION_0024_UP.contains("ON DELETE CASCADE"));
+        assert!(MIGRATION_0024_DOWN.contains("DROP TABLE IF EXISTS pipeline_tag_assignments;"));
+        assert!(MIGRATION_0024_DOWN.contains("DROP TABLE IF EXISTS pipeline_tags;"));
     }
 
     #[test]

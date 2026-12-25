@@ -12,7 +12,32 @@ import { resolveInitialRoute, serializeRoute, type AppRoute } from './lib/router
 import { resolveDefaultScreen } from './lib/screenAccess';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import { useDocumentTitle } from './lib/useDocumentTitle';
+import { InviteActivationScreen } from './screens/InviteActivationScreen';
 import { LoginScreen } from './screens/LoginScreen';
+import { PasswordResetScreen } from './screens/PasswordResetScreen';
+
+type PublicAuthRoute =
+  { kind: 'invite'; token: string } | { kind: 'password-reset'; token: string } | null;
+
+function parsePublicAuthRoute(pathname: string): PublicAuthRoute {
+  const inviteMatch = /^\/invite\/([^/]+)\/?$/.exec(pathname);
+  if (inviteMatch?.[1]) {
+    try {
+      return { kind: 'invite', token: decodeURIComponent(inviteMatch[1]) };
+    } catch {
+      return { kind: 'invite', token: inviteMatch[1] };
+    }
+  }
+  const resetMatch = /^\/reset-password\/([^/]+)\/?$/.exec(pathname);
+  if (resetMatch?.[1]) {
+    try {
+      return { kind: 'password-reset', token: decodeURIComponent(resetMatch[1]) };
+    } catch {
+      return { kind: 'password-reset', token: resetMatch[1] };
+    }
+  }
+  return null;
+}
 
 const AuthenticatedWorkspace = lazyWithRetry(
   () => import('./AuthenticatedWorkspace').then((m) => ({ default: m.AuthenticatedWorkspace })),
@@ -61,6 +86,22 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   const [activeScreen, setActiveScreen] = useState<ScreenId>(
     () => resolveInitialRoute(defaultScreen).screen,
   );
+  const [publicRoute, setPublicRoute] = useState<PublicAuthRoute>(() =>
+    parsePublicAuthRoute(window.location.pathname),
+  );
+
+  useEffect(() => {
+    const onPopState = () => setPublicRoute(parsePublicAuthRoute(window.location.pathname));
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const handleBackToSignIn = () => {
+    if (window.location.pathname !== '/') {
+      window.history.replaceState(null, '', '/');
+    }
+    setPublicRoute(null);
+  };
 
   const nextUserId = user?.id ?? null;
   const [trackedUserId, setTrackedUserId] = useState<string | null>(nextUserId);
@@ -138,6 +179,14 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   }, [nextUserId]);
 
   if (!user) {
+    if (publicRoute?.kind === 'invite') {
+      return (
+        <InviteActivationScreen token={publicRoute.token} onBackToSignIn={handleBackToSignIn} />
+      );
+    }
+    if (publicRoute?.kind === 'password-reset') {
+      return <PasswordResetScreen token={publicRoute.token} onBackToSignIn={handleBackToSignIn} />;
+    }
     return (
       <LoginScreen
         preservedScreen={sessionEndKind === 'involuntary' ? (expiredSession?.screen ?? null) : null}

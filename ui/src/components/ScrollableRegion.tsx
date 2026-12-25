@@ -82,8 +82,7 @@ export function ScrollableRegion({
       role="region"
       aria-label={ariaLabel}
       aria-labelledby={ariaLabelledBy}
-      // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Scrollable region must be keyboard-focusable (WCAG 2.2 SC 2.1.1 / axe scrollable-region-focusable).
-      tabIndex={0}
+      tabIndex={props.inert ? undefined : 0}
       className={cx(AXIS_CLASSES[axis], 'focus-visible:outline-offset-[-2px]', className)}
       style={mergedStyle}
     >

@@ -16,6 +16,14 @@ import {
 } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 import {
+  ConnectionCredentialFields,
+  connectionCredentialFieldId,
+  createEmptyConnectionCredential,
+  validateAndSerializeConnectionCredential,
+  type ConnectionCredentialErrorField,
+  type ConnectionCredentialValue,
+} from './ConnectionCredentialFields';
+import {
   SshCredentialFields,
   createEmptySshCredential,
   validateAndSerializeSshCredential,
@@ -97,6 +105,9 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
   const updateKey = useUpdateKey();
   const [name, setName] = useState('');
   const [secretValue, setSecretValue] = useState('');
+  const [connectionCredential, setConnectionCredential] = useState<ConnectionCredentialValue>(() =>
+    createEmptyConnectionCredential('raw'),
+  );
   const [sshCredential, setSshCredential] = useState<SshCredentialValue>(() =>
     createEmptySshCredential('ssh_key'),
   );
@@ -108,6 +119,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
   const [fieldErrors, setFieldErrors] = useState<{
     name?: string;
     secretValue?: string;
+    connectionCredentialField?: ConnectionCredentialErrorField;
     tlsCert?: string;
     tlsKey?: string;
     reason?: string;
@@ -122,6 +134,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
     if (secret) {
       setName(secret.name);
       setSecretValue('');
+      setConnectionCredential(createEmptyConnectionCredential('raw'));
       setSshCredential(createEmptySshCredential('ssh_key'));
       setTlsClientCert(createEmptyTlsClientCert());
       setReason('');
@@ -129,6 +142,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       setServerError(null);
     } else {
       setSecretValue('');
+      setConnectionCredential(createEmptyConnectionCredential('raw'));
       setSshCredential(createEmptySshCredential('ssh_key'));
       setTlsClientCert(createEmptyTlsClientCert());
       setReason('');
@@ -139,6 +153,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
 
   const isSubmitting = updateKey.isPending || sealing;
   const isServerGenerated = secret ? SERVER_GENERATED_PURPOSES.has(secret.purpose) : false;
+  const isConnectionCredential = secret?.purpose === 'connection_credential';
   const isBackupCert = secret?.purpose === 'backup_cert';
   const isTlsClientCert = secret?.purpose === 'tls_client_cert';
   const isSshTunnelCredential = secret?.purpose === 'ssh_tunnel_credential';
@@ -146,6 +161,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
 
   const handleClose = () => {
     setSecretValue('');
+    setConnectionCredential(createEmptyConnectionCredential('raw'));
     setSshCredential(createEmptySshCredential('ssh_key'));
     setTlsClientCert(createEmptyTlsClientCert());
     setReason('');
@@ -164,6 +180,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
     const nextFieldErrors: {
       name?: string;
       secretValue?: string;
+      connectionCredentialField?: ConnectionCredentialErrorField;
       tlsCert?: string;
       tlsKey?: string;
       reason?: string;
@@ -175,7 +192,20 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
     }
 
     let secretPayload: string | null = null;
-    if (isSshTunnelCredential) {
+    if (isConnectionCredential) {
+      const connValidation = validateAndSerializeConnectionCredential(connectionCredential, {
+        required: false,
+      });
+      if (connValidation.error) {
+        nextFieldErrors.secretValue = connValidation.error;
+        nextFieldErrors.connectionCredentialField = connValidation.errorField;
+        secretFocusTargetId = connValidation.errorField
+          ? connectionCredentialFieldId('edit-connection-credential', connValidation.errorField)
+          : 'edit-connection-credential-raw-value';
+      } else {
+        secretPayload = connValidation.payload;
+      }
+    } else if (isSshTunnelCredential) {
       const sshValidation = validateAndSerializeSshCredential(sshCredential, { required: false });
       if (sshValidation.error) {
         nextFieldErrors.secretValue = sshValidation.error;
@@ -282,6 +312,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       {
         onSuccess: (updated) => {
           setSecretValue('');
+          setConnectionCredential(createEmptyConnectionCredential('raw'));
           setSshCredential(createEmptySshCredential('ssh_key'));
           setTlsClientCert(createEmptyTlsClientCert());
           setReason('');
@@ -398,6 +429,26 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
               here, or use <span className="font-semibold">Rotate</span> to re-wrap the DEK under a
               target KEK.
             </p>
+          ) : isConnectionCredential ? (
+            <ConnectionCredentialFields
+              idPrefix="edit-connection-credential"
+              variant="edit"
+              value={connectionCredential}
+              onChange={(next) => {
+                setConnectionCredential(next);
+                if (fieldErrors.secretValue || fieldErrors.connectionCredentialField) {
+                  setFieldErrors((prev) => ({
+                    ...prev,
+                    secretValue: undefined,
+                    connectionCredentialField: undefined,
+                  }));
+                }
+                if (serverError) setServerError(null);
+              }}
+              error={fieldErrors.secretValue}
+              errorField={fieldErrors.connectionCredentialField}
+              disabled={isSubmitting}
+            />
           ) : isSshTunnelCredential ? (
             <SshCredentialFields
               idPrefix="edit-ssh-credential"
