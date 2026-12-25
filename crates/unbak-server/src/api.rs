@@ -161,8 +161,6 @@ pub struct AppState {
     /// shedding.
     pub pqc_challenge_concurrency_limit: usize,
     pqc_challenge_semaphore: Arc<Semaphore>,
-    /// Maximum simultaneous in-flight `GET /api/audit/export` requests before load shedding.
-    pub audit_export_concurrency_limit: usize,
     audit_export_semaphore: Arc<Semaphore>,
     /// Maximum serialized payload size (bytes) returned by `GET /api/audit/export`.
     pub audit_export_max_bytes: usize,
@@ -174,8 +172,6 @@ pub struct AppState {
     pub argon2_limiter: Argon2Limiter,
     /// Network SSRF policy enforced by connection/sink test probes.
     pub probe_policy: ProbePolicy,
-    /// Maximum simultaneous in-flight test probes before returning HTTP 429.
-    pub probe_concurrency_limit: usize,
     probe_semaphore: Arc<Semaphore>,
     /// Bounded long-poll duration waiting for a worker to finish a dispatched probe job.
     pub probe_long_poll_timeout: Duration,
@@ -195,8 +191,6 @@ impl AppState {
     /// origins allowed by default) and a fresh [`EventHub`].
     pub fn new(store: Arc<dyn MetadataStore>) -> Self {
         let login_concurrency_limit = default_login_concurrency_limit().max(1);
-        let audit_export_concurrency_limit = DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT;
-        let probe_concurrency_limit = DEFAULT_PROBE_MAX_CONCURRENCY;
         let notification_filter = store.subscribe_notification_routing().filter();
         Self {
             store,
@@ -208,15 +202,15 @@ impl AppState {
             pqc_challenge_semaphore: Arc::new(Semaphore::new(
                 DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT,
             )),
-            audit_export_concurrency_limit,
-            audit_export_semaphore: Arc::new(Semaphore::new(audit_export_concurrency_limit)),
+            audit_export_semaphore: Arc::new(Semaphore::new(
+                DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT,
+            )),
             audit_export_max_bytes: MAX_AUDIT_EXPORT_BYTES,
             login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
             probe_policy: ProbePolicy::strict(),
-            probe_concurrency_limit,
-            probe_semaphore: Arc::new(Semaphore::new(probe_concurrency_limit)),
+            probe_semaphore: Arc::new(Semaphore::new(DEFAULT_PROBE_MAX_CONCURRENCY)),
             probe_long_poll_timeout: DEFAULT_PROBE_LONG_POLL_TIMEOUT,
             probe_notify: Arc::new(broadcast::channel(256).0),
             storage_status: SystemStatusResponse::in_memory(false),
@@ -258,7 +252,6 @@ impl AppState {
     #[must_use]
     pub fn with_probe_concurrency_limit(mut self, limit: usize) -> Self {
         let cap = limit.max(1);
-        self.probe_concurrency_limit = cap;
         self.probe_semaphore = Arc::new(Semaphore::new(cap));
         self
     }
@@ -279,22 +272,11 @@ impl AppState {
         self
     }
 
-    /// Override the maximum number of simultaneous in-flight `POST /api/crypto/pqc-challenge`
-    /// requests allowed before excess requests are shed with HTTP 429 (`too_many_requests`).
-    #[must_use]
-    pub fn with_pqc_challenge_concurrency_limit(mut self, limit: usize) -> Self {
-        let cap = limit.max(1);
-        self.pqc_challenge_concurrency_limit = cap;
-        self.pqc_challenge_semaphore = Arc::new(Semaphore::new(cap));
-        self
-    }
-
     /// Override the maximum number of simultaneous in-flight `GET /api/audit/export` requests
     /// allowed before excess requests are shed with HTTP 429 (`too_many_requests`).
     #[must_use]
     pub fn with_audit_export_concurrency_limit(mut self, limit: usize) -> Self {
         let cap = limit.max(1);
-        self.audit_export_concurrency_limit = cap;
         self.audit_export_semaphore = Arc::new(Semaphore::new(cap));
         self
     }
