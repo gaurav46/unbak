@@ -175,7 +175,12 @@ describe('Inline query error recovery and automatic retries', () => {
         ),
       );
       const { unmount } = renderAppAs('casey.admin', c.screenId);
-      const alert = await screen.findByRole('alert');
+      const alerts = await screen.findAllByRole('alert');
+      const alert = alerts.find((el) => el.textContent.includes(c.expectedTitle));
+      expect(alert).toBeDefined();
+      if (!alert) {
+        throw new Error(`Expected alert with title "${c.expectedTitle}"`);
+      }
       expect(alert).toHaveTextContent(c.expectedTitle);
       expect(alert).toHaveTextContent(`${c.screenId} failed`);
       expect(within(alert).getByRole('button', { name: 'Retry' })).toBeEnabled();
