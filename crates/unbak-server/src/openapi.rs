@@ -431,11 +431,72 @@ fn build_paths() -> Value {
         "/api/permissions",
         json!({ "get": op("listPermissions", "rbac", "List all granular control-plane permissions with metadata and risk classification", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("PermissionInfo") })) }),
     );
+    let token_param = json!({
+        "name": "token",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string" }
+    });
     add(
         "/api/users",
         json!({
             "get": op("listUsers", "users", "List all user accounts, roles, effective permissions, overrides, and session counts (users:manage)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("UserProfile") })),
             "post": op("createUser", "users", "Create a new local user with ML-KEM-768 protected password (users:manage)", true, json!([]), Some(req_body("CreateUserRequest")), "201", ref_schema("UserProfile"))
+        }),
+    );
+    add(
+        "/api/users/invitations",
+        json!({
+            "get": op("listUserInvitations", "users", "List workspace user invitations with delivery status and expiry (never returns raw tokens; users:manage)", true, json!([]), None, "200", ref_schema("ListUserInvitationsResponse")),
+            "post": op("createUserInvitation", "users", "Create a time-limited email invitation, send via workspace SMTP when configured, and return a one-time activation link (users:manage)", true, json!([]), Some(req_body("CreateUserInvitationRequest")), "201", ref_schema("CreateUserInvitationResponse"))
+        }),
+    );
+    add(
+        "/api/users/invitations/{id}/resend",
+        json!({
+            "post": op("resendUserInvitation", "users", "Rotate a pending or expired invitation token, re-attempt SMTP delivery, and return a one-time activation link (users:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("CreateUserInvitationResponse"))
+        }),
+    );
+    add(
+        "/api/users/invitations/{id}/revoke",
+        json!({
+            "post": op("revokeUserInvitation", "users", "Revoke an open user invitation so it can no longer be redeemed (users:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("RevokeUserInvitationResponse"))
+        }),
+    );
+    add(
+        "/api/invitations/{token}",
+        json!({
+            "get": op("validateUserInvitation", "auth", "Validate a public invitation token before self-service account activation", false, json!([token_param.clone()]), None, "200", ref_schema("ValidateInvitationResponse"))
+        }),
+    );
+    add(
+        "/api/invitations/{token}/accept",
+        json!({
+            "post": op("acceptUserInvitation", "auth", "Redeem a single-use invitation token with a user-chosen password (ML-KEM-768 or TLS) and sign in", false, json!([token_param.clone()]), Some(req_body("AcceptInvitationRequest")), "200", ref_schema("LoginResponse"))
+        }),
+    );
+    add(
+        "/api/auth/password-reset/status",
+        json!({
+            "get": op("getPasswordResetStatus", "auth", "Check whether workspace SMTP relay is active for self-service password recovery", false, json!([]), None, "200", ref_schema("PasswordResetStatusResponse"))
+        }),
+    );
+    add(
+        "/api/auth/password-reset/request",
+        json!({
+            "post": op("requestPasswordReset", "auth", "Request a 1-hour self-service password reset email via workspace SMTP", false, json!([]), Some(req_body("RequestPasswordResetRequest")), "200", ref_schema("RequestPasswordResetResponse"))
+        }),
+    );
+    add(
+        "/api/auth/password-reset/{token}",
+        json!({
+            "get": op("validatePasswordReset", "auth", "Validate a public self-service password reset token", false, json!([token_param.clone()]), None, "200", ref_schema("ValidatePasswordResetResponse"))
+        }),
+    );
+    add(
+        "/api/auth/password-reset/{token}/confirm",
+        json!({
+            "post": op("confirmPasswordReset", "auth", "Redeem a single-use password reset token with a new password (ML-KEM-768 or TLS) and revoke active sessions", false, json!([token_param]), Some(req_body("ConfirmPasswordResetRequest")), "200", ref_schema("ConfirmPasswordResetResponse"))
         }),
     );
     add(
@@ -680,6 +741,24 @@ fn build_paths() -> Value {
                 None,
                 "200",
                 json!({ "type": "array", "items": ref_schema("SchemaChange") })
+            )
+        }),
+    );
+    add(
+        "/api/schema-changes/preview-draft",
+        json!({
+            "post": with_400_response(
+                op(
+                    "previewSchemaChangesForDraft",
+                    "catalog",
+                    "Compute authoritative read-only drift preview rows (resolved classification, recommended default action, lower-env forbidden actions, and existing base policy rule) for a target policy without mutating state (policies:author)",
+                    true,
+                    json!([]),
+                    Some(req_body("PreviewSchemaChangesForDraftRequest")),
+                    "200",
+                    ref_schema("PreviewSchemaChangesForDraftResponse")
+                ),
+                "Empty schema_change_ids, resolved schema change, or mixed source connections"
             )
         }),
     );
@@ -1088,12 +1167,62 @@ fn build_paths() -> Value {
         );
     }
     add(
+        "/api/pipeline-tags",
+        json!({
+            "get": op(
+                "listPipelineTags",
+                "pipelines",
+                "List workspace-managed pipeline tags sorted by name (catalog:read)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("PipelineTag") })
+            ),
+            "post": op(
+                "createPipelineTag",
+                "pipelines",
+                "Create a workspace-managed color-coded pipeline tag (pipelines:manage)",
+                true,
+                json!([]),
+                Some(req_body("CreatePipelineTagRequest")),
+                "201",
+                ref_schema("PipelineTag")
+            )
+        }),
+    );
+    add(
+        "/api/pipeline-tags/{id}",
+        json!({
+            "patch": op(
+                "updatePipelineTag",
+                "pipelines",
+                "Rename or recolor a workspace-managed pipeline tag (pipelines:manage)",
+                true,
+                json!([id_param.clone()]),
+                Some(req_body("UpdatePipelineTagRequest")),
+                "200",
+                ref_schema("PipelineTag")
+            ),
+            "delete": op(
+                "deletePipelineTag",
+                "pipelines",
+                "Delete a workspace-managed pipeline tag and remove it from all pipelines (pipelines:manage)",
+                true,
+                json!([id_param.clone()]),
+                None,
+                "200",
+                ref_schema("DeletePipelineTagResponse")
+            )
+        }),
+    );
+    add(
         "/api/pipelines",
         json!({
             "get": op(
                 "listPipelines",
                 "pipelines",
-                "List configured pipelines with optional name substring and schedule status filters",
+                "List configured pipelines with optional name substring, schedule status, and tag filters",
                 true,
                 json!([
                     {
@@ -1109,6 +1238,13 @@ fn build_paths() -> Value {
                         "required": false,
                         "description": "Optional schedule status filter (active, paused, or manual)",
                         "schema": ref_schema("PipelineScheduleStatus")
+                    },
+                    {
+                        "name": "tag_ids",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags)",
+                        "schema": { "type": "string" }
                     }
                 ]),
                 None,
@@ -1230,6 +1366,26 @@ fn build_paths() -> Value {
     add(
         "/api/pipelines/{id}/runs",
         json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (runs:execute)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
+    );
+    add(
+        "/api/pipelines/{id}/clear",
+        json!({
+            "post": op(
+                "clearPipeline",
+                "runs",
+                "Queue a clear-only run that truncates destination tables for a pipeline or selected tables without reading source data (runs:execute)",
+                true,
+                json!([id_param.clone()]),
+                Some(json!({
+                    "required": false,
+                    "content": {
+                        "application/json": { "schema": ref_schema("ClearPipelineRequest") }
+                    }
+                })),
+                "201",
+                ref_schema("Run"),
+            )
+        }),
     );
     let mut list_runs_op = op(
         "listRuns",
@@ -1747,6 +1903,24 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/notifications/smtp/test",
+        json!({
+            "post": with_429_response(
+                op(
+                    "testWorkspaceSmtpSettings",
+                    "notifications",
+                    "Test a draft or saved workspace SMTP relay configuration via STARTTLS/TLS handshake and optional test email without persisting settings (notifications:manage; keys:manage to attach/change or redirect a bound smtp_credential secret)",
+                    true,
+                    json!([]),
+                    Some(req_body("TestWorkspaceSmtpSettingsRequest")),
+                    "200",
+                    ref_schema("TestWorkspaceSmtpSettingsResponse")
+                ),
+                "Too many concurrent outbound test requests in flight; retry shortly"
+            )
+        }),
+    );
+    add(
         "/api/notifications/channels",
         json!({
             "get": op(
@@ -1768,6 +1942,24 @@ fn build_paths() -> Value {
                 Some(json_content(ref_schema("CreateNotificationChannelRequest"))),
                 "201",
                 ref_schema("NotificationChannel")
+            )
+        }),
+    );
+    add(
+        "/api/notifications/channels/test",
+        json!({
+            "post": with_429_response(
+                op(
+                    "testNotificationChannelDraft",
+                    "notifications",
+                    "Send a synchronous SSRF-checked test alert to a draft Slack, generic HTTPS, or email channel without persisting the channel or writing to notification_deliveries (notifications:manage; keys:manage to bind or redirect a webhook_signing secret)",
+                    true,
+                    json!([]),
+                    Some(req_body("TestNotificationChannelDraftRequest")),
+                    "200",
+                    ref_schema("TestNotificationChannelDraftResponse")
+                ),
+                "Too many concurrent outbound test requests in flight; retry shortly"
             )
         }),
     );
@@ -1960,6 +2152,14 @@ fn pipeline_mutation_properties() -> Value {
     props.insert(
         "post_job_scripts".to_owned(),
         json!({ "type": "array", "items": ref_schema("PostJobScriptInput") }),
+    );
+    props.insert(
+        "tag_ids".to_owned(),
+        json!({
+            "type": "array",
+            "items": { "type": "string", "format": "uuid" },
+            "maxItems": 10
+        }),
     );
     insert_pipeline_retry_properties(&mut props);
     Value::Object(props)
@@ -2253,6 +2453,7 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "username": { "type": "string" },
                 "display_name": { "type": "string" },
+                "email": { "type": ["string", "null"], "format": "email" },
                 "roles": { "type": "array", "items": { "type": "string" } },
                 "permissions": { "type": "array", "items": ref_schema("Permission") },
                 "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
@@ -2270,6 +2471,7 @@ fn build_schemas() -> Value {
             "properties": {
                 "username": { "type": "string" },
                 "display_name": { "type": "string" },
+                "email": { "type": ["string", "null"], "format": "email" },
                 "password": { "type": ["string", "null"], "format": "password" },
                 "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] },
                 "roles": { "type": "array", "items": { "type": "string" } },
@@ -2283,9 +2485,198 @@ fn build_schemas() -> Value {
             "type": "object",
             "properties": {
                 "display_name": { "type": ["string", "null"] },
+                "email": { "type": ["string", "null"] },
                 "active": { "type": ["boolean", "null"] },
                 "roles": { "type": ["array", "null"], "items": { "type": "string" } },
                 "permission_overrides": { "type": ["array", "null"], "items": ref_schema("PermissionOverride") }
+            }
+        }),
+    );
+    add(
+        "InvitationStatus",
+        json!({
+            "type": "string",
+            "enum": ["pending", "redeemed", "revoked", "expired"]
+        }),
+    );
+    add(
+        "InvitationDeliveryStatus",
+        json!({
+            "type": "string",
+            "enum": ["email_sent", "manual_link", "email_failed"]
+        }),
+    );
+    add(
+        "UserInvitation",
+        json!({
+            "type": "object",
+            "required": ["id", "email", "username", "display_name", "roles", "permission_overrides", "status", "delivery_status", "invited_by_user_id", "invited_by_username", "created_at", "expires_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "email": { "type": "string", "format": "email" },
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
+                "status": ref_schema("InvitationStatus"),
+                "delivery_status": ref_schema("InvitationDeliveryStatus"),
+                "delivery_error": { "type": ["string", "null"] },
+                "invited_by_user_id": { "type": "string", "format": "uuid" },
+                "invited_by_username": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "last_sent_at": { "type": ["string", "null"], "format": "date-time" },
+                "redeemed_at": { "type": ["string", "null"], "format": "date-time" },
+                "revoked_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreateUserInvitationRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["email", "username", "display_name", "roles"],
+            "properties": {
+                "email": { "type": "string", "format": "email" },
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
+                "expires_in_hours": { "type": ["integer", "null"], "minimum": 1, "maximum": 168 }
+            }
+        }),
+    );
+    add(
+        "CreateUserInvitationResponse",
+        json!({
+            "type": "object",
+            "required": ["invitation", "invite_path", "smtp_configured"],
+            "properties": {
+                "invitation": ref_schema("UserInvitation"),
+                "invite_path": { "type": "string" },
+                "invite_url": { "type": ["string", "null"] },
+                "smtp_configured": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "ListUserInvitationsResponse",
+        json!({
+            "type": "object",
+            "required": ["invitations", "smtp_configured", "default_expiry_hours"],
+            "properties": {
+                "invitations": { "type": "array", "items": ref_schema("UserInvitation") },
+                "smtp_configured": { "type": "boolean" },
+                "default_expiry_hours": { "type": "integer", "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "RevokeUserInvitationResponse",
+        json!({
+            "type": "object",
+            "required": ["invitation"],
+            "properties": {
+                "invitation": ref_schema("UserInvitation")
+            }
+        }),
+    );
+    add(
+        "ValidateInvitationResponse",
+        json!({
+            "type": "object",
+            "required": ["valid", "invitation_id", "email", "username", "display_name", "roles", "expires_at", "invited_by_username"],
+            "properties": {
+                "valid": { "type": "boolean" },
+                "invitation_id": { "type": "string", "format": "uuid" },
+                "email": { "type": "string", "format": "email" },
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "expires_at": { "type": "string", "format": "date-time" },
+                "invited_by_username": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "AcceptInvitationRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "password": { "type": ["string", "null"], "format": "password" },
+                "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "PasswordResetStatusResponse",
+        json!({
+            "type": "object",
+            "required": ["smtp_configured"],
+            "properties": {
+                "smtp_configured": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "RequestPasswordResetRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["identifier"],
+            "properties": {
+                "identifier": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "RequestPasswordResetResponse",
+        json!({
+            "type": "object",
+            "required": ["accepted", "smtp_configured", "message"],
+            "properties": {
+                "accepted": { "type": "boolean" },
+                "smtp_configured": { "type": "boolean" },
+                "message": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "ValidatePasswordResetResponse",
+        json!({
+            "type": "object",
+            "required": ["valid", "reset_id", "username", "display_name", "expires_at"],
+            "properties": {
+                "valid": { "type": "boolean" },
+                "reset_id": { "type": "string", "format": "uuid" },
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "expires_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "ConfirmPasswordResetRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "password": { "type": ["string", "null"], "format": "password" },
+                "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "ConfirmPasswordResetResponse",
+        json!({
+            "type": "object",
+            "required": ["reset", "username", "revoked_sessions"],
+            "properties": {
+                "reset": { "type": "boolean" },
+                "username": { "type": "string" },
+                "revoked_sessions": { "type": "integer", "minimum": 0 }
             }
         }),
     );
@@ -3271,7 +3662,11 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "noise", "constant", "categorical", "custom_categorical"] }),
+    );
+    add(
+        "NoiseMode",
+        json!({ "type": "string", "enum": ["additive", "multiplicative"] }),
     );
     add(
         "ParseErrorFallback",
@@ -3337,8 +3732,27 @@ fn build_schemas() -> Value {
                 "address",
                 "mrn",
                 "city",
-                "company"
+                "company",
+                "ssn",
+                "credit_card",
+                "ip_address",
+                "uuid",
+                "state",
+                "zip",
+                "country"
             ]
+        }),
+    );
+    add(
+        "CustomCategoryValue",
+        json!({
+            "type": "object",
+            "required": ["value"],
+            "additionalProperties": false,
+            "properties": {
+                "value": { "type": "string" },
+                "weight": { "type": ["integer", "null"], "minimum": 1 }
+            }
         }),
     );
     add(
@@ -3451,7 +3865,25 @@ fn build_schemas() -> Value {
                     ]
                 },
                 "replace_all": { "type": ["boolean", "null"] },
-                "on_no_match": { "oneOf": [ref_schema("NoMatchFallback"), { "type": "null" }] }
+                "on_no_match": { "oneOf": [ref_schema("NoMatchFallback"), { "type": "null" }] },
+                "noise_mode": { "oneOf": [ref_schema("NoiseMode"), { "type": "null" }] },
+                "scale": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+                "min": { "type": ["number", "null"] },
+                "max": { "type": ["number", "null"] },
+                "value": { "type": ["string", "null"] },
+                "preserve_nulls": { "type": ["boolean", "null"] },
+                "values": {
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "minItems": 1,
+                            "maxItems": 1024,
+                            "items": ref_schema("CustomCategoryValue")
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 100000 }
             }
         }),
     );
@@ -3533,7 +3965,11 @@ fn build_schemas() -> Value {
                 "entity_type": { "type": ["string", "null"] },
                 "key_name": { "type": ["string", "null"] },
                 "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] },
-                "preset_id": { "type": ["string", "null"], "format": "uuid" }
+                "preset_id": { "type": ["string", "null"], "format": "uuid" },
+                "comment": {
+                    "type": ["string", "null"],
+                    "maxLength": crate::store::MAX_POLICY_COLUMN_COMMENT_LEN
+                }
             }
         }),
     );
@@ -4208,7 +4644,8 @@ fn build_schemas() -> Value {
                 "current_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
                 "recommended_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
                 "detector": { "type": ["string", "null"] },
-                "confidence_score": { "type": ["number", "null"] }
+                "confidence_score": { "type": ["number", "null"] },
+                "policy_comment": { "type": ["string", "null"] }
             }
         }),
     );
@@ -4411,6 +4848,73 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PreviewSchemaChangesForDraftRequest",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "schema_change_ids"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "schema_change_ids": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": { "type": "string", "format": "uuid" }
+                }
+            }
+        }),
+    );
+    add(
+        "DriftPreviewRow",
+        json!({
+            "type": "object",
+            "required": [
+                "schema_change_id",
+                "schema_name",
+                "table_name",
+                "column_name",
+                "type_hint",
+                "change_kind",
+                "classification",
+                "default_action",
+                "forbidden_actions",
+                "existing_rule",
+                "editable"
+            ],
+            "properties": {
+                "schema_change_id": { "type": "string", "format": "uuid" },
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "column_name": { "type": ["string", "null"] },
+                "type_hint": { "type": ["string", "null"] },
+                "change_kind": ref_schema("SchemaChangeKind"),
+                "classification": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "default_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "forbidden_actions": {
+                    "type": "array",
+                    "items": ref_schema("ColumnAction")
+                },
+                "existing_rule": { "anyOf": [ref_schema("PolicyColumnRule"), { "type": "null" }] },
+                "editable": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "PreviewSchemaChangesForDraftResponse",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "policy_name", "environment", "base_version", "rows"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_name": { "type": "string" },
+                "environment": ref_schema("PolicyEnvironment"),
+                "base_version": { "type": ["integer", "null"], "minimum": 1 },
+                "rows": {
+                    "type": "array",
+                    "items": ref_schema("DriftPreviewRow")
+                }
+            }
+        }),
+    );
+    add(
         "ApplySchemaChangesToDraftRequest",
         json!({
             "type": "object",
@@ -4563,6 +5067,10 @@ fn build_schemas() -> Value {
                 "post_job_scripts",
                 json!({ "type": "array", "items": ref_schema("PostJobScript") }),
             ),
+            (
+                "tags",
+                json!({ "type": "array", "items": ref_schema("PipelineTag") }),
+            ),
             ("created_by", json!({ "type": "string", "format": "uuid" })),
             (
                 "created_at",
@@ -4596,6 +5104,61 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PipelineTagColor",
+        json!({
+            "type": "string",
+            "enum": ["blue", "purple", "emerald", "amber", "rose", "slate"]
+        }),
+    );
+    add(
+        "PipelineTag",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "color", "created_by", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+                "color": ref_schema("PipelineTagColor"),
+                "created_by": { "type": "string", "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreatePipelineTagRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "color"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+                "color": ref_schema("PipelineTagColor")
+            }
+        }),
+    );
+    add(
+        "UpdatePipelineTagRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+                "color": ref_schema("PipelineTagColor")
+            }
+        }),
+    );
+    add(
+        "DeletePipelineTagResponse",
+        json!({
+            "type": "object",
+            "required": ["tag_id", "deleted"],
+            "properties": {
+                "tag_id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "Pipeline",
         json!({
             "type": "object",
@@ -4620,6 +5183,7 @@ fn build_schemas() -> Value {
                 "retry_max_delay_secs",
                 "retry_backoff_multiplier",
                 "destination_namespace_mode",
+                "tags",
                 "created_by",
                 "created_at"
             ],
@@ -4672,6 +5236,14 @@ fn build_schemas() -> Value {
     let mut clone_pipeline_props = serde_json::Map::new();
     insert_pipeline_core_properties(&mut clone_pipeline_props);
     clone_pipeline_props.insert("schedule_enabled".to_owned(), json!({ "type": "boolean" }));
+    clone_pipeline_props.insert(
+        "tag_ids".to_owned(),
+        json!({
+            "type": "array",
+            "items": { "type": "string", "format": "uuid" },
+            "maxItems": 10
+        }),
+    );
     add(
         "ClonePipelineRequest",
         json!({
@@ -4843,6 +5415,7 @@ fn build_schemas() -> Value {
                 "destination_targets": { "type": "array", "items": ref_schema("RunDestinationTarget") },
                 "selected_tables": { "type": ["array", "null"], "items": { "type": "string" } },
                 "policy_tables_total": { "type": ["integer", "null"], "minimum": 0 },
+                "clear_only": { "type": "boolean" },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),
@@ -4854,6 +5427,15 @@ fn build_schemas() -> Value {
             "properties": {
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "partition_count": { "type": ["integer", "null"], "minimum": 1, "maximum": 1024 },
+                "selected_tables": { "type": ["array", "null"], "items": { "type": "string" }, "minItems": 1 }
+            }
+        }),
+    );
+    add(
+        "ClearPipelineRequest",
+        json!({
+            "type": "object",
+            "properties": {
                 "selected_tables": { "type": ["array", "null"], "items": { "type": "string" }, "minItems": 1 }
             }
         }),
@@ -5435,6 +6017,95 @@ fn build_schemas() -> Value {
                 "from_address": { "type": "string", "format": "email" },
                 "username": { "type": ["string", "null"] },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "SmtpTestMode",
+        json!({
+            "type": "string",
+            "enum": ["connection_check", "test_email"]
+        }),
+    );
+    add(
+        "TestWorkspaceSmtpSettingsRequest",
+        json!({
+            "type": "object",
+            "required": ["host", "port", "tls_mode", "from_address"],
+            "properties": {
+                "host": { "type": "string" },
+                "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+                "tls_mode": ref_schema("SmtpTlsMode"),
+                "from_address": { "type": "string", "format": "email" },
+                "username": { "type": ["string", "null"] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "test_recipient": { "type": ["string", "null"], "format": "email" }
+            }
+        }),
+    );
+    add(
+        "TestWorkspaceSmtpSettingsResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "status",
+                "mode",
+                "tls_mode",
+                "authenticated",
+                "latency_ms",
+                "detail",
+                "tested_at"
+            ],
+            "properties": {
+                "status": ref_schema("NotificationDeliveryStatus"),
+                "mode": ref_schema("SmtpTestMode"),
+                "tls_mode": ref_schema("SmtpTlsMode"),
+                "authenticated": { "type": "boolean" },
+                "latency_ms": { "type": "integer", "minimum": 0 },
+                "smtp_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
+                "detail": { "type": "string" },
+                "response_snippet": { "type": ["string", "null"] },
+                "tested_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "TestNotificationChannelDraftRequest",
+        json!({
+            "type": "object",
+            "required": ["kind"],
+            "properties": {
+                "name": { "type": "string", "default": "" },
+                "kind": ref_schema("NotificationChannelKind"),
+                "url": { "type": "string", "format": "uri", "default": "" },
+                "recipients": { "type": "array", "items": { "type": "string", "format": "email" }, "maxItems": 20, "default": [] },
+                "events": { "type": "array", "items": ref_schema("RealtimeEventKind"), "default": [] },
+                "secret_id": { "type": ["string", "null"], "format": "uuid" },
+                "channel_id": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "TestNotificationChannelDraftResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "status",
+                "channel_kind",
+                "event_kind",
+                "latency_ms",
+                "tested_at"
+            ],
+            "properties": {
+                "status": ref_schema("NotificationDeliveryStatus"),
+                "channel_kind": ref_schema("NotificationChannelKind"),
+                "event_kind": ref_schema("RealtimeEventKind"),
+                "http_status": { "type": ["integer", "null"], "minimum": 100, "maximum": 599 },
+                "latency_ms": { "type": "integer", "minimum": 0 },
+                "error_detail": { "type": ["string", "null"] },
+                "request_payload_preview": { "type": ["string", "null"] },
+                "response_body_snippet": { "type": ["string", "null"] },
+                "tested_at": { "type": "string", "format": "date-time" }
             }
         }),
     );

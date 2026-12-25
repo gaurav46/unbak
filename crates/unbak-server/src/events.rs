@@ -1825,6 +1825,7 @@ mod tests {
             id: Uuid::new_v4(),
             username: "test.user".to_owned(),
             display_name: "Test User".to_owned(),
+            email: None,
             roles: vec!["viewer".to_owned()],
             permissions: perms,
             permission_overrides: vec![],

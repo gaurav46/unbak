@@ -241,4 +241,73 @@ describe('compliance report and lineage exports', () => {
     expect(parsed.is_draft).toBe(true);
     expect(parsed.columns).toEqual(summary.columns);
   });
+
+  it('exports policy_comment in Privacy Hub CSV (sanitized against formula injection) and JSON', () => {
+    const summary: PolicyPrivacySummaryResponse = {
+      policy_id: 'pol-2',
+      snapshot_id: 'snap-2',
+      environment: 'lower-env',
+      total_columns: 2,
+      at_risk_columns: 0,
+      protected_columns: 1,
+      not_sensitive_columns: 1,
+      at_risk_pct: 0,
+      protected_pct: 50,
+      not_sensitive_pct: 50,
+      total_recommendations: 0,
+      tables: [],
+      columns: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          table_ref: 'dbo.Patients',
+          column_name: 'mrn',
+          logical_type: 'utf8',
+          table_included: true,
+          status: 'protected',
+          label: 'phi.direct',
+          label_source: 'approved',
+          current_action: 'tokenize',
+          recommended_action: null,
+          detector: null,
+          confidence_score: null,
+          policy_comment: '=CMD("calc") deterministic join rationale',
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          table_ref: 'dbo.Patients',
+          column_name: 'patient_id',
+          logical_type: 'int64',
+          table_included: true,
+          status: 'not_sensitive',
+          label: 'public',
+          label_source: 'approved',
+          current_action: 'keep',
+          recommended_action: null,
+          detector: null,
+          confidence_score: null,
+          policy_comment: '   ',
+        },
+      ],
+      recommendation_groups: [],
+      similar_column_groups: [],
+    };
+
+    const metadata = {
+      policyName: 'Clinical Policy',
+      versionLabel: 'v4',
+      isDraft: false,
+    };
+
+    const csv = formatPrivacyReportCsv(summary, metadata);
+    expect(csv.split('\r\n')[0]).toMatch(/,rationale,policy_comment$/);
+    expect(csv).toContain(`"'=CMD(""calc"") deterministic join rationale"`);
+
+    const parsed = JSON.parse(formatPrivacyReportJson(summary, metadata)) as {
+      columns: PolicyPrivacySummaryResponse['columns'];
+    };
+    expect(parsed.columns[0]?.policy_comment).toBe('=CMD("calc") deterministic join rationale');
+    expect(parsed.columns[1]?.policy_comment).toBeNull();
+  });
 });

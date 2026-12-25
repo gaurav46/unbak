@@ -96,6 +96,15 @@ pub enum DeidError {
         operation: &'static str,
     },
 
+    /// Categorical frequency profiling exceeded the configured maximum distinct category limit.
+    #[error("categorical distinct value limit ({max_categories}) exceeded on column `{column}`")]
+    CategoricalCardinalityExceeded {
+        /// Column name.
+        column: String,
+        /// Configured maximum number of distinct categories.
+        max_categories: usize,
+    },
+
     /// Policy evaluation or schema error.
     #[error(transparent)]
     Policy(#[from] unbak_policy::PolicyError),

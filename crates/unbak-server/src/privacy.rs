@@ -215,12 +215,17 @@ pub fn compute_policy_privacy_summary(
     input: &PolicyPrivacySummaryInput<'_>,
 ) -> PolicyPrivacySummaryResponse {
     // Index included table rules by (schema_name, table_name).
-    type ColumnRuleMap<'a> = BTreeMap<&'a str, (ColumnAction, Option<ClassificationLabel>)>;
+    type ColumnRuleMap<'a> =
+        BTreeMap<&'a str, (ColumnAction, Option<ClassificationLabel>, Option<String>)>;
     let mut table_rules: BTreeMap<(&str, &str), ColumnRuleMap<'_>> = BTreeMap::new();
     for table in &input.definition.tables {
         let mut col_map = BTreeMap::new();
         for col in &table.columns {
-            col_map.insert(col.column.as_str(), (col.action, col.classification));
+            let comment = crate::store::normalize_policy_column_comment(col.comment.as_deref());
+            col_map.insert(
+                col.column.as_str(),
+                (col.action, col.classification, comment),
+            );
         }
         table_rules.insert(
             (table.schema_name.as_str(), table.table_name.as_str()),
@@ -268,8 +273,9 @@ pub fn compute_policy_privacy_summary(
             total_columns = total_columns.saturating_add(1);
 
             let best_sug = best_suggestion_by_col.get(&col.id).copied();
-            let active_rule = active_table.and_then(|cols| cols.get(col.name.as_str()).copied());
-            let current_action = active_rule.map(|(action, _)| action);
+            let active_rule = active_table.and_then(|cols| cols.get(col.name.as_str()));
+            let current_action = active_rule.map(|(action, _, _)| *action);
+            let policy_comment = active_rule.and_then(|(_, _, comment)| comment.clone());
 
             let approved_label = input.approved_labels.get(&col.id).copied().or_else(|| {
                 col.classification_label
@@ -281,8 +287,8 @@ pub fn compute_policy_privacy_summary(
                 (Some(lbl), "approved")
             } else if let Some(sug) = best_sug {
                 (Some(sug.suggested_label), "suggested")
-            } else if let Some((_, Some(rule_lbl))) = active_rule {
-                (Some(rule_lbl), "policy")
+            } else if let Some((_, Some(rule_lbl), _)) = active_rule {
+                (Some(*rule_lbl), "policy")
             } else {
                 (None, "none")
             };
@@ -304,6 +310,7 @@ pub fn compute_policy_privacy_summary(
                     recommended_action: None,
                     detector: best_sug.map(|s| s.detector.clone()),
                     confidence_score: best_sug.map(|s| s.score),
+                    policy_comment,
                 });
                 continue;
             };
@@ -326,6 +333,7 @@ pub fn compute_policy_privacy_summary(
                     recommended_action: None,
                     detector: best_sug.map(|s| s.detector.clone()),
                     confidence_score: best_sug.map(|s| s.score),
+                    policy_comment: None,
                 });
                 continue;
             }
@@ -366,6 +374,7 @@ pub fn compute_policy_privacy_summary(
                     recommended_action: Some(recommended_action),
                     detector: best_sug.map(|s| s.detector.clone()),
                     confidence_score: best_sug.map(|s| s.score),
+                    policy_comment,
                 });
 
                 grouped_items
@@ -403,6 +412,7 @@ pub fn compute_policy_privacy_summary(
                     recommended_action: None,
                     detector: best_sug.map(|s| s.detector.clone()),
                     confidence_score: best_sug.map(|s| s.score),
+                    policy_comment,
                 });
             }
         }
@@ -1465,6 +1475,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -1474,6 +1485,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
@@ -1483,6 +1495,7 @@ mod tests {
                         key_name: Some("patient-hmac-v1".to_owned()),
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: Vec::new(),
@@ -1669,6 +1682,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
@@ -1678,6 +1692,7 @@ mod tests {
                         key_name: Some("patient-hmac-v1".to_owned()),
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: Vec::new(),
@@ -1947,6 +1962,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: vec![],
                 },
@@ -1964,6 +1980,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: vec![],
                 },
@@ -2097,6 +2114,7 @@ mod tests {
             recommended_action: None,
             detector: None,
             confidence_score: None,
+            policy_comment: None,
         };
 
         // Two similar columns in the SAME table -> zero cross-table groups.
@@ -2118,5 +2136,124 @@ mod tests {
         );
         // Raising or lowering configurable threshold behaves predictably.
         assert_eq!(compute_similar_column_groups(&incompatible, 0.45).len(), 1);
+    }
+
+    #[test]
+    fn privacy_summary_projects_normalized_policy_comments() {
+        let make_col =
+            |ordinal: u32, name: &str, logical_type: &str, label: Option<&str>| CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal,
+                name: name.to_owned(),
+                native_type: "nvarchar(64)".to_owned(),
+                logical_type: logical_type.to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: label.map(str::to_owned),
+                description: None,
+            };
+        let col_mrn = make_col(0, "mrn", "utf8", Some("phi.direct"));
+        let col_id = make_col(1, "patient_id", "int64", Some("public"));
+        let col_excluded = make_col(0, "secret_note", "utf8", Some("phi.direct"));
+
+        let catalog_tables = vec![
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                primary_key: Vec::new(),
+                estimated_rows: Some(10),
+                estimated_bytes: Some(1024),
+                columns: vec![col_mrn, col_id],
+                foreign_keys: Vec::new(),
+                description: None,
+            },
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "Excluded".to_owned(),
+                primary_key: Vec::new(),
+                estimated_rows: Some(5),
+                estimated_bytes: Some(512),
+                columns: vec![col_excluded],
+                foreign_keys: Vec::new(),
+                description: None,
+            },
+        ];
+
+        let definition = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "mrn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: None,
+                        key_name: Some("patient-key".to_owned()),
+                        transform_params: None,
+                        preset_id: None,
+                        comment: Some("  Deterministic join key  ".to_owned()),
+                    },
+                    PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: Some("   \t  ".to_owned()),
+                    },
+                ],
+                rows: vec![],
+            }],
+            subsetting: None,
+        };
+
+        let summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id: Uuid::new_v4(),
+            snapshot_id: Some(Uuid::new_v4()),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &BTreeMap::new(),
+            suggestions: &[],
+        });
+
+        let by_key: BTreeMap<(&str, &str), Option<&str>> = summary
+            .columns
+            .iter()
+            .map(|c| {
+                (
+                    (c.table_ref.as_str(), c.column_name.as_str()),
+                    c.policy_comment.as_deref(),
+                )
+            })
+            .collect();
+
+        assert_eq!(
+            by_key.get(&("dbo.Patients", "mrn")).copied().flatten(),
+            Some("Deterministic join key")
+        );
+        assert_eq!(
+            by_key
+                .get(&("dbo.Patients", "patient_id"))
+                .copied()
+                .flatten(),
+            None
+        );
+        assert_eq!(
+            by_key
+                .get(&("dbo.Excluded", "secret_note"))
+                .copied()
+                .flatten(),
+            None
+        );
     }
 }

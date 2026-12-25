@@ -5124,6 +5124,63 @@ describe('ConnectionsSnapshotsScreen', () => {
       ).toHaveAttribute('type', 'password');
     });
 
+    it('pre-selects matching connection credential format in inline CreateSecretDialog for s3://, az://, postgres, and clickhouse', async () => {
+      const user = userEvent.setup();
+      renderAppAs('casey.admin', 'connections');
+
+      const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+      await within(sourcesSection).findByText('claims-postgres');
+
+      await user.click(within(sourcesSection).getByRole('button', { name: /add source/i }));
+      const addSourceForm = within(sourcesSection).getByRole('form', {
+        name: /register source connection/i,
+      });
+
+      // 1. mssql-bak with s3:// URI -> AWS / S3 Access Keys
+      const uriInput = within(addSourceForm).getByLabelText(/backup uri/i);
+      await user.clear(uriInput);
+      await user.paste('s3://clinical-backups/prod/');
+      await user.click(within(addSourceForm).getByRole('button', { name: /\+ new secret/i }));
+      let dialog = await screen.findByRole('dialog');
+      expect(
+        within(dialog).getByRole('button', { name: /aws \/ s3 access keys/i }),
+      ).toHaveAttribute('aria-pressed', 'true');
+      await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+
+      // 2. mssql-bak with az:// URI -> Azure Blob SAS / Token
+      await user.clear(uriInput);
+      await user.paste('az://clinical-container/backups/');
+      await user.click(within(addSourceForm).getByRole('button', { name: /\+ new secret/i }));
+      dialog = await screen.findByRole('dialog');
+      expect(
+        within(dialog).getByRole('button', { name: /azure blob sas \/ token/i }),
+      ).toHaveAttribute('aria-pressed', 'true');
+      await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+
+      // 3. postgres source -> Database Credentials
+      await user.selectOptions(within(addSourceForm).getByLabelText(/source kind/i), 'postgres');
+      await user.click(within(addSourceForm).getByRole('button', { name: /\+ new secret/i }));
+      dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByRole('button', { name: /database credentials/i })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+      await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+
+      // 4. clickhouse sink -> Database Credentials
+      const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+      await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
+      const addSinkForm = within(sinksSection).getByRole('form', {
+        name: /register target sink/i,
+      });
+      await user.click(within(addSinkForm).getByRole('button', { name: /\+ new secret/i }));
+      dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByRole('button', { name: /database credentials/i })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+    });
+
     it('restores keyboard focus after sample dataset actions without stealing focus from Getting Started', async () => {
       const user = userEvent.setup();
       let seeded = false;
@@ -5977,6 +6034,12 @@ describe('ConnectionsSnapshotsScreen', () => {
       await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
 
       const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+      const permissionStatus = within(dialog).getByTestId('remove-sample-permission-status');
+      expect(permissionStatus).toHaveAttribute('role', 'status');
+      expect(permissionStatus).toHaveAttribute('aria-live', 'polite');
+      expect(permissionStatus).toHaveAttribute('aria-atomic', 'true');
+      expect(permissionStatus).toBeEmptyDOMElement();
+
       await user.click(within(dialog).getByRole('button', { name: /^remove sample data$/i }));
 
       const conflictAlert = await within(dialog).findByTestId('remove-sample-cascade-conflict');
@@ -5985,10 +6048,13 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(
         within(dialog).queryByRole('button', { name: /retry with cascade removal/i }),
       ).not.toBeInTheDocument();
-      expect(within(dialog).getByRole('note')).toHaveTextContent(/policies:author/i);
-      expect(
-        within(dialog).getByRole('button', { name: /remove sample data & dependents/i }),
-      ).toBeDisabled();
+      expect(permissionStatus).toHaveTextContent(/policies:author/i);
+      const confirmButton = within(dialog).getByRole('button', {
+        name: /remove sample data & dependents/i,
+      });
+      expect(confirmButton).toBeDisabled();
+      expect(confirmButton).toHaveAttribute('title', expect.stringMatching(/policies:author/i));
+      expect(confirmButton).toHaveAccessibleDescription(/policies:author/i);
       expect(deleteRequests).toEqual([null]);
     });
 
@@ -6384,21 +6450,200 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(within(dialog).getByRole('button', { name: /remove sample data/i })).toBeDisabled();
 
     resolveFirstPolicies();
-    const errorNote = await within(dialog).findByTestId('remove-sample-dependents-error');
-    expect(errorNote).toHaveTextContent(/could not check dependent policies or pipelines/i);
-    expect(errorNote).toHaveTextContent(/policy catalog temporarily offline/i);
+    const errorAlert = await within(dialog).findByTestId('remove-sample-dependents-error');
+    expect(errorAlert).toHaveAttribute('role', 'alert');
+    expect(errorAlert).toHaveTextContent(/could not check dependent policies or pipelines/i);
+    expect(errorAlert).toHaveTextContent(/policy catalog temporarily offline/i);
 
     failArchivedPolicies = false;
-    await user.click(within(errorNote).getByRole('button', { name: /^retry$/i }));
+    await user.click(within(errorAlert).getByRole('button', { name: /^retry$/i }));
     await waitFor(() => {
       expect(
         within(dialog).queryByTestId('remove-sample-dependents-error'),
       ).not.toBeInTheDocument();
     });
+    expect(within(dialog).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
     expect(dialog).toHaveTextContent('clinical-pii-masking');
     expect(dialog).toHaveTextContent('Archived Policy');
     expect(
       within(dialog).getByRole('button', { name: /remove sample data & dependents/i }),
     ).toBeEnabled();
+  });
+
+  it('keeps focus on the dialog heading while Retry with Cascade Removal is in flight', async () => {
+    const user = userEvent.setup();
+    const sampleConnId = '5a000000-0000-4000-8000-000000000031';
+    const sampleSinkId = '5a000000-0000-4000-8000-000000000032';
+    const sampleSnapId = '5a000000-0000-4000-8000-000000000033';
+    const sampleConnection = {
+      id: sampleConnId,
+      name: 'sample-clinical-bak',
+      kind: 'mssql-bak',
+      config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+      secret_id: null,
+      created_at: '2026-12-01T00:00:00Z',
+      latest_snapshot_id: sampleSnapId,
+      is_sample: true,
+    };
+    const sampleSink = {
+      id: sampleSinkId,
+      name: 'sample-clickhouse-sandbox',
+      kind: 'clickhouse',
+      object_store_url: null,
+      config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+      secret_id: null,
+      created_at: '2026-12-01T00:00:00Z',
+      is_sample: true,
+    };
+    const sampleSnapshot = {
+      id: sampleSnapId,
+      connection_id: sampleConnId,
+      snapshot_key: 'ClinicalDW_full_20261201.bak',
+      database_name: 'ClinicalDW',
+      discovered_at: '2026-12-01T00:00:00Z',
+      is_sample: true,
+    };
+
+    let resolveCascadeDelete!: () => void;
+    const cascadeDeleteGate = new Promise<void>((resolve) => {
+      resolveCascadeDelete = resolve;
+    });
+    let seeded = true;
+
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: seeded,
+          has_snapshots: seeded,
+          has_approver: true,
+        }),
+      ),
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json(
+          seeded
+            ? [
+                {
+                  connection: sampleConnection,
+                  snapshots: [sampleSnapshot],
+                  discovery_jobs: [],
+                },
+              ]
+            : [],
+        ),
+      ),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json(seeded ? [sampleConnection] : []),
+      ),
+      http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+        HttpResponse.json(seeded ? [sampleSnapshot] : []),
+      ),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.delete(`${API_BASE}/onboarding/sample-dataset`, async ({ request }) => {
+        const cascade = new URL(request.url).searchParams.get('cascade');
+        if (cascade !== 'true') {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'conflict',
+                message:
+                  'cannot remove sample dataset while referenced by 1 policy(ies) and 0 pipeline(s); pass cascade=true to remove sample-bound dependents',
+              },
+            },
+            { status: 409 },
+          );
+        }
+        await cascadeDeleteGate;
+        seeded = false;
+        return HttpResponse.json({
+          deleted: true,
+          connections_deleted: 1,
+          sinks_deleted: 1,
+          snapshots_deleted: 1,
+          suggestions_deleted: 5,
+          policies_deleted: 1,
+          pipelines_deleted: 0,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
+
+    const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+    await user.click(within(dialog).getByRole('button', { name: /^remove sample data$/i }));
+
+    const conflictAlert = await within(dialog).findByTestId('remove-sample-cascade-conflict');
+    await user.click(
+      within(conflictAlert).getByRole('button', { name: /retry with cascade removal/i }),
+    );
+
+    // While deleting is true, Cancel and Confirm are disabled, so focus falls back to the dialog heading.
+    const dialogHeading = within(dialog).getByRole('heading', { level: 2 });
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByTestId('remove-sample-cascade-conflict'),
+      ).not.toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: /^cancel$/i })).toBeDisabled();
+      expect(dialogHeading).toHaveFocus();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    });
+
+    resolveCascadeDelete();
+    await waitFor(() => {
+      expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+    });
+  });
+
+  it('surfaces inline keysQuery error with Retry in SecretPicker and recovers to Select options', async () => {
+    const user = userEvent.setup();
+    let failKeys = true;
+
+    server.use(
+      http.get(`${API_BASE}/keys`, () => {
+        if (failKeys) {
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'Key catalog temporarily unavailable' } },
+            { status: 400 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000077',
+            name: 'prod-conn-cred',
+            purpose: 'connection_credential',
+            version: 2,
+            created_at: '2026-01-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const connectionsSection = await screen.findByRole('region', { name: /source connections/i });
+    await user.click(
+      await within(connectionsSection).findByRole('button', {
+        name: /edit clinical-backups-s3/i,
+      }),
+    );
+
+    const form = await within(connectionsSection).findByRole('form', {
+      name: /edit source connection/i,
+    });
+    const alert = await within(form).findByRole('alert');
+    expect(alert).toHaveTextContent(/could not load secrets/i);
+    expect(alert).toHaveTextContent(/key catalog temporarily unavailable/i);
+
+    failKeys = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
+    });
+    const secretSelect = within(form).getByLabelText('Secret Key');
+    expect(
+      within(secretSelect).getByRole('option', { name: /prod-conn-cred/i }),
+    ).toBeInTheDocument();
   });
 });

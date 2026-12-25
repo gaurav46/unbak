@@ -15,6 +15,8 @@ import type {
   ComplianceReport,
   Connection,
   DiscoveryJob,
+  InvitationDeliveryStatus,
+  InvitationStatus,
   LineageEdge,
   NotificationChannel,
   NotificationDelivery,
@@ -22,6 +24,7 @@ import type {
   PermissionInfo,
   PermissionOverride,
   Pipeline,
+  PipelineTag,
   Policy,
   PolicyDefinition,
   PolicyEnvironment,
@@ -37,6 +40,7 @@ import type {
   SourceSnapshot,
   TransformParams,
   TransformPresetRecord,
+  UserInvitation,
   UserProfile,
   WorkspaceSmtpSettings,
 } from '../api/types';
@@ -48,6 +52,7 @@ import {
 } from '../lib/pqcMock';
 import {
   inspectRegexPattern,
+  isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
   normalizeRowOverride,
 } from '../lib/transformParams';
@@ -91,6 +96,7 @@ const ID = {
   notificationDelivery: 25,
   transformPreset: 26,
   session: 27,
+  pipelineTag: 28,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -377,6 +383,7 @@ export interface MockUser {
   id: string;
   username: string;
   display_name: string;
+  email: string | null;
   roles: string[];
   permission_overrides: PermissionOverride[];
   active: boolean;
@@ -389,6 +396,7 @@ function seedUser(n: number, username: string, displayName: string, roles: strin
     id: mockId(ID.user, n),
     username,
     display_name: displayName,
+    email: `${username}@unbak.example.com`,
     roles,
     permission_overrides: [],
     active: true,
@@ -426,6 +434,7 @@ export function toProfile(u: MockUser, state?: MockState): UserProfile {
     id: u.id,
     username: u.username,
     display_name: u.display_name,
+    email: u.email,
     roles: [...u.roles],
     permissions: resolveEffectivePermissions(u.roles, u.permission_overrides, roles),
     permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
@@ -1088,8 +1097,64 @@ export interface MockInteractiveSession {
   expires_at: string;
 }
 
+export interface MockUserInvitation {
+  id: string;
+  email: string;
+  display_name: string;
+  username: string;
+  roles: string[];
+  permission_overrides: PermissionOverride[];
+  status: InvitationStatus;
+  delivery_status: InvitationDeliveryStatus;
+  delivery_error: string | null;
+  invited_by: string;
+  invited_by_username: string;
+  created_at: string;
+  expires_at: string;
+  redeemed_at: string | null;
+  revoked_at: string | null;
+  last_sent_at: string | null;
+  /** Stored only in mock memory to resolve public `/invitations/{token}` requests. */
+  raw_token: string;
+}
+
+export interface MockPasswordReset {
+  id: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  expires_at: string;
+  used_at: string | null;
+  raw_token: string;
+}
+
+export function toPublicInvitation(inv: MockUserInvitation): UserInvitation {
+  const effectiveStatus: InvitationStatus =
+    inv.status === 'pending' && Date.parse(inv.expires_at) <= Date.now() ? 'expired' : inv.status;
+  return {
+    id: inv.id,
+    email: inv.email,
+    display_name: inv.display_name,
+    username: inv.username,
+    roles: [...inv.roles],
+    permission_overrides: inv.permission_overrides.map((ov) => ({ ...ov })),
+    status: effectiveStatus,
+    delivery_status: inv.delivery_status,
+    delivery_error: inv.delivery_error,
+    invited_by_user_id: inv.invited_by,
+    invited_by_username: inv.invited_by_username,
+    created_at: inv.created_at,
+    expires_at: inv.expires_at,
+    redeemed_at: inv.redeemed_at,
+    revoked_at: inv.revoked_at,
+    last_sent_at: inv.last_sent_at,
+  };
+}
+
 export interface MockState {
   users: MockUser[];
+  invitations: MockUserInvitation[];
+  passwordResets: MockPasswordReset[];
   roles: RoleRecord[];
   tokens: Map<string, string>;
   sessions: Map<string, MockInteractiveSession>;
@@ -1112,6 +1177,7 @@ export interface MockState {
   policies: Policy[];
   policyVersions: PolicyVersion[];
   approvals: ApprovalRecord[];
+  pipelineTags: PipelineTag[];
   pipelines: Pipeline[];
   runs: Run[];
   runLogs: Map<
@@ -1376,11 +1442,23 @@ function version(
 // Validation mirrored from the server (crates/unbak-server/src/store.rs validate_policy_definition)
 // ---------------------------------------------------------------------------------------------
 
-const LOWER_ENV_KEEP_FORBIDDEN: readonly ClassificationLabel[] = [
-  'phi.direct',
-  'secret',
-  'free_text_possible_phi',
-];
+/**
+ * Authoritative lower-env forbidden actions per classification label, mirroring
+ * `is_lower_env_action_forbidden` in `crates/unbak-server/src/store.rs`.
+ */
+export function getLowerEnvForbiddenActions(
+  environment: PolicyEnvironment,
+  label: ClassificationLabel | null | undefined,
+): ColumnAction[] {
+  if (environment !== 'lower-env' || !label) return [];
+  if (label === 'phi.direct' || label === 'free_text_possible_phi') {
+    return ['keep', 'generalize', 'cast'];
+  }
+  if (label === 'secret') {
+    return ['keep', 'redact', 'generalize', 'cast'];
+  }
+  return [];
+}
 
 export function validateTransformParams(
   action: ColumnAction,
@@ -1406,11 +1484,21 @@ export function validateTransformParams(
   const hasGeneralize = params.mode !== undefined;
   const hasCast = params.target_type !== undefined;
   const hasSemiStructured = params.path_rules !== undefined || params.on_parse_error !== undefined;
-  const hasCharScramble = params.preserve_case !== undefined || params.consistent !== undefined;
+  const hasCharScrambleOnly = params.preserve_case !== undefined;
+  const hasConsistent = params.consistent !== undefined;
+  const hasCategorical = params.max_categories !== undefined;
+  const hasCustomCategorical = params.values !== undefined;
   const hasRegexMask =
     params.regex_rules !== undefined ||
     params.replace_all !== undefined ||
     params.on_no_match !== undefined;
+  const hasNoiseOnly =
+    params.noise_mode !== undefined ||
+    params.scale !== undefined ||
+    params.min !== undefined ||
+    params.max !== undefined;
+  const hasConstantOnly = params.value !== undefined;
+  const hasPreserveNulls = params.preserve_nulls !== undefined;
   const isSemiStructured = action === 'json_mask' || action === 'xml_mask';
 
   if (hasRedact && action !== 'redact') {
@@ -1434,11 +1522,56 @@ export function validateTransformParams(
   if (hasSemiStructured && !isSemiStructured) {
     return `${context}: semi-structured parameters (\`path_rules\`, \`on_parse_error\`) are only valid for \`json_mask\` or \`xml_mask\`, not \`${action}\``;
   }
-  if (hasCharScramble && action !== 'character_scramble') {
-    return `${context}: character_scramble parameters (\`preserve_case\`, \`consistent\`) are only valid for action \`character_scramble\`, not \`${action}\``;
+  if (hasCharScrambleOnly && action !== 'character_scramble') {
+    return `${context}: character_scramble parameter (\`preserve_case\`) is only valid for action \`character_scramble\`, not \`${action}\``;
+  }
+  if (
+    hasConsistent &&
+    action !== 'character_scramble' &&
+    action !== 'noise' &&
+    action !== 'categorical' &&
+    action !== 'custom_categorical'
+  ) {
+    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\` or \`noise\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
+  }
+  if (hasNoiseOnly && action !== 'noise') {
+    return `${context}: noise parameters (\`noise_mode\`, \`scale\`, \`min\`, \`max\`) are only valid for action \`noise\`, not \`${action}\``;
+  }
+  if (hasConstantOnly && action !== 'constant') {
+    return `${context}: constant parameter (\`value\`) is only valid for action \`constant\`, not \`${action}\``;
+  }
+  if (hasPreserveNulls && action !== 'noise' && action !== 'constant') {
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\` or \`constant\`, not \`${action}\``;
+  }
+  if (action === 'noise') {
+    if (
+      params.scale !== undefined &&
+      params.scale !== null &&
+      (!Number.isFinite(params.scale) || params.scale <= 0)
+    ) {
+      return `${context}: \`noise\` scale must be a finite number greater than 0`;
+    }
+    if (
+      params.min !== undefined &&
+      params.min !== null &&
+      params.max !== undefined &&
+      params.max !== null &&
+      params.min > params.max
+    ) {
+      return `${context}: \`noise\` min (${params.min}) cannot exceed max (${params.max})`;
+    }
+  }
+  if (hasCategorical && action !== 'categorical') {
+    return `${context}: categorical parameter (\`max_categories\`) is only valid for action \`categorical\`, not \`${action}\``;
+  }
+  if (hasCustomCategorical && action !== 'custom_categorical') {
+    return `${context}: custom_categorical parameter (\`values\`) is only valid for action \`custom_categorical\`, not \`${action}\``;
+  }
+  if (action === 'custom_categorical' && (!params.values || params.values.length === 0)) {
+    return `${context}: \`custom_categorical\` requires at least one category value`;
   }
   if (isSemiStructured) {
     if (!params.path_rules || params.path_rules.length === 0) {
@@ -1454,6 +1587,9 @@ export function validateTransformParams(
     ) {
       return `${context}: lower-env policy forbids \`on_parse_error: keep\` on ${classification} columns`;
     }
+    if (environment === 'lower-env' && classification === 'secret' && fallback === 'redact') {
+      return `${context}: lower-env policy forbids \`on_parse_error: redact\` on secret columns`;
+    }
     for (let i = 0; i < params.path_rules.length; i += 1) {
       const sub = params.path_rules[i]!;
       if (!sub.path.trim()) {
@@ -1467,6 +1603,9 @@ export function validateTransformParams(
       }
       if (sub.action === 'json_mask' || sub.action === 'xml_mask' || sub.action === 'regex_mask') {
         return `${context}: path_rules[${i}] cannot nest \`${sub.action}\` inside \`${action}\``;
+      }
+      if (isLowerEnvLeafActionBlocked(sub.action, { environment, classification })) {
+        return `${context}: lower-env policy forbids path rule action \`${sub.action}\` on ${classification} columns`;
       }
       const subErr = validateTransformParams(
         sub.action,
@@ -1626,8 +1765,8 @@ export function validatePolicyDefinition(
         if (!col.classification) {
           return `lower-env policy requires every selected column to be classified (\`${key}.${col.column}\` is unclassified)`;
         }
-        if (LOWER_ENV_KEEP_FORBIDDEN.includes(col.classification) && col.action === 'keep') {
-          return `lower-env policy forbids \`keep\` on ${col.classification} column \`${key}.${col.column}\``;
+        if (getLowerEnvForbiddenActions(environment, col.classification).includes(col.action)) {
+          return `lower-env policy forbids \`${col.action}\` on ${col.classification} column \`${key}.${col.column}\``;
         }
       }
       const paramProblem = validateTransformParams(
@@ -1664,11 +1803,10 @@ export function validatePolicyDefinition(
         const label = labels.get(colName);
         if (
           environment === 'lower-env' &&
-          ov.action === 'keep' &&
           label &&
-          LOWER_ENV_KEEP_FORBIDDEN.includes(label)
+          getLowerEnvForbiddenActions(environment, label).includes(ov.action)
         ) {
-          return `lower-env row rule forbids \`keep\` override on ${label} column \`${key}.${colName}\``;
+          return `lower-env row rule forbids \`${ov.action}\` override on ${label} column \`${key}.${colName}\``;
         }
         const ovParamProblem = validateTransformParams(
           ov.action,
@@ -2102,6 +2240,36 @@ export function createInitialMockState(): MockState {
     },
   ];
 
+  const TAG_CLINICAL: PipelineTag = {
+    id: mockId(ID.pipelineTag, 1),
+    name: 'clinical',
+    color: 'blue',
+    created_by: OPERATOR,
+    created_at: '2026-11-12T08:00:00Z',
+  };
+  const TAG_LOWER_ENV: PipelineTag = {
+    id: mockId(ID.pipelineTag, 2),
+    name: 'lower-env',
+    color: 'purple',
+    created_by: OPERATOR,
+    created_at: '2026-11-12T08:05:00Z',
+  };
+  const TAG_CLAIMS: PipelineTag = {
+    id: mockId(ID.pipelineTag, 3),
+    name: 'claims',
+    color: 'emerald',
+    created_by: OPERATOR,
+    created_at: '2026-11-12T08:10:00Z',
+  };
+  const TAG_PRODUCTION: PipelineTag = {
+    id: mockId(ID.pipelineTag, 4),
+    name: 'production',
+    color: 'rose',
+    created_by: OPERATOR,
+    created_at: '2026-11-12T08:15:00Z',
+  };
+  const pipelineTags: PipelineTag[] = [TAG_CLAIMS, TAG_CLINICAL, TAG_LOWER_ENV, TAG_PRODUCTION];
+
   const pipelines: Pipeline[] = [
     {
       id: PIPELINE_CLINICAL,
@@ -2156,6 +2324,7 @@ export function createInitialMockState(): MockState {
       destination_namespace_mode: 'destination_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,
+      tags: [TAG_CLINICAL, TAG_LOWER_ENV],
       created_by: OPERATOR,
       created_at: '2026-11-19T09:00:00Z',
     },
@@ -2204,6 +2373,7 @@ export function createInitialMockState(): MockState {
       destination_namespace_mode: 'source_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,
+      tags: [TAG_CLAIMS, TAG_PRODUCTION],
       created_by: OPERATOR,
       created_at: '2026-11-14T09:00:00Z',
     },
@@ -2553,12 +2723,68 @@ export function createInitialMockState(): MockState {
     },
   ];
 
+  const nowMs = Date.now();
+  const adminSeed = MOCK_USERS.find((u) => u.username === 'casey.admin') ?? MOCK_USERS[0]!;
+  const seededInvitations: MockUserInvitation[] = [
+    {
+      id: mockId(ID.user, 901),
+      email: 'elena.rostova@acme.io',
+      display_name: 'Elena Rostova',
+      username: 'elena.rostova',
+      roles: ['operator'],
+      permission_overrides: [],
+      status: 'pending',
+      delivery_status: 'email_sent',
+      delivery_error: null,
+      invited_by: adminSeed.id,
+      invited_by_username: adminSeed.username,
+      created_at: new Date(nowMs - 3600 * 1000).toISOString(),
+      expires_at: new Date(nowMs + 71 * 3600 * 1000).toISOString(),
+      redeemed_at: null,
+      revoked_at: null,
+      last_sent_at: new Date(nowMs - 3600 * 1000).toISOString(),
+      raw_token: 'unbak_inv_seed_elena_demo',
+    },
+    {
+      id: mockId(ID.user, 902),
+      email: 'marcus.chen@acme.io',
+      display_name: 'Marcus Chen',
+      username: 'marcus.chen',
+      roles: ['approver'],
+      permission_overrides: [],
+      status: 'pending',
+      delivery_status: 'manual_link',
+      delivery_error: null,
+      invited_by: adminSeed.id,
+      invited_by_username: adminSeed.username,
+      created_at: new Date(nowMs - 25 * 3600 * 1000).toISOString(),
+      expires_at: new Date(nowMs + 47 * 3600 * 1000).toISOString(),
+      redeemed_at: null,
+      revoked_at: null,
+      last_sent_at: null,
+      raw_token: 'unbak_inv_seed_marcus_demo',
+    },
+  ];
+  const seededPasswordResets: MockPasswordReset[] = [
+    {
+      id: mockId(ID.user, 951),
+      user_id: adminSeed.id,
+      username: adminSeed.username,
+      display_name: adminSeed.display_name,
+      expires_at: new Date(nowMs + 3600 * 1000).toISOString(),
+      used_at: null,
+      raw_token: 'unbak_rst_seed_casey_demo',
+    },
+  ];
+
   return {
     users: MOCK_USERS.map((u) => ({
       ...u,
       roles: [...u.roles],
       permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
     })),
+    invitations: seededInvitations,
+    passwordResets: seededPasswordResets,
     roles: createInitialRoles(),
     tokens: initialTokens,
     sessions: new Map(),
@@ -2580,6 +2806,7 @@ export function createInitialMockState(): MockState {
     policies,
     policyVersions,
     approvals,
+    pipelineTags,
     pipelines,
     runs: [],
     runLogs: new Map(),

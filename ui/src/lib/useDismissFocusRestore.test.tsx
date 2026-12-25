@@ -72,14 +72,20 @@ function VisibilityHarness({
 function SelfUnmountingBanner({
   onDismiss,
   returnFocusRef,
+  fallbackRef,
+  fallbackToMainContent,
   restoreOnUnmount = true,
 }: {
   onDismiss: () => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
+  fallbackRef?: RefObject<HTMLElement | null>;
+  fallbackToMainContent?: boolean;
   restoreOnUnmount?: boolean;
 }) {
   const armFocusRestore = useDismissFocusRestore({
     returnFocusRef,
+    fallbackRef,
+    fallbackToMainContent,
     restoreOnUnmount,
   });
 
@@ -252,6 +258,111 @@ describe('useDismissFocusRestore', () => {
     rerender(<StabilityProbe visible={false} />);
     expect(callbacks.length).toBeGreaterThan(rendersAfterMount);
     expect(firstCallback).toBe(callbacks[callbacks.length - 1]);
+  });
+
+  it('uses fallbackRef when returnFocusRef is disabled and skips #main-content when fallbackToMainContent is false', async () => {
+    const user = userEvent.setup();
+
+    function ModalDismissHarness({
+      disableFallback = false,
+      fallbackToMainContent = false,
+    }: {
+      disableFallback?: boolean;
+      fallbackToMainContent?: boolean;
+    }) {
+      const [visible, setVisible] = useState(true);
+      const cancelRef = useRef<HTMLButtonElement | null>(null);
+      const headingRef = useRef<HTMLHeadingElement | null>(null);
+      const armFocusRestore = useDismissFocusRestore({
+        isVisible: visible,
+        returnFocusRef: cancelRef,
+        fallbackRef: headingRef,
+        fallbackToMainContent,
+      });
+
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <div role="dialog" aria-label="Sample modal">
+            <h2 ref={headingRef} tabIndex={disableFallback ? undefined : -1}>
+              Modal title
+            </h2>
+            {visible && (
+              <button
+                type="button"
+                onClick={() => {
+                  armFocusRestore();
+                  setVisible(false);
+                }}
+              >
+                Retry action
+              </button>
+            )}
+            <button ref={cancelRef} type="button" disabled>
+              Cancel
+            </button>
+          </div>
+        </main>
+      );
+    }
+
+    const withFallback = render(<ModalDismissHarness />);
+    await user.click(screen.getByRole('button', { name: 'Retry action' }));
+    expect(screen.getByRole('heading', { name: 'Modal title' })).toHaveFocus();
+    withFallback.unmount();
+
+    const modalSafe = render(<ModalDismissHarness disableFallback fallbackToMainContent={false} />);
+    await user.click(screen.getByRole('button', { name: 'Retry action' }));
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+    modalSafe.unmount();
+  });
+
+  it('respects fallbackRef and fallbackToMainContent: false on unmount when restoreOnUnmount is true', async () => {
+    const user = userEvent.setup();
+
+    function UnmountModalHarness({
+      disableFallback = false,
+      fallbackToMainContent = false,
+    }: {
+      disableFallback?: boolean;
+      fallbackToMainContent?: boolean;
+    }) {
+      const [mounted, setMounted] = useState(true);
+      const cancelRef = useRef<HTMLButtonElement | null>(null);
+      const headingRef = useRef<HTMLHeadingElement | null>(null);
+
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <div role="dialog" aria-label="Unmount modal">
+            <h2 ref={headingRef} tabIndex={disableFallback ? undefined : -1}>
+              Unmount heading
+            </h2>
+            {mounted && (
+              <SelfUnmountingBanner
+                returnFocusRef={cancelRef}
+                fallbackRef={headingRef}
+                fallbackToMainContent={fallbackToMainContent}
+                onDismiss={() => setMounted(false)}
+              />
+            )}
+            <button ref={cancelRef} type="button" disabled>
+              Cancel
+            </button>
+          </div>
+        </main>
+      );
+    }
+
+    const withFallback = render(<UnmountModalHarness />);
+    await user.click(screen.getByRole('button', { name: 'Dismiss card' }));
+    expect(screen.getByRole('heading', { name: 'Unmount heading' })).toHaveFocus();
+    withFallback.unmount();
+
+    const noMainEscape = render(
+      <UnmountModalHarness disableFallback fallbackToMainContent={false} />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Dismiss card' }));
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+    noMainEscape.unmount();
   });
 });
 

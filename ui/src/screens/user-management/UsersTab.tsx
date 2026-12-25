@@ -10,9 +10,11 @@ import {
   type SubmitEvent,
 } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   ChevronUp,
   KeyRound,
+  Mail,
   MoreVertical,
   Pin,
   Search,
@@ -22,12 +24,16 @@ import {
 import { errorMessage } from '../../api/client';
 import {
   useCreateUser,
+  useCreateUserInvitation,
   useDeleteUser,
   usePqcKeys,
+  useResendUserInvitation,
   useResetUserPassword,
+  useRevokeUserInvitation,
   useRevokeUserSessions,
   useRoles,
   useUpdateUser,
+  useUserInvitations,
   useUsers,
 } from '../../api/hooks';
 import type {
@@ -37,6 +43,7 @@ import type {
   PqcEncryptedEnvelope,
   PqcPublicKeysResponse,
   RoleRecord,
+  UserInvitation,
   UserProfile,
 } from '../../api/types';
 import { AsyncSection } from '../../components/AsyncSection';
@@ -67,6 +74,7 @@ import {
   type RequestNavigation,
 } from '../../lib/dirtyGuard';
 import { formatTimestamp } from '../../lib/format';
+import { InviteUserForm, PendingInvitationsCard, type FreshInviteLink } from './InvitationsSection';
 import {
   ConcurrentUpdateBanner,
   DELEGABLE_APPROVER_PERMISSIONS,
@@ -88,6 +96,7 @@ import {
 
 interface UserBaseline {
   display_name: string;
+  email: string;
   roles: string[];
   permission_overrides: PermissionOverride[];
 }
@@ -95,6 +104,7 @@ interface UserBaseline {
 function snapshotUser(user: UserProfile): UserBaseline {
   return {
     display_name: user.display_name,
+    email: user.email ?? '',
     roles: [...user.roles],
     permission_overrides: user.permission_overrides.map((ov) => ({ ...ov })),
   };
@@ -114,6 +124,7 @@ function matchesUserFilters(
   return (
     user.username.toLowerCase().includes(q) ||
     user.display_name.toLowerCase().includes(q) ||
+    (user.email?.toLowerCase().includes(q) ?? false) ||
     user.roles.some((r) => r.toLowerCase().includes(q))
   );
 }
@@ -164,7 +175,11 @@ export function UsersTab({
   const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
+  const invitationsQuery = useUserInvitations(true);
   const createUser = useCreateUser();
+  const createInvitation = useCreateUserInvitation();
+  const resendInvitation = useResendUserInvitation();
+  const revokeInvitation = useRevokeUserInvitation();
   const updateUser = useUpdateUser();
   const resetPassword = useResetUserPassword();
   const revokeSessions = useRevokeUserSessions();
@@ -175,6 +190,11 @@ export function UsersTab({
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [showCreateForm, setShowCreateForm] = useState(false);
+  const [showInviteForm, setShowInviteForm] = useState(false);
+  const [freshLinksById, setFreshLinksById] = useState<Record<string, string>>({});
+  const [latestFreshLink, setLatestFreshLink] = useState<FreshInviteLink | null>(null);
+  const [resendingInviteId, setResendingInviteId] = useState<string | null>(null);
+  const [revokingInviteId, setRevokingInviteId] = useState<string | null>(null);
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
   const [isEditingDirty, setIsEditingDirty] = useState(false);
   const [lastEditingUser, setLastEditingUser] = useState<UserProfile | null>(null);
@@ -211,10 +231,32 @@ export function UsersTab({
 
   const users = useMemo(() => usersQuery.data ?? [], [usersQuery.data]);
   const roles = useMemo(() => rolesQuery.data ?? [], [rolesQuery.data]);
+  const invitations = useMemo(
+    () => invitationsQuery.data?.invitations ?? [],
+    [invitationsQuery.data?.invitations],
+  );
+  const smtpConfigured = invitationsQuery.data?.smtp_configured ?? false;
+  const pendingInvitationsCount = useMemo(
+    () => invitations.filter((inv) => inv.status === 'pending').length,
+    [invitations],
+  );
+
+  const roleFilterExistsInCatalog =
+    roleFilter === 'all' || roles.some((r) => r.name === roleFilter);
+  if (
+    rolesQuery.isSuccess &&
+    !rolesQuery.error &&
+    roleFilter !== 'all' &&
+    !roleFilterExistsInCatalog
+  ) {
+    setRoleFilter('all');
+  }
+  const effectiveRoleFilter =
+    rolesQuery.error || rolesQuery.isLoading || !roleFilterExistsInCatalog ? 'all' : roleFilter;
 
   const filteredUsers = useMemo(
-    () => users.filter((u) => matchesUserFilters(u, search, statusFilter, roleFilter)),
-    [users, search, statusFilter, roleFilter],
+    () => users.filter((u) => matchesUserFilters(u, search, statusFilter, effectiveRoleFilter)),
+    [users, search, statusFilter, effectiveRoleFilter],
   );
 
   const liveEditingUser = editingUserId
@@ -305,12 +347,12 @@ export function UsersTab({
   };
 
   const handleSearchChange = (nextSearch: string) => {
-    closeCleanEditorIfFilteredOut(nextSearch, statusFilter, roleFilter);
+    closeCleanEditorIfFilteredOut(nextSearch, statusFilter, effectiveRoleFilter);
     setSearch(nextSearch);
   };
 
   const handleStatusFilterChange = (nextStatus: 'all' | 'active' | 'inactive') => {
-    closeCleanEditorIfFilteredOut(search, nextStatus, roleFilter);
+    closeCleanEditorIfFilteredOut(search, nextStatus, effectiveRoleFilter);
     setStatusFilter(nextStatus);
   };
 
@@ -319,10 +361,21 @@ export function UsersTab({
     setRoleFilter(nextRole);
   };
 
-  const hasActiveFilters = Boolean(search.trim() || statusFilter !== 'all' || roleFilter !== 'all');
+  const hasActiveFilters = Boolean(
+    search.trim() || statusFilter !== 'all' || effectiveRoleFilter !== 'all',
+  );
+  const hasPausedRoleFilter = Boolean(rolesQuery.error && roleFilter !== 'all');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const armFilterResetFocus = useDismissFocusRestore({
     isVisible: hasActiveFilters,
+    returnFocusRef: searchInputRef,
+  });
+  const armPausedRoleFilterFocus = useDismissFocusRestore({
+    isVisible: hasPausedRoleFilter,
+    returnFocusRef: searchInputRef,
+  });
+  const armDeletedUserDismissFocus = useDismissFocusRestore({
+    isVisible: isEditingUserDeletedByOtherAdmin,
     returnFocusRef: searchInputRef,
   });
 
@@ -333,8 +386,74 @@ export function UsersTab({
     setRoleFilter('all');
   };
 
+  const handleClearPausedRoleFilter = () => {
+    armPausedRoleFilterFocus();
+    setRoleFilter('all');
+  };
+
+  const dismissDeletedUser = () => {
+    armDeletedUserDismissFocus();
+    setEditingUserId(null);
+    setIsEditingDirty(false);
+    setLastEditingUser(null);
+    onRegisterDirtyGuard?.(null);
+  };
+
   const activeCount = users.filter((u) => u.active).length;
   const totalSessions = users.reduce((sum, u) => sum + u.active_sessions, 0);
+
+  const handleResendInvitation = async (inv: UserInvitation) => {
+    setFeedback(null);
+    setResendingInviteId(inv.id);
+    try {
+      const res = await resendInvitation.mutateAsync(inv.id);
+      setFreshLinksById((prev) => ({ ...prev, [res.invitation.id]: res.invite_path }));
+      setLatestFreshLink({
+        invitationId: res.invitation.id,
+        email: res.invitation.email,
+        displayName: res.invitation.display_name,
+        deliveryStatus: res.invitation.delivery_status,
+        deliveryError: res.invitation.delivery_error ?? null,
+        invitePath: res.invite_path,
+      });
+      shouldFocusFeedbackRef.current = true;
+      setFeedback({
+        kind: 'ok',
+        text:
+          res.invitation.delivery_status === 'email_sent'
+            ? `Resent invitation email to ${res.invitation.email}.`
+            : `Generated a fresh one-time activation link for ${res.invitation.email}.`,
+      });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to resend invitation.') });
+    } finally {
+      setResendingInviteId(null);
+    }
+  };
+
+  const handleRevokeInvitation = async (inv: UserInvitation) => {
+    setFeedback(null);
+    setRevokingInviteId(inv.id);
+    try {
+      await revokeInvitation.mutateAsync(inv.id);
+      setFreshLinksById((prev) => {
+        if (!(inv.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[inv.id];
+        return next;
+      });
+      setLatestFreshLink((prev) => (prev?.invitationId === inv.id ? null : prev));
+      shouldFocusFeedbackRef.current = true;
+      setFeedback({
+        kind: 'ok',
+        text: `Revoked invitation for ${inv.email}.`,
+      });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to revoke invitation.') });
+    } finally {
+      setRevokingInviteId(null);
+    }
+  };
 
   const handleToggleActive = async (target: UserProfile) => {
     setFeedback(null);
@@ -434,8 +553,12 @@ export function UsersTab({
           <KpiCard label="Active accounts" value={String(activeCount)} />
           <KpiCard label="Active sessions" value={String(totalSessions)} />
           <KpiCard
-            label="Available roles"
-            value={rolesQuery.isLoading || rolesQuery.error ? '—' : String(roles.length)}
+            label="Pending invites"
+            value={
+              invitationsQuery.isLoading || invitationsQuery.error
+                ? '—'
+                : String(pendingInvitationsCount)
+            }
           />
         </div>
 
@@ -446,6 +569,16 @@ export function UsersTab({
             fallback="Could not load available roles. Role filters and role assignment lists are unavailable."
             onRetry={() => void rolesQuery.refetch()}
             isRetrying={rolesQuery.isFetching}
+          />
+        )}
+
+        {invitationsQuery.error && (
+          <QueryErrorBanner
+            error={invitationsQuery.error}
+            title="Unable to load invitations."
+            fallback="Could not load pending user invitations."
+            onRetry={() => void invitationsQuery.refetch()}
+            isRetrying={invitationsQuery.isFetching}
           />
         )}
 
@@ -460,7 +593,7 @@ export function UsersTab({
                       ref={searchInputRef}
                       type="search"
                       aria-label="Search users"
-                      placeholder="Search username, name, or role…"
+                      placeholder="Search username, name, email, or role…"
                       value={search}
                       onChange={(e) => handleSearchChange(e.target.value)}
                       className="w-full sm:w-64 rounded-lg px-3 py-2 text-sm"
@@ -479,7 +612,7 @@ export function UsersTab({
                     </Select>
                     <Select
                       aria-label="Filter by role"
-                      value={rolesQuery.error || rolesQuery.isLoading ? 'all' : roleFilter}
+                      value={effectiveRoleFilter}
                       disabled={Boolean(rolesQuery.error || rolesQuery.isLoading)}
                       title={
                         rolesQuery.error
@@ -506,20 +639,69 @@ export function UsersTab({
                           </option>
                         ))}
                     </Select>
+                    {rolesQuery.error && (
+                      <div
+                        data-testid="role-filter-error-controls"
+                        className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-900"
+                      >
+                        <AlertCircle
+                          className="h-3.5 w-3.5 text-rose-700 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span className="font-medium">
+                          {hasPausedRoleFilter ? 'Role filter paused' : 'Roles unavailable'}
+                        </span>
+                        <div className="inline-flex items-center gap-1.5">
+                          <OutlinedButton
+                            tone="danger"
+                            disabled={rolesQuery.isFetching}
+                            onClick={() => void rolesQuery.refetch()}
+                            className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                          >
+                            {rolesQuery.isFetching ? 'Retrying…' : 'Retry'}
+                          </OutlinedButton>
+                          {hasPausedRoleFilter && (
+                            <OutlinedButton
+                              tone="neutral"
+                              onClick={handleClearPausedRoleFilter}
+                              className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                            >
+                              Clear filter
+                            </OutlinedButton>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
 
-                  <ActionButton
-                    {...triggerProps}
-                    tone="primary"
-                    icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
-                    onClick={() => {
-                      toggle();
-                      setFeedback(null);
-                    }}
-                    className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
-                  >
-                    {open ? 'Close form' : 'New user'}
-                  </ActionButton>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <OutlinedButton
+                      {...triggerProps}
+                      onClick={() => {
+                        setShowInviteForm(false);
+                        toggle();
+                        setFeedback(null);
+                      }}
+                      className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold"
+                    >
+                      <UserPlus className="h-4 w-4" aria-hidden="true" />
+                      <span>{open ? 'Close form' : 'Create manually'}</span>
+                    </OutlinedButton>
+                    <ActionButton
+                      type="button"
+                      tone="primary"
+                      aria-expanded={showInviteForm}
+                      icon={<Mail className="h-4 w-4" aria-hidden="true" />}
+                      onClick={() => {
+                        setShowCreateForm(false);
+                        setShowInviteForm((prev) => !prev);
+                        setFeedback(null);
+                      }}
+                      className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
+                    >
+                      {showInviteForm ? 'Close invite' : 'Invite user'}
+                    </ActionButton>
+                  </div>
                 </div>
 
                 <LiveStatusRegion
@@ -532,6 +714,41 @@ export function UsersTab({
                   className="mt-4"
                 />
               </div>
+
+              {showInviteForm && (
+                <InviteUserForm
+                  roles={roles}
+                  permissions={permissions}
+                  callerPermissions={callerPermissions}
+                  smtpConfigured={smtpConfigured}
+                  pending={createInvitation.isPending}
+                  onSubmit={async (payload) => {
+                    const res = await createInvitation.mutateAsync(payload);
+                    setShowInviteForm(false);
+                    setFreshLinksById((prev) => ({
+                      ...prev,
+                      [res.invitation.id]: res.invite_path,
+                    }));
+                    setLatestFreshLink({
+                      invitationId: res.invitation.id,
+                      email: res.invitation.email,
+                      displayName: res.invitation.display_name,
+                      deliveryStatus: res.invitation.delivery_status,
+                      deliveryError: res.invitation.delivery_error ?? null,
+                      invitePath: res.invite_path,
+                    });
+                    shouldFocusFeedbackRef.current = true;
+                    setFeedback({
+                      kind: 'ok',
+                      text:
+                        res.invitation.delivery_status === 'email_sent'
+                          ? `Sent invitation email to ${res.invitation.email}.`
+                          : `Created one-time activation link for ${res.invitation.email}.`,
+                    });
+                  }}
+                  onCancel={() => setShowInviteForm(false)}
+                />
+              )}
 
               {open && (
                 <div {...panelProps}>
@@ -565,6 +782,18 @@ export function UsersTab({
           )}
         </InlineDisclosure>
 
+        <PendingInvitationsCard
+          invitations={invitations}
+          smtpConfigured={smtpConfigured}
+          freshLinksById={freshLinksById}
+          latestFreshLink={latestFreshLink}
+          onDismissFreshLink={() => setLatestFreshLink(null)}
+          resendingId={resendingInviteId}
+          revokingId={revokingInviteId}
+          onResend={handleResendInvitation}
+          onRevoke={handleRevokeInvitation}
+        />
+
         {/* Users List */}
         <section className="space-y-3" aria-labelledby={usersHeadingId}>
           {displayedUsers.map((u) => {
@@ -587,6 +816,10 @@ export function UsersTab({
                 onOpenChange={(next) => {
                   if (next && isEditing) return;
                   if (!next && !isEditing) return;
+                  if (!next && isDeletedCard) {
+                    dismissDeletedUser();
+                    return;
+                  }
                   guardAction(() => {
                     setEditingUserId(next ? u.id : null);
                     setIsEditingDirty(false);
@@ -638,7 +871,12 @@ export function UsersTab({
                             <h3 className="text-base font-semibold text-slate-900">
                               {u.display_name}
                             </h3>
-                            <span className="font-mono text-xs text-slate-500">@{u.username}</span>
+                            <span className="font-mono text-xs text-slate-600">@{u.username}</span>
+                            {u.email && (
+                              <span className="text-xs text-slate-600 wrap-break-word">
+                                {u.email}
+                              </span>
+                            )}
                             <span
                               className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
                                 u.active
@@ -791,13 +1029,7 @@ export function UsersTab({
                             rolesFetching={rolesQuery.isFetching}
                             onRetryRoles={() => void rolesQuery.refetch()}
                             deletedByOtherAdmin={isDeletedCard}
-                            onDismissDeletedUser={() => {
-                              setEditingUserId(null);
-                              setIsEditingDirty(false);
-                              setLastEditingUser(null);
-                              onRegisterDirtyGuard?.(null);
-                            }}
-                            deletedBannerReturnFocusRef={searchInputRef}
+                            onDismissDeletedUser={dismissDeletedUser}
                             permissions={permissions}
                             callerPermissions={callerPermissions}
                             pending={updateUser.isPending}
@@ -815,6 +1047,10 @@ export function UsersTab({
                               });
                             }}
                             onCancel={() => {
+                              if (isDeletedCard) {
+                                dismissDeletedUser();
+                                return;
+                              }
                               guardAction(() => {
                                 setEditingUserId(null);
                                 setIsEditingDirty(false);
@@ -889,7 +1125,7 @@ export function UsersTab({
                       onClick: handleResetFilters,
                     }
                   : {
-                      label: 'New user',
+                      label: 'Create manually',
                       onClick: () => {
                         setShowCreateForm(true);
                         setFeedback(null);
@@ -1144,6 +1380,7 @@ interface CreateUserFormProps {
   onSubmit: (body: {
     username: string;
     display_name: string;
+    email?: string;
     pqc_encrypted_password: PqcEncryptedEnvelope;
     roles: string[];
     permission_overrides: PermissionOverride[];
@@ -1170,6 +1407,7 @@ function CreateUserForm({
 }: CreateUserFormProps) {
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [selectedRoles, setSelectedRoles] = useState<string[]>(['viewer']);
   const [overrides, setOverrides] = useState<PermissionOverride[]>([]);
@@ -1297,6 +1535,7 @@ function CreateUserForm({
       await onSubmit({
         username: trimmedUser,
         display_name: displayName.trim(),
+        email: email.trim() ? email.trim().toLowerCase() : undefined,
         pqc_encrypted_password: envelope,
         roles: selectedRoles,
         permission_overrides: effectiveOverrides,
@@ -1370,7 +1609,7 @@ function CreateUserForm({
         )
       )}
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <FormField id="new-user-username" label="Username" error={fieldErrors.username}>
           {(controlProps) => (
             <TextInput
@@ -1403,6 +1642,18 @@ function CreateUserForm({
                   setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
                 }
               }}
+              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
+        <FormField id="new-user-email" label="Email (optional)">
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="email"
+              placeholder="taylor.auditor@acme.io"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
               className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
             />
           )}
@@ -1587,13 +1838,13 @@ interface EditUserAccessPanelProps {
   onRetryRoles: () => void;
   deletedByOtherAdmin?: boolean;
   onDismissDeletedUser?: () => void;
-  deletedBannerReturnFocusRef?: RefObject<HTMLElement | null>;
   permissions: readonly PermissionInfo[];
   callerPermissions: readonly Permission[];
   pending: boolean;
   onDirtyChange?: (dirty: boolean) => void;
   onSave: (body: {
     display_name: string;
+    email?: string;
     roles: string[];
     permission_overrides: PermissionOverride[];
   }) => Promise<void>;
@@ -1611,7 +1862,6 @@ function EditUserAccessPanel({
   onRetryRoles,
   deletedByOtherAdmin = false,
   onDismissDeletedUser,
-  deletedBannerReturnFocusRef,
   permissions,
   callerPermissions,
   pending,
@@ -1622,6 +1872,7 @@ function EditUserAccessPanel({
 }: EditUserAccessPanelProps) {
   const [baseline, setBaseline] = useState<UserBaseline>(() => snapshotUser(user));
   const [displayName, setDisplayName] = useState(user.display_name);
+  const [email, setEmail] = useState(user.email ?? '');
   const [selectedRoles, setSelectedRoles] = useState<string[]>([...user.roles]);
   const [overrides, setOverrides] = useState<PermissionOverride[]>(
     user.permission_overrides.map((ov) => ({ ...ov })),
@@ -1639,15 +1890,11 @@ function EditUserAccessPanel({
   const displayNameInputRef = useRef<HTMLInputElement | null>(null);
   const announce = useLiveAnnounce();
   const announcedDeletedRef = useRef(false);
-  const armDeletedBannerFocus = useDismissFocusRestore({
-    isVisible: deletedByOtherAdmin,
-    returnFocusRef: deletedBannerReturnFocusRef,
-    restoreOnUnmount: true,
-  });
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
 
   const isDirty =
     displayName !== baseline.display_name ||
+    email !== baseline.email ||
     !sameStringSet(selectedRoles, baseline.roles) ||
     !sameOverrides(overrides, baseline.permission_overrides) ||
     overrideDraft.hasPendingDraft;
@@ -1655,12 +1902,14 @@ function EditUserAccessPanel({
   const serverDiffersFromBaseline =
     !deletedByOtherAdmin &&
     (user.display_name !== baseline.display_name ||
+      (user.email ?? '') !== baseline.email ||
       !sameStringSet(user.roles, baseline.roles) ||
       !sameOverrides(user.permission_overrides, baseline.permission_overrides));
 
   if (!isDirty && serverDiffersFromBaseline) {
     setBaseline(snapshotUser(user));
     setDisplayName(user.display_name);
+    setEmail(user.email ?? '');
     setSelectedRoles([...user.roles]);
     setOverrides(user.permission_overrides.map((ov) => ({ ...ov })));
     setHighRiskConfirmed(false);
@@ -1732,6 +1981,7 @@ function EditUserAccessPanel({
   const reloadLatest = useCallback(() => {
     setBaseline(snapshotUser(user));
     setDisplayName(user.display_name);
+    setEmail(user.email ?? '');
     setSelectedRoles([...user.roles]);
     setOverrides(user.permission_overrides.map((ov) => ({ ...ov })));
     overrideDraft.clearDraft();
@@ -1830,6 +2080,7 @@ function EditUserAccessPanel({
       }
       await onSave({
         display_name: displayName.trim(),
+        email: email.trim(),
         roles: selectedRoles,
         permission_overrides: effectiveOverrides,
       });
@@ -1840,6 +2091,7 @@ function EditUserAccessPanel({
       rolesLoading,
       validateEditFields,
       displayName,
+      email,
       selectedRoles,
       onSave,
     ],
@@ -1859,7 +2111,7 @@ function EditUserAccessPanel({
 
   useEffect(() => {
     if (!onRegisterDirtyGuard) return;
-    if (!isDirty) {
+    if (!isDirty || deletedByOtherAdmin) {
       onRegisterDirtyGuard(null);
       return;
     }
@@ -1880,6 +2132,7 @@ function EditUserAccessPanel({
     return () => onRegisterDirtyGuard(null);
   }, [
     isDirty,
+    deletedByOtherAdmin,
     onRegisterDirtyGuard,
     user.display_name,
     user.username,
@@ -1960,10 +2213,7 @@ function EditUserAccessPanel({
           </div>
           {onDismissDeletedUser && (
             <OutlinedButton
-              onClick={() => {
-                armDeletedBannerFocus();
-                onDismissDeletedUser();
-              }}
+              onClick={onDismissDeletedUser}
               className="min-h-8 rounded-full border-amber-400! bg-white! px-3.5 py-1 text-xs font-semibold text-amber-950! hover:bg-amber-100!"
             >
               Return to users
@@ -1984,28 +2234,57 @@ function EditUserAccessPanel({
       )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <FormField
-          id={`edit-display-${user.id}`}
-          label="Display name"
-          error={fieldErrors.displayName}
-        >
-          {(controlProps) => (
-            <TextInput
-              {...controlProps}
-              ref={displayNameInputRef}
-              type="text"
-              required
-              value={displayName}
-              onChange={(e) => {
-                setDisplayName(e.target.value);
-                if (fieldErrors.displayName) {
-                  setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
-                }
-              }}
-              className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
-            />
-          )}
-        </FormField>
+        <div className="space-y-3">
+          <FormField
+            id={`edit-display-${user.id}`}
+            label="Display name"
+            hint={deletedByOtherAdmin ? 'Read-only — preserved for reference.' : undefined}
+            error={fieldErrors.displayName}
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                ref={displayNameInputRef}
+                type="text"
+                required
+                readOnly={deletedByOtherAdmin}
+                value={displayName}
+                onChange={(e) => {
+                  if (deletedByOtherAdmin) return;
+                  setDisplayName(e.target.value);
+                  if (fieldErrors.displayName) {
+                    setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
+                  }
+                }}
+                className={`mt-1 w-full rounded-lg px-3 py-1.5 text-sm ${
+                  deletedByOtherAdmin ? 'bg-slate-100! text-slate-700 cursor-default' : ''
+                }`}
+              />
+            )}
+          </FormField>
+          <FormField
+            id={`edit-email-${user.id}`}
+            label="Email (optional)"
+            hint={deletedByOtherAdmin ? 'Read-only — preserved for reference.' : undefined}
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                type="email"
+                placeholder="name@company.com"
+                readOnly={deletedByOtherAdmin}
+                value={email}
+                onChange={(e) => {
+                  if (deletedByOtherAdmin) return;
+                  setEmail(e.target.value);
+                }}
+                className={`mt-1 w-full rounded-lg px-3 py-1.5 text-sm ${
+                  deletedByOtherAdmin ? 'bg-slate-100! text-slate-700 cursor-default' : ''
+                }`}
+              />
+            )}
+          </FormField>
+        </div>
         <fieldset
           ref={rolesFieldsetRef}
           aria-invalid={fieldErrors.roles ? true : undefined}
@@ -2039,17 +2318,19 @@ function EditUserAccessPanel({
                   r.permissions,
                   isSelf,
                 );
-                const disabled = !checked && missing.length > 0;
+                const disabled = deletedByOtherAdmin || (!checked && missing.length > 0);
                 const delegated = isDelegatedApproverRole(r, callerPermissions, isSelf);
                 return (
                   <div key={r.id} className="inline-flex items-center gap-1">
                     <label
                       title={
-                        disabled
-                          ? isSelf
-                            ? `Separation of duties: cannot self-assign ${r.display_name} or unheld permission(s) [${missing.join(', ')}]`
-                            : `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
-                          : undefined
+                        deletedByOtherAdmin
+                          ? 'This user was deleted by another administrator'
+                          : disabled
+                            ? isSelf
+                              ? `Separation of duties: cannot self-assign ${r.display_name} or unheld permission(s) [${missing.join(', ')}]`
+                              : `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                            : undefined
                       }
                       className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
                         disabled
@@ -2100,6 +2381,7 @@ function EditUserAccessPanel({
         permissions={permissions}
         callerPermissions={callerPermissions}
         isSelf={isSelf}
+        disabled={deletedByOtherAdmin}
         defaultEffect="deny"
         draft={overrideDraft}
         onChange={setOverrides}
@@ -2113,7 +2395,7 @@ function EditUserAccessPanel({
         removeAriaLabel={(permission) => `Remove ${permission} override`}
       />
 
-      {showPendingOverridePrompt && overrideDraft.hasPendingDraft && (
+      {!deletedByOtherAdmin && showPendingOverridePrompt && overrideDraft.hasPendingDraft && (
         <PendingOverridePrompt
           draft={overrideDraft}
           canApply={canApplyDraft}
@@ -2198,6 +2480,7 @@ function EditUserAccessPanel({
             : undefined
         }
         confirmed={highRiskConfirmed}
+        disabled={deletedByOtherAdmin}
         onConfirmedChange={(next) => {
           setHighRiskConfirmed(next);
           if (next && fieldErrors.highRisk) {
