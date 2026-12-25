@@ -1105,10 +1105,8 @@ fn table_matches_selection(
     table_name: &str,
     selected_tables: Option<&HashSet<String>>,
 ) -> bool {
-    match selected_tables {
-        None => true,
-        Some(selected) => selected.contains(&qualified_table_name(schema_name, table_name)),
-    }
+    selected_tables
+        .is_none_or(|selected| selected.contains(&qualified_table_name(schema_name, table_name)))
 }
 
 fn validate_selected_tables(
@@ -2543,10 +2541,10 @@ impl PolicyTargetIndex {
         else {
             return false;
         };
-        match change.column_name.as_deref() {
-            Some(col) => cols.contains(col),
-            None => true,
-        }
+        change
+            .column_name
+            .as_deref()
+            .is_none_or(|col| cols.contains(col))
     }
 }
 
@@ -3398,6 +3396,44 @@ impl StoreInner {
                 })
                 .count()
         })
+    }
+
+    fn validate_personal_api_token_creation_locked(
+        &self,
+        actor: &AuthUser,
+        user_id: Uuid,
+        requested_scopes: Option<&[Permission]>,
+        now: Timestamp,
+    ) -> Result<Option<Vec<Permission>>> {
+        let user = self.users.get(&user_id).ok_or_else(|| {
+            ServerError::Unauthorized("authenticated user no longer exists".to_owned())
+        })?;
+        if !user.active {
+            return Err(ServerError::Unauthorized(
+                "authenticated user account is inactive".to_owned(),
+            ));
+        }
+        let live_profile = self.user_profile(user);
+        let effective_allowed: Vec<Permission> = live_profile
+            .permissions
+            .iter()
+            .copied()
+            .filter(|p| actor.profile.permissions.contains(p))
+            .collect();
+        if requested_scopes.is_none() && effective_allowed.len() < live_profile.permissions.len() {
+            return Err(ServerError::Validation(
+                "scoped tokens must specify explicit scopes within their own permissions"
+                    .to_owned(),
+            ));
+        }
+        let validated_scopes = validate_api_token_scopes(requested_scopes, &effective_allowed)?;
+        if self.count_active_personal_tokens_locked(user_id, now) >= MAX_ACTIVE_API_TOKENS_PER_USER
+        {
+            return Err(ServerError::Conflict(format!(
+                "maximum of {MAX_ACTIVE_API_TOKENS_PER_USER} active personal API tokens per user reached"
+            )));
+        }
+        Ok(validated_scopes)
     }
 
     fn prune_inactive_personal_tokens_locked(&mut self, user_id: Uuid, now: Timestamp) {
@@ -5270,12 +5306,9 @@ impl StoreInner {
             {
                 continue;
             }
-            let is_better = match &best {
-                None => true,
-                Some((best_pid, best_id)) => {
-                    (part.partition_id.as_str(), part.id) < (best_pid.as_str(), *best_id)
-                }
-            };
+            let is_better = best.as_ref().is_none_or(|(best_pid, best_id)| {
+                (part.partition_id.as_str(), part.id) < (best_pid.as_str(), *best_id)
+            });
             if is_better {
                 best = Some((part.partition_id.clone(), part.id));
             }
@@ -5295,12 +5328,9 @@ impl StoreInner {
             {
                 continue;
             }
-            let is_better = match &best {
-                None => true,
-                Some((best_pid, best_id)) => {
-                    (part.partition_id.as_str(), part.id) < (best_pid.as_str(), *best_id)
-                }
-            };
+            let is_better = best.as_ref().is_none_or(|(best_pid, best_id)| {
+                (part.partition_id.as_str(), part.id) < (best_pid.as_str(), *best_id)
+            });
             if is_better {
                 best = Some((part.partition_id.clone(), part.id));
             }
@@ -8142,12 +8172,9 @@ impl MetadataStore for InMemoryStore {
             }
             let should_touch_personal = tok.personal_token_id.and_then(|pid| {
                 let rec = guard.personal_tokens.get(&pid)?;
-                let needs_update = match rec.last_used_at {
-                    None => true,
-                    Some(prev) => {
-                        now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
-                    }
-                };
+                let needs_update = rec.last_used_at.is_none_or(|prev| {
+                    now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+                });
                 needs_update.then_some(pid)
             });
             let should_touch_session = tok.personal_token_id.is_none()
@@ -8167,12 +8194,9 @@ impl MetadataStore for InMemoryStore {
             && let Ok(mut wguard) = self.inner.try_write()
             && let Some(rec) = wguard.personal_tokens.get_mut(&pid)
         {
-            let still_stale = match rec.last_used_at {
-                None => true,
-                Some(prev) => {
-                    now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
-                }
-            };
+            let still_stale = rec.last_used_at.is_none_or(|prev| {
+                now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+            });
             if still_stale {
                 rec.last_used_at = Some(now);
                 #[cfg(any(test, feature = "test-support"))]
@@ -17795,37 +17819,12 @@ impl MetadataStore for InMemoryStore {
         let requested_scopes = req.scopes.as_deref();
         {
             let guard = self.read()?;
-            let user = guard.users.get(&user_id).ok_or_else(|| {
-                ServerError::Unauthorized("authenticated user no longer exists".to_owned())
-            })?;
-            if !user.active {
-                return Err(ServerError::Unauthorized(
-                    "authenticated user account is inactive".to_owned(),
-                ));
-            }
-            let live_profile = guard.user_profile(user);
-            let effective_allowed: Vec<Permission> = live_profile
-                .permissions
-                .iter()
-                .copied()
-                .filter(|p| actor.profile.permissions.contains(p))
-                .collect();
-            if requested_scopes.is_none()
-                && effective_allowed.len() < live_profile.permissions.len()
-            {
-                return Err(ServerError::Validation(
-                    "scoped tokens must specify explicit scopes within their own permissions"
-                        .to_owned(),
-                ));
-            }
-            let _ = validate_api_token_scopes(requested_scopes, &effective_allowed)?;
-            if guard.count_active_personal_tokens_locked(user_id, Timestamp::now())
-                >= MAX_ACTIVE_API_TOKENS_PER_USER
-            {
-                return Err(ServerError::Conflict(format!(
-                    "maximum of {MAX_ACTIVE_API_TOKENS_PER_USER} active personal API tokens per user reached"
-                )));
-            }
+            let _ = guard.validate_personal_api_token_creation_locked(
+                actor,
+                user_id,
+                requested_scopes,
+                Timestamp::now(),
+            )?;
         }
 
         let token_signing = {
@@ -17844,88 +17843,65 @@ impl MetadataStore for InMemoryStore {
 
         let token_hash = hash_bearer_token(&token);
         let token_id = Uuid::new_v4();
-        let summary = self.audited_write(|guard| {
-            let user = guard.users.get(&user_id).ok_or_else(|| {
-                ServerError::Unauthorized("authenticated user no longer exists".to_owned())
-            })?;
-            if !user.active {
-                return Err(ServerError::Unauthorized(
-                    "authenticated user account is inactive".to_owned(),
-                ));
-            }
-            let live_profile = guard.user_profile(user);
-            let effective_allowed: Vec<Permission> = live_profile
-                .permissions
-                .iter()
-                .copied()
-                .filter(|p| actor.profile.permissions.contains(p))
-                .collect();
-            if requested_scopes.is_none()
-                && effective_allowed.len() < live_profile.permissions.len()
-            {
-                return Err(ServerError::Validation(
-                    "scoped tokens must specify explicit scopes within their own permissions"
-                        .to_owned(),
-                ));
-            }
-            let validated_scopes = validate_api_token_scopes(requested_scopes, &effective_allowed)?;
-            let now = Timestamp::now();
-            guard.prune_expired_tokens_locked(now);
-            guard.prune_inactive_personal_tokens_locked(user_id, now);
-            if guard.count_active_personal_tokens_locked(user_id, now)
-                >= MAX_ACTIVE_API_TOKENS_PER_USER
-            {
-                return Err(ServerError::Conflict(format!(
-                    "maximum of {MAX_ACTIVE_API_TOKENS_PER_USER} active personal API tokens per user reached"
-                )));
-            }
-
-            guard.insert_token_locked(
-                token_hash,
-                StoredToken::new_personal(
+        let summary = self
+            .audited_write(|guard| {
+                let now = Timestamp::now();
+                let validated_scopes = guard.validate_personal_api_token_creation_locked(
+                    actor,
                     user_id,
+                    requested_scopes,
+                    now,
+                )?;
+                guard.prune_expired_tokens_locked(now);
+                guard.prune_inactive_personal_tokens_locked(user_id, now);
+
+                guard.insert_token_locked(
+                    token_hash,
+                    StoredToken::new_personal(
+                        user_id,
+                        created_at,
+                        expires_at,
+                        token_id,
+                        validated_scopes.clone(),
+                    ),
+                );
+                let stored = StoredPersonalToken {
+                    id: token_id,
+                    user_id,
+                    name,
+                    token_hash: TokenHashKey(token_hash),
+                    pqc_key_id: Some(pqc_key_id),
+                    scopes: validated_scopes,
                     created_at,
+                    last_used_at: None,
                     expires_at,
-                    token_id,
-                    validated_scopes.clone(),
-                ),
-            );
-            let stored = StoredPersonalToken {
-                id: token_id,
-                user_id,
-                name,
-                token_hash: TokenHashKey(token_hash),
-                pqc_key_id: Some(pqc_key_id),
-                scopes: validated_scopes,
-                created_at,
-                last_used_at: None,
-                expires_at,
-                revoked_at: None,
-            };
-            let summary = stored.summary(now);
-            guard.personal_tokens.insert(token_id, stored);
-            guard
-                .user_personal_tokens
-                .entry(user_id)
-                .or_default()
-                .push(token_id);
-            let audit_event = AuditEvent {
-                actor_id: Some(user_id),
-                actor_role: actor.primary_role_label(),
-                action: "auth.token.create".to_owned(),
-                resource_kind: "api_token".to_owned(),
-                resource_id: summary.id.to_string(),
-                metadata: json!({
-                    "token_id": summary.id,
-                    "name": summary.name,
-                    "scopes": summary.scopes,
-                    "expires_at": summary.expires_at,
-                    "pqc_key_id": summary.pqc_key_id,
-                    "token_signature_algorithm": PQC_SIG_ALGORITHM,
-                }),
-            };
-            Ok((summary, audit_event))
-        }).await?;
+                    revoked_at: None,
+                };
+                let summary = stored.summary(now);
+                guard.personal_tokens.insert(token_id, stored);
+                guard
+                    .user_personal_tokens
+                    .entry(user_id)
+                    .or_default()
+                    .push(token_id);
+                let audit_event = AuditEvent {
+                    actor_id: Some(user_id),
+                    actor_role: actor.primary_role_label(),
+                    action: "auth.token.create".to_owned(),
+                    resource_kind: "api_token".to_owned(),
+                    resource_id: summary.id.to_string(),
+                    metadata: json!({
+                        "token_id": summary.id,
+                        "name": summary.name,
+                        "scopes": summary.scopes,
+                        "expires_at": summary.expires_at,
+                        "pqc_key_id": summary.pqc_key_id,
+                        "token_signature_algorithm": PQC_SIG_ALGORITHM,
+                    }),
+                };
+                Ok((summary, audit_event))
+            })
+            .await?;
 
         Ok(CreateApiTokenResponse {
             token: summary,
@@ -44066,5 +44042,145 @@ mod tests {
             json!(["patient_id", "ssn", "state"])
         );
         assert_eq!(audit_entry.metadata["sample_count"], json!(6));
+    }
+
+    #[tokio::test]
+    async fn validate_personal_api_token_creation_locked_enforces_all_checks() {
+        let store = InMemoryStore::new();
+        let actor = mk_fast_user(&store, "token_helper_user", vec![Role::Operator]).await;
+        let user_id = actor.id();
+        let now = Timestamp::now();
+
+        // Valid unscoped and scoped creation.
+        {
+            let guard = store.read().expect("read store");
+            assert_eq!(
+                guard
+                    .validate_personal_api_token_creation_locked(&actor, user_id, None, now)
+                    .expect("unscoped creation should succeed"),
+                None
+            );
+            let allowed = actor.profile.permissions[0];
+            assert_eq!(
+                guard
+                    .validate_personal_api_token_creation_locked(
+                        &actor,
+                        user_id,
+                        Some(&[allowed, allowed]),
+                        now,
+                    )
+                    .expect("scoped creation should deduplicate valid permissions"),
+                Some(vec![allowed])
+            );
+
+            // Missing user -> Unauthorized.
+            let err = guard
+                .validate_personal_api_token_creation_locked(&actor, Uuid::new_v4(), None, now)
+                .expect_err("missing user must fail");
+            assert!(
+                matches!(err, ServerError::Unauthorized(ref m) if m == "authenticated user no longer exists"),
+                "unexpected error: {err:?}"
+            );
+
+            // Restricted actor omitting explicit scopes -> Validation.
+            let mut restricted = actor.clone();
+            restricted.profile.permissions.truncate(1);
+            let err = guard
+                .validate_personal_api_token_creation_locked(&restricted, user_id, None, now)
+                .expect_err("restricted actor without scopes must fail");
+            assert!(
+                matches!(err, ServerError::Validation(ref m) if m == "scoped tokens must specify explicit scopes within their own permissions"),
+                "unexpected error: {err:?}"
+            );
+
+            // Empty scopes -> Validation.
+            let err = guard
+                .validate_personal_api_token_creation_locked(&actor, user_id, Some(&[]), now)
+                .expect_err("empty scopes must fail");
+            assert!(
+                matches!(err, ServerError::Validation(_)),
+                "unexpected error: {err:?}"
+            );
+        }
+
+        // Active token cap reached -> Conflict (expired/revoked tokens do not count).
+        {
+            let mut guard = store.write().expect("write store");
+            let expires_future = now + SignedDuration::from_hours(24);
+            let expires_past = now - SignedDuration::from_hours(1);
+            for i in 0..MAX_ACTIVE_API_TOKENS_PER_USER {
+                let id = Uuid::new_v4();
+                let mut hash = [0_u8; 32];
+                hash[0] = u8::try_from(i).expect("index fits u8");
+                guard.personal_tokens.insert(
+                    id,
+                    StoredPersonalToken {
+                        id,
+                        user_id,
+                        name: format!("tok-{i}"),
+                        token_hash: TokenHashKey(hash),
+                        pqc_key_id: None,
+                        scopes: None,
+                        created_at: now,
+                        last_used_at: None,
+                        expires_at: if i == 0 { expires_past } else { expires_future },
+                        revoked_at: None,
+                    },
+                );
+                guard
+                    .user_personal_tokens
+                    .entry(user_id)
+                    .or_default()
+                    .push(id);
+            }
+            // One token is expired, so 24 active tokens -> still allowed.
+            assert!(
+                guard
+                    .validate_personal_api_token_creation_locked(&actor, user_id, None, now)
+                    .is_ok()
+            );
+
+            // Add one more active token -> reaches MAX_ACTIVE_API_TOKENS_PER_USER.
+            let extra_id = Uuid::new_v4();
+            let mut extra_hash = [0_u8; 32];
+            extra_hash[..16].copy_from_slice(extra_id.as_bytes());
+            guard.personal_tokens.insert(
+                extra_id,
+                StoredPersonalToken {
+                    id: extra_id,
+                    user_id,
+                    name: "tok-cap".to_owned(),
+                    token_hash: TokenHashKey(extra_hash),
+                    pqc_key_id: None,
+                    scopes: None,
+                    created_at: now,
+                    last_used_at: None,
+                    expires_at: expires_future,
+                    revoked_at: None,
+                },
+            );
+            guard
+                .user_personal_tokens
+                .entry(user_id)
+                .or_default()
+                .push(extra_id);
+            let err = guard
+                .validate_personal_api_token_creation_locked(&actor, user_id, None, now)
+                .expect_err("cap reached must fail");
+            assert!(
+                matches!(err, ServerError::Conflict(ref m) if m == &format!("maximum of {MAX_ACTIVE_API_TOKENS_PER_USER} active personal API tokens per user reached")),
+                "unexpected error: {err:?}"
+            );
+
+            // Inactive user -> Unauthorized (checked before quota).
+            guard.users.get_mut(&user_id).expect("user exists").active = false;
+            let err = guard
+                .validate_personal_api_token_creation_locked(&actor, user_id, None, now)
+                .expect_err("inactive user must fail");
+            assert!(
+                matches!(err, ServerError::Unauthorized(ref m) if m == "authenticated user account is inactive"),
+                "unexpected error: {err:?}"
+            );
+        }
     }
 }

@@ -2570,10 +2570,9 @@ fn acquire_and_decompress_v2_plan(
     keep_permit_overflow_ctx: &'static str,
     mut persistent_lob: Option<PersistentLobAcquire<'_, '_>>,
 ) -> BakResult<(SelectiveV2Window, SelectiveReadStats)> {
-    let lob_ready = match persistent_lob.as_ref() {
-        None => true,
-        Some(lob) => lob.cfg.lob_cache_bytes == 0 || lob.resolver.is_some(),
-    };
+    let lob_ready = persistent_lob
+        .as_ref()
+        .is_none_or(|lob| lob.cfg.lob_cache_bytes == 0 || lob.resolver.is_some());
     let mut combined_permit = if let Some(permit) = try_acquire_reused_v2_window_permit(
         scratch,
         plan,

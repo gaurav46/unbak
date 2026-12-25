@@ -432,10 +432,9 @@ impl PfsMap {
             return false;
         }
         let interval = pid.page_id / PFS_INTERVAL_PAGES;
-        match self.intervals.get(&(pid.file_id, interval)) {
-            Some(pfs) => pfs.is_allocated(pid.page_id).unwrap_or(false),
-            None => true,
-        }
+        self.intervals
+            .get(&(pid.file_id, interval))
+            .is_none_or(|pfs| pfs.is_allocated(pid.page_id).unwrap_or(false))
     }
 }
 
@@ -648,10 +647,8 @@ impl AllocationIndexBuilder {
     pub fn finish(self, relevant_aus: Option<&HashSet<u64>>) -> AllocationIndex {
         let mut page_mtf_offsets = BTreeMap::new();
         for (data_or_lob_au, pid, mtf_off) in self.pending_offsets {
-            let keep = match relevant_aus {
-                None => true,
-                Some(aus) => data_or_lob_au.is_some_and(|au| aus.contains(&au)),
-            };
+            let keep =
+                relevant_aus.is_none_or(|aus| data_or_lob_au.is_some_and(|au| aus.contains(&au)));
             if keep {
                 page_mtf_offsets.insert(pid, mtf_off);
             }
