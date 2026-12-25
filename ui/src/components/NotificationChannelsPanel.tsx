@@ -70,8 +70,9 @@ import {
 } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { InlineDisclosure } from './InlineDisclosure';
-import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
+import { PickerQueryState, QueryBackedSelect } from './PickerQueryState';
 import { ScrollableRegion } from './ScrollableRegion';
 import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
@@ -1531,49 +1532,44 @@ export function NotificationChannelsPanel({
                       + New Secret
                     </OutlinedButton>
                   </div>
-                  {keysQuery.isLoading ? (
-                    <LoadingStatus className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                      Loading signing secrets…
-                    </LoadingStatus>
-                  ) : keysQuery.isError ? (
-                    <div
-                      role="alert"
-                      className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2"
-                    >
-                      <span className="text-xs font-medium text-rose-700">
-                        Could not load signing secrets
-                      </span>
-                      <button
-                        type="button"
-                        disabled={keysQuery.isFetching}
-                        onClick={() => void keysQuery.refetch()}
-                        className="shrink-0 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100/60 disabled:opacity-50"
-                      >
-                        {keysQuery.isFetching ? 'Retrying…' : 'Retry'}
-                      </button>
-                    </div>
-                  ) : (
-                    <Select
-                      id="notif-channel-secret"
-                      value={secretId}
-                      onChange={(ev) => setSecretId(ev.target.value)}
-                      className="w-full rounded-lg px-3 py-2 text-xs"
-                    >
-                      <option value="">None (unsigned)</option>
-                      {webhookSigningSecrets.map((sec) => (
-                        <option key={sec.id} value={sec.id}>
-                          {sec.name} (v{sec.version})
-                        </option>
-                      ))}
-                      {!hasSelectedSecretInList && (
-                        <option value={trimmedSecretId}>
-                          {legacySelectedSecret
-                            ? `${legacySelectedSecret.name} (${legacySelectedSecret.purpose})`
-                            : trimmedSecretId}
-                        </option>
-                      )}
-                    </Select>
-                  )}
+                  <QueryBackedSelect
+                    id="notif-channel-secret"
+                    isLoading={keysQuery.isLoading}
+                    error={keysQuery.error}
+                    isFetching={keysQuery.isFetching}
+                    onRetry={() => void keysQuery.refetch()}
+                    loadingLabel="Loading signing secrets…"
+                    errorTitle="Could not load signing secrets"
+                    fallbackContent={
+                      trimmedSecretId !== '' ? (
+                        <TextInput
+                          id="notif-channel-secret"
+                          type="text"
+                          value={secretId}
+                          onChange={(ev) => setSecretId(ev.target.value)}
+                          placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+                          className="w-full rounded-lg px-3 py-2 text-xs font-mono"
+                        />
+                      ) : undefined
+                    }
+                    value={secretId}
+                    onChange={(ev) => setSecretId(ev.target.value)}
+                    className="w-full rounded-lg px-3 py-2 text-xs"
+                  >
+                    <option value="">None (unsigned)</option>
+                    {webhookSigningSecrets.map((sec) => (
+                      <option key={sec.id} value={sec.id}>
+                        {sec.name} (v{sec.version})
+                      </option>
+                    ))}
+                    {!hasSelectedSecretInList && (
+                      <option value={trimmedSecretId}>
+                        {legacySelectedSecret
+                          ? `${legacySelectedSecret.name} (${legacySelectedSecret.purpose})`
+                          : trimmedSecretId}
+                      </option>
+                    )}
+                  </QueryBackedSelect>
                   <p className="text-[11px] text-slate-500">
                     Select a <code className="font-mono">webhook_signing</code> secret. Adds{' '}
                     <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
@@ -1720,11 +1716,20 @@ export function NotificationChannelsPanel({
             <fieldset className="space-y-2">
               <legend className="text-xs font-semibold text-slate-700">Pipelines (optional)</legend>
               {canReadCatalog ? (
-                pipelines.length === 0 ? (
-                  <p className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
-                    No pipelines configured yet. Leave empty to match all pipelines.
-                  </p>
-                ) : (
+                <PickerQueryState
+                  isLoading={pipelinesQuery.isLoading}
+                  error={pipelinesQuery.error}
+                  isFetching={pipelinesQuery.isFetching}
+                  onRetry={() => void pipelinesQuery.refetch()}
+                  isEmpty={pipelines.length === 0}
+                  loadingLabel="Loading pipelines…"
+                  errorTitle="Could not load pipelines"
+                  emptyContent={
+                    <p className="rounded-xl border border-slate-200 bg-slate-50/60 px-3 py-2 text-xs text-slate-600">
+                      No pipelines configured yet. Leave empty to match all pipelines.
+                    </p>
+                  }
+                >
                   <div className="max-h-36 overflow-y-auto space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
                     {pipelines.map((pipeline) => {
                       const inputId = `notif-pipeline-${pipeline.id}`;
@@ -1745,7 +1750,7 @@ export function NotificationChannelsPanel({
                       );
                     })}
                   </div>
-                )
+                </PickerQueryState>
               ) : (
                 <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
                   Pipeline scope filtering requires{' '}
@@ -2349,53 +2354,50 @@ export function NotificationChannelsPanel({
                   + New Secret
                 </OutlinedButton>
               </div>
-              {keysQuery.isLoading ? (
-                <LoadingStatus className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                  Loading SMTP credential secrets…
-                </LoadingStatus>
-              ) : keysQuery.isError ? (
-                <div
-                  role="alert"
-                  className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2"
-                >
-                  <span className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700">
-                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                    Could not load SMTP credential secrets
-                  </span>
-                  <button
-                    type="button"
-                    disabled={keysQuery.isFetching}
-                    onClick={() => void keysQuery.refetch()}
-                    className="shrink-0 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100/60 disabled:opacity-50"
-                  >
-                    {keysQuery.isFetching ? 'Retrying…' : 'Retry'}
-                  </button>
-                </div>
-              ) : (
-                <Select
-                  id="smtp-relay-secret"
-                  disabled={isSmtpSecretLocked}
-                  value={smtpSecretId}
-                  onChange={(ev) => setSmtpSecretId(ev.target.value)}
-                  className={`w-full rounded-lg px-3 py-2 text-xs ${
-                    isSmtpSecretLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
-                  }`}
-                >
-                  <option value="">None (unauthenticated relay)</option>
-                  {smtpCredentialSecrets.map((sec) => (
-                    <option key={sec.id} value={sec.id}>
-                      {sec.name} (v{sec.version})
-                    </option>
-                  ))}
-                  {!hasSelectedSmtpSecretInList && (
-                    <option value={trimmedSmtpSecretId}>
-                      {legacySelectedSmtpSecret
-                        ? `${legacySelectedSmtpSecret.name} (${legacySelectedSmtpSecret.purpose})`
-                        : trimmedSmtpSecretId}
-                    </option>
-                  )}
-                </Select>
-              )}
+              <QueryBackedSelect
+                id="smtp-relay-secret"
+                isLoading={keysQuery.isLoading}
+                error={keysQuery.error}
+                isFetching={keysQuery.isFetching}
+                onRetry={() => void keysQuery.refetch()}
+                loadingLabel="Loading SMTP credential secrets…"
+                errorTitle="Could not load SMTP credential secrets"
+                fallbackContent={
+                  trimmedSmtpSecretId !== '' ? (
+                    <TextInput
+                      id="smtp-relay-secret"
+                      type="text"
+                      disabled={isSmtpSecretLocked}
+                      value={smtpSecretId}
+                      onChange={(ev) => setSmtpSecretId(ev.target.value)}
+                      placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+                      className={`w-full rounded-lg px-3 py-2 text-xs font-mono ${
+                        isSmtpSecretLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+                      }`}
+                    />
+                  ) : undefined
+                }
+                disabled={isSmtpSecretLocked}
+                value={smtpSecretId}
+                onChange={(ev) => setSmtpSecretId(ev.target.value)}
+                className={`w-full rounded-lg px-3 py-2 text-xs ${
+                  isSmtpSecretLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+                }`}
+              >
+                <option value="">None (unauthenticated relay)</option>
+                {smtpCredentialSecrets.map((sec) => (
+                  <option key={sec.id} value={sec.id}>
+                    {sec.name} (v{sec.version})
+                  </option>
+                ))}
+                {!hasSelectedSmtpSecretInList && (
+                  <option value={trimmedSmtpSecretId}>
+                    {legacySelectedSmtpSecret
+                      ? `${legacySelectedSmtpSecret.name} (${legacySelectedSmtpSecret.purpose})`
+                      : trimmedSmtpSecretId}
+                  </option>
+                )}
+              </QueryBackedSelect>
               <p className="text-[11px] text-slate-500">
                 {isSmtpSecretLocked ? (
                   <>

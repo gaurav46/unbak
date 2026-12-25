@@ -108,6 +108,7 @@ import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { PolicyDiffTable } from '../components/PolicyDiffTable';
 import { PolicyVersionHistoryDrawer } from '../components/PolicyVersionHistoryDrawer';
+import { QueryBackedSelect, type PickerQueryStatus } from '../components/PickerQueryState';
 import { PreSubmitDiffDialog } from '../components/PreSubmitDiffDialog';
 import { PrivacyHubSummaryStrip } from '../components/PrivacyHubSummaryStrip';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -1196,6 +1197,21 @@ function PolicyVersionEditor({
   } | null>(null);
 
   const presetsQuery = useTransformPresets(true);
+  const {
+    isLoading: presetsLoading,
+    error: presetsError,
+    isFetching: presetsFetching,
+    refetch: refetchPresets,
+  } = presetsQuery;
+  const presetsQueryStatus = useMemo<PickerQueryStatus>(
+    () => ({
+      isLoading: presetsLoading,
+      error: presetsError,
+      isFetching: presetsFetching,
+      onRetry: () => void refetchPresets(),
+    }),
+    [presetsLoading, presetsError, presetsFetching, refetchPresets],
+  );
   const transformPresets = useMemo(() => presetsQuery.data ?? [], [presetsQuery.data]);
 
   const dirty = editState !== null && editState.policyId === policy.id;
@@ -3380,6 +3396,7 @@ function PolicyVersionEditor({
                   : null
               }
               transformPresets={transformPresets}
+              presetsQueryStatus={presetsQueryStatus}
               onPreviewColumn={handlePreviewColumn}
               onConfigureColumn={handleConfigureColumn}
               onConfigureRowOverride={handleConfigureRowOverride}
@@ -3421,6 +3438,7 @@ function PolicyVersionEditor({
           tableRule={paramRule}
           columnRule={activeParamColumn}
           presets={transformPresets}
+          presetsQueryStatus={presetsQueryStatus}
           editable={editable && paramRule.mode !== 'preserve_destination'}
           canAuthor={canAuthor}
           canPreview={canPreview}
@@ -3458,6 +3476,7 @@ function PolicyVersionEditor({
             tableRule={overrideRule}
             columnRule={activeOverrideColumn}
             presets={transformPresets}
+            presetsQueryStatus={presetsQueryStatus}
             editable={editable && overrideRule.mode !== 'preserve_destination'}
             canAuthor={canAuthor}
             canPreview={canPreview}
@@ -3566,6 +3585,7 @@ interface TableRuleEditorProps {
   activeParamColumn: string | null;
   activeOverrideTarget?: { rowRuleIndex: number; column: string } | null;
   transformPresets: readonly TransformPresetRecord[];
+  presetsQueryStatus?: PickerQueryStatus;
   onPreviewColumn?: (column: string) => void;
   onConfigureColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
   onConfigureRowOverride?: (
@@ -3736,6 +3756,7 @@ function TableRuleEditor({
   activeParamColumn,
   activeOverrideTarget = null,
   transformPresets,
+  presetsQueryStatus,
   onPreviewColumn,
   onConfigureColumn,
   onConfigureRowOverride,
@@ -4166,6 +4187,7 @@ function TableRuleEditor({
             environment={environment}
             tableRule={rule}
             presets={transformPresets}
+            presetsQueryStatus={presetsQueryStatus}
             editable={rulesEditable}
             canAuthor={canAuthor}
             canPreview={canPreview}
@@ -4404,8 +4426,15 @@ function TableRuleEditor({
                   onBulkDeny={applyBulkDeny}
                   onBulkApply={applyBulkAttributes}
                   beforeApplyControls={
-                    <Select
+                    <QueryBackedSelect
                       aria-label="Apply preset to selected columns"
+                      isLoading={presetsQueryStatus?.isLoading}
+                      error={presetsQueryStatus?.error}
+                      isFetching={presetsQueryStatus?.isFetching}
+                      onRetry={presetsQueryStatus?.onRetry}
+                      loadingLabel="Loading presets…"
+                      errorTitle="Could not load presets"
+                      stateClassName="min-w-0"
                       disabled={!rulesEditable || selectedCount === 0}
                       value={bulkPresetId}
                       onChange={(e) => {
@@ -4417,7 +4446,7 @@ function TableRuleEditor({
                     >
                       <option value={UNCHANGED}>Apply preset…</option>
                       <TransformPresetOptions presets={transformPresets} />
-                    </Select>
+                    </QueryBackedSelect>
                   }
                 />
               </div>

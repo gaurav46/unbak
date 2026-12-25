@@ -16,6 +16,7 @@ import type {
 } from '../api/types';
 import { FAKE_KINDS, formatFakeKind, SIMPLE_CAST_TYPES } from '../lib/transformParams';
 import { Checkbox, FormField, Select, TextInput } from './FormControls';
+import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
 type GeneralizeModeKey = '' | 'zip3_safe_harbor' | 'year_only' | 'bucket';
 
@@ -56,6 +57,7 @@ export interface KeyReferenceFieldProps {
   value: string | null | undefined;
   tokenizationKeys: readonly SecretRef[];
   canReadKeys: boolean;
+  keysQueryStatus?: PickerQueryStatus;
   editable: boolean;
   compact?: boolean;
   showUnregisteredBadge?: boolean;
@@ -70,6 +72,7 @@ export function KeyReferenceField({
   value,
   tokenizationKeys,
   canReadKeys,
+  keysQueryStatus,
   editable,
   compact = false,
   showUnregisteredBadge = false,
@@ -102,8 +105,28 @@ export function KeyReferenceField({
         )}
       </div>
       {useSelect ? (
-        <Select
+        <QueryBackedSelect
           id={controlId}
+          isLoading={keysQueryStatus?.isLoading}
+          error={keysQueryStatus?.error}
+          isFetching={keysQueryStatus?.isFetching}
+          onRetry={keysQueryStatus?.onRetry}
+          loadingLabel="Loading tokenization keys…"
+          errorTitle="Could not load tokenization keys"
+          fallbackContent={
+            <TextInput
+              id={controlId}
+              disabled={!editable}
+              value={value ?? ''}
+              onChange={(e) => onChange(e.target.value || null)}
+              placeholder={placeholder}
+              className={
+                compact
+                  ? 'w-full rounded-md bg-white px-2 py-1.5 font-mono text-xs'
+                  : 'w-full rounded-md px-2.5 py-1.5 font-mono text-xs'
+              }
+            />
+          }
           disabled={!editable}
           value={value ?? ''}
           onChange={(e) => onChange(e.target.value || null)}
@@ -120,7 +143,7 @@ export function KeyReferenceField({
               {compact ? k.name : `${k.name} (v${k.version})`}
             </option>
           ))}
-        </Select>
+        </QueryBackedSelect>
       ) : (
         <TextInput
           id={controlId}

@@ -88,6 +88,7 @@ import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
+import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 import { TransformPresetOptions } from './TransformPresetOptions';
 import { useColumnPreview } from './useColumnPreview';
 
@@ -111,6 +112,7 @@ export interface TransformPresetDrawerProps {
   tableRule: PolicyTableRule;
   columnRule: PolicyColumnRule;
   presets: readonly TransformPresetRecord[];
+  presetsQueryStatus?: PickerQueryStatus;
   editable: boolean;
   canAuthor: boolean;
   canPreview: boolean;
@@ -261,6 +263,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   tableRule,
   columnRule,
   presets,
+  presetsQueryStatus,
   editable: editableProp,
   canAuthor,
   canPreview,
@@ -344,6 +347,24 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const lastAnnouncedPreviewRef = useRef('');
   const canReadKeys = hasPermission('keys:read');
   const keysQuery = useKeys(canReadKeys);
+  const {
+    isLoading: keysLoading,
+    error: keysError,
+    isFetching: keysFetching,
+    refetch: refetchKeys,
+  } = keysQuery;
+  const keysQueryStatus = useMemo<PickerQueryStatus | undefined>(
+    () =>
+      canReadKeys
+        ? {
+            isLoading: keysLoading,
+            error: keysError,
+            isFetching: keysFetching,
+            onRetry: () => void refetchKeys(),
+          }
+        : undefined,
+    [canReadKeys, keysLoading, keysError, keysFetching, refetchKeys],
+  );
   const tokenizationKeys = useMemo(
     () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
     [keysQuery.data],
@@ -1736,10 +1757,25 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         <label htmlFor={presetSelectId} className="block text-xs font-medium text-slate-700">
           Workspace preset
         </label>
-        <div className="flex items-center gap-2">
-          <Select
+        <div className="flex items-start gap-2">
+          <QueryBackedSelect
             ref={presetSelectRef}
             id={presetSelectId}
+            isLoading={presetsQueryStatus?.isLoading}
+            error={presetsQueryStatus?.error}
+            isFetching={presetsQueryStatus?.isFetching}
+            onRetry={presetsQueryStatus?.onRetry}
+            loadingLabel="Loading presets…"
+            errorTitle="Could not load transform presets"
+            stateClassName="flex-1 min-w-0"
+            fallbackContent={
+              effectiveRule.preset_id ? (
+                <p className="rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs text-slate-700">
+                  Selected preset preserved:{' '}
+                  <code className="font-mono">{effectiveRule.preset_id}</code>
+                </p>
+              ) : undefined
+            }
             disabled={!editable}
             value={effectiveRule.preset_id ?? ''}
             onChange={(e) => handlePresetChange(e.target.value)}
@@ -1747,7 +1783,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           >
             <option value="">Custom / no preset</option>
             <TransformPresetOptions presets={availablePresets} />
-          </Select>
+          </QueryBackedSelect>
           {canAuthor && editable && (
             <OutlinedButton
               ref={savePresetButtonRef}
@@ -1917,6 +1953,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           value={effectiveRule.key_name}
           tokenizationKeys={tokenizationKeys}
           canReadKeys={canReadKeys}
+          keysQueryStatus={keysQueryStatus}
           editable={editable}
           onChange={(nextKey) => applyRulePatch({ key_name: nextKey, preset_id: null })}
         />
@@ -2181,6 +2218,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         value={sub.key_name}
                         tokenizationKeys={tokenizationKeys}
                         canReadKeys={canReadKeys}
+                        keysQueryStatus={keysQueryStatus}
                         editable={editable}
                         compact
                         showUnregisteredBadge
@@ -2465,6 +2503,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                                   value={grp.key_name}
                                   tokenizationKeys={tokenizationKeys}
                                   canReadKeys={canReadKeys}
+                                  keysQueryStatus={keysQueryStatus}
                                   editable={editable}
                                   compact
                                   showUnregisteredBadge

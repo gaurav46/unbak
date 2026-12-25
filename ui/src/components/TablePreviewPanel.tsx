@@ -27,6 +27,7 @@ import {
   focusFieldById,
 } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
+import type { PickerQueryStatus } from './PickerQueryState';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { TablePreviewGrid, type PreviewDisplayMode } from './TablePreviewGrid';
 import { TransformPresetDrawer } from './TransformPresetDrawer';
@@ -38,6 +39,7 @@ export interface TablePreviewPanelProps {
   environment: PolicyEnvironment;
   tableRule: PolicyTableRule;
   presets: readonly TransformPresetRecord[];
+  presetsQueryStatus?: PickerQueryStatus;
   editable: boolean;
   canAuthor: boolean;
   canPreview: boolean;
@@ -116,6 +118,7 @@ export function TablePreviewPanel({
   environment,
   tableRule,
   presets,
+  presetsQueryStatus,
   editable,
   canAuthor,
   canPreview,
@@ -582,6 +585,7 @@ export function TablePreviewPanel({
           tableRule={tableRule}
           columnRule={activeColumnRule}
           presets={presets}
+          presetsQueryStatus={presetsQueryStatus}
           editable={editable}
           canAuthor={canAuthor}
           canPreview={canPreview}
