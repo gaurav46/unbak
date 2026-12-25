@@ -5977,6 +5977,12 @@ describe('ConnectionsSnapshotsScreen', () => {
       await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
 
       const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+      const permissionStatus = within(dialog).getByTestId('remove-sample-permission-status');
+      expect(permissionStatus).toHaveAttribute('role', 'status');
+      expect(permissionStatus).toHaveAttribute('aria-live', 'polite');
+      expect(permissionStatus).toHaveAttribute('aria-atomic', 'true');
+      expect(permissionStatus).toBeEmptyDOMElement();
+
       await user.click(within(dialog).getByRole('button', { name: /^remove sample data$/i }));
 
       const conflictAlert = await within(dialog).findByTestId('remove-sample-cascade-conflict');
@@ -5985,10 +5991,13 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(
         within(dialog).queryByRole('button', { name: /retry with cascade removal/i }),
       ).not.toBeInTheDocument();
-      expect(within(dialog).getByRole('note')).toHaveTextContent(/policies:author/i);
-      expect(
-        within(dialog).getByRole('button', { name: /remove sample data & dependents/i }),
-      ).toBeDisabled();
+      expect(permissionStatus).toHaveTextContent(/policies:author/i);
+      const confirmButton = within(dialog).getByRole('button', {
+        name: /remove sample data & dependents/i,
+      });
+      expect(confirmButton).toBeDisabled();
+      expect(confirmButton).toHaveAttribute('title', expect.stringMatching(/policies:author/i));
+      expect(confirmButton).toHaveAccessibleDescription(/policies:author/i);
       expect(deleteRequests).toEqual([null]);
     });
 
@@ -6384,21 +6393,150 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(within(dialog).getByRole('button', { name: /remove sample data/i })).toBeDisabled();
 
     resolveFirstPolicies();
-    const errorNote = await within(dialog).findByTestId('remove-sample-dependents-error');
-    expect(errorNote).toHaveTextContent(/could not check dependent policies or pipelines/i);
-    expect(errorNote).toHaveTextContent(/policy catalog temporarily offline/i);
+    const errorAlert = await within(dialog).findByTestId('remove-sample-dependents-error');
+    expect(errorAlert).toHaveAttribute('role', 'alert');
+    expect(errorAlert).toHaveTextContent(/could not check dependent policies or pipelines/i);
+    expect(errorAlert).toHaveTextContent(/policy catalog temporarily offline/i);
 
     failArchivedPolicies = false;
-    await user.click(within(errorNote).getByRole('button', { name: /^retry$/i }));
+    await user.click(within(errorAlert).getByRole('button', { name: /^retry$/i }));
     await waitFor(() => {
       expect(
         within(dialog).queryByTestId('remove-sample-dependents-error'),
       ).not.toBeInTheDocument();
     });
+    expect(within(dialog).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
     expect(dialog).toHaveTextContent('clinical-pii-masking');
     expect(dialog).toHaveTextContent('Archived Policy');
     expect(
       within(dialog).getByRole('button', { name: /remove sample data & dependents/i }),
     ).toBeEnabled();
+  });
+
+  it('keeps focus on the dialog heading while Retry with Cascade Removal is in flight', async () => {
+    const user = userEvent.setup();
+    const sampleConnId = '5a000000-0000-4000-8000-000000000031';
+    const sampleSinkId = '5a000000-0000-4000-8000-000000000032';
+    const sampleSnapId = '5a000000-0000-4000-8000-000000000033';
+    const sampleConnection = {
+      id: sampleConnId,
+      name: 'sample-clinical-bak',
+      kind: 'mssql-bak',
+      config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+      secret_id: null,
+      created_at: '2026-12-01T00:00:00Z',
+      latest_snapshot_id: sampleSnapId,
+      is_sample: true,
+    };
+    const sampleSink = {
+      id: sampleSinkId,
+      name: 'sample-clickhouse-sandbox',
+      kind: 'clickhouse',
+      object_store_url: null,
+      config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+      secret_id: null,
+      created_at: '2026-12-01T00:00:00Z',
+      is_sample: true,
+    };
+    const sampleSnapshot = {
+      id: sampleSnapId,
+      connection_id: sampleConnId,
+      snapshot_key: 'ClinicalDW_full_20261201.bak',
+      database_name: 'ClinicalDW',
+      discovered_at: '2026-12-01T00:00:00Z',
+      is_sample: true,
+    };
+
+    let resolveCascadeDelete!: () => void;
+    const cascadeDeleteGate = new Promise<void>((resolve) => {
+      resolveCascadeDelete = resolve;
+    });
+    let seeded = true;
+
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: seeded,
+          has_snapshots: seeded,
+          has_approver: true,
+        }),
+      ),
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json(
+          seeded
+            ? [
+                {
+                  connection: sampleConnection,
+                  snapshots: [sampleSnapshot],
+                  discovery_jobs: [],
+                },
+              ]
+            : [],
+        ),
+      ),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json(seeded ? [sampleConnection] : []),
+      ),
+      http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+        HttpResponse.json(seeded ? [sampleSnapshot] : []),
+      ),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(seeded ? [sampleSink] : [])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.delete(`${API_BASE}/onboarding/sample-dataset`, async ({ request }) => {
+        const cascade = new URL(request.url).searchParams.get('cascade');
+        if (cascade !== 'true') {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'conflict',
+                message:
+                  'cannot remove sample dataset while referenced by 1 policy(ies) and 0 pipeline(s); pass cascade=true to remove sample-bound dependents',
+              },
+            },
+            { status: 409 },
+          );
+        }
+        await cascadeDeleteGate;
+        seeded = false;
+        return HttpResponse.json({
+          deleted: true,
+          connections_deleted: 1,
+          sinks_deleted: 1,
+          snapshots_deleted: 1,
+          suggestions_deleted: 5,
+          policies_deleted: 1,
+          pipelines_deleted: 0,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
+
+    const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+    await user.click(within(dialog).getByRole('button', { name: /^remove sample data$/i }));
+
+    const conflictAlert = await within(dialog).findByTestId('remove-sample-cascade-conflict');
+    await user.click(
+      within(conflictAlert).getByRole('button', { name: /retry with cascade removal/i }),
+    );
+
+    // While deleting is true, Cancel and Confirm are disabled, so focus falls back to the dialog heading.
+    const dialogHeading = within(dialog).getByRole('heading', { level: 2 });
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByTestId('remove-sample-cascade-conflict'),
+      ).not.toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: /^cancel$/i })).toBeDisabled();
+      expect(dialogHeading).toHaveFocus();
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    });
+
+    resolveCascadeDelete();
+    await waitFor(() => {
+      expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
+    });
   });
 });
