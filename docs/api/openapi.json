@@ -1167,7 +1167,9 @@
           "json_mask",
           "xml_mask",
           "character_scramble",
-          "regex_mask"
+          "regex_mask",
+          "categorical",
+          "custom_categorical"
         ],
         "type": "string"
       },
@@ -2260,6 +2262,25 @@
         ],
         "type": "object"
       },
+      "CustomCategoryValue": {
+        "additionalProperties": false,
+        "properties": {
+          "value": {
+            "type": "string"
+          },
+          "weight": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "value"
+        ],
+        "type": "object"
+      },
       "DeleteClassificationRulePackResponse": {
         "properties": {
           "deleted": {
@@ -2791,7 +2812,14 @@
           "address",
           "mrn",
           "city",
-          "company"
+          "company",
+          "ssn",
+          "credit_card",
+          "ip_address",
+          "uuid",
+          "state",
+          "zip",
+          "country"
         ],
         "type": "string"
       },
@@ -7738,6 +7766,14 @@
               "null"
             ]
           },
+          "max_categories": {
+            "maximum": 100000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "max_days": {
             "maximum": 65535,
             "minimum": 1,
@@ -7822,6 +7858,21 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/LogicalTypeParam"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "values": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CustomCategoryValue"
+                },
+                "maxItems": 1024,
+                "minItems": 1,
+                "type": "array"
               },
               {
                 "type": "null"

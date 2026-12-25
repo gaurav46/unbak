@@ -41,6 +41,12 @@ pub const DOMAIN_DATE_SHIFT: &[u8] = b"unbak:date-shift:v1";
 /// Domain-separation tag for keyed deterministic character scrambling.
 pub const DOMAIN_CHAR_SCRAMBLE: &[u8] = b"unbak:char-scramble:v1";
 
+/// Domain-separation tag for keyed deterministic categorical frequency resampling.
+pub const DOMAIN_CATEGORICAL: &[u8] = b"unbak:categorical:v1";
+
+/// Domain-separation tag for keyed deterministic custom categorical weighted sampling.
+pub const DOMAIN_CUSTOM_CATEGORICAL: &[u8] = b"unbak:custom-categorical:v1";
+
 /// 1-byte presence tag marking a `NULL` entity key (cannot collide with any non-null key string).
 pub const ENTITY_KEY_ABSENT_TAG: &[u8] = &[0x00];
 

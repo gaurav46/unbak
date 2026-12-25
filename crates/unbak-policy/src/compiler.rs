@@ -12,7 +12,8 @@ use crate::error::{PolicyError, Result};
 use crate::model::{
     ClassificationLabel, ColumnRule, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
     NoMatchFallback, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule,
-    RowRule, TableMode, TablePolicy, validate_link_group,
+    RowRule, TableMode, TablePolicy, validate_custom_categories, validate_link_group,
+    validate_max_categories,
 };
 use crate::predicate::RowPredicate;
 use crate::regex_mask::{
@@ -669,6 +670,15 @@ fn map_semi_structured_error(
                 reason: format!("nested `regex_mask` is forbidden at path_rules[{index}]"),
             }
         }
+        SemiStructuredValidationError::NestedCategoricalForbidden { index, .. } => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!(
+                    "`categorical` is forbidden at path_rules[{index}]; use `custom_categorical` instead"
+                ),
+            }
+        }
         SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, .. }
         | SemiStructuredValidationError::LowerEnvSubRuleForbidden { label, .. } => {
             PolicyError::LowerEnvKeepForbidden {
@@ -722,7 +732,10 @@ fn enforce_lower_env_rule(
     }
     let forbidden = match label {
         ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => match rule {
-            ColumnRule::Keep | ColumnRule::Cast(_) | ColumnRule::Generalize { .. } => true,
+            ColumnRule::Keep
+            | ColumnRule::Cast(_)
+            | ColumnRule::Generalize { .. }
+            | ColumnRule::Categorical { .. } => true,
             ColumnRule::Redact { keep_last, .. } => *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
             ColumnRule::JsonMask {
                 path_rules,
@@ -743,7 +756,8 @@ fn enforce_lower_env_rule(
             ColumnRule::Keep
             | ColumnRule::Cast(_)
             | ColumnRule::Redact { .. }
-            | ColumnRule::Generalize { .. } => true,
+            | ColumnRule::Generalize { .. }
+            | ColumnRule::Categorical { .. } => true,
             ColumnRule::JsonMask {
                 path_rules,
                 on_parse_error,
@@ -1122,6 +1136,106 @@ fn validate_column_rule(
             entity_keys,
             required_key_refs,
         ),
+        ColumnRule::Categorical {
+            consistent,
+            key_ref,
+            max_categories,
+        } => {
+            require_utf8(table_name, col_meta, "categorical")?;
+            validate_max_categories(*max_categories).map_err(|reason| {
+                PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason,
+                }
+            })?;
+            validate_optional_consistent_key(
+                table_name,
+                col_meta,
+                "categorical",
+                *consistent,
+                key_ref.as_deref(),
+                entity_override,
+                default_entity,
+                entity_keys,
+                required_key_refs,
+            )
+        }
+        ColumnRule::CustomCategorical {
+            values,
+            consistent,
+            key_ref,
+        } => {
+            require_utf8(table_name, col_meta, "custom_categorical")?;
+            validate_custom_categories(values).map_err(|reason| PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason,
+            })?;
+            validate_optional_consistent_key(
+                table_name,
+                col_meta,
+                "custom_categorical",
+                *consistent,
+                key_ref.as_deref(),
+                entity_override,
+                default_entity,
+                entity_keys,
+                required_key_refs,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_optional_consistent_key(
+    table_name: &str,
+    col_meta: &ColumnMeta,
+    rule_label: &str,
+    consistent: bool,
+    key_ref: Option<&str>,
+    entity_override: Option<&EntityType>,
+    default_entity: Option<EntityType>,
+    entity_keys: &BTreeMap<EntityType, String>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<ValidatedColumnRule> {
+    if consistent {
+        let kr = key_ref.unwrap_or("");
+        require_key_ref(
+            table_name,
+            &col_meta.name,
+            rule_label,
+            kr,
+            required_key_refs,
+        )?;
+        let preferred = entity_override.cloned().or(default_entity);
+        let (effective, key_col) = if let Some(ent) = preferred {
+            let (resolved_ent, resolved_col) =
+                resolve_entity_key(table_name, &col_meta.name, Some(ent), entity_keys)?;
+            (resolved_ent, Some(resolved_col))
+        } else {
+            (EntityType::Patient, None)
+        };
+        Ok((
+            col_meta.logical_type.clone(),
+            col_meta.nullable,
+            Some(effective),
+            key_col,
+            None,
+        ))
+    } else {
+        if let Some(kr) = key_ref
+            && !kr.trim().is_empty()
+        {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason: format!(
+                    "`{rule_label}` cannot specify `key_ref` when `consistent` is false"
+                ),
+            });
+        }
+        Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
     }
 }
 
@@ -1334,6 +1448,56 @@ fn validate_semi_structured_mask(
             ColumnRule::Cast(target) => {
                 target.validate()?;
             }
+            ColumnRule::Categorical { .. } => {
+                unreachable!(
+                    "`categorical` inside semi-structured mask is rejected by validate_semi_structured_path_entry"
+                )
+            }
+            ColumnRule::CustomCategorical {
+                values,
+                consistent,
+                key_ref,
+            } => {
+                validate_custom_categories(values).map_err(|reason| PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!("{reason} at path_rules[{idx}]"),
+                })?;
+                if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    require_key_ref(
+                        table_name,
+                        &col_meta.name,
+                        "custom_categorical",
+                        kr,
+                        required_key_refs,
+                    )?;
+                    if let Some(preferred) =
+                        entity_override.cloned().or_else(|| default_entity.cloned())
+                    {
+                        let (effective, key_col) = resolve_entity_key(
+                            table_name,
+                            &col_meta.name,
+                            Some(preferred),
+                            entity_keys,
+                        )?;
+                        resolved_entity = Some(effective);
+                        resolved_key_col = Some(key_col);
+                    } else if resolved_entity.is_none() {
+                        resolved_entity = Some(EntityType::Patient);
+                    }
+                } else if let Some(kr) = key_ref.as_deref()
+                    && !kr.trim().is_empty()
+                {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason: format!(
+                            "`custom_categorical` at path_rules[{idx}] cannot specify `key_ref` when `consistent` is false"
+                        ),
+                    });
+                }
+            }
         }
     }
 
@@ -1394,9 +1558,10 @@ fn validate_regex_mask(
             match sub_rule {
                 ColumnRule::JsonMask { .. }
                 | ColumnRule::XmlMask { .. }
-                | ColumnRule::RegexMask { .. } => {
+                | ColumnRule::RegexMask { .. }
+                | ColumnRule::Categorical { .. } => {
                     unreachable!(
-                        "nested composite masks are rejected by validate_regex_group_leaf_action"
+                        "nested composite/categorical masks are rejected by validate_regex_group_leaf_action"
                     )
                 }
                 ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null => {}
@@ -1528,6 +1693,55 @@ fn validate_regex_mask(
                 }
                 ColumnRule::Cast(target) => {
                     target.validate()?;
+                }
+                ColumnRule::CustomCategorical {
+                    values,
+                    consistent,
+                    key_ref,
+                } => {
+                    validate_custom_categories(values).map_err(|reason| {
+                        PolicyError::InvalidRule {
+                            table: table_name.to_owned(),
+                            column: col_meta.name.clone(),
+                            reason: format!(
+                                "{reason} at regex_rules[{rule_idx}].group_rules[{group_idx}]"
+                            ),
+                        }
+                    })?;
+                    if *consistent {
+                        let kr = key_ref.as_deref().unwrap_or("");
+                        require_key_ref(
+                            table_name,
+                            &col_meta.name,
+                            "custom_categorical",
+                            kr,
+                            required_key_refs,
+                        )?;
+                        if let Some(preferred) =
+                            entity_override.cloned().or_else(|| default_entity.cloned())
+                        {
+                            let (effective, key_col) = resolve_entity_key(
+                                table_name,
+                                &col_meta.name,
+                                Some(preferred),
+                                entity_keys,
+                            )?;
+                            resolved_entity = Some(effective);
+                            resolved_key_col = Some(key_col);
+                        } else if resolved_entity.is_none() {
+                            resolved_entity = Some(EntityType::Patient);
+                        }
+                    } else if let Some(kr) = key_ref.as_deref()
+                        && !kr.trim().is_empty()
+                    {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name.to_owned(),
+                            column: col_meta.name.clone(),
+                            reason: format!(
+                                "`custom_categorical` at regex_rules[{rule_idx}].group_rules[{group_idx}] cannot specify `key_ref` when `consistent` is false"
+                            ),
+                        });
+                    }
                 }
             }
         }

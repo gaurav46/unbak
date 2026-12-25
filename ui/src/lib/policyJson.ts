@@ -1,6 +1,7 @@
 import type {
   ClassificationLabel,
   ColumnAction,
+  CustomCategoryValue,
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
@@ -41,6 +42,8 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'xml_mask',
   'character_scramble',
   'regex_mask',
+  'categorical',
+  'custom_categorical',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
@@ -90,6 +93,8 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'regex_rules',
   'replace_all',
   'on_no_match',
+  'values',
+  'max_categories',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -358,6 +363,69 @@ function validateTransformParams(
       };
     }
     params.consistent = raw.consistent;
+  }
+  if (raw.max_categories !== undefined && raw.max_categories !== null) {
+    if (
+      typeof raw.max_categories !== 'number' ||
+      !Number.isInteger(raw.max_categories) ||
+      raw.max_categories < 1 ||
+      raw.max_categories > 100000
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.max_categories for ${context}: expected an integer between 1 and 100000.`,
+      };
+    }
+    params.max_categories = raw.max_categories;
+  }
+  if (raw.values !== undefined && raw.values !== null) {
+    if (!Array.isArray(raw.values) || raw.values.length === 0 || raw.values.length > 1024) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.values for ${context}: expected a non-empty array of up to 1024 category entries.`,
+      };
+    }
+    const parsedValues: CustomCategoryValue[] = [];
+    for (let idx = 0; idx < raw.values.length; idx += 1) {
+      const entry: unknown = raw.values[idx];
+      const entryCtx = `${context}.values[${idx}]`;
+      if (!isRecord(entry)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}: expected an object.`,
+        };
+      }
+      for (const k of Object.keys(entry)) {
+        if (FORBIDDEN_OBJECT_KEYS.has(k) || (k !== 'value' && k !== 'weight')) {
+          return {
+            ok: false,
+            error: `Unknown field "${k}" in ${entryCtx}.`,
+          };
+        }
+      }
+      if (typeof entry.value !== 'string') {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.value: expected a string.`,
+        };
+      }
+      const nextEntry: CustomCategoryValue = { value: entry.value };
+      if (entry.weight !== undefined && entry.weight !== null) {
+        if (
+          typeof entry.weight !== 'number' ||
+          !Number.isInteger(entry.weight) ||
+          entry.weight < 1
+        ) {
+          return {
+            ok: false,
+            error: `Invalid ${entryCtx}.weight: expected a positive integer.`,
+          };
+        }
+        nextEntry.weight = entry.weight;
+      }
+      parsedValues.push(nextEntry);
+    }
+    params.values = parsedValues;
   }
   if (raw.regex_rules !== undefined && raw.regex_rules !== null) {
     if (!Array.isArray(raw.regex_rules) || raw.regex_rules.length === 0) {

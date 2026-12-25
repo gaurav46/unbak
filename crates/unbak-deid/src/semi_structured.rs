@@ -28,6 +28,7 @@ use unbak_policy::{
 use unbak_types::LogicalType;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use crate::categorical::{WeightedCategoryTable, sample_custom_categorical_leaf};
 use crate::character_scramble::{ScrambleScratch, character_scramble_str_into};
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
@@ -37,8 +38,8 @@ use crate::date_shift::{
 };
 use crate::downcast;
 use crate::entity::{
-    DOMAIN_CHAR_SCRAMBLE, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_TOKENIZE,
-    ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn, EntityLinkMap,
+    DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE,
+    DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn, EntityLinkMap,
     FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
@@ -181,9 +182,15 @@ pub(crate) enum CompiledLeafRule {
         mode: GeneralizeMode,
     },
     Cast(LogicalType),
+    CustomCategorical {
+        table: WeightedCategoryTable,
+        consistent_prefix: Option<FramedHmacPrefix>,
+        scope_bytes: Vec<u8>,
+    },
 }
 
 impl CompiledLeafRule {
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn compile(
         column: &str,
         rule: &ColumnRule,
@@ -266,14 +273,37 @@ impl CompiledLeafRule {
             ColumnRule::Cast(target) => Ok(Self::Cast(target.clone())),
             ColumnRule::JsonMask { .. }
             | ColumnRule::XmlMask { .. }
-            | ColumnRule::RegexMask { .. } => {
+            | ColumnRule::RegexMask { .. }
+            | ColumnRule::Categorical { .. } => {
                 Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
                     table: "<runtime>".to_owned(),
                     column: column.to_owned(),
                     reason:
-                        "nested composite masks (`json_mask`/`xml_mask`/`regex_mask`) are forbidden"
+                        "nested composite/categorical masks (`json_mask`/`xml_mask`/`regex_mask`/`categorical`) are forbidden"
                             .to_owned(),
                 }))
+            }
+            ColumnRule::CustomCategorical {
+                values,
+                consistent,
+                key_ref,
+            } => {
+                let table = WeightedCategoryTable::from_entries("<runtime>", column, values)?;
+                let consistent_prefix = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    let key = lookup_key(keys, kr)?;
+                    let entity_tag = column_entity_type.domain_tag().as_bytes();
+                    Some(
+                        FramedHmacPrefix::new(key, DOMAIN_CUSTOM_CATEGORICAL).with_part(entity_tag),
+                    )
+                } else {
+                    None
+                };
+                Ok(Self::CustomCategorical {
+                    table,
+                    consistent_prefix,
+                    scope_bytes: column.as_bytes().to_vec(),
+                })
             }
         }
     }
@@ -648,6 +678,7 @@ pub(crate) enum LeafActionResult<'a> {
     ReplaceStr(&'a str),
 }
 
+#[allow(clippy::too_many_lines)]
 pub(crate) fn apply_leaf_rule<'a>(
     raw_value: &str,
     rule: &'a CompiledLeafRule,
@@ -744,6 +775,21 @@ pub(crate) fn apply_leaf_rule<'a>(
         }
         CompiledLeafRule::Cast(target) => {
             Ok(cast_leaf_into(raw_value, target, &mut ctx.scratch.out_buf))
+        }
+        CompiledLeafRule::CustomCategorical {
+            table,
+            consistent_prefix,
+            scope_bytes,
+        } => {
+            let picked = sample_custom_categorical_leaf(
+                ctx.column,
+                raw_value,
+                table,
+                consistent_prefix.as_ref(),
+                ctx.entity_key,
+                scope_bytes,
+            )?;
+            Ok(LeafActionResult::ReplaceStr(picked))
         }
     }
 }

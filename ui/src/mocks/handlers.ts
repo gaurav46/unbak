@@ -10242,6 +10242,35 @@ function mockTransformSamples(
           .join('');
         return { input, output: scrambled };
       }
+      case 'categorical': {
+        if (inputs.length === 0) return { input, output: null };
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const pickIdx = Number.parseInt(deterministicHex(seed, 8), 16) % inputs.length;
+        return { input, output: inputs[pickIdx] ?? inputs[0] ?? input };
+      }
+      case 'custom_categorical': {
+        const entries = params?.values ?? [];
+        if (entries.length === 0) return { input, output: null };
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const totalWeight = entries.reduce((acc, e) => acc + (e.weight ?? 1), 0);
+        let draw = Number.parseInt(deterministicHex(seed, 8), 16) % Math.max(1, totalWeight);
+        let picked = entries[0]?.value ?? '';
+        for (const entry of entries) {
+          const w = entry.weight ?? 1;
+          if (draw < w) {
+            picked = entry.value;
+            break;
+          }
+          draw -= w;
+        }
+        return { input, output: picked };
+      }
       case 'regex_mask': {
         const rules = params?.regex_rules ?? [];
         const replaceAll = params?.replace_all !== false;

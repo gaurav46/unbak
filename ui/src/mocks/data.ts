@@ -1394,7 +1394,14 @@ export function validateTransformParams(
   const hasGeneralize = params.mode !== undefined;
   const hasCast = params.target_type !== undefined;
   const hasSemiStructured = params.path_rules !== undefined || params.on_parse_error !== undefined;
-  const hasCharScramble = params.preserve_case !== undefined || params.consistent !== undefined;
+  const hasCharScramble =
+    params.preserve_case !== undefined ||
+    (params.consistent !== undefined &&
+      action !== 'character_scramble' &&
+      action !== 'categorical' &&
+      action !== 'custom_categorical');
+  const hasCategorical = params.max_categories !== undefined;
+  const hasCustomCategorical = params.values !== undefined;
   const hasRegexMask =
     params.regex_rules !== undefined ||
     params.replace_all !== undefined ||
@@ -1427,6 +1434,15 @@ export function validateTransformParams(
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
+  }
+  if (hasCategorical && action !== 'categorical') {
+    return `${context}: categorical parameter (\`max_categories\`) is only valid for action \`categorical\`, not \`${action}\``;
+  }
+  if (hasCustomCategorical && action !== 'custom_categorical') {
+    return `${context}: custom_categorical parameter (\`values\`) is only valid for action \`custom_categorical\`, not \`${action}\``;
+  }
+  if (action === 'custom_categorical' && (!params.values || params.values.length === 0)) {
+    return `${context}: \`custom_categorical\` requires at least one category value`;
   }
   if (isSemiStructured) {
     if (!params.path_rules || params.path_rules.length === 0) {

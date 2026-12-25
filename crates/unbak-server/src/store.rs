@@ -3012,7 +3012,10 @@ const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: Colum
     match label {
         ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => matches!(
             action,
-            ColumnAction::Keep | ColumnAction::Cast | ColumnAction::Generalize
+            ColumnAction::Keep
+                | ColumnAction::Cast
+                | ColumnAction::Generalize
+                | ColumnAction::Categorical
         ),
         ClassificationLabel::Secret => matches!(
             action,
@@ -3020,6 +3023,7 @@ const fn is_lower_env_action_forbidden(label: ClassificationLabel, action: Colum
                 | ColumnAction::Cast
                 | ColumnAction::Redact
                 | ColumnAction::Generalize
+                | ColumnAction::Categorical
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii
@@ -3160,14 +3164,19 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 col.classification
             };
 
-            if col.action == ColumnAction::CharacterScramble
-                && let Some(key) = col.key_name.as_deref()
+            if matches!(
+                col.action,
+                ColumnAction::CharacterScramble
+                    | ColumnAction::Categorical
+                    | ColumnAction::CustomCategorical
+            ) && let Some(key) = col.key_name.as_deref()
                 && !key.trim().is_empty()
                 && !action_supports_key_name_with_params(col.action, col.transform_params.as_ref())
             {
                 return Err(ServerError::Validation(format!(
-                    "column `{table_key}.{}` `key_name` for `character_scramble` requires `transform_params.consistent: true`",
-                    col.column
+                    "column `{table_key}.{}` `key_name` for `{}` requires `transform_params.consistent: true`",
+                    col.column,
+                    col.action.as_str()
                 )));
             }
 
@@ -3230,6 +3239,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
             } else if col.action == ColumnAction::RegexMask {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule",
+                    col.column
+                )));
+            } else if col.action == ColumnAction::CustomCategorical {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `custom_categorical` requires `transform_params.values` with at least one category value",
                     col.column
                 )));
             }
@@ -3304,6 +3318,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 } else if override_action == ColumnAction::RegexMask {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule"
+                    )));
+                } else if override_action == ColumnAction::CustomCategorical {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `custom_categorical` requires `transform_params.values` with at least one category value"
                     )));
                 }
             }
@@ -3459,6 +3477,8 @@ pub fn validate_transform_params(
         SemiStructured,
         CharacterScramble,
         RegexMask,
+        Categorical,
+        CustomCategorical,
     }
 
     let allowed_group = match action {
@@ -3472,6 +3492,8 @@ pub fn validate_transform_params(
         ColumnAction::JsonMask | ColumnAction::XmlMask => Some(ParamGroup::SemiStructured),
         ColumnAction::CharacterScramble => Some(ParamGroup::CharacterScramble),
         ColumnAction::RegexMask => Some(ParamGroup::RegexMask),
+        ColumnAction::Categorical => Some(ParamGroup::Categorical),
+        ColumnAction::CustomCategorical => Some(ParamGroup::CustomCategorical),
     };
 
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
@@ -3480,7 +3502,13 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 9] = [
+    let consistent_allowed = matches!(
+        action,
+        ColumnAction::CharacterScramble
+            | ColumnAction::Categorical
+            | ColumnAction::CustomCategorical
+    );
+    let set_groups: [(ParamGroup, Option<&'static str>); 11] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -3514,8 +3542,9 @@ pub fn validate_transform_params(
         ),
         (
             ParamGroup::CharacterScramble,
-            (params.preserve_case.is_some() || params.consistent.is_some())
-                .then_some("preserve_case/consistent"),
+            (params.preserve_case.is_some()
+                || (!consistent_allowed && params.consistent.is_some()))
+            .then_some("preserve_case/consistent"),
         ),
         (
             ParamGroup::RegexMask,
@@ -3523,6 +3552,14 @@ pub fn validate_transform_params(
                 || params.replace_all.is_some()
                 || params.on_no_match.is_some())
             .then_some("regex_rules/replace_all/on_no_match"),
+        ),
+        (
+            ParamGroup::Categorical,
+            params.max_categories.is_some().then_some("max_categories"),
+        ),
+        (
+            ParamGroup::CustomCategorical,
+            params.values.is_some().then_some("values"),
         ),
     ];
 
@@ -3603,6 +3640,25 @@ pub fn validate_transform_params(
         )));
     }
 
+    if let Err(reason) = unbak_policy::validate_max_categories(params.max_categories) {
+        return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if action == ColumnAction::CustomCategorical {
+        let Some(values) = params.values.as_ref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `custom_categorical` requires `values` with at least one category value"
+            )));
+        };
+        if let Err(reason) = unbak_policy::validate_custom_categories(values) {
+            return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+        }
+    } else if let Some(values) = params.values.as_ref()
+        && let Err(reason) = unbak_policy::validate_custom_categories(values)
+    {
+        return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
     if let Some(format) = semi_structured_format(action) {
         let Some(path_rules) = params.path_rules.as_ref() else {
             return Err(ServerError::Validation(format!(
@@ -3660,6 +3716,10 @@ pub fn validate_transform_params(
                     effective_label,
                     &sub_desc,
                 )?;
+            } else if sub.action == ColumnAction::CustomCategorical {
+                return Err(ServerError::Validation(format!(
+                    "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
+                )));
             }
         }
     }
@@ -3733,6 +3793,10 @@ pub fn validate_transform_params(
                         effective_label,
                         &sub_desc,
                     )?;
+                } else if group.action == ColumnAction::CustomCategorical {
+                    return Err(ServerError::Validation(format!(
+                        "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
+                    )));
                 }
             }
         }
@@ -3772,6 +3836,8 @@ const fn semi_structured_leaf_action(
         ColumnAction::XmlMask => SemiStructuredLeafAction::XmlMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
+        ColumnAction::Categorical => SemiStructuredLeafAction::Categorical,
+        ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
     }
 }
 
@@ -3820,6 +3886,15 @@ fn map_semi_structured_validation_error(
         } => {
             format!(
                 "{target_desc} path_rules[{index}] cannot nest `regex_mask` inside `{}`",
+                outer_format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::NestedCategoricalForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot use `categorical` inside `{}`; use `custom_categorical` instead",
                 outer_format.rule_label()
             )
         }
@@ -5635,7 +5710,9 @@ pub const fn action_supports_key_name_with_params(
 ) -> bool {
     match action {
         ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => true,
-        ColumnAction::CharacterScramble => match params {
+        ColumnAction::CharacterScramble
+        | ColumnAction::Categorical
+        | ColumnAction::CustomCategorical => match params {
             Some(p) => matches!(p.consistent, Some(true)),
             None => false,
         },
@@ -5825,6 +5902,10 @@ pub fn validate_custom_transform_preset(
     } else if action == ColumnAction::RegexMask {
         return Err(ServerError::Validation(
             "transform preset action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule".to_owned(),
+        ));
+    } else if action == ColumnAction::CustomCategorical {
+        return Err(ServerError::Validation(
+            "transform preset action `custom_categorical` requires `transform_params.values` with at least one category value".to_owned(),
         ));
     }
     Ok(())
@@ -8502,6 +8583,8 @@ mod tests {
             regex_rules: None,
             replace_all: None,
             on_no_match: None,
+            values: None,
+            max_categories: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.

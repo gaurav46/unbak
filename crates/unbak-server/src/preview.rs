@@ -15,16 +15,17 @@ use arrow_schema::{DataType, Field, Schema};
 use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
-    DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY, SemiStructuredFormat, cast_array,
-    character_scramble_array, civil_from_days, date_shift_array, days_from_civil,
-    fake_array_with_link_group, generalize_array, mask_semi_structured_array, null_array,
-    redact_array, regex_mask_array, tokenize_array,
+    CategoricalProfiler, DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY,
+    SemiStructuredFormat, cast_array, categorical_array, character_scramble_array, civil_from_days,
+    custom_categorical_array, date_shift_array, days_from_civil, fake_array_with_link_group,
+    generalize_array, mask_semi_structured_array, null_array, redact_array, regex_mask_array,
+    tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
-    ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag, FakeKind, GeneralizeMode,
-    NoMatchFallback, ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState,
-    RegexMaskRule, RowPredicate, RowRule, TablePolicy,
+    ColumnPolicy, ColumnRule, DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityBinding, EntityType,
+    EnvironmentTag, FakeKind, GeneralizeMode, NoMatchFallback, ParseErrorFallback, PathMaskRule,
+    PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
@@ -1284,7 +1285,9 @@ fn effective_key_name_for_parts(
 ) -> (Option<String>, bool) {
     let keyed = match action {
         ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => true,
-        ColumnAction::CharacterScramble => params.and_then(|p| p.consistent).unwrap_or(false),
+        ColumnAction::CharacterScramble
+        | ColumnAction::Categorical
+        | ColumnAction::CustomCategorical => params.and_then(|p| p.consistent).unwrap_or(false),
         _ => false,
     };
     if keyed {
@@ -1329,6 +1332,40 @@ fn infer_fake_kind(column: &str) -> FakeKind {
         FakeKind::Phone
     } else if lower.contains("mrn") {
         FakeKind::Mrn
+    } else if lower.contains("ssn") || lower.contains("social_security") {
+        FakeKind::Ssn
+    } else if lower.contains("credit_card")
+        || lower.contains("card_number")
+        || lower.contains("card_num")
+        || lower.contains("cc_num")
+        || lower.contains("cc_number")
+    {
+        FakeKind::CreditCard
+    } else if lower == "ip"
+        || lower.contains("ip_addr")
+        || lower.contains("ip_address")
+        || lower.contains("ipv4")
+        || lower.contains("ipv6")
+        || lower.contains("client_ip")
+        || lower.contains("remote_ip")
+        || lower.contains("source_ip")
+        || lower.contains("host_ip")
+    {
+        FakeKind::IpAddress
+    } else if lower.contains("uuid") || lower.contains("guid") {
+        FakeKind::Uuid
+    } else if lower.contains("zip") || lower.contains("postal") {
+        FakeKind::Zip
+    } else if lower.contains("country") {
+        FakeKind::Country
+    } else if lower == "state"
+        || lower.ends_with("_state")
+        || lower.starts_with("state_")
+        || lower.contains("state_code")
+        || lower.contains("state_abbr")
+        || lower.contains("province")
+    {
+        FakeKind::State
     } else if lower.contains("city") {
         FakeKind::City
     } else if lower.contains("addr") || lower.contains("street") {
@@ -1447,6 +1484,22 @@ fn to_policy_scalar_rule(
             let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
             ColumnRule::CharacterScramble {
                 preserve_case: params.and_then(|p| p.preserve_case).unwrap_or(true),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+            }
+        }
+        ColumnAction::Categorical => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            ColumnRule::Categorical {
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                max_categories: params.and_then(|p| p.max_categories),
+            }
+        }
+        ColumnAction::CustomCategorical => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            ColumnRule::CustomCategorical {
+                values: params.and_then(|p| p.values.clone()).unwrap_or_default(),
                 consistent,
                 key_ref: consistent.then_some(key_ref),
             }
@@ -2200,6 +2253,10 @@ fn apply_preview_transform_with_entity_keys(
                     ColumnRule::CharacterScramble {
                         key_ref: Some(key_ref),
                         ..
+                    }
+                    | ColumnRule::CustomCategorical {
+                        key_ref: Some(key_ref),
+                        ..
                     } => Some(key_ref.as_str()),
                     _ => None,
                 };
@@ -2300,6 +2357,10 @@ fn apply_preview_transform_with_entity_keys(
                         ColumnRule::CharacterScramble {
                             key_ref: Some(key_ref),
                             ..
+                        }
+                        | ColumnRule::CustomCategorical {
+                            key_ref: Some(key_ref),
+                            ..
                         } => Some(key_ref.as_str()),
                         _ => None,
                     };
@@ -2341,6 +2402,86 @@ fn apply_preview_transform_with_entity_keys(
                 }
                 Err(err) => {
                     warnings.push(format!("preview regex_mask failed: {err}"));
+                    Ok(inputs
+                        .iter()
+                        .map(|input| PreviewSamplePair {
+                            input: input.clone(),
+                            output: None,
+                        })
+                        .collect())
+                }
+            }
+        }
+        ColumnRule::Categorical {
+            consistent: _,
+            key_ref,
+            max_categories,
+        } => {
+            let key = match key_ref.as_deref() {
+                Some(kr) => Some(derive_ephemeral_preview_key(
+                    policy_id, table_ref, column, kr,
+                )?),
+                None => None,
+            };
+            let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
+            let mut profiler = CategoricalProfiler::new(
+                max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT),
+            );
+            if let Err(err) = profiler.observe_array(column, arr.as_ref()) {
+                warnings.push(format!("preview categorical profiling failed: {err}"));
+                return Ok(inputs
+                    .iter()
+                    .map(|input| PreviewSamplePair {
+                        input: input.clone(),
+                        output: None,
+                    })
+                    .collect());
+            }
+            let profile = profiler.finish();
+            match categorical_array(
+                column,
+                arr.as_ref(),
+                &profile,
+                entity_type,
+                Some(entity_keys),
+                key.as_ref(),
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview categorical failed: {err}"));
+                    Ok(inputs
+                        .iter()
+                        .map(|input| PreviewSamplePair {
+                            input: input.clone(),
+                            output: None,
+                        })
+                        .collect())
+                }
+            }
+        }
+        ColumnRule::CustomCategorical {
+            values,
+            consistent: _,
+            key_ref,
+        } => {
+            let key = match key_ref.as_deref() {
+                Some(kr) => Some(derive_ephemeral_preview_key(
+                    policy_id, table_ref, column, kr,
+                )?),
+                None => None,
+            };
+            let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
+            match custom_categorical_array(
+                column,
+                arr.as_ref(),
+                values,
+                entity_type,
+                Some(entity_keys),
+                key.as_ref(),
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview custom_categorical failed: {err}"));
                     Ok(inputs
                         .iter()
                         .map(|input| PreviewSamplePair {
@@ -4602,5 +4743,31 @@ mod tests {
                 col.column
             );
         }
+    }
+
+    #[test]
+    fn infer_fake_kind_recognizes_all_new_column_name_patterns() {
+        assert_eq!(infer_fake_kind("ssn"), FakeKind::Ssn);
+        assert_eq!(infer_fake_kind("patient_ssn"), FakeKind::Ssn);
+        assert_eq!(infer_fake_kind("social_security_number"), FakeKind::Ssn);
+        assert_eq!(infer_fake_kind("credit_card"), FakeKind::CreditCard);
+        assert_eq!(infer_fake_kind("card_number"), FakeKind::CreditCard);
+        assert_eq!(infer_fake_kind("ip_addr"), FakeKind::IpAddress);
+        assert_eq!(infer_fake_kind("ip_address"), FakeKind::IpAddress);
+        assert_eq!(infer_fake_kind("ipv4"), FakeKind::IpAddress);
+        assert_eq!(infer_fake_kind("client_ip"), FakeKind::IpAddress);
+        assert_eq!(infer_fake_kind("uuid"), FakeKind::Uuid);
+        assert_eq!(infer_fake_kind("record_guid"), FakeKind::Uuid);
+        assert_eq!(infer_fake_kind("state"), FakeKind::State);
+        assert_eq!(infer_fake_kind("billing_state"), FakeKind::State);
+        assert_eq!(infer_fake_kind("state_code"), FakeKind::State);
+        assert_eq!(infer_fake_kind("zip"), FakeKind::Zip);
+        assert_eq!(infer_fake_kind("postal_code"), FakeKind::Zip);
+        assert_eq!(infer_fake_kind("country"), FakeKind::Country);
+        assert_eq!(infer_fake_kind("billing_country"), FakeKind::Country);
+        // Ensure `statement` does not false-match `State` and `company` does not match `CreditCard`.
+        assert_eq!(infer_fake_kind("statement"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("company"), FakeKind::Company);
+        assert_eq!(infer_fake_kind("street_address"), FakeKind::Address);
     }
 }

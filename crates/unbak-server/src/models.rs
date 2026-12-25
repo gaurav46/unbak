@@ -13,7 +13,9 @@ use uuid::Uuid;
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
-pub use unbak_policy::{FakeKind, GeneralizeMode, NoMatchFallback, ParseErrorFallback};
+pub use unbak_policy::{
+    CustomCategoryValue, FakeKind, GeneralizeMode, NoMatchFallback, ParseErrorFallback,
+};
 use unbak_types::LogicalType;
 
 /// Granular control-plane permissions evaluated deny-by-default (ADR 0006 & ADR 0012).
@@ -2245,6 +2247,10 @@ pub enum ColumnAction {
     CharacterScramble,
     /// Ordered regular expression masking with per-capture-group leaf sub-generators.
     RegexMask,
+    /// Two-pass frequency-preserving categorical resampling over observed column values.
+    Categorical,
+    /// Single-pass deterministic weighted sampling from a steward-configured list of synthetic values.
+    CustomCategorical,
 }
 
 impl ColumnAction {
@@ -2264,6 +2270,8 @@ impl ColumnAction {
             Self::XmlMask => "xml_mask",
             Self::CharacterScramble => "character_scramble",
             Self::RegexMask => "regex_mask",
+            Self::Categorical => "categorical",
+            Self::CustomCategorical => "custom_categorical",
         }
     }
 }
@@ -2462,6 +2470,12 @@ pub struct TransformParams {
     /// Fallback behavior when no ordered rule in `regex_rules` matches a non-null cell (default: `null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_no_match: Option<NoMatchFallback>,
+    /// Ordered list of custom synthetic category values with optional positive integer weights for `custom_categorical`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub values: Option<Vec<CustomCategoryValue>>,
+    /// Optional upper bound on distinct categories tracked during Pass 1 for `categorical` (default: `10_000`, max: `100_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_categories: Option<usize>,
 }
 
 impl TransformParams {
@@ -2484,6 +2498,8 @@ impl TransformParams {
             && self.regex_rules.is_none()
             && self.replace_all.is_none()
             && self.on_no_match.is_none()
+            && self.values.is_none()
+            && self.max_categories.is_none()
     }
 }
 

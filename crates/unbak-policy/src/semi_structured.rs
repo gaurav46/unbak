@@ -71,6 +71,10 @@ pub enum SemiStructuredLeafAction {
     XmlMask,
     /// Nested `regex_mask` (always forbidden inside a semi-structured mask).
     RegexMask,
+    /// Two-pass `categorical` frequency resampling (forbidden inside a semi-structured mask).
+    Categorical,
+    /// Single-pass `custom_categorical` weighted sampling.
+    CustomCategorical,
 }
 
 impl SemiStructuredLeafAction {
@@ -91,6 +95,8 @@ impl SemiStructuredLeafAction {
             Self::JsonMask => "json_mask",
             Self::XmlMask => "xml_mask",
             Self::RegexMask => "regex_mask",
+            Self::Categorical => "categorical",
+            Self::CustomCategorical => "custom_categorical",
         }
     }
 
@@ -124,6 +130,8 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::JsonMask { .. } => Self::JsonMask,
             ColumnRule::XmlMask { .. } => Self::XmlMask,
             ColumnRule::RegexMask { .. } => Self::RegexMask,
+            ColumnRule::Categorical { .. } => Self::Categorical,
+            ColumnRule::CustomCategorical { .. } => Self::CustomCategorical,
         }
     }
 }
@@ -165,6 +173,13 @@ pub enum SemiStructuredValidationError {
     },
     /// A path sub-rule attempted to nest `regex_mask`.
     NestedRegexMaskForbidden {
+        /// Outer semi-structured format (`Json` or `Xml`).
+        outer_format: SemiStructuredFormat,
+        /// Zero-based index into `path_rules`.
+        index: usize,
+    },
+    /// A path sub-rule attempted to use two-pass `categorical` inside a semi-structured mask.
+    NestedCategoricalForbidden {
         /// Outer semi-structured format (`Json` or `Xml`).
         outer_format: SemiStructuredFormat,
         /// Zero-based index into `path_rules`.
@@ -235,6 +250,16 @@ impl fmt::Display for SemiStructuredValidationError {
                 write!(
                     f,
                     "cannot nest `regex_mask` inside `{}` at path_rules[{index}]",
+                    outer_format.rule_label()
+                )
+            }
+            Self::NestedCategoricalForbidden {
+                outer_format,
+                index,
+            } => {
+                write!(
+                    f,
+                    "cannot use `categorical` inside `{}` at path_rules[{index}]; use `custom_categorical` instead",
                     outer_format.rule_label()
                 )
             }
@@ -326,6 +351,12 @@ pub fn validate_semi_structured_path_entry(
     }
     if matches!(action, SemiStructuredLeafAction::RegexMask) {
         return Err(SemiStructuredValidationError::NestedRegexMaskForbidden {
+            outer_format: format,
+            index,
+        });
+    }
+    if matches!(action, SemiStructuredLeafAction::Categorical) {
+        return Err(SemiStructuredValidationError::NestedCategoricalForbidden {
             outer_format: format,
             index,
         });
