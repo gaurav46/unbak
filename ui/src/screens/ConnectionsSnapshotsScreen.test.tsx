@@ -5124,6 +5124,63 @@ describe('ConnectionsSnapshotsScreen', () => {
       ).toHaveAttribute('type', 'password');
     });
 
+    it('pre-selects matching connection credential format in inline CreateSecretDialog for s3://, az://, postgres, and clickhouse', async () => {
+      const user = userEvent.setup();
+      renderAppAs('casey.admin', 'connections');
+
+      const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+      await within(sourcesSection).findByText('claims-postgres');
+
+      await user.click(within(sourcesSection).getByRole('button', { name: /add source/i }));
+      const addSourceForm = within(sourcesSection).getByRole('form', {
+        name: /register source connection/i,
+      });
+
+      // 1. mssql-bak with s3:// URI -> AWS / S3 Access Keys
+      const uriInput = within(addSourceForm).getByLabelText(/backup uri/i);
+      await user.clear(uriInput);
+      await user.paste('s3://clinical-backups/prod/');
+      await user.click(within(addSourceForm).getByRole('button', { name: /\+ new secret/i }));
+      let dialog = await screen.findByRole('dialog');
+      expect(
+        within(dialog).getByRole('button', { name: /aws \/ s3 access keys/i }),
+      ).toHaveAttribute('aria-pressed', 'true');
+      await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+
+      // 2. mssql-bak with az:// URI -> Azure Blob SAS / Token
+      await user.clear(uriInput);
+      await user.paste('az://clinical-container/backups/');
+      await user.click(within(addSourceForm).getByRole('button', { name: /\+ new secret/i }));
+      dialog = await screen.findByRole('dialog');
+      expect(
+        within(dialog).getByRole('button', { name: /azure blob sas \/ token/i }),
+      ).toHaveAttribute('aria-pressed', 'true');
+      await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+
+      // 3. postgres source -> Database Credentials
+      await user.selectOptions(within(addSourceForm).getByLabelText(/source kind/i), 'postgres');
+      await user.click(within(addSourceForm).getByRole('button', { name: /\+ new secret/i }));
+      dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByRole('button', { name: /database credentials/i })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+      await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+
+      // 4. clickhouse sink -> Database Credentials
+      const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+      await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
+      const addSinkForm = within(sinksSection).getByRole('form', {
+        name: /register target sink/i,
+      });
+      await user.click(within(addSinkForm).getByRole('button', { name: /\+ new secret/i }));
+      dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByRole('button', { name: /database credentials/i })).toHaveAttribute(
+        'aria-pressed',
+        'true',
+      );
+    });
+
     it('restores keyboard focus after sample dataset actions without stealing focus from Getting Started', async () => {
       const user = userEvent.setup();
       let seeded = false;

@@ -69,6 +69,7 @@ import {
 } from '../components/ConnectorFormFields';
 import { ConnectorResourceSection } from '../components/ConnectorResourceSection';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
+import { inferDefaultConnectionCredentialFormat } from '../components/ConnectionCredentialFields';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
@@ -679,6 +680,30 @@ export function ConnectionsSnapshotsScreen({
         return sinkCrud.editForm.sshTunnelMethod === 'password' ? 'password' : 'ssh_key';
       default:
         return 'ssh_key';
+    }
+  })();
+
+  const defaultConnectionCredentialFormat = (() => {
+    switch (secretDialogTarget) {
+      case 'add-connection':
+        return inferDefaultConnectionCredentialFormat(connCrud.addForm.kind, connCrud.addForm.uri);
+      case 'edit-connection':
+        return inferDefaultConnectionCredentialFormat(
+          connCrud.editForm.kind,
+          connCrud.editForm.uri,
+        );
+      case 'add-sink':
+        return inferDefaultConnectionCredentialFormat(
+          sinkCrud.addForm.kind,
+          sinkCrud.addForm.objectStoreUrl,
+        );
+      case 'edit-sink':
+        return inferDefaultConnectionCredentialFormat(
+          sinkCrud.editForm.kind,
+          sinkCrud.editForm.objectStoreUrl,
+        );
+      default:
+        return 'raw' as const;
     }
   })();
 
@@ -1373,6 +1398,7 @@ export function ConnectionsSnapshotsScreen({
               : 'connection_credential'
         }
         defaultSshCredentialMode={defaultSshCredentialMode}
+        defaultConnectionCredentialFormat={defaultConnectionCredentialFormat}
         allowedPurposes={secretDialogAllowedPurposes}
         title={
           isSshSecretDialog
