@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { useState, type ReactNode } from 'react';
 import { describe, expect, it, vi } from 'vitest';
@@ -520,6 +520,229 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
       { screen: 'security', params: { tab: 'notifications' } },
       expect.any(Object),
     );
+  });
+
+  it('moves focus to Clear live activity after activating Mark all notifications read', async () => {
+    const user = userEvent.setup();
+
+    function StatefulMarkAllHarness() {
+      const [feed, setFeed] = useState<readonly LiveNotificationItem[]>([
+        { event: PQC_ROTATED_EVENT, read: false },
+        { event: SAMPLE_EVENT, read: false },
+      ]);
+      const unreadCount = feed.reduce((acc, item) => acc + (item.read ? 0 : 1), 0);
+
+      const markAllRead = () => {
+        setFeed((prev) => prev.map((item) => (item.read ? item : { ...item, read: true })));
+      };
+
+      return (
+        <RealtimeTestProviders
+          connectionState="connected"
+          feedOverrides={{ feed, unreadCount }}
+          actionOverrides={{ markAllRead }}
+        >
+          <RealtimeHeaderControls onNavigate={vi.fn()} />
+        </RealtimeTestProviders>
+      );
+    }
+
+    render(<StatefulMarkAllHarness />);
+
+    await user.click(screen.getByRole('button', { name: /live notifications \(2 unread\)/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const markAllButton = within(dialog).getByRole('button', {
+      name: /mark all notifications read/i,
+    });
+    const clearButton = within(dialog).getByRole('button', { name: /clear live activity/i });
+
+    markAllButton.focus();
+    await user.keyboard('{Enter}');
+
+    expect(markAllButton).toBeDisabled();
+    expect(
+      screen.getByRole('dialog', { name: /live activity notifications/i }),
+    ).toBeInTheDocument();
+    expect(clearButton).toHaveFocus();
+  });
+
+  it('moves focus to the next unread Mark read button, then preceding, then Clear live activity when marking items read', async () => {
+    const user = userEvent.setup();
+    const THIRD_EVENT: RealtimeEvent = {
+      ...SAMPLE_EVENT,
+      id: '00000000-0000-0000-0000-000000000003',
+      seq: 3,
+      summary: 'Pipeline run completed',
+    };
+    const ALREADY_READ_EVENT: RealtimeEvent = {
+      ...SAMPLE_EVENT,
+      id: '00000000-0000-0000-0000-000000000004',
+      seq: 4,
+      summary: 'Snapshot catalog synced',
+    };
+
+    function StatefulPerItemReadHarness() {
+      const [feed, setFeed] = useState<readonly LiveNotificationItem[]>([
+        { event: PQC_ROTATED_EVENT, read: false },
+        { event: ALREADY_READ_EVENT, read: true },
+        { event: SAMPLE_EVENT, read: false },
+        { event: THIRD_EVENT, read: false },
+      ]);
+      const unreadCount = feed.reduce((acc, item) => acc + (item.read ? 0 : 1), 0);
+
+      const markRead = (eventId: string) => {
+        setFeed((prev) =>
+          prev.map((item) => (item.event.id === eventId ? { ...item, read: true } : item)),
+        );
+      };
+
+      return (
+        <div>
+          <RealtimeTestProviders
+            connectionState="connected"
+            feedOverrides={{ feed, unreadCount }}
+            actionOverrides={{ markRead }}
+          >
+            <RealtimeHeaderControls onNavigate={vi.fn()} />
+          </RealtimeTestProviders>
+          <main id="main-content" tabIndex={-1}>
+            Main content
+          </main>
+        </div>
+      );
+    }
+
+    render(<StatefulPerItemReadHarness />);
+
+    await user.click(screen.getByRole('button', { name: /live notifications \(3 unread\)/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const clearButton = within(dialog).getByRole('button', { name: /clear live activity/i });
+
+    // Marking the first unread item read moves focus to the next unread item's Mark read button (skipping the read item).
+    const firstMarkRead = within(dialog).getByRole('button', {
+      name: `Mark read: ${PQC_ROTATED_EVENT.summary}`,
+    });
+    firstMarkRead.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      within(dialog).getByRole('button', { name: `Mark read: ${SAMPLE_EVENT.summary}` }),
+    ).toHaveFocus();
+
+    // Marking the last unread item read moves focus to the preceding unread item's Mark read button.
+    const lastMarkRead = within(dialog).getByRole('button', {
+      name: `Mark read: ${THIRD_EVENT.summary}`,
+    });
+    lastMarkRead.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      within(dialog).getByRole('button', { name: `Mark read: ${SAMPLE_EVENT.summary}` }),
+    ).toHaveFocus();
+
+    // Marking the final remaining unread item read moves focus to Clear live activity inside the dialog.
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByRole('dialog', { name: /live activity notifications/i }),
+    ).toBeInTheDocument();
+    expect(clearButton).toHaveFocus();
+  });
+
+  it.each<{
+    label: string;
+    initialState: 'blocked' | 'disconnected';
+    feed: readonly LiveNotificationItem[];
+  }>([
+    { label: 'empty blocked state', initialState: 'blocked', feed: [] },
+    { label: 'empty disconnected state', initialState: 'disconnected', feed: [] },
+    {
+      label: 'populated blocked banner',
+      initialState: 'blocked',
+      feed: [{ event: SAMPLE_EVENT, read: false }],
+    },
+    {
+      label: 'populated disconnected banner',
+      initialState: 'disconnected',
+      feed: [{ event: SAMPLE_EVENT, read: false }],
+    },
+  ])(
+    'moves focus to Close notifications after activating Retry connection in $label',
+    async ({ initialState, feed }) => {
+      const user = userEvent.setup();
+
+      function StatefulRetryHarness() {
+        const [connectionState, setConnectionState] =
+          useState<RealtimeConnectionState>(initialState);
+        const unreadCount = feed.reduce((acc, item) => acc + (item.read ? 0 : 1), 0);
+
+        return (
+          <RealtimeTestProviders
+            connectionState={connectionState}
+            feedOverrides={{ feed, unreadCount }}
+            actionOverrides={{
+              retryConnection: () => setConnectionState('connecting'),
+            }}
+          >
+            <RealtimeHeaderControls onNavigate={vi.fn()} />
+          </RealtimeTestProviders>
+        );
+      }
+
+      render(<StatefulRetryHarness />);
+
+      await user.click(screen.getByRole('button', { name: /live notifications/i }));
+      const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+      const closeButton = within(dialog).getByRole('button', { name: /close notifications/i });
+      const retryButton = within(dialog).getByRole('button', { name: /retry connection/i });
+
+      retryButton.focus();
+      await user.keyboard('{Enter}');
+
+      expect(
+        within(dialog).queryByRole('button', { name: /retry connection/i }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole('dialog', { name: /live activity notifications/i }),
+      ).toBeInTheDocument();
+      expect(closeButton).toHaveFocus();
+    },
+  );
+
+  it('does not steal focus if the popover closes before an async retry updates connectionState', async () => {
+    const user = userEvent.setup();
+    let completeRetry: (() => void) | undefined;
+
+    function AsyncRetryHarness() {
+      const [connectionState, setConnectionState] =
+        useState<RealtimeConnectionState>('disconnected');
+
+      return (
+        <RealtimeTestProviders
+          connectionState={connectionState}
+          actionOverrides={{
+            retryConnection: () => {
+              completeRetry = () => setConnectionState('connecting');
+            },
+          }}
+        >
+          <RealtimeHeaderControls onNavigate={vi.fn()} />
+        </RealtimeTestProviders>
+      );
+    }
+
+    render(<AsyncRetryHarness />);
+
+    const bell = screen.getByRole('button', { name: /^live notifications$/i });
+    await user.click(bell);
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const retryButton = within(dialog).getByRole('button', { name: /retry connection/i });
+
+    await user.click(retryButton);
+    await user.keyboard('{Escape}');
+    expect(bell).toHaveFocus();
+
+    act(() => {
+      completeRetry?.();
+    });
+    expect(bell).toHaveFocus();
   });
 });
 

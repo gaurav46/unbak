@@ -24,6 +24,7 @@ import {
 import { formatTimestamp } from '../lib/format';
 import type { RealtimeConnectionState, RealtimeTransportKind } from '../lib/realtime/types';
 import { routeFromRealtimeEvent, type AppRoute } from '../lib/router';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import type { NavigateOptions, ScreenId } from './AppShell';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -188,6 +189,7 @@ export function RealtimeHeaderControls({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const bellButtonRef = useRef<HTMLButtonElement | null>(null);
   const dialogRef = useRef<HTMLDivElement | null>(null);
+  const clearButtonRef = useRef<HTMLButtonElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const updatePopoverAlignment = () => {
@@ -232,6 +234,29 @@ export function RealtimeHeaderControls({
   const EmptyStateIcon = emptyState.Icon;
   const formattedUnread = unreadCount > 0 ? formatUnreadCount(unreadCount) : null;
 
+  const { armRemovalFocus: armUnreadRemovalFocus, getItemRef: getUnreadItemRef } =
+    useListRemovalFocus({
+      itemCount: unreadCount,
+      fallbackRef: clearButtonRef,
+      fallbackRefs: [closeButtonRef, dialogRef],
+      fallbackToMainContent: false,
+    });
+
+  const armRetryFocusRestore = useDismissFocusRestore({
+    isVisible: open && (isBlocked || isDisconnected),
+    returnFocusRef: closeButtonRef,
+    fallbackRef: dialogRef,
+    fallbackToMainContent: false,
+  });
+
+  const unreadIndexByEventId = new Map<string, number>();
+  let unreadIndexCounter = 0;
+  for (const item of feed) {
+    if (!item.read) {
+      unreadIndexByEventId.set(item.event.id, unreadIndexCounter++);
+    }
+  }
+
   const handleJump = (event: RealtimeEvent) => {
     const targetRoute = routeFromRealtimeEvent(event);
     if (targetRoute) {
@@ -267,6 +292,21 @@ export function RealtimeHeaderControls({
     if (navigated !== false) {
       finish();
     }
+  };
+
+  const handleMarkAllRead = () => {
+    markAllRead();
+    (clearButtonRef.current ?? closeButtonRef.current)?.focus();
+  };
+
+  const handleMarkItemRead = (eventId: string, unreadIndex: number) => {
+    armUnreadRemovalFocus(unreadIndex);
+    markRead(eventId);
+  };
+
+  const handleRetryConnection = () => {
+    armRetryFocusRestore();
+    retryConnection();
   };
 
   const handleClearFeed = () => {
@@ -373,7 +413,7 @@ export function RealtimeHeaderControls({
                   <button
                     type="button"
                     disabled={unreadCount === 0}
-                    onClick={markAllRead}
+                    onClick={handleMarkAllRead}
                     title="Mark all read"
                     aria-label="Mark all notifications read"
                     className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
@@ -385,6 +425,7 @@ export function RealtimeHeaderControls({
                     <CheckCheck className="h-4 w-4" aria-hidden="true" />
                   </button>
                   <button
+                    ref={clearButtonRef}
                     type="button"
                     onClick={handleClearFeed}
                     title="Clear activity"
@@ -432,7 +473,7 @@ export function RealtimeHeaderControls({
                 {(isBlocked || isDisconnected) && (
                   <button
                     type="button"
-                    onClick={retryConnection}
+                    onClick={handleRetryConnection}
                     className="mt-4 inline-flex items-center justify-center rounded-lg bg-primary px-4 py-2 text-xs font-semibold text-on-primary hover:bg-indigo-700 transition-colors"
                   >
                     Retry connection
@@ -467,7 +508,7 @@ export function RealtimeHeaderControls({
                     </div>
                     <button
                       type="button"
-                      onClick={retryConnection}
+                      onClick={handleRetryConnection}
                       className="shrink-0 rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-on-primary hover:bg-indigo-700 transition-colors"
                     >
                       Retry connection
@@ -488,7 +529,7 @@ export function RealtimeHeaderControls({
                         <div className="mt-2.5 flex justify-end">
                           <button
                             type="button"
-                            onClick={retryConnection}
+                            onClick={handleRetryConnection}
                             className="rounded-lg bg-primary px-3 py-1.5 text-xs font-semibold text-on-primary hover:bg-indigo-700 transition-colors"
                           >
                             Retry connection
@@ -502,6 +543,7 @@ export function RealtimeHeaderControls({
                   const { Icon, text } = severityStyles(event.severity);
                   const targetRoute = routeFromRealtimeEvent(event);
                   const destinationLabel = targetRoute ? routeDestinationLabel(targetRoute) : null;
+                  const unreadIndex = unreadIndexByEventId.get(event.id);
                   return (
                     <div
                       key={event.id}
@@ -524,10 +566,11 @@ export function RealtimeHeaderControls({
                             >
                               {event.summary}
                             </p>
-                            {!read && (
+                            {!read && unreadIndex !== undefined && (
                               <button
+                                ref={getUnreadItemRef(unreadIndex)}
                                 type="button"
-                                onClick={() => markRead(event.id)}
+                                onClick={() => handleMarkItemRead(event.id, unreadIndex)}
                                 aria-label={`Mark read: ${event.summary}`}
                                 className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-indigo-100/70 hover:text-indigo-800 transition-colors"
                               >
