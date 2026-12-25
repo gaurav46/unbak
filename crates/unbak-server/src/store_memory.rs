@@ -12246,7 +12246,8 @@ impl MetadataStore for InMemoryStore {
 
         use crate::models::{MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PreviewSampleSource};
         use crate::preview::{
-            ColumnCachedSamples, PolicyPreviewContext, TableCachedRows, validate_preview_request,
+            ColumnCachedSamples, PolicyPreviewContext, TableCachedRows,
+            collect_preview_accessed_columns, validate_preview_request,
         };
 
         // Defense-in-depth RBAC enforcement inside the store boundary prior to any sample access
@@ -12265,6 +12266,7 @@ impl MetadataStore for InMemoryStore {
 
         // Validate request structure, bounds, and reason before any store lookup or audit append.
         validate_preview_request(req)?;
+        let accessed_col_names = collect_preview_accessed_columns(req)?;
 
         let target_col_names: BTreeSet<&str> = if let Some(ref col) = req.column {
             BTreeSet::from([col.as_str()])
@@ -12414,24 +12416,37 @@ impl MetadataStore for InMemoryStore {
                     && let Some(unmasked_tbl) = guard.table_unmasked_samples.get(&table_key)
                     && !unmasked_tbl.rows.expose_secret().is_empty()
                 {
-                    let capped: Vec<Vec<Option<String>>> = unmasked_tbl
-                        .rows
-                        .expose_secret()
-                        .iter()
-                        .take(MAX_PREVIEW_ROWS)
-                        .cloned()
-                        .collect();
-                    let row_count = capped.len();
-                    for col_name in &unmasked_tbl.columns {
-                        if target_col_names.contains(col_name.as_str()) {
-                            unmasked_access_records.push((col_name.clone(), row_count));
+                    let mut projected_indices: Vec<usize> = Vec::new();
+                    let mut projected_columns: Vec<String> = Vec::new();
+                    for (idx, col_name) in unmasked_tbl.columns.iter().enumerate() {
+                        if accessed_col_names.contains(col_name.as_str()) {
+                            projected_indices.push(idx);
+                            projected_columns.push(col_name.clone());
                         }
                     }
-                    table_rows = Some(TableCachedRows {
-                        source: PreviewSampleSource::CatalogUnmasked,
-                        columns: unmasked_tbl.columns.clone(),
-                        rows: Sensitive::new(Zeroizing::new(capped)),
-                    });
+                    if !projected_indices.is_empty() {
+                        let projected_rows: Vec<Vec<Option<String>>> = unmasked_tbl
+                            .rows
+                            .expose_secret()
+                            .iter()
+                            .take(MAX_PREVIEW_ROWS)
+                            .map(|row| {
+                                projected_indices
+                                    .iter()
+                                    .map(|&idx| row.get(idx).cloned().flatten())
+                                    .collect()
+                            })
+                            .collect();
+                        let row_count = projected_rows.len();
+                        for col_name in &projected_columns {
+                            unmasked_access_records.push((col_name.clone(), row_count));
+                        }
+                        table_rows = Some(TableCachedRows {
+                            source: PreviewSampleSource::CatalogUnmasked,
+                            columns: projected_columns,
+                            rows: Sensitive::new(Zeroizing::new(projected_rows)),
+                        });
+                    }
                 } else if let Some(masked_tbl) = guard.table_masked_samples.get(&table_key)
                     && !masked_tbl.rows.expose_secret().is_empty()
                 {
@@ -12466,6 +12481,8 @@ impl MetadataStore for InMemoryStore {
             let accessed_columns: Vec<&str> = unmasked_access_records
                 .iter()
                 .map(|(col, _)| col.as_str())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
                 .collect();
             let total_samples: usize = unmasked_access_records.iter().map(|(_, n)| *n).sum();
             // Audit metadata records identifiers, counts, and reason — NEVER sample inputs or outputs!

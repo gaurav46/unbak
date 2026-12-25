@@ -1500,3 +1500,311 @@ async fn preview_xml_mask_drop_enforces_text_and_root_paths() {
         }
     }
 }
+
+#[tokio::test]
+async fn unmasked_preview_audits_and_projects_all_accessed_columns() {
+    let h = setup_harness().await;
+    let uri = format!("/api/policies/{}/preview", h.policy_id);
+
+    // Seed row-aligned masked & unmasked table samples including columns outside `table_rule.columns`.
+    let table_cols = vec![
+        "patient_id".to_owned(),
+        "mrn".to_owned(),
+        "ssn".to_owned(),
+        "status".to_owned(),
+        "tier".to_owned(),
+        "secret_note".to_owned(),
+    ];
+    let masked_rows = vec![
+        vec![
+            Some("1001".to_owned()),
+            Some("MRN-****-4821".to_owned()),
+            Some("***-**-0001".to_owned()),
+            Some("active".to_owned()),
+            Some("vip".to_owned()),
+            Some("***".to_owned()),
+        ],
+        vec![
+            Some("1002".to_owned()),
+            Some("MRN-****-1094".to_owned()),
+            Some("***-**-0002".to_owned()),
+            Some("closed".to_owned()),
+            Some("std".to_owned()),
+            Some("***".to_owned()),
+        ],
+    ];
+    let unmasked_rows = vec![
+        vec![
+            Some("1001".to_owned()),
+            Some("MRN-8820-4821".to_owned()),
+            Some("100-10-0001".to_owned()),
+            Some("active".to_owned()),
+            Some("vip".to_owned()),
+            Some("PRIVATE-NOTE-1".to_owned()),
+        ],
+        vec![
+            Some("1002".to_owned()),
+            Some("MRN-9911-1094".to_owned()),
+            Some("200-20-0002".to_owned()),
+            Some("closed".to_owned()),
+            Some("std".to_owned()),
+            Some("PRIVATE-NOTE-2".to_owned()),
+        ],
+    ];
+    h.store
+        .register_table_samples(
+            h.snapshot_id,
+            "dbo.Patients".to_owned(),
+            table_cols,
+            masked_rows,
+            Some(Sensitive::new(Zeroizing::new(unmasked_rows))),
+        )
+        .await
+        .expect("register table samples");
+
+    let fetch_audit_columns = |audit_id: Uuid| {
+        let app = h.app.clone();
+        let tok = h.approver_tok.clone();
+        async move {
+            let (status, audit_val) =
+                send_json(&app, Method::GET, "/api/audit", Some(&tok), None).await;
+            assert_eq!(status, StatusCode::OK);
+            let audit_list: AuditListResponse =
+                serde_json::from_value(audit_val).expect("parse audit");
+            let entry = audit_list
+                .entries
+                .into_iter()
+                .find(|e| e.id == audit_id)
+                .expect("audit entry present");
+            assert_eq!(entry.action, "sample.preview_unmasked");
+            let cols: Vec<String> = serde_json::from_value(entry.metadata["columns"].clone())
+                .expect("parse metadata.columns");
+            cols
+        }
+    };
+
+    // 1. `row_filter` referencing `ssn` while targeting only `patient_id` must audit `ssn`.
+    let row_filter_payload = json!({
+        "table_rule": {
+            "schema_name": "dbo",
+            "table_name": "Patients",
+            "columns": [{ "column": "patient_id", "action": "keep" }]
+        },
+        "row_filter": "ssn RLIKE '^100-10-'",
+        "use_unmasked": true,
+        "reason": "verify patient_id formatting"
+    });
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.approver_tok),
+        Some(row_filter_payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "row_filter preview: {body}");
+    let resp: PolicyPreviewResponse = serde_json::from_value(body).expect("parse resp");
+    assert_eq!(resp.matched_rows, 1);
+    let audit_id = resp.audit_entry_id.expect("audit entry id");
+    assert_eq!(
+        fetch_audit_columns(audit_id).await,
+        vec!["patient_id".to_owned(), "ssn".to_owned()]
+    );
+
+    // Direct store boundary check: `ctx.table_rows` must be projected strictly to accessed columns.
+    let (me_status, me_body) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(me_status, StatusCode::OK);
+    let approver_profile: unbak_server::models::UserProfile =
+        serde_json::from_value(me_body).expect("parse approver profile");
+    let approver_auth = unbak_server::AuthUser::interactive(approver_profile);
+    let parsed_req: unbak_server::models::PolicyPreviewRequest =
+        serde_json::from_value(row_filter_payload).expect("parse preview req");
+    let ctx = h
+        .store
+        .load_policy_preview_context(&approver_auth, h.policy_id, &parsed_req)
+        .await
+        .expect("load preview context");
+    let loaded_rows = ctx.table_rows.expect("table_rows loaded");
+    assert_eq!(
+        loaded_rows.columns,
+        vec!["patient_id".to_owned(), "ssn".to_owned()]
+    );
+    assert!(
+        loaded_rows
+            .rows
+            .expose_secret()
+            .iter()
+            .all(|r| r.len() == 2),
+        "projected rows must contain only the 2 audited columns"
+    );
+
+    // 2. `exclude_when`, `when`, and `entity_key_column` must all be audited and deduplicated
+    // (`mrn` appears in both `column_samples` and `table_rows`), while unreferenced `ssn` and
+    // `secret_note` are omitted from both audit metadata and `ctx.table_rows`.
+    let rules_payload = json!({
+        "table_rule": {
+            "schema_name": "dbo",
+            "table_name": "Patients",
+            "entity_type": "patient",
+            "entity_key_column": "patient_id",
+            "columns": [
+                { "column": "mrn", "classification": "phi.direct", "action": "tokenize", "key_name": "patient-mrn-key" }
+            ],
+            "rows": [
+                { "exclude_when": "status = 'closed'" },
+                {
+                    "when": "tier = 'vip'",
+                    "column_overrides": {
+                        "mrn": { "action": "null" }
+                    }
+                }
+            ]
+        },
+        "use_unmasked": true,
+        "reason": "verify conditional row rules"
+    });
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.approver_tok),
+        Some(rules_payload.clone()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "row rules preview: {body}");
+    let resp: PolicyPreviewResponse = serde_json::from_value(body).expect("parse resp");
+    assert_eq!(resp.matched_rows, 2);
+    assert!(resp.rows[1].excluded);
+    assert!(resp.rows[0].cells["mrn"].overridden);
+    let audit_id = resp.audit_entry_id.expect("audit entry id");
+    assert_eq!(
+        fetch_audit_columns(audit_id).await,
+        vec![
+            "mrn".to_owned(),
+            "patient_id".to_owned(),
+            "status".to_owned(),
+            "tier".to_owned(),
+        ]
+    );
+    let rules_req: unbak_server::models::PolicyPreviewRequest =
+        serde_json::from_value(rules_payload).expect("parse rules req");
+    let rules_ctx = h
+        .store
+        .load_policy_preview_context(&approver_auth, h.policy_id, &rules_req)
+        .await
+        .expect("load rules preview context");
+    let rules_table = rules_ctx.table_rows.expect("rules table_rows loaded");
+    assert!(
+        !rules_table
+            .columns
+            .iter()
+            .any(|c| c == "ssn" || c == "secret_note")
+    );
+    assert_eq!(
+        rules_table.columns,
+        vec![
+            "patient_id".to_owned(),
+            "mrn".to_owned(),
+            "status".to_owned(),
+            "tier".to_owned(),
+        ]
+    );
+
+    // 3. Bypassing a row rule's `when` via `row_rule_index` omits its column from audit & projection.
+    let bypass_payload = json!({
+        "table_rule": {
+            "schema_name": "dbo",
+            "table_name": "Patients",
+            "columns": [{ "column": "patient_id", "action": "keep" }],
+            "rows": [
+                {
+                    "when": "tier = 'vip'",
+                    "column_overrides": {
+                        "patient_id": { "action": "null" }
+                    }
+                }
+            ]
+        },
+        "row_rule_index": 0,
+        "use_unmasked": true,
+        "reason": "preview explicit row rule override"
+    });
+    let (status, body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.approver_tok),
+        Some(bypass_payload),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "bypass preview: {body}");
+    let resp: PolicyPreviewResponse = serde_json::from_value(body).expect("parse resp");
+    let audit_id = resp.audit_entry_id.expect("audit entry id");
+    assert_eq!(
+        fetch_audit_columns(audit_id).await,
+        vec!["patient_id".to_owned()]
+    );
+
+    // 4. Invalid `row_filter` with `use_unmasked: true` must fail with 400 and append no audit entry.
+    let (status_before, audit_before_val) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/audit",
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status_before, StatusCode::OK);
+    let count_before = serde_json::from_value::<AuditListResponse>(audit_before_val)
+        .expect("parse audit before")
+        .entries
+        .into_iter()
+        .filter(|e| e.action == "sample.preview_unmasked")
+        .count();
+
+    let (bad_status, _bad_body) = send_json(
+        &h.app,
+        Method::POST,
+        &uri,
+        Some(&h.approver_tok),
+        Some(json!({
+            "table_rule": {
+                "schema_name": "dbo",
+                "table_name": "Patients",
+                "columns": [{ "column": "patient_id", "action": "keep" }]
+            },
+            "row_filter": "ssn === invalid_syntax",
+            "use_unmasked": true,
+            "reason": "should reject before audit"
+        })),
+    )
+    .await;
+    assert_eq!(bad_status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status_after, audit_after_val) = send_json(
+        &h.app,
+        Method::GET,
+        "/api/audit",
+        Some(&h.approver_tok),
+        None,
+    )
+    .await;
+    assert_eq!(status_after, StatusCode::OK);
+    let count_after = serde_json::from_value::<AuditListResponse>(audit_after_val)
+        .expect("parse audit after")
+        .entries
+        .into_iter()
+        .filter(|e| e.action == "sample.preview_unmasked")
+        .count();
+    assert_eq!(
+        count_before, count_after,
+        "invalid row_filter must not append sample.preview_unmasked audit entry"
+    );
+}

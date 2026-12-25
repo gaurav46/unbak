@@ -329,6 +329,73 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
     Ok(())
 }
 
+/// Collect the exact set of table column names that [`execute_policy_preview`] may read for `req`.
+///
+/// Includes the targeted preview columns (`req.column` or all `table_rule.columns`), columns
+/// referenced by `req.row_filter`, columns referenced by parseable `table_rule.rows[].exclude_when`
+/// predicates, columns referenced by parseable `table_rule.rows[].when` predicates (unless bypassed
+/// by `req.row_rule_index` or having no `column_overrides`), and `table_rule.entity_key_column`.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `req.row_filter` is non-empty and fails to parse.
+pub(crate) fn collect_preview_accessed_columns(
+    req: &PolicyPreviewRequest,
+) -> Result<BTreeSet<String>> {
+    let mut columns: BTreeSet<String> = if let Some(ref col) = req.column {
+        BTreeSet::from([col.clone()])
+    } else {
+        req.table_rule
+            .columns
+            .iter()
+            .map(|c| c.column.clone())
+            .collect()
+    };
+
+    if let Some(filter_expr) = req
+        .row_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let pred = RowPredicate::parse(filter_expr).map_err(|err| {
+            ServerError::Validation(format!("invalid row_filter predicate: {err}"))
+        })?;
+        columns.extend(pred.referenced_columns());
+    }
+
+    for (rule_idx, rr) in req.table_rule.rows.iter().enumerate() {
+        if let Some(excl) = rr
+            .exclude_when
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(pred) = RowPredicate::parse(excl)
+        {
+            columns.extend(pred.referenced_columns());
+        }
+
+        if !rr.column_overrides.is_empty()
+            && req.row_rule_index != Some(rule_idx)
+            && let Some(when_str) = rr.when.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && let Ok(pred) = RowPredicate::parse(when_str)
+        {
+            columns.extend(pred.referenced_columns());
+        }
+    }
+
+    if let Some(entity_key_col) = req
+        .table_rule
+        .entity_key_column
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        columns.insert(entity_key_col.to_owned());
+    }
+
+    Ok(columns)
+}
+
 /// Execute a stateless column/table preview for `req` against pre-loaded `ctx`.
 ///
 /// # Errors
@@ -4602,5 +4669,95 @@ mod tests {
                 col.column
             );
         }
+    }
+
+    #[test]
+    fn collect_preview_accessed_columns_covers_predicates_entity_key_and_row_rule_bypass() {
+        use crate::models::{PolicyRowRule, RowColumnOverride, RowColumnOverrideSpec};
+
+        let make_override = || {
+            BTreeMap::from([(
+                "patient_id".to_owned(),
+                RowColumnOverride::from(RowColumnOverrideSpec {
+                    action: ColumnAction::Null,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                }),
+            )])
+        };
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("entity_pk".to_owned()),
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "unused_rule_col".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                    },
+                ],
+                rows: vec![
+                    PolicyRowRule {
+                        exclude_when: Some("status = 'closed'".to_owned()),
+                        when: Some("tier = 'vip'".to_owned()),
+                        column_overrides: make_override(),
+                    },
+                    PolicyRowRule {
+                        exclude_when: None,
+                        when: Some("ignored_no_overrides = 'x'".to_owned()),
+                        column_overrides: BTreeMap::new(),
+                    },
+                ],
+            },
+            column: Some("patient_id".to_owned()),
+            row_rule_index: None,
+            row_filter: Some("ssn RLIKE '^100-10-'".to_owned()),
+            use_unmasked: true,
+            reason: Some("verify formatting".to_owned()),
+        };
+
+        let cols = collect_preview_accessed_columns(&req).expect("collect columns");
+        let expected: BTreeSet<String> = ["patient_id", "ssn", "status", "tier", "entity_pk"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(cols, expected);
+
+        // Selecting row_rule_index = Some(0) bypasses row rule #0's `when` predicate (`tier`).
+        let mut bypassed = req.clone();
+        bypassed.row_rule_index = Some(0);
+        let bypassed_cols = collect_preview_accessed_columns(&bypassed).expect("collect bypassed");
+        let expected_bypassed: BTreeSet<String> = ["patient_id", "ssn", "status", "entity_pk"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        assert_eq!(bypassed_cols, expected_bypassed);
+
+        // Invalid row_filter returns a validation error.
+        let mut invalid = req;
+        invalid.row_filter = Some("ssn === ???".to_owned());
+        assert!(matches!(
+            collect_preview_accessed_columns(&invalid),
+            Err(ServerError::Validation(_))
+        ));
     }
 }
