@@ -1,5 +1,6 @@
 //! 50k-row array-level de-identification throughput benchmark covering standard tokenization,
-//! format-preserving tokenization (FPE), email faking, and per-entity date shifting.
+//! format-preserving tokenization (FPE), email faking, per-entity date shifting, and unkeyed
+//! character scrambling.
 //!
 //! Run with:
 //! `cargo bench -p unbak-deid --bench deid_throughput_50k`
@@ -13,8 +14,8 @@ use std::time::Instant;
 use arrow_array::{Date32Array, StringArray};
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_deid::{
-    DEFAULT_REFERENCE_DATE_DAYS, date_shift_array, days_from_civil, fake_array_with_link_group,
-    tokenize_array,
+    DEFAULT_REFERENCE_DATE_DAYS, character_scramble_array, date_shift_array, days_from_civil,
+    fake_array_with_link_group, tokenize_array,
 };
 use unbak_policy::{EntityType, FakeKind};
 use unbak_types::LogicalType;
@@ -49,6 +50,8 @@ fn main() {
         let day = 1 + u32::try_from(i % 28).unwrap();
         days_from_civil(year, month, day)
     }));
+    let scramble_input =
+        StringArray::from_iter_values((0..ROWS).map(|i| format!("SYN-{i:08}-AbCdEfGh-0123456789")));
     let entity_keys: Vec<Option<Sensitive<String>>> = (0..ROWS)
         .map(|i| {
             if i % 100 == 0 {
@@ -107,13 +110,19 @@ fn main() {
     );
     let shift_ms = t3.elapsed().as_secs_f64() * 1000.0;
 
-    let total_ms = tok_ms + fpe_ms + fake_ms + shift_ms;
+    let t4 = Instant::now();
+    let scramble_out =
+        black_box(character_scramble_array("scramble", &scramble_input, true, &ent, None).unwrap());
+    let scramble_ms = t4.elapsed().as_secs_f64() * 1000.0;
+
+    let total_ms = tok_ms + fpe_ms + fake_ms + shift_ms + scramble_ms;
     assert_eq!(tok_out.len(), ROWS);
     assert_eq!(fpe_out.len(), ROWS);
     assert_eq!(fake_out.len(), ROWS);
     assert_eq!(shift_out.len(), ROWS);
+    assert_eq!(scramble_out.len(), ROWS);
 
     println!(
-        "50k-row benchmark: tokenize={tok_ms:.2}ms, fpe={fpe_ms:.2}ms, fake_email={fake_ms:.2}ms, date_shift={shift_ms:.2}ms, total={total_ms:.2}ms"
+        "50k-row benchmark: tokenize={tok_ms:.2}ms, fpe={fpe_ms:.2}ms, fake_email={fake_ms:.2}ms, date_shift={shift_ms:.2}ms, scramble_unkeyed={scramble_ms:.2}ms, total={total_ms:.2}ms"
     );
 }

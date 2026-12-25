@@ -14,6 +14,7 @@ workspace = true
 arrow-array.workspace = true
 arrow-schema.workspace = true
 regex.workspace = true
+regex-syntax.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -162,8 +162,10 @@ import {
 } from '../lib/policyJson';
 import { formatActorName, formatClassificationLabel } from '../lib/presentation';
 import {
+  formatPrivacySummaryVersionLabel,
   hashPolicyPrivacySummaryRequest,
   projectPolicyDefinitionForPrivacySummary,
+  type ResolvedPrivacySummary,
 } from '../lib/privacySummary';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute, PolicyPanel } from '../lib/router';
@@ -1405,6 +1407,7 @@ function PolicyVersionEditor({
   const [debouncedPrivacySummary, setDebouncedPrivacySummary] = useState(() => ({
     scope: privacySummaryImmediateScope,
     request: livePrivacySummaryRequest,
+    hash: livePrivacySummaryHash,
     ready: privacySummaryReady,
   }));
   const privacySummaryTimerRef = useRef<number | null>(null);
@@ -1445,6 +1448,7 @@ function PolicyVersionEditor({
         setDebouncedPrivacySummary({
           scope: privacySummaryImmediateScope,
           request: livePrivacySummaryRequest,
+          hash: livePrivacySummaryHash,
           ready: true,
         });
       }
@@ -1473,6 +1477,7 @@ function PolicyVersionEditor({
       setDebouncedPrivacySummary({
         scope: privacySummaryImmediateScope,
         request: livePrivacySummaryRequest,
+        hash: livePrivacySummaryHash,
         ready: true,
       });
     }, POLICY_DRAFT_SAVE_DEBOUNCE_MS);
@@ -1500,11 +1505,47 @@ function PolicyVersionEditor({
     !isDebouncedPrivacySummaryInSync || isViewingHistory || !dirty
       ? livePrivacySummaryRequest
       : debouncedPrivacySummary.request;
+  const effectivePrivacySummaryHash =
+    !isDebouncedPrivacySummaryInSync || isViewingHistory || !dirty
+      ? livePrivacySummaryHash
+      : debouncedPrivacySummary.hash;
+  const isPrivacySummaryDebouncePending =
+    privacySummaryReady && effectivePrivacySummaryHash !== livePrivacySummaryHash;
 
   const privacySummaryQuery = usePolicyPrivacySummary(policy.id, effectivePrivacySummaryRequest, {
     enabled: privacySummaryReady,
   });
   const privacySummary = privacySummaryQuery.data;
+  const isSyncingCoverage =
+    !privacySummaryReady ||
+    isPrivacySummaryDebouncePending ||
+    privacySummaryQuery.isLoading ||
+    privacySummaryQuery.isFetching ||
+    privacySummaryQuery.isPlaceholderData;
+  const isDraftPrivacySummary = !isViewingHistory && dirty;
+  const privacySummaryVersionLabel = formatPrivacySummaryVersionLabel(
+    viewedVersionNumber,
+    isDraftPrivacySummary,
+  );
+  const resolvedPrivacySummary = useMemo<ResolvedPrivacySummary | null>(() => {
+    if (isSyncingCoverage || !privacySummary) {
+      return null;
+    }
+    return {
+      summary: privacySummary,
+      versionLabel: privacySummaryVersionLabel,
+      isDraft: isDraftPrivacySummary,
+      snapshotId: privacySummary.snapshot_id ?? snapshotId,
+      requestHash: effectivePrivacySummaryHash,
+    };
+  }, [
+    isSyncingCoverage,
+    privacySummary,
+    privacySummaryVersionLabel,
+    isDraftPrivacySummary,
+    snapshotId,
+    effectivePrivacySummaryHash,
+  ]);
 
   const tablePrivacyByRef = useMemo(() => {
     const map = new Map<string, { atRisk: number; atRiskColumns: ReadonlySet<string> }>();
@@ -1755,7 +1796,11 @@ function PolicyVersionEditor({
           return {
             ...col,
             classification: applied.label,
-            ...applyRuleActionChange(col, applied.action, { keyName: applied.key_name }),
+            ...applyRuleActionChange(col, applied.action, {
+              keyName: applied.key_name,
+              environment: policy.environment,
+              classification: applied.label,
+            }),
           };
         });
         for (const applied of tableUpdates) {
@@ -1763,9 +1808,16 @@ function PolicyVersionEditor({
           nextColumns.push({
             column: applied.column_name,
             classification: applied.label,
-            action: applied.action,
             entity_type: tbl.entity_type ?? null,
-            key_name: actionSupportsKeyName(applied.action) ? applied.key_name : null,
+            ...applyRuleActionChange(
+              { key_name: null, transform_params: null, classification: applied.label },
+              applied.action,
+              {
+                keyName: applied.key_name,
+                environment: policy.environment,
+                classification: applied.label,
+              },
+            ),
           });
         }
         return { ...tbl, columns: nextColumns };
@@ -3167,46 +3219,37 @@ function PolicyVersionEditor({
         summary={privacySummary}
         isLoading={privacySummaryQuery.isLoading || !privacySummaryReady}
         isFetching={privacySummaryQuery.isFetching}
+        isSyncingCoverage={isSyncingCoverage}
         error={privacySummaryQuery.error}
         onRetry={() => void privacySummaryQuery.refetch()}
         atRiskOnly={atRiskOnly}
         onToggleAtRiskOnly={() => setAtRiskOnly((v) => !v)}
         onOpenRecommendations={openRecommendationsDrawer}
         onExportCsv={() => {
-          if (!privacySummary) return;
-          const isDraftSummary = !isViewingHistory && dirty;
-          const versionLabel = isDraftSummary
-            ? viewedVersionNumber > 0
-              ? `v${viewedVersionNumber}-draft`
-              : 'draft'
-            : `v${viewedVersionNumber}`;
+          if (!resolvedPrivacySummary) return;
+          const { summary, versionLabel, isDraft } = resolvedPrivacySummary;
           const activeDef = isViewingHistory ? viewedDefinition : dirty ? draft : latestDefinition;
-          const summaryForExport = enrichPrivacySummaryComments(privacySummary, activeDef);
+          const summaryForExport = enrichPrivacySummaryComments(summary, activeDef);
           triggerBlobDownload(
             formatPrivacyReportCsv(summaryForExport, {
               policyName: policy.name,
               versionLabel,
-              isDraft: isDraftSummary,
+              isDraft,
             }),
             `privacy-report-${policy.id.slice(0, 8)}-${versionLabel}.csv`,
             'text/csv; charset=utf-8',
           );
         }}
         onExportJson={() => {
-          if (!privacySummary) return;
-          const isDraftSummary = !isViewingHistory && dirty;
-          const versionLabel = isDraftSummary
-            ? viewedVersionNumber > 0
-              ? `v${viewedVersionNumber}-draft`
-              : 'draft'
-            : `v${viewedVersionNumber}`;
+          if (!resolvedPrivacySummary) return;
+          const { summary, versionLabel, isDraft } = resolvedPrivacySummary;
           const activeDef = isViewingHistory ? viewedDefinition : dirty ? draft : latestDefinition;
-          const summaryForExport = enrichPrivacySummaryComments(privacySummary, activeDef);
+          const summaryForExport = enrichPrivacySummaryComments(summary, activeDef);
           triggerBlobDownload(
             formatPrivacyReportJson(summaryForExport, {
               policyName: policy.name,
               versionLabel,
-              isDraft: isDraftSummary,
+              isDraft,
             }),
             `privacy-report-${policy.id.slice(0, 8)}-${versionLabel}.json`,
             'application/json; charset=utf-8',
@@ -4028,11 +4071,11 @@ function TableRuleEditor({
         return {
           ...col,
           classification: nextClassification,
-          ...applyRuleActionChange(
-            col,
-            bulkAction,
-            trimmedKey ? { keyName: trimmedKey } : undefined,
-          ),
+          ...applyRuleActionChange(col, bulkAction, {
+            ...(trimmedKey ? { keyName: trimmedKey } : {}),
+            environment,
+            classification: nextClassification,
+          }),
         };
       }
       return {
@@ -4069,12 +4112,17 @@ function TableRuleEditor({
           : defaultColumnAction(nextClassification, environment);
       const added: PolicyColumnRule = {
         column: name,
-        action: nextAction,
         classification: nextClassification,
+        ...applyRuleActionChange(
+          { key_name: null, transform_params: null, classification: nextClassification },
+          nextAction,
+          {
+            keyName: trimmedKey || null,
+            environment,
+            classification: nextClassification,
+          },
+        ),
       };
-      if (actionSupportsKeyName(nextAction)) {
-        added.key_name = trimmedKey || null;
-      }
       additions.push(added);
     }
 
@@ -4116,7 +4164,11 @@ function TableRuleEditor({
           ? {
               action: ruleAction,
               transform_params: {
-                regex_rules: defaultRegexRules(),
+                regex_rules: defaultRegexRules({
+                  environment,
+                  classification: rule.columns.find((c) => c.column === effectiveRuleColumn)
+                    ?.classification,
+                }),
                 replace_all: true,
                 on_no_match: 'null',
               },
@@ -5293,15 +5345,19 @@ function AllColumnsRuleEditor({
         bulkAction !== UNCHANGED
           ? bulkAction
           : defaultColumnAction(nextClassification, environment);
-      const added: PolicyColumnRule = {
+      return {
         column: row.name,
-        action: nextAction,
         classification: nextClassification,
+        ...applyRuleActionChange(
+          { key_name: null, transform_params: null, classification: nextClassification },
+          nextAction,
+          {
+            keyName: trimmedKey || null,
+            environment,
+            classification: nextClassification,
+          },
+        ),
       };
-      if (actionSupportsKeyName(nextAction)) {
-        added.key_name = trimmedKey || null;
-      }
-      return added;
     };
 
     const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] => {
@@ -5322,11 +5378,11 @@ function AllColumnsRuleEditor({
             return {
               ...col,
               classification: nextClassification,
-              ...applyRuleActionChange(
-                col,
-                bulkAction,
-                trimmedKey ? { keyName: trimmedKey } : undefined,
-              ),
+              ...applyRuleActionChange(col, bulkAction, {
+                ...(trimmedKey ? { keyName: trimmedKey } : {}),
+                environment,
+                classification: nextClassification,
+              }),
             };
           }
           return {

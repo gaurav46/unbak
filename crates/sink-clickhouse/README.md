@@ -22,9 +22,11 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   `2`) bounded HTTP `INSERT` requests in a `tokio::task::JoinSet`, tags each flushed payload with a
   deterministic `insert_deduplication_token=<partition_id>-<flush_idx>`, and commits once per run
   with atomic `EXCHANGE TABLES` followed by staging cleanup.
-- **Post-Commit SQL (`sink.rs`):** `ClickHouseSink::execute_post_commit_sql` splits multi-statement
-  post-job SQL scripts and executes each statement sequentially against ClickHouse under
-  `request.timeout` while observing `ctx.cancel()`, returning a value-free `PostCommitSqlOutcome`.
+- **Post-Commit SQL (`sink.rs`):** `ClickHouseSink::execute_post_commit_sql` is disabled by default
+  and rejects execution unless `ClickHouseConfig::post_commit_sql_enabled` is `true`. When enabled,
+  it splits multi-statement post-job SQL scripts and executes each statement sequentially against
+  ClickHouse under `request.timeout` while observing `ctx.cancel()`, returning a value-free
+  `PostCommitSqlOutcome`.
 
 ## Invariants
 
@@ -51,8 +53,14 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   headers per request with HTTP redirects disabled (`Policy::none()`), and never placed in URLs or
   logs. HTTP error handling logs only status codes and ClickHouse `X-ClickHouse-Exception-Code`
   headers — never raw response bodies that could quote row values.
-- **Least privilege:** `ClickHouseConfig` separates `insert_credentials` (used by `write`) from
-  `commit_credentials` (used by `prepare`, `commit`, `abort`, and `execute_post_commit_sql`).
+- **Least privilege:** `ClickHouseConfig` separates `insert_credentials` (used by `write`),
+  `commit_credentials` (used by `prepare`, `commit`, and `abort`, falling back to
+  `insert_credentials` when unset), and `post_commit_credentials` (used by
+  `execute_post_commit_sql`). When `insert_credentials` or `commit_credentials` is configured,
+  `execute_post_commit_sql` rejects fallback to `commit_credentials` or `insert_credentials` unless
+  `allow_commit_credentials_for_post_commit_sql` is explicitly `true` (default `false`); when no
+  credentials are configured at all, `credentials_for` returns `Ok(None)` for unauthenticated
+  ClickHouse endpoints.
 - **Idempotent retries:** deterministic flush boundaries and dedup tokens
   (`<partition_id>-<flush_idx>`) paired with `non_replicated_deduplication_window` prevent
   duplicates on retry.

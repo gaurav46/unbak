@@ -40,6 +40,7 @@ import {
   type SubsetPreviewStep,
   type SubsetTableSummary,
 } from '../lib/subsetGraph';
+import { filterDagNodes, layoutSubsetGraph } from '../lib/subsetGraphLayout';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { Checkbox, ClearableTextInput, FieldError, Select, TextInput } from './FormControls';
@@ -287,15 +288,17 @@ const WaveStepRow = memo(function WaveStepRow({
 
 interface SubsetVolumeTableRowProps {
   row: FormattedTableRow;
+  rowIndex: number;
   hasEstimateError: boolean;
 }
 
 const SubsetVolumeTableRow = memo(function SubsetVolumeTableRow({
   row,
+  rowIndex,
   hasEstimateError,
 }: SubsetVolumeTableRowProps) {
   return (
-    <tr className="hover:bg-slate-50/60">
+    <tr aria-rowindex={rowIndex + 2} className="hover:bg-slate-50/60">
       <td className="px-3 py-2 font-mono font-medium text-slate-900">{row.table_ref}</td>
       <td className="px-2.5 py-2 font-mono tabular-nums text-slate-600">
         Wave {row.wave_index + 1}
@@ -332,6 +335,7 @@ interface SubsetVolumeTableProps {
   sortField: TableSortField;
   sortDir: SortDirection;
   onSort: (field: TableSortField) => void;
+  onClearFilters: () => void;
 }
 
 function SubsetVolumeTable({
@@ -340,6 +344,7 @@ function SubsetVolumeTable({
   sortField,
   sortDir,
   onSort,
+  onClearFilters,
 }: SubsetVolumeTableProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
 
@@ -396,9 +401,15 @@ function SubsetVolumeTable({
       scrollPaddingTop={TABLE_HEADER_HEIGHT_PX}
       className="max-h-[420px] rounded-md border border-slate-200 bg-white"
     >
-      <table className="w-full border-collapse text-left text-xs">
+      <table
+        aria-rowcount={rows.length === 0 ? 2 : rows.length + 1}
+        className="w-full border-collapse text-left text-xs"
+      >
         <thead className="sticky top-0 z-10">
-          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
+          <tr
+            aria-rowindex={1}
+            className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600"
+          >
             <th scope="col" aria-sort={ariaSortFor('table')} className="px-3 py-2">
               <button
                 type="button"
@@ -489,9 +500,18 @@ function SubsetVolumeTable({
         </thead>
         <tbody className="divide-y divide-slate-100">
           {rows.length === 0 ? (
-            <tr>
+            <tr aria-rowindex={2}>
               <td colSpan={8} className="px-3 py-6 text-center text-xs text-slate-600">
-                No tables match the active filter.
+                <div className="space-y-2">
+                  <p>No tables match the active filter.</p>
+                  <button
+                    type="button"
+                    onClick={onClearFilters}
+                    className="min-h-6 px-2 py-1 font-medium text-indigo-700 hover:underline"
+                  >
+                    Clear filters
+                  </button>
+                </div>
               </td>
             </tr>
           ) : (
@@ -508,6 +528,7 @@ function SubsetVolumeTable({
                   <SubsetVolumeTableRow
                     key={row.table_ref}
                     row={row}
+                    rowIndex={virtualRow.index}
                     hasEstimateError={hasEstimateError}
                   />
                 );
@@ -605,7 +626,9 @@ function CascadePreviewBody({
     height: 320,
   });
 
+  const cycleViewHintId = useId();
   const hasCycle = !preview.valid && Boolean(preview.cycle && preview.cycle.length > 0);
+  const activeViewMode: CascadeViewMode = hasCycle ? 'graph' : viewMode;
   const hasEstimateError = Boolean(isEstimateError || estimateError);
   const isShowingPreviousEstimate = isEstimating && isEstimatePlaceholderData;
 
@@ -617,7 +640,7 @@ function CascadePreviewBody({
     return map;
   }, [estimate]);
 
-  const { roleCounts, totalTableCount, allTableRefs } = useMemo(() => {
+  const { roleCounts, totalTableCount } = useMemo(() => {
     const counts: Record<SubsetPreviewRole, number> = {
       root: 0,
       downstream: 0,
@@ -626,15 +649,20 @@ function CascadePreviewBody({
       truncate: 0,
       preserve_destination: 0,
     };
-    const refs: string[] = [];
+    let count = 0;
     for (const wave of preview.waves) {
       for (const step of wave.steps) {
         counts[step.role] += 1;
-        refs.push(step.table);
+        count += 1;
       }
     }
-    return { roleCounts: counts, totalTableCount: refs.length, allTableRefs: refs };
+    return { roleCounts: counts, totalTableCount: count };
   }, [preview.waves]);
+
+  const dagLayout = useMemo(
+    () => (preview.valid && viewMode === 'graph' ? layoutSubsetGraph(preview) : null),
+    [preview, viewMode],
+  );
 
   const debouncedSearchQuery = useDebouncedValue(searchQuery, {
     delayMs: SEARCH_FILTER_DEBOUNCE_MS,
@@ -642,6 +670,10 @@ function CascadePreviewBody({
   });
   const normalizedLiveSearch = searchQuery.trim().toLowerCase();
   const normalizedSearch = debouncedSearchQuery.trim().toLowerCase();
+  const hasActiveFilter = activeRoleFilter !== null || normalizedSearch.length > 0;
+  const activeRoleFilterLabel = activeRoleFilter
+    ? ROLE_FILTER_OPTIONS.find((opt) => opt.role === activeRoleFilter)?.label
+    : undefined;
 
   const handleZoomIn = () => {
     setZoom((z) => Math.min(ZOOM_MAX, Number((z + ZOOM_STEP).toFixed(2))));
@@ -675,17 +707,22 @@ function CascadePreviewBody({
   );
 
   const handleSearchKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === 'Enter' && normalizedLiveSearch.length > 0 && viewMode === 'graph') {
-      const match = allTableRefs.find((ref) => ref.toLowerCase().includes(normalizedLiveSearch));
+    if (
+      e.key === 'Enter' &&
+      normalizedLiveSearch.length > 0 &&
+      activeViewMode === 'graph' &&
+      dagLayout
+    ) {
+      const match = filterDagNodes(dagLayout.nodes, activeRoleFilter, normalizedLiveSearch)[0];
       if (match) {
         e.preventDefault();
-        setSelectedTable(match);
+        setSelectedTable(match.id);
       }
     }
   };
 
   const tableRows = useMemo<FormattedTableRow[]>(() => {
-    if (viewMode !== 'table') {
+    if (activeViewMode !== 'table') {
       return [];
     }
     const rows: FormattedTableRow[] = [];
@@ -764,10 +801,10 @@ function CascadePreviewBody({
       return cmp !== 0 ? cmp : a.table_ref.localeCompare(b.table_ref);
     });
     return rows;
-  }, [viewMode, preview.waves, estimateByTable, sortField, sortDir]);
+  }, [activeViewMode, preview.waves, estimateByTable, sortField, sortDir]);
 
   const filteredTableRows = useMemo(() => {
-    if (viewMode !== 'table') {
+    if (activeViewMode !== 'table') {
       return [];
     }
     if (activeRoleFilter === null && normalizedSearch.length === 0) {
@@ -780,10 +817,10 @@ function CascadePreviewBody({
       }
       return true;
     });
-  }, [viewMode, tableRows, activeRoleFilter, normalizedSearch]);
+  }, [activeViewMode, tableRows, activeRoleFilter, normalizedSearch]);
 
   const filteredWaves = useMemo(() => {
-    if (viewMode !== 'waves') {
+    if (activeViewMode !== 'waves') {
       return [];
     }
     if (activeRoleFilter === null && normalizedSearch.length === 0) {
@@ -801,15 +838,21 @@ function CascadePreviewBody({
         }),
       }))
       .filter((wave) => wave.steps.length > 0);
-  }, [viewMode, preview.waves, activeRoleFilter, normalizedSearch]);
+  }, [activeViewMode, preview.waves, activeRoleFilter, normalizedSearch]);
 
-  const armWavesEmptyClearFocus = useDismissFocusRestore({
-    isVisible: viewMode === 'waves' && filteredWaves.length === 0,
+  const armEmptyClearFocus = useDismissFocusRestore({
+    isVisible: hasActiveFilter,
     returnFocusRef: searchInputRef,
   });
 
+  const handleClearFilters = useCallback(() => {
+    armEmptyClearFocus();
+    setActiveRoleFilter(null);
+    setSearchQuery('');
+  }, [armEmptyClearFocus]);
+
   const flattenedWaveItems = useMemo<FlattenedWaveItem[]>(() => {
-    if (viewMode !== 'waves') {
+    if (activeViewMode !== 'waves') {
       return [];
     }
     const items: FlattenedWaveItem[] = [];
@@ -832,7 +875,7 @@ function CascadePreviewBody({
       }
     }
     return items;
-  }, [viewMode, filteredWaves]);
+  }, [activeViewMode, filteredWaves]);
 
   const estimateWaveItemSize = useCallback(
     (index: number) =>
@@ -904,6 +947,11 @@ function CascadePreviewBody({
                 {provenanceLabel(estimate.provenance)}
               </span>
             )}
+            {hasCycle && (
+              <span id={cycleViewHintId} className="text-[11px] text-slate-600">
+                Resolve cycle to view waves and table
+              </span>
+            )}
             <div
               role="group"
               aria-label="Cascade preview view"
@@ -911,10 +959,14 @@ function CascadePreviewBody({
             >
               <button
                 type="button"
-                aria-pressed={viewMode === 'graph'}
-                onClick={() => setViewMode('graph')}
+                aria-pressed={activeViewMode === 'graph'}
+                onClick={() => {
+                  if (!hasCycle) {
+                    setViewMode('graph');
+                  }
+                }}
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
-                  viewMode === 'graph'
+                  activeViewMode === 'graph'
                     ? 'bg-indigo-50 text-indigo-900'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
@@ -923,25 +975,39 @@ function CascadePreviewBody({
               </button>
               <button
                 type="button"
-                aria-pressed={viewMode === 'waves'}
+                disabled={hasCycle}
+                aria-describedby={hasCycle ? cycleViewHintId : undefined}
+                title={
+                  hasCycle
+                    ? 'Resolve the foreign-key cycle to view execution waves and table estimates.'
+                    : undefined
+                }
+                aria-pressed={activeViewMode === 'waves'}
                 onClick={() => setViewMode('waves')}
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
-                  viewMode === 'waves'
+                  activeViewMode === 'waves'
                     ? 'bg-indigo-50 text-indigo-900'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
+                    : 'text-slate-600 enabled:hover:text-slate-900'
+                } disabled:cursor-not-allowed disabled:opacity-50`}
               >
                 Waves
               </button>
               <button
                 type="button"
-                aria-pressed={viewMode === 'table'}
+                disabled={hasCycle}
+                aria-describedby={hasCycle ? cycleViewHintId : undefined}
+                title={
+                  hasCycle
+                    ? 'Resolve the foreign-key cycle to view execution waves and table estimates.'
+                    : undefined
+                }
+                aria-pressed={activeViewMode === 'table'}
                 onClick={() => setViewMode('table')}
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
-                  viewMode === 'table'
+                  activeViewMode === 'table'
                     ? 'bg-indigo-50 text-indigo-900'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
+                    : 'text-slate-600 enabled:hover:text-slate-900'
+                } disabled:cursor-not-allowed disabled:opacity-50`}
               >
                 Table
               </button>
@@ -983,41 +1049,8 @@ function CascadePreviewBody({
                 })}
               </div>
             )}
-            {editable && preview.cycleEdgeCandidates.length > 0 && (
-              <div className="flex flex-wrap gap-1.5 pl-6">
-                {preview.cycleEdgeCandidates.map((cand, index) =>
-                  cand.origin === 'virtual' ? (
-                    <button
-                      key={`virtual:${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
-                      ref={index === 0 ? firstCycleBreakBtnRef : undefined}
-                      type="button"
-                      onClick={() => onRemoveVirtualFkByName(cand.constraintName)}
-                      className="rounded-full border border-violet-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-violet-800 hover:bg-violet-100"
-                    >
-                      Remove virtual FK: {cand.fromSchema}.{cand.fromTable} ({cand.constraintName})
-                    </button>
-                  ) : (
-                    <button
-                      key={`physical:${cand.fromSchema}.${cand.fromTable}:${cand.constraintName}`}
-                      ref={index === 0 ? firstCycleBreakBtnRef : undefined}
-                      type="button"
-                      onClick={() =>
-                        onAddCycleBreak({
-                          from_schema: cand.fromSchema,
-                          from_table: cand.fromTable,
-                          constraint_name: cand.constraintName,
-                        })
-                      }
-                      className="rounded-full border border-rose-300 bg-white px-2.5 py-0.5 font-mono text-[11px] font-medium text-rose-800 hover:bg-rose-100"
-                    >
-                      Break edge: {cand.fromSchema}.{cand.fromTable} ({cand.constraintName})
-                    </button>
-                  ),
-                )}
-              </div>
-            )}
           </div>
-          {hasCycle && viewMode === 'graph' && (
+          {hasCycle && (
             <div className="space-y-2">
               <div className="flex justify-end">
                 <div className="inline-flex items-center rounded-lg border border-slate-200 bg-white divide-x divide-slate-200">
@@ -1063,6 +1096,7 @@ function CascadePreviewBody({
                 viewportRef={graphViewportRef}
                 onLayoutSizeChange={handleLayoutSizeChange}
                 editable={editable}
+                firstCycleBreakBtnRef={firstCycleBreakBtnRef}
                 onAddCycleBreak={onAddCycleBreak}
                 onRemoveVirtualFkByName={onRemoveVirtualFkByName}
                 roleBadgeClass={roleBadgeClass}
@@ -1198,16 +1232,20 @@ function CascadePreviewBody({
                 {ROLE_FILTER_OPTIONS.map(({ role, label }) => {
                   const count = roleCounts[role];
                   const isActive = activeRoleFilter === role;
+                  const isDisabled = !isActive && count === 0;
                   return (
                     <button
                       key={role}
                       type="button"
                       aria-pressed={isActive}
+                      disabled={isDisabled}
                       onClick={() => setActiveRoleFilter((prev) => (prev === role ? null : role))}
                       className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                         isActive
                           ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-semibold'
-                          : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                          : isDisabled
+                            ? 'border-slate-200 bg-slate-50 text-slate-400 opacity-60 cursor-not-allowed'
+                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
                       }`}
                     >
                       {`${label} (${count})`}
@@ -1232,7 +1270,7 @@ function CascadePreviewBody({
                   className="h-8 rounded-lg pr-2.5 text-xs [&::-webkit-search-cancel-button]:appearance-none"
                 />
 
-                {viewMode === 'graph' && (
+                {activeViewMode === 'graph' && (
                   <div className="inline-flex items-center rounded-lg border border-slate-300 bg-white divide-x divide-slate-200">
                     <button
                       type="button"
@@ -1269,14 +1307,17 @@ function CascadePreviewBody({
             </div>
           )}
 
-          {viewMode === 'graph' ? (
+          {activeViewMode === 'graph' ? (
             <SubsetCascadeGraph
               preview={preview}
+              dagLayout={dagLayout}
               estimateByTable={estimateByTable}
               activeRoleFilter={activeRoleFilter}
+              roleFilterLabel={activeRoleFilterLabel}
               searchQuery={debouncedSearchQuery}
               selectedTable={selectedTable}
               onSelectTable={setSelectedTable}
+              onClearFilters={handleClearFilters}
               zoom={zoom}
               viewportRef={graphViewportRef}
               onLayoutSizeChange={handleLayoutSizeChange}
@@ -1288,17 +1329,13 @@ function CascadePreviewBody({
               formatTableRowFlow={formatTableRowFlow}
               formatTableByteFlow={formatTableByteFlow}
             />
-          ) : viewMode === 'waves' ? (
+          ) : activeViewMode === 'waves' ? (
             flattenedWaveItems.length === 0 ? (
               <div className="rounded-md border border-slate-200 bg-white px-4 py-6 text-center text-xs text-slate-600 space-y-2">
                 <p>No tables match the active filter.</p>
                 <button
                   type="button"
-                  onClick={() => {
-                    armWavesEmptyClearFocus();
-                    setActiveRoleFilter(null);
-                    setSearchQuery('');
-                  }}
+                  onClick={handleClearFilters}
                   className="min-h-6 px-2 py-1 font-medium text-indigo-700 hover:underline"
                 >
                   Clear filters
@@ -1325,6 +1362,7 @@ function CascadePreviewBody({
               sortField={sortField}
               sortDir={sortDir}
               onSort={handleSort}
+              onClearFilters={handleClearFilters}
             />
           )}
         </>
@@ -1593,7 +1631,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
     if (
       samplePercentDrafts &&
       samplePercentDrafts.source === subsetting &&
-      Object.prototype.hasOwnProperty.call(samplePercentDrafts.values, idx)
+      Object.hasOwn(samplePercentDrafts.values, idx)
     ) {
       return samplePercentDrafts.values[idx]!;
     }

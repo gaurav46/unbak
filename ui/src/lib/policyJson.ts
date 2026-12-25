@@ -922,10 +922,6 @@ class ForbiddenPolicyJsonKeyError extends Error {
   }
 }
 
-function hasOwn(obj: Record<string, unknown>, key: string): boolean {
-  return Object.prototype.hasOwnProperty.call(obj, key);
-}
-
 /**
  * Parse and validate an imported policy JSON string.
  * Accepts either a full `PolicyExport` bundle (`{ version: { definition: { tables } } }`)
@@ -967,8 +963,8 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
   }
 
   let definitionCandidate: unknown;
-  if (hasOwn(parsed, 'version')) {
-    if (!isRecord(parsed.version) || !hasOwn(parsed.version, 'definition')) {
+  if (Object.hasOwn(parsed, 'version')) {
+    if (!isRecord(parsed.version) || !Object.hasOwn(parsed.version, 'definition')) {
       return {
         ok: false,
         error: 'PolicyExport JSON is missing a valid version.definition object.',
@@ -981,7 +977,7 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
       };
     }
     definitionCandidate = parsed.version.definition;
-  } else if (hasOwn(parsed, 'tables')) {
+  } else if (Object.hasOwn(parsed, 'tables')) {
     definitionCandidate = parsed;
   } else {
     return {
@@ -1019,12 +1015,12 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
     if (!isRecord(rawSub)) {
       return { ok: false, error: 'Invalid subsetting configuration: expected an object or null.' };
     }
-    const hasTargets = hasOwn(rawSub, 'targets') && rawSub.targets !== undefined;
+    const hasTargets = Object.hasOwn(rawSub, 'targets') && rawSub.targets !== undefined;
     const hasLegacy =
-      hasOwn(rawSub, 'target_schema') ||
-      hasOwn(rawSub, 'target_table') ||
-      hasOwn(rawSub, 'sample_percent') ||
-      hasOwn(rawSub, 'root_predicate');
+      Object.hasOwn(rawSub, 'target_schema') ||
+      Object.hasOwn(rawSub, 'target_table') ||
+      Object.hasOwn(rawSub, 'sample_percent') ||
+      Object.hasOwn(rawSub, 'root_predicate');
     if (hasTargets && hasLegacy) {
       return {
         ok: false,

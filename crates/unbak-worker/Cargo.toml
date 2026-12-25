@@ -50,6 +50,7 @@ arrow-ipc.workspace = true
 async-trait.workspace = true
 axum.workspace = true
 sink-clickhouse.workspace = true
+source-mssql-bak = { workspace = true, features = ["test-support"] }
 source-postgres.workspace = true
 unbak-deid.workspace = true
 unbak-server = { workspace = true, features = ["test-support"] }
