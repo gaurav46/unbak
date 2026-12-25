@@ -51,6 +51,12 @@ struct BatchDeidStats {
     exclusion_filtered_batches: usize,
     exclude_predicate_binds: usize,
     conditional_predicate_binds: usize,
+    schema_binds: usize,
+}
+
+struct BoundSchemaCache {
+    schema: SchemaRef,
+    output_column_indices: Vec<Option<usize>>,
 }
 
 struct BoundPredicateCache {
@@ -141,6 +147,7 @@ pub struct DeidTransform {
     base_regex_mask: Vec<Option<CompiledRegexMaskPlan>>,
     conditional_regex_mask: Vec<Option<CompiledRegexMaskPlan>>,
     conditional_rules_by_column: Vec<Vec<usize>>,
+    bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
     bound_excludes: RwLock<Option<Arc<BoundPredicateCache>>>,
     bound_conditionals: RwLock<Option<Arc<BoundPredicateCache>>>,
     entity_links: Option<EntityLinkMap>,
@@ -232,6 +239,7 @@ impl DeidTransform {
             base_regex_mask,
             conditional_regex_mask,
             conditional_rules_by_column,
+            bound_schema: RwLock::new(None),
             bound_excludes: RwLock::new(None),
             bound_conditionals: RwLock::new(None),
             entity_links: None,
@@ -282,18 +290,25 @@ impl DeidTransform {
         batch: &RecordBatch,
         #[cfg(test)] stats_out: Option<&mut BatchDeidStats>,
     ) -> Result<RecordBatch> {
-        let schema_index = index_schema_fields(batch.schema_ref().as_ref());
-        self.validate_input_schema_with_index(&schema_index)?;
+        #[cfg(test)]
+        let mut exclusion_stats = BatchDeidStats::default();
+
+        let bound_schema = self.bind_input_schema(
+            batch.schema_ref(),
+            #[cfg(test)]
+            Some(&mut exclusion_stats.schema_binds),
+        )?;
 
         if matches!(
             self.plan.mode,
             TableMode::Truncate | TableMode::PreserveDestination
         ) {
+            #[cfg(test)]
+            if let Some(slot) = stats_out {
+                *slot = exclusion_stats;
+            }
             return Ok(RecordBatch::new_empty(Arc::clone(&self.output_schema)));
         }
-
-        #[cfg(test)]
-        let mut exclusion_stats = BatchDeidStats::default();
 
         // 1. Apply row exclusions (`ExcludeWhen`).
         let filtered = self.apply_exclusions(
@@ -339,9 +354,11 @@ impl DeidTransform {
         let mut out_arrays: Vec<ArrayRef> = Vec::with_capacity(self.plan.output_columns.len());
         let mut active_overrides = Vec::new();
         for (col_idx, col_plan) in self.plan.output_columns.iter().enumerate() {
-            let input_idx = schema_index
-                .get(col_plan.name.as_str())
+            let input_idx = bound_schema
+                .output_column_indices
+                .get(col_idx)
                 .copied()
+                .flatten()
                 .ok_or_else(|| DeidError::MissingColumn {
                     column: col_plan.name.clone(),
                 })?;
@@ -503,9 +520,55 @@ impl DeidTransform {
         Ok(out)
     }
 
+    fn bind_input_schema(
+        &self,
+        schema: &SchemaRef,
+        #[cfg(test)] bind_counter: Option<&mut usize>,
+    ) -> Result<Arc<BoundSchemaCache>> {
+        {
+            let guard = self
+                .bound_schema
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && (Arc::ptr_eq(&cached.schema, schema)
+                    || cached.schema.as_ref() == schema.as_ref())
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
+
+        let schema_index = index_schema_fields(schema.as_ref());
+        self.validate_input_schema_with_index(&schema_index)?;
+        let output_column_indices = self
+            .plan
+            .output_columns
+            .iter()
+            .map(|col_plan| schema_index.get(col_plan.name.as_str()).copied())
+            .collect();
+        #[cfg(test)]
+        if let Some(counter) = bind_counter {
+            *counter += 1;
+        }
+        let entry = Arc::new(BoundSchemaCache {
+            schema: Arc::clone(schema),
+            output_column_indices,
+        });
+        let mut guard = self
+            .bound_schema
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(Arc::clone(&entry));
+        Ok(entry)
+    }
+
     fn validate_input_schema(&self, input: &SchemaRef) -> Result<()> {
-        let schema_index = index_schema_fields(input.as_ref());
-        self.validate_input_schema_with_index(&schema_index)
+        let _ = self.bind_input_schema(
+            input,
+            #[cfg(test)]
+            None,
+        )?;
+        Ok(())
     }
 
     fn validate_input_schema_with_index(&self, schema_index: &HashMap<&str, usize>) -> Result<()> {
@@ -536,8 +599,7 @@ impl DeidTransform {
             &mut stats.exclude_predicate_binds,
         )?;
         let n = batch.num_rows();
-        let mut keep: Option<Vec<bool>> = None;
-        let mut remaining_kept = n;
+        let mut combined_excluded = None;
         let mut all_excluded = false;
 
         for pred in &bound_excludes.predicates {
@@ -551,21 +613,22 @@ impl DeidTransform {
             }
             if excluded_count == n {
                 all_excluded = true;
-                remaining_kept = 0;
-                keep = None;
+                combined_excluded = None;
                 continue;
             }
 
-            let keep_vec = keep.get_or_insert_with(|| vec![true; n]);
-            for (row_idx, slot) in keep_vec.iter_mut().enumerate() {
-                if *slot && excluded.value(row_idx) {
-                    *slot = false;
-                    remaining_kept -= 1;
+            match combined_excluded.take() {
+                None => {
+                    combined_excluded = Some(excluded.values().clone());
                 }
-            }
-            if remaining_kept == 0 {
-                all_excluded = true;
-                keep = None;
+                Some(prev) => {
+                    let merged = &prev | excluded.values();
+                    if merged.count_set_bits() == n {
+                        all_excluded = true;
+                    } else {
+                        combined_excluded = Some(merged);
+                    }
+                }
             }
         }
 
@@ -577,7 +640,7 @@ impl DeidTransform {
             return Ok(RecordBatch::new_empty(batch.schema()));
         }
 
-        let Some(keep_vec) = keep else {
+        let Some(excluded_buf) = combined_excluded else {
             #[cfg(test)]
             {
                 stats.exclusion_skipped_zero_match += 1;
@@ -589,7 +652,7 @@ impl DeidTransform {
         {
             stats.exclusion_filtered_batches += 1;
         }
-        let keep_mask = BooleanArray::from(keep_vec);
+        let keep_mask = BooleanArray::new(!&excluded_buf, None);
         filter_record_batch(batch, &keep_mask)
             .map_err(|err| DeidError::arrow("exclude_when_filter", &err))
     }
@@ -3273,6 +3336,7 @@ mod tests {
         let batch1 = exclusion_test_batch();
         let (out1, stats1) = xform.apply_inner_with_stats(&batch1).expect("batch 1");
         assert_eq!(out1.num_rows(), 3);
+        assert_eq!(stats1.schema_binds, 1);
         assert_eq!(stats1.exclude_predicate_binds, 1);
         assert_eq!(stats1.conditional_predicate_binds, 1);
 
@@ -3288,6 +3352,7 @@ mod tests {
         .expect("batch 2");
         let (out2, stats2) = xform.apply_inner_with_stats(&batch2).expect("batch 2");
         assert_eq!(out2.num_rows(), 2);
+        assert_eq!(stats2.schema_binds, 0);
         assert_eq!(stats2.exclude_predicate_binds, 0);
         assert_eq!(stats2.conditional_predicate_binds, 0);
 
@@ -3308,11 +3373,43 @@ mod tests {
         .expect("batch 3");
         let (out3, stats3) = xform.apply_inner_with_stats(&batch3).expect("batch 3");
         assert_eq!(out3.num_rows(), 1);
+        assert_eq!(stats3.schema_binds, 1);
         assert_eq!(stats3.exclude_predicate_binds, 1);
         assert_eq!(stats3.conditional_predicate_binds, 1);
 
         let (_out4, stats4) = xform.apply_inner_with_stats(&batch3).expect("batch 4");
+        assert_eq!(stats4.schema_binds, 0);
         assert_eq!(stats4.exclude_predicate_binds, 0);
         assert_eq!(stats4.conditional_predicate_binds, 0);
+    }
+
+    #[tokio::test]
+    async fn output_schema_warms_schema_cache_and_rejects_invalid_schema_without_caching() {
+        let batch = exclusion_test_batch();
+        let xform = build_exclusion_transform(vec!["status = 'deleted'"]).await;
+
+        let invalid_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("status", DataType::Utf8, true),
+        ]));
+        assert!(
+            xform.output_schema(&invalid_schema).is_err(),
+            "missing projected column must fail validation"
+        );
+
+        // Warming via Transform::output_schema populates bound_schema for subsequent batches.
+        let out_schema = xform
+            .output_schema(batch.schema_ref())
+            .expect("valid schema");
+        assert_eq!(out_schema.fields().len(), 3);
+
+        let (out1, stats1) = xform.apply_inner_with_stats(&batch).expect("batch 1");
+        assert_eq!(out1.num_rows(), 3);
+        assert_eq!(stats1.schema_binds, 0);
+
+        // A later invalid schema must fail and leave the valid cached entry intact.
+        assert!(xform.output_schema(&invalid_schema).is_err());
+        let (_out2, stats2) = xform.apply_inner_with_stats(&batch).expect("batch 2");
+        assert_eq!(stats2.schema_binds, 0);
     }
 }

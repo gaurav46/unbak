@@ -3,7 +3,7 @@
 //! - Both integer (`Int64`) and string (`Utf8`) entity keys
 //! - Partial redaction (`Redact`), HIPAA Safe Harbor ZIP3 generalization, fakes, and tokenization
 //! - Sparse, zero-match, and full-match `ConditionalColumn` overrides
-//! - Zero-match `ExcludeWhen` row exclusions
+//! - Zero-match and partial-match (single & multi-predicate) `ExcludeWhen` row exclusions
 //! - Ordered capture-group `RegexMask` (`replace_all` true/false and `NoMatchFallback::Redact`)
 //!
 //! Run with:
@@ -1353,38 +1353,75 @@ fn main() {
             &batch_i64,
         );
 
-        let keep_policy = PolicySpec {
-            subsetting: None,
-            id: "pol-bench-zero-exclude-keep".to_owned(),
-            version: 1,
-            state: PolicyState::Approved,
-            environment: EnvironmentTag::LowerEnv,
-            tables: vec![TablePolicy {
-                mode: unbak_policy::TableMode::DeIdentify,
-                table: meta_i64.id.clone(),
-                columns: meta_i64
-                    .columns
-                    .iter()
-                    .map(|c| ColumnPolicy::new(&c.name, ColumnRule::Keep))
-                    .collect(),
-                row_rules: zero_exclude_rules,
-                entity_binding: None,
-                extra_entity_keys: BTreeMap::new(),
-            }],
+        let build_keep_exclude_transform = |policy_id: &str, row_rules: Vec<RowRule>| {
+            let policy = PolicySpec {
+                subsetting: None,
+                id: policy_id.to_owned(),
+                version: 1,
+                state: PolicyState::Approved,
+                environment: EnvironmentTag::LowerEnv,
+                tables: vec![TablePolicy {
+                    mode: unbak_policy::TableMode::DeIdentify,
+                    table: meta_i64.id.clone(),
+                    columns: meta_i64
+                        .columns
+                        .iter()
+                        .map(|c| ColumnPolicy::new(&c.name, ColumnRule::Keep))
+                        .collect(),
+                    row_rules,
+                    entity_binding: None,
+                    extra_entity_keys: BTreeMap::new(),
+                }],
+            };
+            let classifications: BTreeMap<String, ClassificationLabel> = meta_i64
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), ClassificationLabel::Public))
+                .collect();
+            let plan = PolicyCompiler::compile(&policy, &meta_i64, &classifications)
+                .expect("compile keep policy");
+            DeidTransform::from_plan(plan, &keys)
         };
-        let keep_classifications: BTreeMap<String, ClassificationLabel> = meta_i64
-            .columns
-            .iter()
-            .map(|c| (c.name.clone(), ClassificationLabel::Public))
-            .collect();
-        let keep_plan = PolicyCompiler::compile(&keep_policy, &meta_i64, &keep_classifications)
-            .expect("compile keep policy");
-        let t_zero_exclude_keep = DeidTransform::from_plan(keep_plan, &keys)
-            .await
-            .expect("build keep transform");
+
+        let t_zero_exclude_keep =
+            build_keep_exclude_transform("pol-bench-zero-exclude-keep", zero_exclude_rules)
+                .await
+                .expect("build keep transform");
         bench_scenario(
             "zero_match_exclude_keep_9cols",
             &t_zero_exclude_keep,
+            &batch_i64,
+        );
+
+        // 3c. Partial-match ExcludeWhen row exclusions (single and multi-predicate).
+        let partial_single_rules = vec![RowRule::ExcludeWhen(
+            RowPredicate::parse("program_flag = 'VIP'").expect("partial single exclude pred"),
+        )];
+        let t_partial_single =
+            build_keep_exclude_transform("pol-bench-partial-single-exclude", partial_single_rules)
+                .await
+                .expect("build partial single exclude transform");
+        bench_scenario(
+            "partial_exclude_single_keep_9cols",
+            &t_partial_single,
+            &batch_i64,
+        );
+
+        let partial_multi_rules = vec![
+            RowRule::ExcludeWhen(
+                RowPredicate::parse("program_flag = 'VIP'").expect("partial multi pred 1"),
+            ),
+            RowRule::ExcludeWhen(
+                RowPredicate::parse("patient_id >= 103000").expect("partial multi pred 2"),
+            ),
+        ];
+        let t_partial_multi =
+            build_keep_exclude_transform("pol-bench-partial-multi-exclude", partial_multi_rules)
+                .await
+                .expect("build partial multi exclude transform");
+        bench_scenario(
+            "partial_exclude_multi_keep_9cols",
+            &t_partial_multi,
             &batch_i64,
         );
 
