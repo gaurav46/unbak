@@ -111,7 +111,12 @@ describe('FormControls', () => {
     );
     const btn = screen.getByRole('button', { name: 'Cancel' });
     expect(btn).toHaveAttribute('type', 'button');
-    expect(btn).toHaveClass('border', 'border-outline');
+    expect(btn).toHaveClass(
+      'border',
+      'border-outline',
+      'aria-disabled:cursor-not-allowed',
+      'aria-disabled:opacity-50',
+    );
 
     rerender(
       <OutlinedButton tone="primary" type="submit" className="rounded-lg px-3 py-1.5 text-xs">

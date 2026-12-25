@@ -316,8 +316,8 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
 
     const tableList = page.getByRole('region', { name: /table allow-list/i });
     await tableList
-      .getByRole('checkbox', { name: /include table registry\.WideClinicalRegistry/i })
-      .check();
+      .getByRole('switch', { name: /include table registry\.WideClinicalRegistry/i })
+      .click();
 
     await expect(page.getByTestId('policy-column-match-count')).toContainText(
       /showing 1,040 matching columns/i,

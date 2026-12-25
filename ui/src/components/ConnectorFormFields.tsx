@@ -31,6 +31,7 @@ import {
   TextInput,
 } from './FormControls';
 import { StepStatusIndicator } from './StepStatusIndicator';
+import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { hasPemCertificateBlock } from '../lib/pemValidation';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
@@ -58,8 +59,106 @@ const SSH_TUNNEL_METHODS: readonly { value: SshTunnelMethod; label: string }[] =
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STORAGE_SCHEME_RE = /^(s3|s3a|gs|gcs|az|abfs|abfss|file):\/\//i;
+const AZURE_SCHEME_RE = /^(az|abfs|abfss):\/\//i;
+const S3_SCHEME_RE = /^(s3|s3a):\/\//i;
+const AZURE_ACCOUNT_NAME_RE = /^[a-z0-9]{3,24}$/;
 const HTTP_SCHEME_RE = /^https?:\/\//;
 const SSH_FINGERPRINT_RE = /^SHA256:[A-Za-z0-9+/=]{43,44}$/;
+
+interface ParsedAzureUriInfo {
+  isAzure: boolean;
+  account: string | null;
+  error?: string;
+}
+
+function parseAzureUri(raw: string): ParsedAzureUriInfo {
+  const trimmed = raw.trim();
+  const schemeMatch = AZURE_SCHEME_RE.exec(trimmed);
+  const rawScheme = schemeMatch?.[1];
+  if (!schemeMatch || !rawScheme) {
+    return { isAzure: false, account: null };
+  }
+  const scheme = rawScheme.toLowerCase();
+  const rest = trimmed.slice(schemeMatch[0].length);
+  if (rest.includes('?') || rest.includes('#')) {
+    return {
+      isAzure: true,
+      account: null,
+      error:
+        'Azure URI must not contain query parameters or fragments; store credentials in Secrets instead.',
+    };
+  }
+  const slashIdx = rest.indexOf('/');
+  const authority = slashIdx === -1 ? rest : rest.slice(0, slashIdx);
+  if (!authority) {
+    return {
+      isAzure: true,
+      account: null,
+      error: 'Azure URI is missing a container name.',
+    };
+  }
+  if (authority.includes('@')) {
+    if (scheme === 'az') {
+      return {
+        isAzure: true,
+        account: null,
+        error:
+          'az:// URIs must not contain embedded credentials (@); use abfss://<container>@<account>.dfs.core.windows.net/<prefix> or enter Storage Account Name separately.',
+      };
+    }
+    const firstAt = authority.indexOf('@');
+    const lastAt = authority.lastIndexOf('@');
+    const container = authority.slice(0, firstAt);
+    const hostPart = authority.slice(lastAt + 1);
+    if (firstAt !== lastAt || !container || container.includes(':')) {
+      return {
+        isAzure: true,
+        account: null,
+        error:
+          'Azure URI must not contain embedded credentials; store SAS tokens or keys in Secrets instead.',
+      };
+    }
+    const hostLower = hostPart.toLowerCase();
+    const hostNoPort = hostLower.endsWith(':443') ? hostLower.slice(0, -4) : hostLower;
+    let account: string;
+    if (hostNoPort.endsWith('.dfs.core.windows.net')) {
+      account = hostNoPort.slice(0, -'.dfs.core.windows.net'.length);
+    } else if (hostNoPort.endsWith('.blob.core.windows.net')) {
+      account = hostNoPort.slice(0, -'.blob.core.windows.net'.length);
+    } else {
+      return {
+        isAzure: true,
+        account: null,
+        error:
+          'Azure @-authority host must end with .dfs.core.windows.net or .blob.core.windows.net.',
+      };
+    }
+    if (!AZURE_ACCOUNT_NAME_RE.test(account)) {
+      return {
+        isAzure: true,
+        account: null,
+        error:
+          'Azure storage account in URI authority must be 3 to 24 lowercase letters and numbers (a-z, 0-9).',
+      };
+    }
+    return { isAzure: true, account };
+  }
+  return { isAzure: true, account: null };
+}
+
+function nextAccountNameForUriChange(
+  prevUri: string,
+  nextUri: string,
+  currentAccountName: string,
+): string {
+  const prevParsed = parseAzureUri(prevUri).account;
+  const nextParsed = parseAzureUri(nextUri).account;
+  const trimmed = currentAccountName.trim();
+  if (nextParsed && (!trimmed || trimmed === prevParsed)) {
+    return nextParsed;
+  }
+  return currentAccountName;
+}
 
 function parseSshTunnelMethod(value: unknown): SshTunnelMethod {
   if (typeof value !== 'string') return 'none';
@@ -128,6 +227,7 @@ export interface ConnectionFormState extends SshTunnelFormFields {
   name: string;
   kind: string;
   uri: string;
+  accountName: string;
   databaseFilter: string;
   endpointUrl: string;
   region: string;
@@ -148,6 +248,8 @@ export interface SinkFormState extends SshTunnelFormFields {
   endpoint: string;
   database: string;
   objectStoreUrl: string;
+  accountName: string;
+  region: string;
   namespace: string;
   catalogUri: string;
   endpointUrl: string;
@@ -167,7 +269,14 @@ const SSH_TUNNEL_CONFIG_KEYS = [
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 
 const KNOWN_CONN_KEYS_BY_KIND: Readonly<Record<string, ReadonlySet<string>>> = {
-  'mssql-bak': new Set(['uri', 'database_filter', 'endpoint_url', 'endpoint', 'region']),
+  'mssql-bak': new Set([
+    'uri',
+    'account_name',
+    'database_filter',
+    'endpoint_url',
+    'endpoint',
+    'region',
+  ]),
   postgres: new Set([
     'host',
     'port',
@@ -181,7 +290,15 @@ const KNOWN_CONN_KEYS_BY_KIND: Readonly<Record<string, ReadonlySet<string>>> = {
 
 const KNOWN_SINK_KEYS_BY_KIND: Readonly<Record<string, ReadonlySet<string>>> = {
   clickhouse: new Set(['endpoint', 'url', 'database', ...SSH_TUNNEL_CONFIG_KEYS]),
-  iceberg: new Set(['namespace', 'catalog_uri', 'catalog_url', 'endpoint_url', 'endpoint']),
+  iceberg: new Set([
+    'namespace',
+    'account_name',
+    'region',
+    'catalog_uri',
+    'catalog_url',
+    'endpoint_url',
+    'endpoint',
+  ]),
 };
 
 function getKnownConnKeys(kind: string): ReadonlySet<string> {
@@ -290,6 +407,7 @@ export function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): Conne
     name: '',
     kind,
     uri: '',
+    accountName: '',
     databaseFilter: '',
     endpointUrl: '',
     region: '',
@@ -323,6 +441,7 @@ export function connectionToForm(conn: Connection): ConnectionFormState {
     name: conn.name,
     kind: conn.kind,
     uri: isMssqlBak ? asString(cfg.uri) : '',
+    accountName: isMssqlBak ? asString(cfg.account_name) : '',
     databaseFilter: isMssqlBak ? asString(cfg.database_filter) : '',
     endpointUrl,
     region: isMssqlBak ? asString(cfg.region) : '',
@@ -416,6 +535,7 @@ function validateAndApplySshTunnelConfig(
 export type ConnectionFieldKey =
   | 'name'
   | 'uri'
+  | 'accountName'
   | 'endpointUrl'
   | 'host'
   | 'port'
@@ -474,6 +594,7 @@ function validateCommonConnectorFields<K extends string>(
 export const CONNECTION_FIELD_ID_SUFFIX: Record<ConnectionFieldKey, string> = {
   name: 'name',
   uri: 'uri',
+  accountName: 'account-name',
   endpointUrl: 'endpoint-url',
   host: 'host',
   port: 'port',
@@ -505,6 +626,7 @@ export function validateAndBuildConnectionPayload(
     });
   if (form.kind === 'mssql-bak') {
     const uri = form.uri.trim();
+    const azureInfo = parseAzureUri(uri);
     if (!uri) {
       recordError('uri', 'Backup URI is required for SQL Server backup (.bak) sources.');
     } else {
@@ -519,6 +641,8 @@ export function validateAndBuildConnectionPayload(
           'uri',
           'Backup URI must not contain ".." parent-directory traversal or backslashes.',
         );
+      } else if (azureInfo.error) {
+        recordError('uri', azureInfo.error);
       } else {
         config.uri = uri;
       }
@@ -535,7 +659,28 @@ export function validateAndBuildConnectionPayload(
     } else if (endpointUrl) {
       config.endpoint_url = endpointUrl;
     }
-    if (form.region.trim()) config.region = form.region.trim();
+    if (azureInfo.isAzure) {
+      const accountName = form.accountName.trim();
+      if (azureInfo.account && accountName && accountName.toLowerCase() !== azureInfo.account) {
+        recordError(
+          'accountName',
+          `Storage Account Name (${accountName}) does not match URI authority (${azureInfo.account}).`,
+        );
+      } else if (!endpointUrl && !azureInfo.account && !accountName) {
+        recordError(
+          'accountName',
+          'Storage Account Name is required for Azure URIs unless a custom Endpoint URL or @<account> URI authority is provided.',
+        );
+      } else if (!endpointUrl && accountName && !AZURE_ACCOUNT_NAME_RE.test(accountName)) {
+        recordError(
+          'accountName',
+          'Storage Account Name must be 3 to 24 lowercase letters and numbers (a-z, 0-9).',
+        );
+      } else if (accountName) {
+        config.account_name = accountName;
+      }
+    }
+    if (!azureInfo.isAzure && form.region.trim()) config.region = form.region.trim();
   } else if (form.kind === 'postgres') {
     const host = form.host.trim();
     const database = form.database.trim();
@@ -646,6 +791,8 @@ export function emptySinkForm(kind: string = SINK_KINDS[0].value): SinkFormState
     endpoint: '',
     database: '',
     objectStoreUrl: '',
+    accountName: '',
+    region: '',
     namespace: '',
     catalogUri: '',
     endpointUrl: '',
@@ -686,6 +833,8 @@ export function sinkToForm(sink: SinkRecord): SinkFormState {
     endpoint,
     database: isClickhouse ? asString(cfg.database) : '',
     objectStoreUrl: isIceberg ? (sink.object_store_url ?? '') : '',
+    accountName: isIceberg ? asString(cfg.account_name) : '',
+    region: isIceberg ? asString(cfg.region) : '',
     namespace: isIceberg ? asString(cfg.namespace) : '',
     catalogUri,
     endpointUrl,
@@ -703,6 +852,7 @@ export type SinkFieldKey =
   | 'endpoint'
   | 'database'
   | 'objectStoreUrl'
+  | 'accountName'
   | 'namespace'
   | 'catalogUri'
   | 'endpointUrl'
@@ -717,6 +867,7 @@ export const SINK_FIELD_ID_SUFFIX: Record<SinkFieldKey, string> = {
   endpoint: 'endpoint',
   database: 'database',
   objectStoreUrl: 'object-store-url',
+  accountName: 'account-name',
   namespace: 'namespace',
   catalogUri: 'catalog-uri',
   endpointUrl: 'endpoint-url',
@@ -765,9 +916,12 @@ export function validateAndBuildSinkPayload(
     }
   } else if (form.kind === 'iceberg') {
     const url = form.objectStoreUrl.trim();
+    const azureInfo = parseAzureUri(url);
     const namespace = form.namespace.trim();
     const catalogUri = form.catalogUri.trim();
     const endpointUrl = form.endpointUrl.trim();
+    const accountName = form.accountName.trim();
+    const region = form.region.trim();
     if (!url) {
       recordError('objectStoreUrl', 'Object Store URL is required for Apache Iceberg sinks.');
     } else if (!STORAGE_SCHEME_RE.test(url)) {
@@ -775,6 +929,8 @@ export function validateAndBuildSinkPayload(
         'objectStoreUrl',
         'Object Store URL must use s3://, gs://, az://, abfss://, or file://.',
       );
+    } else if (azureInfo.error) {
+      recordError('objectStoreUrl', azureInfo.error);
     }
     if (!namespace) {
       recordError('namespace', 'Namespace is required for Apache Iceberg sinks.');
@@ -795,16 +951,37 @@ export function validateAndBuildSinkPayload(
     } else if (endpointUrl && !HTTP_SCHEME_RE.test(endpointUrl)) {
       recordError('endpointUrl', 'Endpoint URL must start with http:// or https://.');
     }
+    if (azureInfo.isAzure) {
+      if (azureInfo.account && accountName && accountName.toLowerCase() !== azureInfo.account) {
+        recordError(
+          'accountName',
+          `Storage Account Name (${accountName}) does not match URI authority (${azureInfo.account}).`,
+        );
+      } else if (!endpointUrl && !azureInfo.account && !accountName) {
+        recordError(
+          'accountName',
+          'Storage Account Name is required for Azure URIs unless a custom Endpoint URL or @<account> URI authority is provided.',
+        );
+      } else if (!endpointUrl && accountName && !AZURE_ACCOUNT_NAME_RE.test(accountName)) {
+        recordError(
+          'accountName',
+          'Storage Account Name must be 3 to 24 lowercase letters and numbers (a-z, 0-9).',
+        );
+      }
+    }
     if (
       !fieldErrors.objectStoreUrl &&
       !fieldErrors.namespace &&
       !fieldErrors.catalogUri &&
-      !fieldErrors.endpointUrl
+      !fieldErrors.endpointUrl &&
+      !fieldErrors.accountName
     ) {
       objectStoreUrl = url;
       config.namespace = namespace;
       if (catalogUri) config.catalog_uri = catalogUri;
       if (endpointUrl) config.endpoint_url = endpointUrl;
+      if (azureInfo.isAzure && accountName) config.account_name = accountName;
+      if (S3_SCHEME_RE.test(url) && region) config.region = region;
     }
   }
 
@@ -884,6 +1061,7 @@ function SecretKeyField({
   canReadKeys,
   canManageKeys,
   keys,
+  keysQueryStatus,
   allowedPurposes = ALL_CONNECTOR_SECRET_PURPOSES,
   onCreateSecret,
   label = 'Secret Key',
@@ -898,6 +1076,7 @@ function SecretKeyField({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   allowedPurposes?: readonly string[];
   onCreateSecret?: () => void;
   label?: string;
@@ -923,13 +1102,34 @@ function SecretKeyField({
     const errorId = `${id}-error`;
     const describedBy = [hintId, error ? errorId : undefined].filter(Boolean).join(' ');
     return (
-      <div>
+      <div data-guide-section="permissions">
         <label htmlFor={id} className="block text-xs font-medium text-slate-700">
           {label}
         </label>
-        <div className="mt-1 flex items-center gap-2">
-          <Select
+        <div className="mt-1 flex items-start gap-2">
+          <QueryBackedSelect
             id={id}
+            isLoading={keysQueryStatus?.isLoading}
+            error={keysQueryStatus?.error}
+            isFetching={keysQueryStatus?.isFetching}
+            onRetry={keysQueryStatus?.onRetry}
+            loadingLabel="Loading secrets…"
+            errorTitle="Could not load secrets"
+            stateClassName="flex-1 min-w-0"
+            fallbackContent={
+              value.trim() !== '' ? (
+                <TextInput
+                  id={id}
+                  type="text"
+                  invalid={Boolean(error)}
+                  aria-describedby={describedBy}
+                  value={value}
+                  onChange={(e) => onChange(e.target.value)}
+                  placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+                  className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              ) : undefined
+            }
             invalid={Boolean(error)}
             aria-describedby={describedBy}
             value={value}
@@ -952,7 +1152,7 @@ function SecretKeyField({
               </option>
             )}
             {hasUnknownSelectedKey && <option value={value}>{value}</option>}
-          </Select>
+          </QueryBackedSelect>
           {onCreateSecret && (
             <OutlinedButton
               disabled={!canManageKeys}
@@ -1002,18 +1202,20 @@ function SecretKeyField({
   }
 
   return (
-    <FormField id={id} label={fallbackLabel} error={error} hint={hint}>
-      {(controlProps) => (
-        <TextInput
-          {...controlProps}
-          type="text"
-          value={value}
-          onChange={(e) => onChange(e.target.value)}
-          placeholder="e.g. 00000000-0000-4000-8013-000000000001"
-          className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-        />
-      )}
-    </FormField>
+    <div data-guide-section="permissions">
+      <FormField id={id} label={fallbackLabel} error={error} hint={hint}>
+        {(controlProps) => (
+          <TextInput
+            {...controlProps}
+            type="text"
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+            placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+            className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+          />
+        )}
+      </FormField>
+    </div>
   );
 }
 
@@ -1025,6 +1227,7 @@ function SshTunnelSection({
   canReadKeys,
   canManageKeys,
   keys,
+  keysQueryStatus,
   onCreateSshTunnelSecret,
 }: {
   idPrefix: string;
@@ -1034,6 +1237,7 @@ function SshTunnelSection({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSshTunnelSecret?: () => void;
 }) {
   const isEnabled = value.sshTunnelMethod !== 'none';
@@ -1044,7 +1248,10 @@ function SshTunnelSection({
   const fingerprintHelperId = `${idPrefix}-ssh-tunnel-fingerprint-helper`;
 
   return (
-    <div className="rounded-lg border border-slate-200 bg-white/80 p-3.5 space-y-3">
+    <div
+      data-guide-section="ssh"
+      className="rounded-lg border border-slate-200 bg-white/80 p-3.5 space-y-3"
+    >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-1.5">
           <ShieldCheck className="h-3.5 w-3.5 text-indigo-600 shrink-0" aria-hidden="true" />
@@ -1185,6 +1392,7 @@ function SshTunnelSection({
             canReadKeys={canReadKeys}
             canManageKeys={canManageKeys}
             keys={keys}
+            keysQueryStatus={keysQueryStatus}
             allowedPurposes={['ssh_tunnel_credential']}
             onCreateSecret={onCreateSshTunnelSecret}
             label="SSH Tunnel Secret"
@@ -1273,6 +1481,7 @@ function PostgresTlsPanel({
   canReadKeys,
   canManageKeys,
   keys,
+  keysQueryStatus,
   onChangeCaCertificate,
   onChangeTlsClientSecretId,
   onCreateTlsSecret,
@@ -1286,6 +1495,7 @@ function PostgresTlsPanel({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onChangeCaCertificate: (next: string) => void;
   onChangeTlsClientSecretId: (next: string) => void;
   onCreateTlsSecret?: () => void;
@@ -1321,7 +1531,10 @@ function PostgresTlsPanel({
       .join(' ') || undefined;
 
   return (
-    <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-white p-3.5 space-y-3">
+    <div
+      data-guide-section="tls"
+      className="sm:col-span-2 rounded-lg border border-slate-200 bg-white p-3.5 space-y-3"
+    >
       <div>
         <div className="flex items-center justify-between gap-2">
           <label htmlFor={caId} className="block text-xs font-medium text-slate-700">
@@ -1394,9 +1607,30 @@ function PostgresTlsPanel({
                 <label htmlFor={tlsSecretId} className="block text-xs font-medium text-slate-700">
                   TLS Client Certificate Secret
                 </label>
-                <div className="mt-1 flex items-center gap-2">
-                  <Select
+                <div className="mt-1 flex items-start gap-2">
+                  <QueryBackedSelect
                     id={tlsSecretId}
+                    isLoading={keysQueryStatus?.isLoading}
+                    error={keysQueryStatus?.error}
+                    isFetching={keysQueryStatus?.isFetching}
+                    onRetry={keysQueryStatus?.onRetry}
+                    loadingLabel="Loading TLS certificate secrets…"
+                    errorTitle="Could not load TLS certificate secrets"
+                    stateClassName="flex-1 min-w-0"
+                    fallbackContent={
+                      tlsClientSecretId.trim() !== '' ? (
+                        <TextInput
+                          id={tlsSecretId}
+                          type="text"
+                          invalid={Boolean(tlsClientSecretIdError)}
+                          aria-describedby={tlsSelectDescribedBy}
+                          value={tlsClientSecretId}
+                          onChange={(e) => onChangeTlsClientSecretId(e.target.value)}
+                          placeholder="e.g. 00000000-0000-4000-8013-000000000002"
+                          className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                        />
+                      ) : undefined
+                    }
                     invalid={Boolean(tlsClientSecretIdError)}
                     aria-describedby={tlsSelectDescribedBy}
                     value={tlsClientSecretId}
@@ -1419,7 +1653,7 @@ function PostgresTlsPanel({
                     {hasUnknownSelectedTlsKey && (
                       <option value={tlsClientSecretId}>{tlsClientSecretId}</option>
                     )}
-                  </Select>
+                  </QueryBackedSelect>
                   {onCreateTlsSecret && (
                     <OutlinedButton
                       disabled={!canManageKeys}
@@ -1500,6 +1734,7 @@ function ConnectorTailFields(props: {
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
 }) {
@@ -1614,6 +1849,7 @@ export function ConnectionStructuredFields({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
   onCreateTlsSecret?: () => void;
@@ -1655,93 +1891,167 @@ export function ConnectionStructuredFields({
       </div>
 
       {value.kind === 'mssql-bak' ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <FormField
-            id={`${idPrefix}-uri`}
-            label="Backup URI"
-            error={fieldErrors.uri}
-            hint="Enter a relative path (e.g. sample.bak) or a file:/// URI inside the configured backup directory. Cloud URIs and PostgreSQL discovery are not yet enabled on workers."
-            className="sm:col-span-2"
-          >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                required
-                value={value.uri}
-                onChange={(e) => onChange({ ...value, uri: e.target.value })}
-                placeholder="sample.bak or file:///var/lib/unbak/backups/sample.bak"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              />
-            )}
-          </FormField>
-          <FormField
-            id={`${idPrefix}-database-filter`}
-            label="Database Filter (optional)"
-            className="sm:col-span-2"
-          >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                value={value.databaseFilter}
-                onChange={(e) => onChange({ ...value, databaseFilter: e.target.value })}
-                placeholder="e.g. ClaimsDB"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              />
-            )}
-          </FormField>
-          <div>
-            {value.aliasConflicts?.endpointUrl && (
-              <UrlAliasConflictNotice
-                conflict={value.aliasConflicts.endpointUrl}
-                returnFocusRef={endpointUrlInputRef}
-                onSelectValue={(endpointUrl) =>
-                  onChange({
-                    ...value,
-                    endpointUrl,
-                    aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
-                  })
-                }
-              />
-            )}
-            <FormField
-              id={`${idPrefix}-endpoint-url`}
-              label="Endpoint URL (optional)"
-              error={fieldErrors.endpointUrl}
-            >
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  ref={endpointUrlInputRef}
-                  type="text"
-                  value={value.endpointUrl}
-                  onChange={(e) =>
-                    onChange({
-                      ...value,
-                      endpointUrl: e.target.value,
-                      aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
-                    })
+        (() => {
+          const azureUri = parseAzureUri(value.uri);
+          const azureEndpointPlaceholder = `https://${
+            azureUri.account || value.accountName.trim() || 'prodstorage01'
+          }.blob.core.windows.net`;
+          return (
+            <div data-guide-section="network" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="sm:col-span-2">
+                <FormField
+                  id={`${idPrefix}-uri`}
+                  label="Backup URI"
+                  error={fieldErrors.uri}
+                  hint={
+                    azureUri.account
+                      ? undefined
+                      : 'Enter a relative path (e.g. sample.bak) or a file:/// URI inside the configured backup directory. Cloud URIs and PostgreSQL discovery are not yet enabled on workers.'
                   }
-                  placeholder="https://s3.synthetic.example"
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                />
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      type="text"
+                      required
+                      value={value.uri}
+                      onChange={(e) => {
+                        const nextUri = e.target.value;
+                        onChange({
+                          ...value,
+                          uri: nextUri,
+                          accountName: nextAccountNameForUriChange(
+                            value.uri,
+                            nextUri,
+                            value.accountName,
+                          ),
+                        });
+                      }}
+                      placeholder="sample.bak or file:///var/lib/unbak/backups/sample.bak"
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )}
+                </FormField>
+                {azureUri.account && (
+                  <p className="mt-1.5 text-xs text-emerald-700">
+                    Detected Azure storage account:{' '}
+                    <code className="font-mono font-semibold">{azureUri.account}</code> (from URI
+                    authority).
+                  </p>
+                )}
+              </div>
+              {azureUri.isAzure && (
+                <FormField
+                  id={`${idPrefix}-account-name`}
+                  label="Storage Account Name"
+                  error={fieldErrors.accountName}
+                  hint="Optional when embedded in abfss:// URI; required for az:// without a custom endpoint."
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      type="text"
+                      required={!value.endpointUrl.trim() && !azureUri.account}
+                      value={value.accountName}
+                      onChange={(e) => onChange({ ...value, accountName: e.target.value })}
+                      placeholder={azureUri.account ?? 'prodstorage01'}
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )}
+                </FormField>
               )}
-            </FormField>
-          </div>
-          <FormField id={`${idPrefix}-region`} label="Region (optional)">
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                value={value.region}
-                onChange={(e) => onChange({ ...value, region: e.target.value })}
-                placeholder="us-east-1"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              />
-            )}
-          </FormField>
-        </div>
+              {!azureUri.isAzure && (
+                <FormField
+                  id={`${idPrefix}-database-filter`}
+                  label="Database Filter (optional)"
+                  className="sm:col-span-2"
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      type="text"
+                      value={value.databaseFilter}
+                      onChange={(e) => onChange({ ...value, databaseFilter: e.target.value })}
+                      placeholder="e.g. ClaimsDB"
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )}
+                </FormField>
+              )}
+              <div>
+                {value.aliasConflicts?.endpointUrl && (
+                  <UrlAliasConflictNotice
+                    conflict={value.aliasConflicts.endpointUrl}
+                    returnFocusRef={endpointUrlInputRef}
+                    onSelectValue={(endpointUrl) =>
+                      onChange({
+                        ...value,
+                        endpointUrl,
+                        aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                      })
+                    }
+                  />
+                )}
+                <FormField
+                  id={`${idPrefix}-endpoint-url`}
+                  label="Endpoint URL (optional)"
+                  error={fieldErrors.endpointUrl}
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      ref={endpointUrlInputRef}
+                      type="text"
+                      value={value.endpointUrl}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          endpointUrl: e.target.value,
+                          aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                        })
+                      }
+                      placeholder={
+                        azureUri.isAzure ? azureEndpointPlaceholder : 'https://s3.synthetic.example'
+                      }
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )}
+                </FormField>
+              </div>
+              {azureUri.isAzure ? (
+                <FormField
+                  id={`${idPrefix}-database-filter`}
+                  label="Database Filter (optional)"
+                  className="sm:col-span-2"
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      type="text"
+                      value={value.databaseFilter}
+                      onChange={(e) => onChange({ ...value, databaseFilter: e.target.value })}
+                      placeholder="e.g. ClaimsDB"
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )}
+                </FormField>
+              ) : (
+                <FormField id={`${idPrefix}-region`} label="Region (optional)">
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      type="text"
+                      value={value.region}
+                      onChange={(e) => onChange({ ...value, region: e.target.value })}
+                      placeholder="us-east-1"
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )}
+                </FormField>
+              )}
+            </div>
+          );
+        })()
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <FormField id={`${idPrefix}-host`} label="Host" error={fieldErrors.host}>
@@ -1783,22 +2093,24 @@ export function ConnectionStructuredFields({
               />
             )}
           </FormField>
-          <FormField id={`${idPrefix}-sslmode`} label="SSL Mode">
-            {(controlProps) => (
-              <Select
-                {...controlProps}
-                value={value.sslMode}
-                onChange={(e) => onChange({ ...value, sslMode: e.target.value })}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              >
-                {PG_SSL_MODES.map((mode) => (
-                  <option key={mode} value={mode}>
-                    {mode}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </FormField>
+          <div data-guide-section="tls">
+            <FormField id={`${idPrefix}-sslmode`} label="SSL Mode">
+              {(controlProps) => (
+                <Select
+                  {...controlProps}
+                  value={value.sslMode}
+                  onChange={(e) => onChange({ ...value, sslMode: e.target.value })}
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                >
+                  {PG_SSL_MODES.map((mode) => (
+                    <option key={mode} value={mode}>
+                      {mode}
+                    </option>
+                  ))}
+                </Select>
+              )}
+            </FormField>
+          </div>
           {isPgTlsEnabledSslMode(value.sslMode) ? (
             <PostgresTlsPanel
               idPrefix={idPrefix}
@@ -1810,6 +2122,7 @@ export function ConnectionStructuredFields({
               canReadKeys={tailKeyProps.canReadKeys}
               canManageKeys={tailKeyProps.canManageKeys}
               keys={tailKeyProps.keys}
+              keysQueryStatus={tailKeyProps.keysQueryStatus}
               onChangeCaCertificate={(caCertificate) => onChange({ ...value, caCertificate })}
               onChangeTlsClientSecretId={(tlsClientSecretId) =>
                 onChange({ ...value, tlsClientSecretId })
@@ -1879,6 +2192,7 @@ export function SinkStructuredFields({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
 }) {
@@ -1921,7 +2235,7 @@ export function SinkStructuredFields({
       </div>
 
       {value.kind === 'clickhouse' ? (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div data-guide-section="prerequisites" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
           <div>
             {value.aliasConflicts?.endpoint && (
               <UrlAliasConflictNotice
@@ -1976,115 +2290,183 @@ export function SinkStructuredFields({
           </FormField>
         </div>
       ) : (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-          <FormField
-            id={`${idPrefix}-object-store-url`}
-            label="Object Store URL"
-            error={fieldErrors.objectStoreUrl}
-            className="sm:col-span-2"
-          >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                required
-                value={value.objectStoreUrl}
-                onChange={(e) => onChange({ ...value, objectStoreUrl: e.target.value })}
-                placeholder="s3://synthetic-warehouse/iceberg/"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              />
-            )}
-          </FormField>
-          <FormField id={`${idPrefix}-namespace`} label="Namespace" error={fieldErrors.namespace}>
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                required
-                value={value.namespace}
-                onChange={(e) => onChange({ ...value, namespace: e.target.value })}
-                placeholder="claims_lake"
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              />
-            )}
-          </FormField>
-          <div>
-            {value.aliasConflicts?.catalogUri && (
-              <UrlAliasConflictNotice
-                conflict={value.aliasConflicts.catalogUri}
-                returnFocusRef={icebergCatalogUriInputRef}
-                onSelectValue={(catalogUri) =>
-                  onChange({
-                    ...value,
-                    catalogUri,
-                    aliasConflicts: clearAliasConflict(value.aliasConflicts, 'catalogUri'),
-                  })
-                }
-              />
-            )}
-            <FormField
-              id={`${idPrefix}-catalog-uri`}
-              label="Catalog URI (optional)"
-              error={fieldErrors.catalogUri}
-            >
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  ref={icebergCatalogUriInputRef}
-                  type="text"
-                  value={value.catalogUri}
-                  onChange={(e) =>
-                    onChange({
-                      ...value,
-                      catalogUri: e.target.value,
-                      aliasConflicts: clearAliasConflict(value.aliasConflicts, 'catalogUri'),
-                    })
-                  }
-                  placeholder="https://catalog.synthetic.example"
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                />
+        (() => {
+          const azureUri = parseAzureUri(value.objectStoreUrl);
+          const isS3 = S3_SCHEME_RE.test(value.objectStoreUrl.trim());
+          const azureEndpointPlaceholder = `https://${
+            azureUri.account || value.accountName.trim() || 'prodstorage01'
+          }.blob.core.windows.net`;
+          return (
+            <div data-guide-section="network" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="sm:col-span-2">
+                <FormField
+                  id={`${idPrefix}-object-store-url`}
+                  label="Object Store URL"
+                  error={fieldErrors.objectStoreUrl}
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      type="text"
+                      required
+                      value={value.objectStoreUrl}
+                      onChange={(e) => {
+                        const nextUrl = e.target.value;
+                        onChange({
+                          ...value,
+                          objectStoreUrl: nextUrl,
+                          accountName: nextAccountNameForUriChange(
+                            value.objectStoreUrl,
+                            nextUrl,
+                            value.accountName,
+                          ),
+                        });
+                      }}
+                      placeholder="s3://synthetic-warehouse/iceberg/"
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )}
+                </FormField>
+                {azureUri.account && (
+                  <p className="mt-1.5 text-xs text-emerald-700">
+                    Detected Azure storage account:{' '}
+                    <code className="font-mono font-semibold">{azureUri.account}</code> (from URI
+                    authority).
+                  </p>
+                )}
+              </div>
+              <FormField
+                id={`${idPrefix}-namespace`}
+                label="Namespace"
+                error={fieldErrors.namespace}
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    type="text"
+                    required
+                    value={value.namespace}
+                    onChange={(e) => onChange({ ...value, namespace: e.target.value })}
+                    placeholder="claims_lake"
+                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                  />
+                )}
+              </FormField>
+              <div>
+                {value.aliasConflicts?.catalogUri && (
+                  <UrlAliasConflictNotice
+                    conflict={value.aliasConflicts.catalogUri}
+                    returnFocusRef={icebergCatalogUriInputRef}
+                    onSelectValue={(catalogUri) =>
+                      onChange({
+                        ...value,
+                        catalogUri,
+                        aliasConflicts: clearAliasConflict(value.aliasConflicts, 'catalogUri'),
+                      })
+                    }
+                  />
+                )}
+                <FormField
+                  id={`${idPrefix}-catalog-uri`}
+                  label="Catalog URI (optional)"
+                  error={fieldErrors.catalogUri}
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      ref={icebergCatalogUriInputRef}
+                      type="text"
+                      value={value.catalogUri}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          catalogUri: e.target.value,
+                          aliasConflicts: clearAliasConflict(value.aliasConflicts, 'catalogUri'),
+                        })
+                      }
+                      placeholder="https://catalog.synthetic.example"
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )}
+                </FormField>
+              </div>
+              {azureUri.isAzure && (
+                <FormField
+                  id={`${idPrefix}-account-name`}
+                  label="Storage Account Name"
+                  error={fieldErrors.accountName}
+                  hint="Optional when embedded in abfss:// URI; required for az:// without a custom endpoint."
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      type="text"
+                      required={!value.endpointUrl.trim() && !azureUri.account}
+                      value={value.accountName}
+                      onChange={(e) => onChange({ ...value, accountName: e.target.value })}
+                      placeholder={azureUri.account ?? 'prodstorage01'}
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )}
+                </FormField>
               )}
-            </FormField>
-          </div>
-          <div className="sm:col-span-2">
-            {value.aliasConflicts?.endpointUrl && (
-              <UrlAliasConflictNotice
-                conflict={value.aliasConflicts.endpointUrl}
-                returnFocusRef={icebergEndpointUrlInputRef}
-                onSelectValue={(endpointUrl) =>
-                  onChange({
-                    ...value,
-                    endpointUrl,
-                    aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
-                  })
-                }
-              />
-            )}
-            <FormField
-              id={`${idPrefix}-endpoint-url`}
-              label="Endpoint URL (optional)"
-              error={fieldErrors.endpointUrl}
-            >
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  ref={icebergEndpointUrlInputRef}
-                  type="text"
-                  value={value.endpointUrl}
-                  onChange={(e) =>
-                    onChange({
-                      ...value,
-                      endpointUrl: e.target.value,
-                      aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
-                    })
-                  }
-                  placeholder="https://s3.synthetic.example"
-                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                />
+              <div className={azureUri.isAzure || isS3 ? undefined : 'sm:col-span-2'}>
+                {value.aliasConflicts?.endpointUrl && (
+                  <UrlAliasConflictNotice
+                    conflict={value.aliasConflicts.endpointUrl}
+                    returnFocusRef={icebergEndpointUrlInputRef}
+                    onSelectValue={(endpointUrl) =>
+                      onChange({
+                        ...value,
+                        endpointUrl,
+                        aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                      })
+                    }
+                  />
+                )}
+                <FormField
+                  id={`${idPrefix}-endpoint-url`}
+                  label="Endpoint URL (optional)"
+                  error={fieldErrors.endpointUrl}
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      ref={icebergEndpointUrlInputRef}
+                      type="text"
+                      value={value.endpointUrl}
+                      onChange={(e) =>
+                        onChange({
+                          ...value,
+                          endpointUrl: e.target.value,
+                          aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                        })
+                      }
+                      placeholder={
+                        azureUri.isAzure ? azureEndpointPlaceholder : 'https://s3.synthetic.example'
+                      }
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )}
+                </FormField>
+              </div>
+              {isS3 && (
+                <FormField id={`${idPrefix}-region`} label="Region (optional)">
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      type="text"
+                      value={value.region}
+                      onChange={(e) => onChange({ ...value, region: e.target.value })}
+                      placeholder="us-east-1"
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )}
+                </FormField>
               )}
-            </FormField>
-          </div>
-        </div>
+            </div>
+          );
+        })()
       )}
 
       <ConnectorTailFields

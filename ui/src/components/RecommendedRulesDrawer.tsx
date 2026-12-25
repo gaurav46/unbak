@@ -1,11 +1,12 @@
 import { memo, useCallback, useId, useMemo, useRef, useState } from 'react';
-import { ArrowRight, ChevronDown, ChevronUp, Eye, Lock, Sparkles, X } from 'lucide-react';
+import { ArrowRight, ChevronDown, ChevronUp, Eye, Loader2, Lock, Sparkles, X } from 'lucide-react';
 import { previewPolicyColumns, useKeys } from '../api/hooks';
 import type {
   ClassificationLabel,
   ColumnAction,
   Policy,
   PolicyDefinition,
+  PolicyEnvironment,
   PolicyPrivacySummaryResponse,
   PolicyTableRule,
   PreviewSamplePair,
@@ -15,6 +16,7 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { formatColumnAction } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { actionSupportsKeyName } from '../lib/transformParams';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
@@ -33,6 +35,47 @@ const PROTECTIVE_ACTIONS: readonly ColumnAction[] = [
   'null',
   'drop',
 ];
+
+/**
+ * Mirrors `is_lower_env_action_forbidden` in `crates/unbak-server/src/store.rs`
+ * and `enforce_lower_env_rule` in `crates/unbak-policy/src/compiler.rs`.
+ */
+function isLowerEnvActionForbidden(
+  environment: PolicyEnvironment,
+  label: ClassificationLabel,
+  action: ColumnAction,
+): boolean {
+  if (environment !== 'lower-env') return false;
+  switch (label) {
+    case 'phi.direct':
+    case 'free_text_possible_phi':
+      return action === 'keep' || action === 'cast' || action === 'generalize';
+    case 'secret':
+      return (
+        action === 'keep' || action === 'cast' || action === 'redact' || action === 'generalize'
+      );
+    case 'phi.quasi':
+    case 'pii':
+    case 'confidential':
+    case 'public':
+      return false;
+    default: {
+      const _exhaustive: never = label;
+      return _exhaustive;
+    }
+  }
+}
+
+function resolveSafeRecommendedAction(
+  environment: PolicyEnvironment,
+  label: ClassificationLabel,
+  candidate: ColumnAction,
+): ColumnAction {
+  if (!isLowerEnvActionForbidden(environment, label, candidate)) {
+    return candidate;
+  }
+  return label === 'secret' ? 'drop' : 'tokenize';
+}
 
 const GROUP_HEADER_ESTIMATE_PX = 48;
 const SUBSEQUENT_GROUP_HEADER_ESTIMATE_PX = 64;
@@ -59,6 +102,7 @@ export interface RecommendedRulesDrawerProps {
   canAuthor: boolean;
   editable: boolean;
   canPreview: boolean;
+  isSyncing?: boolean;
   onClose: () => void;
   onApplyRules: (rules: readonly AppliedRecommendedRule[]) => void;
 }
@@ -77,6 +121,7 @@ export function RecommendedRulesDrawer({
   canAuthor,
   editable,
   canPreview,
+  isSyncing = false,
   onClose,
   onApplyRules,
 }: RecommendedRulesDrawerProps) {
@@ -92,6 +137,7 @@ export function RecommendedRulesDrawer({
       canAuthor={canAuthor}
       editable={editable}
       canPreview={canPreview}
+      isSyncing={isSyncing}
       onClose={onClose}
       onApplyRules={onApplyRules}
     />
@@ -122,6 +168,7 @@ type FlattenedRecommendationRow =
 
 interface RecommendationGroupHeaderRowProps {
   group: SensitivityRecommendationGroup;
+  environment: PolicyEnvironment;
   isFirstGroup: boolean;
   isExpanded: boolean;
   hasItems: boolean;
@@ -134,6 +181,7 @@ interface RecommendationGroupHeaderRowProps {
 
 const RecommendationGroupHeaderRow = memo(function RecommendationGroupHeaderRow({
   group,
+  environment,
   isFirstGroup,
   isExpanded,
   hasItems,
@@ -144,6 +192,11 @@ const RecommendationGroupHeaderRow = memo(function RecommendationGroupHeaderRow(
   onToggleExpanded,
 }: RecommendationGroupHeaderRowProps) {
   const showAttachedRows = isExpanded && hasItems;
+  const safeGroupAction = resolveSafeRecommendedAction(
+    environment,
+    group.label,
+    group.recommended_action,
+  );
 
   return (
     <div className={isFirstGroup ? '' : 'pt-4'}>
@@ -173,8 +226,8 @@ const RecommendationGroupHeaderRow = memo(function RecommendationGroupHeaderRow(
         </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {!isExpanded && (
-            <span className="rounded-full bg-slate-200 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-800">
-              {group.recommended_action}
+            <span className="rounded-full bg-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-800">
+              {formatColumnAction(safeGroupAction)}
             </span>
           )}
           <button
@@ -198,6 +251,7 @@ const RecommendationGroupHeaderRow = memo(function RecommendationGroupHeaderRow(
 
 interface RecommendationItemRowProps {
   item: RecommendedColumnRule;
+  environment: PolicyEnvironment;
   rowKey: string;
   isLastInGroup: boolean;
   isChecked: boolean;
@@ -220,6 +274,7 @@ interface RecommendationItemRowProps {
 
 const RecommendationItemRow = memo(function RecommendationItemRow({
   item,
+  environment,
   rowKey,
   isLastInGroup,
   isChecked,
@@ -271,13 +326,17 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
           value={action}
           disabled={disabled}
           onChange={(e) => onActionChange(rowKey, e.target.value as ColumnAction)}
-          className="shrink-0 font-mono text-xs py-1 px-2"
+          className="shrink-0 w-36 text-xs py-1 px-2"
         >
-          {PROTECTIVE_ACTIONS.map((opt) => (
-            <option key={opt} value={opt}>
-              {opt}
-            </option>
-          ))}
+          {PROTECTIVE_ACTIONS.map((opt) => {
+            const blocked = isLowerEnvActionForbidden(environment, item.label, opt);
+            return (
+              <option key={opt} value={opt} disabled={blocked}>
+                {formatColumnAction(opt)}
+                {blocked ? ' (blocked in lower-env)' : ''}
+              </option>
+            );
+          })}
         </Select>
       </div>
 
@@ -393,6 +452,7 @@ function RecommendedRulesDrawerContent({
   canAuthor,
   editable,
   canPreview,
+  isSyncing = false,
   onClose,
   onApplyRules,
 }: Omit<RecommendedRulesDrawerProps, 'open' | 'openKey'>) {
@@ -416,6 +476,14 @@ function RecommendedRulesDrawerContent({
     [summary.recommendation_groups],
   );
 
+  const itemByKey = useMemo(() => {
+    const map = new Map<string, RecommendedColumnRule>();
+    for (const item of allItems) {
+      map.set(itemKey(item), item);
+    }
+    return map;
+  }, [allItems]);
+
   const tableRuleByRef = useMemo(() => {
     const map = new Map<string, PolicyTableRule>();
     for (const table of definition.tables) {
@@ -435,7 +503,15 @@ function RecommendedRulesDrawerContent({
     return map;
   }, [summary.recommendation_groups]);
 
-  // Initialize checked set with all recommended items selected by default.
+  // Initialize checked set with all recommended items selected by default, and reconcile
+  // live coverage updates while preserving explicit user toggles.
+  const [reconciledGroups, setReconciledGroups] = useState(summary.recommendation_groups);
+  const [seenItemKeys, setSeenItemKeys] = useState<Set<string>>(
+    () => new Set(allItems.map((item) => itemKey(item))),
+  );
+  const [seenGroupLabels, setSeenGroupLabels] = useState<Set<ClassificationLabel>>(
+    () => new Set(summary.recommendation_groups.map((g) => g.label)),
+  );
   const [checkedKeys, setCheckedKeys] = useState<Set<string>>(
     () => new Set(allItems.map((item) => itemKey(item))),
   );
@@ -445,6 +521,35 @@ function RecommendedRulesDrawerContent({
     () => new Set(summary.recommendation_groups.map((g) => g.label)),
   );
   const [previews, setPreviews] = useState<Record<string, PreviewEntry>>({});
+
+  if (summary.recommendation_groups !== reconciledGroups) {
+    setReconciledGroups(summary.recommendation_groups);
+    const currentItemKeys = new Set(allItems.map((item) => itemKey(item)));
+    const currentGroupLabels = new Set(summary.recommendation_groups.map((g) => g.label));
+
+    setCheckedKeys((prev) => {
+      const next = new Set<string>();
+      for (const key of currentItemKeys) {
+        if (prev.has(key) || !seenItemKeys.has(key)) {
+          next.add(key);
+        }
+      }
+      return next;
+    });
+
+    setExpandedGroups((prev) => {
+      const next = new Set<ClassificationLabel>();
+      for (const label of currentGroupLabels) {
+        if (prev.has(label) || !seenGroupLabels.has(label)) {
+          next.add(label);
+        }
+      }
+      return next;
+    });
+
+    setSeenItemKeys(currentItemKeys);
+    setSeenGroupLabels(currentGroupLabels);
+  }
 
   const groupSelectionByLabel = useMemo(() => {
     const map = new Map<ClassificationLabel, { allChecked: boolean; someChecked: boolean }>();
@@ -536,10 +641,14 @@ function RecommendedRulesDrawerContent({
 
   const handleActionChange = useCallback(
     (key: string, nextAction: ColumnAction) => {
+      const item = itemByKey.get(key);
+      if (!item || isLowerEnvActionForbidden(policy.environment, item.label, nextAction)) {
+        return;
+      }
       setActionOverrides((prev) => ({ ...prev, [key]: nextAction }));
       clearPreview(key);
     },
-    [clearPreview],
+    [clearPreview, itemByKey, policy.environment],
   );
 
   const handleKeyChange = useCallback(
@@ -637,24 +746,33 @@ function RecommendedRulesDrawerContent({
   );
   const selectedCount = selectedItems.length;
   const totalCount = allItems.length;
-  const canApply = canAuthor && editable && selectedCount > 0;
+  const canApply = canAuthor && editable && !isSyncing && selectedCount > 0;
 
   const handleApply = () => {
     if (!canApply) return;
-    const rules: AppliedRecommendedRule[] = selectedItems.map((item) => {
+    const rules: AppliedRecommendedRule[] = [];
+    for (const item of selectedItems) {
       const key = itemKey(item);
-      const action = actionOverrides[key] ?? item.recommended_action;
+      const action = resolveSafeRecommendedAction(
+        policy.environment,
+        item.label,
+        actionOverrides[key] ?? item.recommended_action,
+      );
+      if (isLowerEnvActionForbidden(policy.environment, item.label, action)) {
+        continue;
+      }
       const rawKey = Object.hasOwn(keyOverrides, key) ? (keyOverrides[key] ?? '') : defaultTokenKey;
       const keyName = actionSupportsKeyName(action) ? rawKey.trim() || null : null;
-      return {
+      rules.push({
         schema_name: item.schema_name,
         table_name: item.table_name,
         column_name: item.column_name,
         label: item.label,
         action,
         key_name: keyName,
-      };
-    });
+      });
+    }
+    if (rules.length === 0) return;
     onApplyRules(rules);
   };
 
@@ -683,6 +801,7 @@ function RecommendedRulesDrawerContent({
         return (
           <RecommendationGroupHeaderRow
             group={row.group}
+            environment={policy.environment}
             isFirstGroup={row.isFirstGroup}
             isExpanded={row.isExpanded}
             hasItems={row.hasItems}
@@ -696,7 +815,11 @@ function RecommendedRulesDrawerContent({
       }
 
       const { item, rowKey, isLastInGroup } = row;
-      const action = actionOverrides[rowKey] ?? item.recommended_action;
+      const action = resolveSafeRecommendedAction(
+        policy.environment,
+        item.label,
+        actionOverrides[rowKey] ?? item.recommended_action,
+      );
       const tokenKey = Object.hasOwn(keyOverrides, rowKey)
         ? (keyOverrides[rowKey] ?? '')
         : defaultTokenKey;
@@ -704,6 +827,7 @@ function RecommendedRulesDrawerContent({
       return (
         <RecommendationItemRow
           item={item}
+          environment={policy.environment}
           rowKey={rowKey}
           isLastInGroup={isLastInGroup}
           isChecked={checkedKeys.has(rowKey)}
@@ -733,6 +857,7 @@ function RecommendedRulesDrawerContent({
       handleKeyChange,
       handleLoadPreview,
       keyOverrides,
+      policy.environment,
       previews,
       toggleGroupChecked,
       toggleGroupExpanded,
@@ -802,6 +927,22 @@ function RecommendedRulesDrawerContent({
             recommended rules.
           </div>
         )}
+
+        {isSyncing && (
+          <div
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            data-testid="recommended-rules-syncing-notice"
+            className="border-b border-indigo-200 bg-indigo-50 px-5 py-3 text-xs text-indigo-900 flex items-center gap-2"
+          >
+            <Loader2
+              className="h-3.5 w-3.5 animate-spin shrink-0 text-indigo-700"
+              aria-hidden="true"
+            />
+            <span>Updating coverage… Apply is disabled until coverage finishes updating.</span>
+          </div>
+        )}
       </div>
 
       {/* Body */}
@@ -843,6 +984,7 @@ function RecommendedRulesDrawerContent({
           </OutlinedButton>
           <ActionButton
             disabled={!canApply}
+            disabledReason={isSyncing ? 'Waiting for coverage to finish updating' : undefined}
             onClick={handleApply}
             data-testid="recommended-rules-apply-btn"
             className="rounded-lg px-4 py-2 text-xs font-semibold tabular-nums"

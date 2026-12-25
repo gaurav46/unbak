@@ -10,6 +10,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 REPO_ROOT = SCRIPT_DIR.parents[1]
@@ -595,8 +596,8 @@ class CheckDocSyncTest(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
         self.assertIn("Doc-sync contract check passed", proc.stdout)
-        self.assertIn("23 migration(s)", proc.stdout)
-        self.assertIn("33 workspace benchmark(s)", proc.stdout)
+        self.assertIn("24 migration(s)", proc.stdout)
+        self.assertIn("34 workspace benchmark(s)", proc.stdout)
 
     def test_valid_fixture_passes_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1879,7 +1880,7 @@ struct SampleArgs {
     def test_migrations_repo_passes(self) -> None:
         count, errors = check_doc_sync.check_migrations(REPO_ROOT)
         self.assertEqual(errors, [])
-        self.assertEqual(count, 23)
+        self.assertEqual(count, 24)
 
     def test_migrations_unpaired_up_or_down_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2146,6 +2147,7 @@ class PreCommitHookParityTest(unittest.TestCase):
             "crates/unbak-server/src/models.rs",
             "crates/unbak-server/src/events.rs",
             "crates/unbak-server/src/store.rs",
+            "crates/unbak-server/src/store_memory.rs",
             "crates/unbak-worker/src/main.rs",
             "Cargo.toml",
             "crates/unbak-server/Cargo.toml",
@@ -2161,6 +2163,8 @@ class PreCommitHookParityTest(unittest.TestCase):
             "deploy/docker-compose.yml",
             "deploy/helm/unbak/values.yaml",
             "deploy/helm/unbak/templates/NOTES.txt",
+            "migrations/0024_test.up.sql",
+            "migrations/0024_test.down.sql",
             "rust-toolchain.toml",
             "docs/api/openapi.json",
             "docs/DEVELOPMENT.md",
@@ -2217,6 +2221,103 @@ class PreCommitHookParityTest(unittest.TestCase):
                         "python3 .github/scripts/check_doc_sync.py",
                         invocations,
                         msg=f"did not expect check_doc_sync.py for {rel_path}, got {invocations}",
+                    )
+
+    def test_pre_commit_covers_every_input_discovered_by_check_repo(self) -> None:
+        read_paths: set[str] = set()
+        glob_representatives: dict[tuple[str, str], str] = {}
+        glob_matched_paths: set[str] = set()
+        iterdir_representatives: dict[str, str] = {}
+
+        orig_read_text = Path.read_text
+        orig_glob = Path.glob
+        orig_iterdir = Path.iterdir
+
+        def _rel_posix(path_obj: Path) -> str | None:
+            try:
+                return path_obj.resolve().relative_to(REPO_ROOT).as_posix()
+            except ValueError:
+                return None
+
+        def traced_read_text(path_obj: Path, *args: object, **kwargs: object) -> str:
+            rel = _rel_posix(path_obj)
+            if rel is not None:
+                read_paths.add(rel)
+            return orig_read_text(path_obj, *args, **kwargs)
+
+        def traced_glob(path_obj: Path, pattern: str, *args: object, **kwargs: object):
+            matches = list(orig_glob(path_obj, pattern, *args, **kwargs))
+            rel_dir = _rel_posix(path_obj)
+            if rel_dir is not None:
+                file_matches = sorted(p for p in matches if p.is_file())
+                if file_matches:
+                    rel_files = [
+                        rel for p in file_matches if (rel := _rel_posix(p)) is not None
+                    ]
+                    if rel_files:
+                        glob_representatives.setdefault((rel_dir, pattern), rel_files[0])
+                        glob_matched_paths.update(rel_files)
+                elif not matches:
+                    synthesized = _rel_posix(path_obj / pattern.replace("*", "sample"))
+                    if synthesized is not None:
+                        glob_representatives.setdefault((rel_dir, pattern), synthesized)
+            return iter(matches)
+
+        def traced_iterdir(path_obj: Path, *args: object, **kwargs: object):
+            entries = list(orig_iterdir(path_obj, *args, **kwargs))
+            rel_dir = _rel_posix(path_obj)
+            if rel_dir is not None:
+                file_entries = sorted(p for p in entries if p.is_file())
+                if file_entries:
+                    rel_file = _rel_posix(file_entries[0])
+                    if rel_file is not None:
+                        iterdir_representatives.setdefault(rel_dir, rel_file)
+            return iter(entries)
+
+        with (
+            patch.object(Path, "read_text", traced_read_text),
+            patch.object(Path, "glob", traced_glob),
+            patch.object(Path, "iterdir", traced_iterdir),
+        ):
+            _, errors = check_doc_sync.check_repo(REPO_ROOT)
+
+        self.assertEqual(errors, [], msg=f"check_repo failed on repo root: {errors}")
+
+        discovered_paths = (
+            set(glob_representatives.values())
+            | set(iterdir_representatives.values())
+            | (read_paths - glob_matched_paths)
+        )
+        self.assertIn("crates/unbak-server/src/store_memory.rs", discovered_paths)
+        self.assertTrue(
+            any(p.startswith("migrations/") and p.endswith(".up.sql") for p in discovered_paths),
+            msg=f"expected a migrations/*.up.sql input in {sorted(discovered_paths)}",
+        )
+        self.assertTrue(
+            any(p.startswith("migrations/") and p.endswith(".down.sql") for p in discovered_paths),
+            msg=f"expected a migrations/*.down.sql input in {sorted(discovered_paths)}",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root, log_path, env = self._init_temp_repo(Path(tmpdir))
+
+            for rel_path in sorted(discovered_paths):
+                with self.subTest(discovered=rel_path):
+                    proc, invocations = self._run_hook_for_staged_path(
+                        repo_root, log_path, env, rel_path
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        msg=f"hook failed for {rel_path}: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                    )
+                    self.assertIn(
+                        "python3 .github/scripts/check_doc_sync.py",
+                        invocations,
+                        msg=(
+                            f"check_doc_sync.py inspects {rel_path}, but .githooks/pre-commit "
+                            f"did not invoke check_doc_sync.py (got {invocations})"
+                        ),
                     )
 
     def test_pre_commit_stale_deck_output_fails_cleanly_before_doc_sync(self) -> None:

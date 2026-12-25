@@ -251,6 +251,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 },
                 PolicyColumnRule {
                     column: "ssn".to_owned(),
@@ -260,6 +261,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 },
             ],
             rows: vec![],

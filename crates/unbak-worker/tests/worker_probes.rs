@@ -2629,3 +2629,161 @@ async fn iceberg_warehouse_probe_rejects_invalid_azure_account_and_dot_segments(
         );
     }
 }
+
+#[tokio::test]
+async fn azure_worker_probes_fail_closed_on_missing_or_conflicting_account_and_parse_at_authority()
+{
+    let runtime = WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 4);
+
+    // 1. Omitted account_name without custom endpoint fails closed on mssql-bak and iceberg.
+    let mssql_missing = make_lease(
+        ProbeJobTargetKind::Connection,
+        "mssql-bak",
+        json!({"uri": "az://backups/sql/"}),
+        None,
+        None,
+        None,
+    );
+    let mssql_missing_resp =
+        execute_probe_job("worker-az-missing-bak", &mssql_missing, &runtime).await;
+    assert!(!mssql_missing_resp.ok);
+    assert_eq!(mssql_missing_resp.status, ProbeStepStatus::Fatal);
+    assert!(
+        mssql_missing_resp
+            .steps
+            .iter()
+            .any(|s| s.status == ProbeStepStatus::Fatal && s.message.contains("account_name")),
+        "expected missing account_name error, got: {:?}",
+        mssql_missing_resp.steps
+    );
+
+    let iceberg_missing = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({"namespace": "clinical"}),
+        Some("az://warehouse/iceberg/".to_owned()),
+        None,
+        None,
+    );
+    let iceberg_missing_resp =
+        execute_probe_job("worker-az-missing-ice", &iceberg_missing, &runtime).await;
+    assert!(!iceberg_missing_resp.ok);
+    assert_eq!(iceberg_missing_resp.status, ProbeStepStatus::Fatal);
+    assert_eq!(iceberg_missing_resp.steps[3].status, ProbeStepStatus::Fatal);
+    assert!(
+        iceberg_missing_resp.steps[3]
+            .message
+            .contains("account_name"),
+        "expected missing account_name error, got: {:?}",
+        iceberg_missing_resp.steps[3]
+    );
+
+    // 2. Conflicting @-authority account and explicit account_name fail closed (even with endpoint).
+    let conflict_bak = make_lease(
+        ProbeJobTargetKind::Connection,
+        "mssql-bak",
+        json!({
+            "uri": "abfss://backups@prodacct01.dfs.core.windows.net/sql/",
+            "account_name": "otheracct02",
+            "endpoint": "http://127.0.0.1:1"
+        }),
+        None,
+        None,
+        None,
+    );
+    let conflict_bak_resp =
+        execute_probe_job("worker-az-conflict-bak", &conflict_bak, &runtime).await;
+    assert!(!conflict_bak_resp.ok);
+    assert_eq!(conflict_bak_resp.status, ProbeStepStatus::Fatal);
+    assert!(
+        conflict_bak_resp
+            .steps
+            .iter()
+            .any(|s| s.status == ProbeStepStatus::Fatal && s.message.contains("mismatch")),
+        "expected account mismatch error, got: {:?}",
+        conflict_bak_resp.steps
+    );
+
+    let conflict_ice = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({
+            "namespace": "clinical",
+            "account_name": "otheracct02",
+            "endpoint": "http://127.0.0.1:1"
+        }),
+        Some("abfss://warehouse@prodacct01.blob.core.windows.net/iceberg/".to_owned()),
+        None,
+        None,
+    );
+    let conflict_ice_resp =
+        execute_probe_job("worker-az-conflict-ice", &conflict_ice, &runtime).await;
+    assert!(!conflict_ice_resp.ok);
+    assert_eq!(conflict_ice_resp.status, ProbeStepStatus::Fatal);
+    assert!(
+        conflict_ice_resp.steps[3].message.contains("mismatch"),
+        "expected account mismatch error, got: {:?}",
+        conflict_ice_resp.steps[3]
+    );
+
+    // 3. Standard @-authority Azure URIs (.dfs.core.windows.net and .blob.core.windows.net)
+    //    parse container and prefix cleanly and complete live probes against a local mock endpoint.
+    async fn ok_list(axum::extract::RawQuery(query): axum::extract::RawQuery) -> StatusCode {
+        let q = query.unwrap_or_default();
+        if q.contains("restype=container") && q.contains("comp=list") && q.contains("prefix=sql") {
+            StatusCode::OK
+        } else {
+            StatusCode::BAD_REQUEST
+        }
+    }
+    async fn ok_blob() -> StatusCode {
+        StatusCode::CREATED
+    }
+    async fn ok_delete() -> StatusCode {
+        StatusCode::ACCEPTED
+    }
+
+    let app = Router::new().route("/backups", get(ok_list)).route(
+        "/warehouse/iceberg/{*marker}",
+        axum::routing::put(ok_blob).delete(ok_delete),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.expect("serve");
+    });
+
+    let dfs_bak_lease = make_lease(
+        ProbeJobTargetKind::Connection,
+        "mssql-bak",
+        json!({
+            "uri": "abfss://backups@prodacct01.dfs.core.windows.net/sql/",
+            "endpoint": format!("http://127.0.0.1:{port}")
+        }),
+        None,
+        None,
+        None,
+    );
+    let dfs_bak_resp = execute_probe_job("worker-az-dfs-bak", &dfs_bak_lease, &runtime).await;
+    assert!(
+        dfs_bak_resp.ok,
+        "expected abfss @-authority mssql-bak probe to pass: {dfs_bak_resp:?}"
+    );
+
+    let blob_ice_lease = make_lease(
+        ProbeJobTargetKind::Sink,
+        "iceberg",
+        json!({
+            "namespace": "clinical",
+            "endpoint": format!("http://127.0.0.1:{port}")
+        }),
+        Some("abfss://warehouse@prodacct01.blob.core.windows.net/iceberg/".to_owned()),
+        None,
+        None,
+    );
+    let blob_ice_resp = execute_probe_job("worker-az-blob-ice", &blob_ice_lease, &runtime).await;
+    assert!(
+        blob_ice_resp.ok,
+        "expected abfss @-authority iceberg probe to pass: {blob_ice_resp:?}"
+    );
+}

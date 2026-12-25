@@ -6,14 +6,14 @@ import { useCurrentUser } from '../context/SessionContext';
 import { formatShortHash, formatTimestamp } from '../lib/format';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import { formatActorName } from '../lib/presentation';
-import { ActionButton, OutlinedButton } from './FormControls';
+import { ActionButton, OutlinedButton, Select } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { PolicyDiffTable } from './PolicyDiffTable';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { PolicyStateBadge } from './StatusBadge';
 
-type HistoryFilter = 'all' | 'approved' | 'in_review' | 'draft' | 'rejected';
+type HistoryFilter = 'all' | PolicyVersionState;
 
 const FILTER_PILLS: readonly { value: HistoryFilter; label: string }[] = [
   { value: 'all', label: 'All' },
@@ -21,7 +21,34 @@ const FILTER_PILLS: readonly { value: HistoryFilter; label: string }[] = [
   { value: 'in_review', label: 'In Review' },
   { value: 'draft', label: 'Draft' },
   { value: 'rejected', label: 'Rejected' },
+  { value: 'retired', label: 'Retired' },
 ];
+
+const VERSION_STATE_LABELS: Record<PolicyVersionState, string> = {
+  draft: 'Draft',
+  in_review: 'In Review',
+  approved: 'Approved',
+  rejected: 'Rejected',
+  retired: 'Retired',
+};
+
+interface BaselineOption {
+  version: number;
+  label: string;
+}
+
+function formatDiffColumnLabel(
+  version: number,
+  activeApprovedVersionNumber: number | null,
+  latestVersionNumber: number | null,
+): string {
+  const isApproved = activeApprovedVersionNumber === version;
+  const isLatest = latestVersionNumber === version;
+  if (isApproved && isLatest) return `v${version} (Approved · Latest)`;
+  if (isApproved) return `v${version} (Approved)`;
+  if (isLatest) return `v${version} (Latest)`;
+  return `v${version}`;
+}
 
 export interface PolicyVersionHistoryDrawerProps {
   open: boolean;
@@ -74,6 +101,7 @@ function PolicyVersionHistoryDrawerContent({
   onOpenPreSubmitDiff,
 }: Omit<PolicyVersionHistoryDrawerProps, 'open'>) {
   const titleId = useId();
+  const baselineSelectId = useId();
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
   const currentUser = useCurrentUser();
 
@@ -82,10 +110,22 @@ function PolicyVersionHistoryDrawerContent({
 
   const [activeFilter, setActiveFilter] = useState<HistoryFilter>('all');
   const [selectedVersionNumber, setSelectedVersionNumber] = useState<number | null>(null);
+  const [selectedBaselineOverride, setSelectedBaselineOverride] = useState<number | null>(null);
+
+  const activeApprovedVersionNumber = useMemo(() => {
+    const serverApproved = policy.latest_approved_version;
+    if (serverApproved != null && serverApproved > 0) {
+      return serverApproved;
+    }
+    if (serverApproved === null) {
+      return null;
+    }
+    return allVersions.find((v) => v.state === 'approved')?.version ?? null;
+  }, [policy.latest_approved_version, allVersions]);
 
   const filteredVersions = useMemo(() => {
     if (activeFilter === 'all') return allVersions;
-    return allVersions.filter((v) => v.state === (activeFilter as PolicyVersionState));
+    return allVersions.filter((v) => v.state === activeFilter);
   }, [allVersions, activeFilter]);
 
   // Default selection: active approved version (if < latest), else most recent non-latest version,
@@ -93,12 +133,15 @@ function PolicyVersionHistoryDrawerContent({
   const defaultSelected = useMemo(() => {
     const latestNum = latest?.version ?? policy.latest_version;
     const approvedOlder = filteredVersions.find(
-      (v) => v.state === 'approved' && v.version !== latestNum,
+      (v) =>
+        (activeApprovedVersionNumber !== null
+          ? v.version === activeApprovedVersionNumber
+          : v.state === 'approved') && v.version !== latestNum,
     );
     if (approvedOlder) return approvedOlder;
     const anyOlder = filteredVersions.find((v) => v.version !== latestNum);
     return anyOlder ?? filteredVersions[0] ?? null;
-  }, [filteredVersions, latest?.version, policy.latest_version]);
+  }, [filteredVersions, latest?.version, policy.latest_version, activeApprovedVersionNumber]);
 
   const selectedVersion = useMemo(() => {
     if (selectedVersionNumber !== null) {
@@ -114,39 +157,169 @@ function PolicyVersionHistoryDrawerContent({
   );
   const latestVersionNumber = latest?.version ?? latestVersionSummary?.version ?? null;
 
-  const canCompareToLatest =
+  const baselineOptions = useMemo<BaselineOption[]>(() => {
+    if (!selectedVersion) return [];
+    const candidates = allVersions.filter((v) => v.version !== selectedVersion.version);
+    if (candidates.length === 0) return [];
+
+    const options: BaselineOption[] = [];
+    const added = new Set<number>();
+
+    if (activeApprovedVersionNumber !== null) {
+      const approved = candidates.find((v) => v.version === activeApprovedVersionNumber);
+      if (approved) {
+        const suffix =
+          approved.version === latestVersionNumber
+            ? 'Active approved baseline (Latest)'
+            : 'Active approved baseline';
+        options.push({ version: approved.version, label: `v${approved.version} · ${suffix}` });
+        added.add(approved.version);
+      }
+    }
+
+    if (latestVersionNumber !== null && !added.has(latestVersionNumber)) {
+      const latestCandidate = candidates.find((v) => v.version === latestVersionNumber);
+      if (latestCandidate) {
+        options.push({
+          version: latestCandidate.version,
+          label: `v${latestCandidate.version} · Latest (${VERSION_STATE_LABELS[latestCandidate.state]})`,
+        });
+        added.add(latestCandidate.version);
+      }
+    }
+
+    const remaining = candidates
+      .filter((v) => !added.has(v.version))
+      .sort((a, b) => b.version - a.version);
+    for (const v of remaining) {
+      options.push({
+        version: v.version,
+        label: `v${v.version} · ${VERSION_STATE_LABELS[v.state]}`,
+      });
+    }
+
+    return options;
+  }, [allVersions, selectedVersion, activeApprovedVersionNumber, latestVersionNumber]);
+
+  const defaultBaselineVersionNumber = useMemo<number | null>(() => {
+    if (!selectedVersion || baselineOptions.length === 0) return null;
+
+    if (selectedVersion.version === latestVersionNumber) {
+      if (
+        activeApprovedVersionNumber !== null &&
+        baselineOptions.some((opt) => opt.version === activeApprovedVersionNumber)
+      ) {
+        return activeApprovedVersionNumber;
+      }
+      const priorVersions = baselineOptions
+        .map((opt) => opt.version)
+        .filter((versionNum) => versionNum < selectedVersion.version)
+        .sort((a, b) => b - a);
+      return priorVersions[0] ?? baselineOptions[0]?.version ?? null;
+    }
+
+    if (
+      latestVersionNumber !== null &&
+      baselineOptions.some((opt) => opt.version === latestVersionNumber)
+    ) {
+      return latestVersionNumber;
+    }
+
+    if (
+      activeApprovedVersionNumber !== null &&
+      baselineOptions.some((opt) => opt.version === activeApprovedVersionNumber)
+    ) {
+      return activeApprovedVersionNumber;
+    }
+
+    return baselineOptions[0]?.version ?? null;
+  }, [selectedVersion, baselineOptions, latestVersionNumber, activeApprovedVersionNumber]);
+
+  const effectiveBaselineVersionNumber = useMemo<number | null>(() => {
+    if (
+      selectedBaselineOverride !== null &&
+      baselineOptions.some((opt) => opt.version === selectedBaselineOverride)
+    ) {
+      return selectedBaselineOverride;
+    }
+    return defaultBaselineVersionNumber;
+  }, [selectedBaselineOverride, baselineOptions, defaultBaselineVersionNumber]);
+
+  const canCompare = selectedVersion !== null && effectiveBaselineVersionNumber !== null;
+  const isRestorableSelected =
     selectedVersion !== null &&
     latestVersionNumber !== null &&
     selectedVersion.version !== latestVersionNumber;
 
+  const selectedMatchesLatestProp =
+    latest != null && selectedVersion != null && latest.version === selectedVersion.version;
+  const baselineMatchesLatestProp =
+    latest != null &&
+    effectiveBaselineVersionNumber !== null &&
+    latest.version === effectiveBaselineVersionNumber;
+
   const selectedVersionQuery = usePolicyVersion(
     policy.id,
-    canCompareToLatest && selectedVersion ? selectedVersion.version : null,
+    selectedVersion && !selectedMatchesLatestProp && (canCompare || isRestorableSelected)
+      ? selectedVersion.version
+      : null,
   );
-  const latestVersionFallbackQuery = usePolicyVersion(
+  const baselineVersionQuery = usePolicyVersion(
     policy.id,
-    canCompareToLatest && !latest && latestVersionNumber !== null ? latestVersionNumber : null,
+    canCompare && !baselineMatchesLatestProp ? effectiveBaselineVersionNumber : null,
   );
-  const selectedVersionFull = selectedVersionQuery.data?.version ?? null;
-  const latestVersionFull = latest ?? latestVersionFallbackQuery.data?.version ?? null;
+
+  const selectedVersionFull = selectedMatchesLatestProp
+    ? latest
+    : (selectedVersionQuery.data?.version ?? null);
+  const baselineVersionFull = baselineMatchesLatestProp
+    ? latest
+    : (baselineVersionQuery.data?.version ?? null);
 
   const isLoadingDiff =
-    canCompareToLatest &&
-    ((selectedVersionQuery.isLoading && !selectedVersionFull) ||
-      (!latest && latestVersionFallbackQuery.isLoading));
-  const diffError = canCompareToLatest
-    ? (selectedVersionQuery.error ?? (!latest ? latestVersionFallbackQuery.error : null))
+    canCompare &&
+    ((!selectedMatchesLatestProp && selectedVersionQuery.isLoading && !selectedVersionFull) ||
+      (!baselineMatchesLatestProp && baselineVersionQuery.isLoading && !baselineVersionFull));
+  const diffError = canCompare
+    ? ((!selectedMatchesLatestProp ? selectedVersionQuery.error : null) ??
+      (!baselineMatchesLatestProp ? baselineVersionQuery.error : null))
     : null;
+
+  const diffPair = useMemo(() => {
+    if (!canCompare || !selectedVersion || effectiveBaselineVersionNumber === null) {
+      return null;
+    }
+    if (selectedVersion.version < effectiveBaselineVersionNumber) {
+      return {
+        beforeVersionNumber: selectedVersion.version,
+        afterVersionNumber: effectiveBaselineVersionNumber,
+        beforeFull: selectedVersionFull,
+        afterFull: baselineVersionFull,
+      };
+    }
+    return {
+      beforeVersionNumber: effectiveBaselineVersionNumber,
+      afterVersionNumber: selectedVersion.version,
+      beforeFull: baselineVersionFull,
+      afterFull: selectedVersionFull,
+    };
+  }, [
+    canCompare,
+    selectedVersion,
+    effectiveBaselineVersionNumber,
+    selectedVersionFull,
+    baselineVersionFull,
+  ]);
 
   const diffEntries = useMemo(
     () =>
-      canCompareToLatest && selectedVersionFull && latestVersionFull
-        ? diffPolicyDefinitions(selectedVersionFull.definition, latestVersionFull.definition)
+      diffPair?.beforeFull && diffPair.afterFull
+        ? diffPolicyDefinitions(diffPair.beforeFull.definition, diffPair.afterFull.definition)
         : [],
-    [canCompareToLatest, selectedVersionFull, latestVersionFull],
+    [diffPair],
   );
 
-  const canRestoreSelected = canAuthor && canCompareToLatest && selectedVersionFull !== null;
+  const canRestoreSelected = canAuthor && isRestorableSelected && selectedVersionFull !== null;
 
   const versionCountLabel = versionsQuery.data
     ? `${allVersions.length} ${allVersions.length === 1 ? 'version' : 'versions'}`
@@ -199,7 +372,10 @@ function PolicyVersionHistoryDrawerContent({
                   key={pill.value}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => setActiveFilter(pill.value)}
+                  onClick={() => {
+                    setActiveFilter(pill.value);
+                    setSelectedBaselineOverride(null);
+                  }}
                   className={`rounded-full px-3 py-1 text-xs transition-colors ${
                     active
                       ? 'border border-primary/30 bg-primary/10 font-semibold text-primary'
@@ -250,7 +426,7 @@ function PolicyVersionHistoryDrawerContent({
                 icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="flex-1 justify-center rounded-full px-4 py-2 text-xs font-semibold"
               >
-                {selectedVersion && canCompareToLatest
+                {selectedVersion && isRestorableSelected
                   ? `Restore v${selectedVersion.version} as draft`
                   : 'Restore as draft'}
               </ActionButton>
@@ -300,6 +476,8 @@ function PolicyVersionHistoryDrawerContent({
             {filteredVersions.map((v) => {
               const isSelected = selectedVersion?.version === v.version;
               const isLatest = latestVersionNumber === v.version;
+              const isActiveApproved =
+                activeApprovedVersionNumber !== null && v.version === activeApprovedVersionNumber;
               const authorName = formatActorName(
                 {
                   id: v.author_id,
@@ -314,7 +492,10 @@ function PolicyVersionHistoryDrawerContent({
                   type="button"
                   aria-pressed={isSelected}
                   data-testid={`version-history-item-v${v.version}`}
-                  onClick={() => setSelectedVersionNumber(v.version)}
+                  onClick={() => {
+                    setSelectedVersionNumber(v.version);
+                    setSelectedBaselineOverride(null);
+                  }}
                   className={`w-full rounded-xl border p-3.5 text-left transition-colors ${
                     isSelected
                       ? 'border-primary bg-primary/5 shadow-xs'
@@ -340,10 +521,12 @@ function PolicyVersionHistoryDrawerContent({
                     {v.finalized_at && <span>Finalized {formatTimestamp(v.finalized_at)}</span>}
                   </div>
 
-                  {v.state === 'approved' ? (
+                  {isActiveApproved ? (
                     <p className="mt-1.5 text-xs font-medium text-emerald-800">
                       Active approved baseline
                     </p>
+                  ) : v.state === 'retired' ? (
+                    <p className="mt-1.5 text-xs text-slate-600">Previously approved (retired)</p>
                   ) : isLatest ? (
                     <p className="mt-1.5 text-xs text-slate-600">Latest saved version</p>
                   ) : null}
@@ -353,14 +536,48 @@ function PolicyVersionHistoryDrawerContent({
           </div>
 
           {selectedVersion && latestVersionNumber !== null && (
-            <div className="space-y-2 pt-1" data-testid="version-history-diff-section">
-              <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-700">
-                <GitCompare className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
-                {canCompareToLatest
-                  ? `Diff v${selectedVersion.version} → v${latestVersionNumber} (Latest)`
-                  : `Version v${selectedVersion.version} (Latest)`}
+            <div className="space-y-2.5 pt-1" data-testid="version-history-diff-section">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-slate-700">
+                  <GitCompare className="h-3.5 w-3.5 text-primary shrink-0" aria-hidden="true" />
+                  {diffPair
+                    ? `Diff v${diffPair.beforeVersionNumber} → v${diffPair.afterVersionNumber}${
+                        diffPair.afterVersionNumber === latestVersionNumber ? ' (Latest)' : ''
+                      }`
+                    : `Version v${selectedVersion.version}${
+                        selectedVersion.version === latestVersionNumber ? ' (Latest)' : ''
+                      }`}
+                </div>
+                {baselineOptions.length > 0 && effectiveBaselineVersionNumber !== null && (
+                  <div className="flex items-center gap-2">
+                    <label
+                      htmlFor={baselineSelectId}
+                      className="text-xs font-medium text-slate-700 shrink-0"
+                    >
+                      Compare against
+                    </label>
+                    <Select
+                      id={baselineSelectId}
+                      data-testid="version-history-baseline-select"
+                      value={String(effectiveBaselineVersionNumber)}
+                      onChange={(event) => {
+                        const next = Number(event.target.value);
+                        if (Number.isFinite(next) && next > 0) {
+                          setSelectedBaselineOverride(next);
+                        }
+                      }}
+                      className="rounded-lg px-2.5 py-1 text-xs font-medium"
+                    >
+                      {baselineOptions.map((option) => (
+                        <option key={option.version} value={option.version}>
+                          {option.label}
+                        </option>
+                      ))}
+                    </Select>
+                  </div>
+                )}
               </div>
-              {canCompareToLatest ? (
+              {diffPair ? (
                 isLoadingDiff ? (
                   <LoadingStatus as="p" className="text-xs text-slate-600">
                     Loading version diff…
@@ -370,28 +587,42 @@ function PolicyVersionHistoryDrawerContent({
                     error={diffError}
                     title="Unable to load version diff."
                     onRetry={() => {
-                      void selectedVersionQuery.refetch();
-                      if (!latest) void latestVersionFallbackQuery.refetch();
+                      if (!selectedMatchesLatestProp) void selectedVersionQuery.refetch();
+                      if (!baselineMatchesLatestProp) void baselineVersionQuery.refetch();
                     }}
                     isRetrying={
-                      selectedVersionQuery.isFetching || latestVersionFallbackQuery.isFetching
+                      (!selectedMatchesLatestProp && selectedVersionQuery.isFetching) ||
+                      (!baselineMatchesLatestProp && baselineVersionQuery.isFetching)
                     }
                   />
                 ) : (
                   <PolicyDiffTable
-                    key={`${policy.id}:${selectedVersion.id}:v${latestVersionNumber}`}
+                    key={`${policy.id}:v${diffPair.beforeVersionNumber}:v${diffPair.afterVersionNumber}`}
                     entries={diffEntries}
-                    ariaLabel={`Diff v${selectedVersion.version} to v${latestVersionNumber}`}
-                    keyPrefix={`${policy.id}:${selectedVersion.id}:v${latestVersionNumber}`}
-                    emptyMessage={`No rule differences between v${selectedVersion.version} and v${latestVersionNumber}.`}
+                    ariaLabel={`Diff v${diffPair.beforeVersionNumber} to v${diffPair.afterVersionNumber}`}
+                    keyPrefix={`${policy.id}:v${diffPair.beforeVersionNumber}:v${diffPair.afterVersionNumber}`}
+                    beforeLabel={formatDiffColumnLabel(
+                      diffPair.beforeVersionNumber,
+                      activeApprovedVersionNumber,
+                      latestVersionNumber,
+                    )}
+                    afterLabel={formatDiffColumnLabel(
+                      diffPair.afterVersionNumber,
+                      activeApprovedVersionNumber,
+                      latestVersionNumber,
+                    )}
+                    emptyMessage={`No rule differences between v${diffPair.beforeVersionNumber} and v${diffPair.afterVersionNumber}.`}
                     compact
                     testId="version-history-diff-table"
                   />
                 )
               ) : (
-                <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600">
-                  v{latestVersionNumber} is the latest saved version. Select an earlier version to
-                  compare changes or restore it as a draft.
+                <p
+                  data-testid="version-history-single-version-notice"
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5 text-xs text-slate-600"
+                >
+                  v{selectedVersion.version} is the only saved version. Save another version to
+                  compare changes.
                 </p>
               )}
             </div>

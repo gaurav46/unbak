@@ -1971,19 +1971,26 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(dirAlert).toHaveAttribute('role', 'alert');
     expect(dirAlert).toHaveTextContent('Unable to load user directory for actor filters.');
 
-    const actorSelect = within(filterBar).getByLabelText(/^actor$/i);
-    expect(within(actorSelect).getByRole('option', { name: 'All actors' })).toBeInTheDocument();
+    // Actor filter switches to a manual UUID TextInput with UUID validation while usersQuery fails.
+    const actorInput = within(filterBar).getByLabelText(/^actor$/i);
+    expect(actorInput.tagName).toBe('INPUT');
+    expect(actorInput).toHaveAttribute('placeholder', 'Actor UUID');
 
-    // Filtering by an actor UUID from the detail drawer preserves hasUnknownSelectedActor while usersQuery is failed.
+    await user.type(actorInput, 'not-a-uuid');
+    expect(
+      within(filterBar).getByText('Enter a valid actor UUID (8-4-4-4-12 hex format).'),
+    ).toBeInTheDocument();
+    await user.clear(actorInput);
+
+    // Filtering by an actor UUID from the detail drawer populates and preserves the UUID input while usersQuery is failed.
     await user.click(
       await within(auditSection).findByRole('button', { name: /policy\.version\.approve/i }),
     );
     const drawer = await within(auditSection).findByTestId('audit-event-detail-drawer');
     await user.click(within(drawer).getByRole('button', { name: /filter by actor/i }));
-    expect(actorSelect).toHaveValue(unknownActorUuid);
-    expect(within(actorSelect).getByRole('option', { name: unknownActorUuid })).toBeInTheDocument();
+    expect(actorInput).toHaveValue(unknownActorUuid);
 
-    // Retry recovers user directory options and clears the inline alert.
+    // Retry recovers user directory options, clears the inline alert, and reverts Actor to a Select preserving the UUID.
     server.resetHandlers();
     await user.click(within(dirAlert).getByRole('button', { name: /^retry$/i }));
     await waitFor(() => {
@@ -1991,6 +1998,9 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
         within(filterBar).queryByTestId('audit-directory-filter-error'),
       ).not.toBeInTheDocument();
     });
+    const actorSelect = within(filterBar).getByLabelText(/^actor$/i);
+    expect(actorSelect.tagName).toBe('SELECT');
+    expect(actorSelect).toHaveValue(unknownActorUuid);
     expect(
       await within(actorSelect).findByRole('option', { name: /morgan\.approver/i }),
     ).toBeInTheDocument();

@@ -188,6 +188,7 @@ export interface PermissionOverridesEditorProps {
   permissions: readonly PermissionInfo[];
   callerPermissions: readonly Permission[];
   isSelf?: boolean;
+  disabled?: boolean;
   defaultEffect: PermissionEffect;
   draft?: PermissionOverrideDraftController;
   onChange: (next: PermissionOverride[]) => void;
@@ -206,6 +207,7 @@ export function PermissionOverridesEditor({
   permissions,
   callerPermissions,
   isSelf = false,
+  disabled = false,
   defaultEffect,
   draft,
   onChange,
@@ -226,12 +228,9 @@ export function PermissionOverridesEditor({
     fallbackRef: permissionSelectRef,
   });
 
-  const canApplyOverride = canApplyOverrideDraft(
-    callerPermissions,
-    activeDraft.permission,
-    activeDraft.effect,
-    isSelf,
-  );
+  const canApplyOverride =
+    !disabled &&
+    canApplyOverrideDraft(callerPermissions, activeDraft.permission, activeDraft.effect, isSelf);
 
   const upsertOverride = () => {
     if (!canApplyOverride) return;
@@ -244,20 +243,29 @@ export function PermissionOverridesEditor({
   };
 
   const removeOverride = (permission: Permission, idx: number) => {
+    if (disabled) return;
     armRemovalFocus(idx);
     onChange(overrides.filter((item) => item.permission !== permission));
   };
 
   return (
-    <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2.5">
-      <div className="text-xs font-semibold text-slate-700">{heading}</div>
+    <div
+      className={`rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-2.5 ${
+        disabled ? 'opacity-80' : ''
+      }`}
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="text-xs font-semibold text-slate-700">{heading}</div>
+        {disabled && <span className="text-[11px] font-medium text-slate-600">Locked</span>}
+      </div>
       <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
         <Select
           ref={permissionSelectRef}
           aria-label={permissionAriaLabel}
+          disabled={disabled}
           value={activeDraft.permission}
           onChange={(e) => activeDraft.setPermission(e.target.value as Permission)}
-          className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
+          className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs disabled:cursor-not-allowed"
         >
           {permissions.map((p) => {
             const permDisabled =
@@ -273,9 +281,10 @@ export function PermissionOverridesEditor({
         </Select>
         <Select
           aria-label={effectAriaLabel}
+          disabled={disabled}
           value={activeDraft.effect}
           onChange={(e) => activeDraft.setEffect(e.target.value as PermissionEffect)}
-          className="sm:col-span-2 rounded-lg px-2.5 py-1.5 text-xs"
+          className="sm:col-span-2 rounded-lg px-2.5 py-1.5 text-xs disabled:cursor-not-allowed"
         >
           <option value="grant">Grant (+)</option>
           <option value="deny">Deny (−)</option>
@@ -283,10 +292,11 @@ export function PermissionOverridesEditor({
         <TextInput
           type="text"
           aria-label={reasonAriaLabel}
+          disabled={disabled}
           placeholder={reasonPlaceholder}
           value={activeDraft.reason}
           onChange={(e) => activeDraft.setReason(e.target.value)}
-          className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs"
+          className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs disabled:cursor-not-allowed"
         />
         <OutlinedButton
           tone="primary"
@@ -313,9 +323,10 @@ export function PermissionOverridesEditor({
               <button
                 ref={getItemRef(idx)}
                 type="button"
+                disabled={disabled}
                 aria-label={removeAriaLabel(ov.permission)}
                 onClick={() => removeOverride(ov.permission, idx)}
-                className="ml-1 font-sans font-bold hover:opacity-75"
+                className="ml-1 font-sans font-bold hover:opacity-75 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 ×
               </button>
@@ -399,6 +410,7 @@ export interface HighRiskConfirmationBannerProps {
   note?: string;
   confirmed: boolean;
   onConfirmedChange: (confirmed: boolean) => void;
+  disabled?: boolean;
   checkboxId?: string;
   error?: string | null;
 }
@@ -410,6 +422,7 @@ export function HighRiskConfirmationBanner({
   note,
   confirmed,
   onConfirmedChange,
+  disabled = false,
   checkboxId,
   error,
 }: HighRiskConfirmationBannerProps) {
@@ -429,10 +442,16 @@ export function HighRiskConfirmationBanner({
         <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />
         {headingPrefix}: {permissions.join(', ')}
       </div>
-      <label htmlFor={inputId} className="flex items-center gap-2 cursor-pointer">
+      <label
+        htmlFor={inputId}
+        className={`flex items-center gap-2 ${
+          disabled ? 'cursor-not-allowed opacity-70' : 'cursor-pointer'
+        }`}
+      >
         <Checkbox
           id={inputId}
           checked={confirmed}
+          disabled={disabled}
           aria-invalid={error ? true : undefined}
           aria-describedby={error ? errorId : undefined}
           onChange={(e) => onConfirmedChange(e.target.checked)}
