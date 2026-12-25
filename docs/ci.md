@@ -21,15 +21,18 @@
 | `ci.yml` · **internal-terms** | PR from this repo, push, merge queue, manual | Runs `.github/scripts/check_internal_terms.py`: fails if any tracked file or commit message matches the secret pattern (printing matching file names only), fails closed on invalid regexes or `git`/`grep` errors, and skips when `INTERNAL_TERMS_REGEX` is unset | When the secret is set |
 | `release.yml` | `v*` tag, manual dry-run | Validates manifest versions in `prepare`, builds release binaries (`cargo-zigbuild` for Linux/Windows, native `cargo build` for macOS), Rust CycloneDX SBOMs (`cargo-cyclonedx`), read-only multi-arch (`linux/amd64`, `linux/arm64`) OCI container archives + SPDX SBOMs (`syft`), and the validated `unbak-<version>.tgz` Helm chart archive (`package-helm`) in parallel, gates GHCR container (`publish-containers`) and OCI Helm chart (`publish-helm-oci`) promotion behind all builds, and publishes flat release archives + `unbak-<version>.tgz` + all five SBOMs with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA provenance | Yes |
 | `nightly.yml` | daily, manual | New advisories (root and `fuzz/`), the full Docker integration and factory matrix (caching `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` with a separate `--release` Rust cache), and a parallel `fail-fast: false` 10-minute fuzz campaign per discovered target (`--target x86_64-unknown-linux-gnu`), uploading crash inputs as `fuzz-crashes-<target>` (30-day retention) | Yes |
-| `cache-prune.yml` | every 6 h, manual, after `CI` push on `main` | Runs `.github/scripts/prune_main_caches.py` with job-scoped `actions: write` permission to delete superseded `refs/heads/main` caches (retaining newest 2 `v0-rust-rust-workspace-*`, newest 2 `codeql-overlay-base-database-*`, latest `index-ci-unbak-server` and `index-ci-unbak-worker` revisions, and `buildkit-blob-1-*` blobs accessed during or after the latest successful `main` container build) while protecting Nightly, Playwright, Node, Rust fuzz, and `unbak-testdata-p0` caches | Yes |
+| `cache-prune.yml` | every 6 h, manual, after `CI` push on `main` | Runs `.github/scripts/prune_main_caches.py` with job-scoped `actions: write` permission to delete superseded `refs/heads/main` caches (retaining newest 2 `v0-rust-rust-workspace-*`, newest 2 `codeql-overlay-base-database-*`, latest `index-ci-unbak-server` and `index-ci-unbak-worker` revisions, and `buildkit-blob-1-*` blobs accessed during or after the latest successful `main` container build) while protecting Nightly, Playwright, Node, Rust fuzz, and `unbak-testdata-p0` caches; emits `::warning::` on HTTP 404 delete responses, and `::error::` with exit code 1 on non-404 HTTP, `URLError`, and `TimeoutError` delete failures | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows, Rust and TypeScript | When `ENABLE_CODE_SCANNING=true` |
-| `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab | When `ENABLE_CODE_SCANNING=true` |
+| `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab with `fail_on_publish_error: true` and `if: always()` upload steps (`actions/upload-artifact` and `github/codeql-action/upload-sarif`) | When `ENABLE_CODE_SCANNING=true` |
 | `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |
 | `dependabot.yml` | weekly | Grouped updates for Cargo (`/` and `/fuzz`), npm (`/ui`), GitHub Actions, Docker (`/`), and Docker Compose (`/deploy`); ignores `rust` container image bumps so toolchain upgrades happen atomically with `rust-toolchain.toml` and workflows | Yes |
 
 **SHA-256 repository.** This repository uses SHA-256 object IDs. Every workflow sets
 `GIT_DEFAULT_HASH: sha256` so that `actions/checkout`'s `git init` can fetch 64-character commit
-IDs. Keep it in any new workflow, or checkout fails with "couldn't find remote ref".
+IDs (`scorecard.yml` scopes `GIT_DEFAULT_HASH: sha256` to the `actions/checkout` step because
+OpenSSF Scorecard rejects workflow-level and job-level `env` and `defaults` blocks when
+`publish_results: true` is set). Keep it in any new workflow, or checkout fails with "couldn't
+find remote ref".
 
 **Job timeouts.** Every job across `.github/workflows/*.yml` must declare an explicit positive
 integer `timeout-minutes` so hung steps cannot stall runners for GitHub's 360-minute default
@@ -114,7 +117,9 @@ CI never hangs waiting for an unavailable runner.
   container build (skipping blob pruning if either active target index or the build cutoff timestamp
   is missing). Long-lived caches (`nightly`, `playwright`, `node-cache`, `rust-fuzz` /
   `v0-rust-fuzz-`, and `unbak-testdata-p0`) and all unmanaged keys are explicitly protected from
-  deletion.
+  deletion. When deleting entries, `prune_main_caches.py` emits `::warning::` on HTTP 404 delete
+  responses (already deleted), but emits `::error::` and exits with code 1 on non-404 HTTP,
+  `URLError`, and `TimeoutError` failures.
 - **Security on a public repo**: `select_runner.py` always routes fork PRs to `ubuntu-latest` and
   `ci.yml` withholds `RUNNER_CHECK_TOKEN` from them, but a fork PR can edit workflow files itself.
   Keep **Require approval for all outside collaborators** enabled under **Settings → Actions →
