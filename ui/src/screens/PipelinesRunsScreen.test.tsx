@@ -14,6 +14,7 @@ import type {
   RunPartition,
 } from '../api/types';
 import * as FormControlsModule from '../components/FormControls';
+import * as destinationNamingModule from '../lib/destinationNaming';
 import { publishMockRealtimePacket } from '../lib/realtime/mockRealtimeBus';
 import * as runMetricsModule from '../lib/runMetrics';
 import * as runPartitionsModule from '../lib/runPartitions';
@@ -8827,48 +8828,33 @@ describe('PipelinesRunsScreen', () => {
       },
     ];
 
+    const sharedSinkId = '00000000-0000-4000-8003-000000000001';
+    let sinkPolicyTablesRequests = 0;
+
     server.use(
       http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(existingPipelines)),
-      http.get(`${API_BASE}/policies/${siblingPolicyId}/export`, () => {
+      http.get(`${API_BASE}/sinks/${sharedSinkId}/policy-tables`, () => {
+        sinkPolicyTablesRequests += 1;
         if (failSiblingExport) {
-          return HttpResponse.json({ error: 'transient export error' }, { status: 500 });
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'transient projection error' } },
+            { status: 500 },
+          );
         }
-        return HttpResponse.json({
-          policy: {
-            id: siblingPolicyId,
-            name: 'Sibling Patients Policy',
-            description: 'Separate policy sharing clickhouse-lower-env',
-            environment: 'lower-env',
-            target_mode: 'raw',
-            connection_id: '00000000-0000-4000-8002-000000000001',
-            sink_id: '00000000-0000-4000-8003-000000000001',
-            latest_version: 1,
-            latest_version_state: 'approved',
-            latest_approved_version: 1,
-            created_by: '00000000-0000-4000-8001-000000000002',
-            created_at: '2026-11-15T09:00:00Z',
-            archived_at: null,
-            archived_by: null,
-          },
-          version: {
-            id: '00000000-0000-4000-8008-000000000099',
-            policy_id: siblingPolicyId,
-            version: 1,
-            definition: {
-              tables: [
-                {
-                  schema_name: 'dbo',
-                  table_name: 'Patients',
-                  columns: [],
-                },
-              ],
-            },
+        return HttpResponse.json([
+          {
+            policy_id: POLICY_CLINICAL,
+            policy_version: 2,
             state: 'approved',
-            created_by: '00000000-0000-4000-8001-000000000002',
-            created_at: '2026-11-15T09:30:00Z',
+            tables: [{ schema_name: 'dbo', table_name: 'Patients' }],
           },
-          approvals: [],
-        });
+          {
+            policy_id: siblingPolicyId,
+            policy_version: 1,
+            state: 'approved',
+            tables: [{ schema_name: 'dbo', table_name: 'Patients' }],
+          },
+        ]);
       }),
     );
 
@@ -8876,7 +8862,7 @@ describe('PipelinesRunsScreen', () => {
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
 
-    // 1. CreatePipelineForm: sibling export fails initially -> shows incomplete check + Retry (no green badge).
+    // 1. CreatePipelineForm: sink projection fails initially -> shows incomplete check + Retry (no green badge).
     await user.click(screen.getByRole('button', { name: /new pipeline/i }));
     const createForm = screen.getByRole('form', { name: /create pipeline/i });
     await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
@@ -8894,7 +8880,7 @@ describe('PipelinesRunsScreen', () => {
     ).toBeInTheDocument();
     expect(within(createForm).queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
 
-    // Clicking Retry refetches the failed sibling policy and surfaces the cross-policy collision.
+    // Clicking Retry refetches the single sink projection query and surfaces the cross-policy collision.
     failSiblingExport = false;
     await user.click(within(createForm).getByRole('button', { name: /^retry$/i }));
     expect(
@@ -8904,7 +8890,20 @@ describe('PipelinesRunsScreen', () => {
       within(createForm).getByText('Collision: clinical-lowerenv-to-clickhouse +1'),
     ).toBeInTheDocument();
 
-    // 2. EditPipelineForm: excludes self (clinical-lowerenv-to-clickhouse) and detects sibling-patients-ch.
+    // Typing in an unrelated form field (pipeline name) must trigger zero collision recomputations.
+    const collisionSpy = vi.spyOn(destinationNamingModule, 'detectDestinationCollisions');
+    try {
+      const nameInput = within(createForm).getByLabelText(/pipeline name/i);
+      await user.click(nameInput);
+      await user.type(nameInput, 'unrelated-edit');
+      expect(collisionSpy).not.toHaveBeenCalled();
+    } finally {
+      collisionSpy.mockRestore();
+    }
+
+    // 2. EditPipelineForm: excludes self (clinical-lowerenv-to-clickhouse) and detects sibling-patients-ch
+    //    using the shared cached sink query without issuing another request.
+    const requestsBeforeEditAndClone = sinkPolicyTablesRequests;
     await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
     const editForm = await screen.findByRole('form', {
       name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
@@ -8924,6 +8923,7 @@ describe('PipelinesRunsScreen', () => {
     expect(
       await within(cloneDialog).findByText(/conflicts with pipeline sibling-patients-ch/i),
     ).toBeInTheDocument();
+    expect(sinkPolicyTablesRequests).toBe(requestsBeforeEditAndClone);
   });
 
   it('fails closed in RunOptionsModal when policy loading fails during Refresh table and supports Retry or explicit full-pipeline switch', async () => {

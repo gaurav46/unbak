@@ -65,14 +65,14 @@ use crate::models::{
     RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, RoleRecord,
     RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
     RunLogsResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
-    TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
-    WorkerStatus, WorkspaceSmtpSettings,
+    SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SystemStatusResponse,
+    TestConnectionRequest, TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserProfile, WorkerActivityKind, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, publish_delivery_recorded_event, replay_notification_delivery,
@@ -559,6 +559,10 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/sinks", get(list_sinks).post(create_sink))
         .route("/api/sinks/test", post(test_sink_draft))
         .route("/api/sinks/{id}", patch(update_sink).delete(delete_sink))
+        .route(
+            "/api/sinks/{id}/policy-tables",
+            get(list_sink_policy_tables),
+        )
         .route("/api/sinks/{id}/test", post(test_sink_by_id))
         .route("/api/probe-jobs/{job_id}", get(get_probe_job))
         .route("/api/connections/{id}/snapshots", get(list_snapshots))
@@ -2125,6 +2129,15 @@ async fn delete_sink(
         EventSeverity::Warning,
     );
     Ok(Json(deleted))
+}
+
+async fn list_sink_policy_tables(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(sink_id): ApiPath<Uuid>,
+) -> Result<Json<Vec<SinkPolicyTablesEntry>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_sink_policy_tables(sink_id).await?))
 }
 
 async fn seed_sample_dataset(

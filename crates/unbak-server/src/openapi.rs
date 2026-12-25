@@ -601,6 +601,21 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/sinks/{id}/policy-tables",
+        json!({
+            "get": op(
+                "listSinkPolicyTables",
+                "sinks",
+                "List deduplicated policy-version table-name projections for pipelines targeting a sink (catalog:read)",
+                true,
+                json!([id_param.clone()]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("SinkPolicyTablesEntry") })
+            )
+        }),
+    );
+    add(
         "/api/sinks/{id}/test",
         json!({
             "post": with_429_response(
@@ -3844,6 +3859,30 @@ fn build_schemas() -> Value {
                 "policy": ref_schema("Policy"),
                 "version": ref_schema("PolicyVersion"),
                 "approvals": { "type": "array", "items": ref_schema("ApprovalRecord") }
+            }
+        }),
+    );
+    add(
+        "PolicyTableRef",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "SinkPolicyTablesEntry",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "policy_version", "state", "tables"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_version": { "type": "integer", "format": "uint32", "minimum": 0 },
+                "state": ref_schema("PolicyVersionState"),
+                "tables": { "type": "array", "items": ref_schema("PolicyTableRef") }
             }
         }),
     );

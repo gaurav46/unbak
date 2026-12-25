@@ -4806,6 +4806,21 @@
         ],
         "type": "object"
       },
+      "PolicyTableRef": {
+        "properties": {
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name"
+        ],
+        "type": "object"
+      },
       "PolicyTableRule": {
         "properties": {
           "columns": {
@@ -7243,6 +7258,35 @@
           "recommended_action",
           "column_count",
           "items"
+        ],
+        "type": "object"
+      },
+      "SinkPolicyTablesEntry": {
+        "properties": {
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_version": {
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "state": {
+            "$ref": "#/components/schemas/PolicyVersionState"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyTableRef"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "policy_id",
+          "policy_version",
+          "state",
+          "tables"
         ],
         "type": "object"
       },
@@ -19159,6 +19203,99 @@
           }
         ],
         "summary": "Update a target sink (connections:manage)",
+        "tags": [
+          "sinks"
+        ]
+      }
+    },
+    "/api/sinks/{id}/policy-tables": {
+      "get": {
+        "operationId": "listSinkPolicyTables",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/SinkPolicyTablesEntry"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List deduplicated policy-version table-name projections for pipelines targeting a sink (catalog:read)",
         "tags": [
           "sinks"
         ]

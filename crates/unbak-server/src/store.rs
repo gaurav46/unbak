@@ -62,11 +62,12 @@ use crate::models::{
     RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
     RunLogLevel, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange,
     SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    TransformParams, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetRecord,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
     WorkerFleetSummary, WorkerFleetTransition, WorkerStatus, WorkspaceSmtpSettings,
 };
@@ -1880,6 +1881,12 @@ pub trait MetadataStore: Send + Sync {
     ///
     /// Returns [`ServerError::Conflict`] if referenced by pipelines.
     async fn delete_sink(&self, actor: &AuthUser, sink_id: Uuid) -> Result<DeleteSinkResponse>;
+
+    /// List deduplicated `(policy_id, policy_version)` table-name projections for all pipelines
+    /// targeting `sink_id`.
+    ///
+    /// Returns [`ServerError::NotFound`] if `sink_id` does not exist.
+    async fn list_sink_policy_tables(&self, sink_id: Uuid) -> Result<Vec<SinkPolicyTablesEntry>>;
 
     /// Idempotently seed the built-in synthetic healthcare sample dataset (source connection,
     /// target sink, snapshot, 4 catalog tables, and 5 masked classification suggestions) and

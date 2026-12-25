@@ -1520,6 +1520,23 @@ export interface paths {
         patch: operations["updateSink"];
         trace?: never;
     };
+    "/api/sinks/{id}/policy-tables": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List deduplicated policy-version table-name projections for pipelines targeting a sink (catalog:read) */
+        get: operations["listSinkPolicyTables"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/sinks/{id}/test": {
         parameters: {
             query?: never;
@@ -3116,6 +3133,10 @@ export interface components {
             targets: components["schemas"]["PolicySubsetTarget"][];
             virtual_foreign_keys?: components["schemas"]["PolicyVirtualForeignKey"][];
         };
+        PolicyTableRef: {
+            schema_name: string;
+            table_name: string;
+        };
         PolicyTableRule: {
             columns: components["schemas"]["PolicyColumnRule"][];
             entity_key_column?: string | null;
@@ -3696,6 +3717,14 @@ export interface components {
             label: components["schemas"]["ClassificationLabel"];
             recommended_action: components["schemas"]["ColumnAction"];
             v1_action: string;
+        };
+        SinkPolicyTablesEntry: {
+            /** Format: uuid */
+            policy_id: string;
+            /** Format: uint32 */
+            policy_version: number;
+            state: components["schemas"]["PolicyVersionState"];
+            tables: components["schemas"]["PolicyTableRef"][];
         };
         SinkRecord: {
             config: unknown;
@@ -12399,6 +12428,81 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SinkRecord"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listSinkPolicyTables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SinkPolicyTablesEntry"][];
                 };
             };
             /** @description Unauthorized */

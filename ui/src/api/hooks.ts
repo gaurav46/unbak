@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   keepPreviousData,
   useMutation,
-  useQueries,
   useQuery,
   useQueryClient,
   type Query,
@@ -977,78 +976,77 @@ export function usePolicyVersion(policyId: string | null, version: number | null
   });
 }
 
+const EMPTY_POLICY_TABLES_MAP: ReadonlyMap<string, readonly SourceTableRef[]> = new Map();
+
 /**
- * Fetch and cache source table lists for all unique `(policy_id, policy_version)` pairs used by
- * sibling pipelines on `sinkId`, reusing `policyExportQuery` so entries share TanStack Query's
- * immutable policy-version cache with `usePolicyVersion`.
+ * Fetch and cache compact source table-name projections for all unique `(policy_id, policy_version)`
+ * pairs used by sibling pipelines on `sinkId` via a single `GET /sinks/{id}/policy-tables` query.
+ *
+ * Excluded pipelines (`options.excludePipelineId`) are filtered in memory so create, edit, and
+ * clone forms share one cached sink query, and `policyTablesByKey` / `refetchFailed` remain
+ * referentially stable across unrelated parent renders.
  */
 export function useSiblingPolicyTables(
   sinkId: string | null | undefined,
   pipelines: readonly Pipeline[],
   options?: { excludePipelineId?: string },
 ) {
+  const queryClient = useQueryClient();
   const excludePipelineId = options?.excludePipelineId;
-  const siblingPolicyPairs = useMemo(() => {
-    if (!sinkId) return [];
-    const seen = new Map<string, { key: string; policyId: string; version: number }>();
+  const siblingPolicyKeysSignature = useMemo(() => {
+    if (!sinkId) return '';
+    const keys = new Set<string>();
     for (const pipe of pipelines) {
       if (pipe.sink_id !== sinkId) continue;
       if (excludePipelineId && pipe.id === excludePipelineId) continue;
       if (!pipe.policy_id || pipe.policy_version <= 0) continue;
-      const key = `${pipe.policy_id}:${pipe.policy_version}`;
-      if (!seen.has(key)) {
-        seen.set(key, { key, policyId: pipe.policy_id, version: pipe.policy_version });
-      }
+      keys.add(`${pipe.policy_id}:${pipe.policy_version}`);
     }
-    return Array.from(seen.values()).sort((a, b) => a.key.localeCompare(b.key));
+    if (keys.size === 0) return '';
+    return Array.from(keys).sort().join(',');
   }, [sinkId, pipelines, excludePipelineId]);
 
-  const results = useQueries({
-    queries: siblingPolicyPairs.map(({ policyId, version }) =>
-      policyExportQuery(policyId, version),
-    ),
+  const enabled = Boolean(sinkId) && siblingPolicyKeysSignature.length > 0;
+
+  const query = useQuery({
+    queryKey: ['sinks', sinkId ?? null, 'policy-tables'] as const,
+    enabled,
+    staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/sinks/{id}/policy-tables', {
+        path: { id: sinkId ?? '' },
+        signal,
+      }),
   });
 
   const policyTablesByKey = useMemo(() => {
+    if (!siblingPolicyKeysSignature || !query.data) {
+      return EMPTY_POLICY_TABLES_MAP;
+    }
+    const allowedKeys = new Set(siblingPolicyKeysSignature.split(','));
     const map = new Map<string, readonly SourceTableRef[]>();
-    for (let i = 0; i < siblingPolicyPairs.length; i += 1) {
-      const pair = siblingPolicyPairs[i];
-      const query = results[i];
-      if (!pair || !query?.isSuccess || !query.data) continue;
-      map.set(
-        pair.key,
-        query.data.version.definition.tables.map((t) => ({
-          schema_name: t.schema_name,
-          table_name: t.table_name,
-        })),
-      );
+    for (const entry of query.data) {
+      const key = `${entry.policy_id}:${entry.policy_version}`;
+      if (!allowedKeys.has(key)) continue;
+      map.set(key, entry.tables);
     }
     return map;
-  }, [siblingPolicyPairs, results]);
-
-  let isLoading = false;
-  let isFetching = false;
-  let firstError: unknown = null;
-  for (const query of results) {
-    if (query.isLoading) isLoading = true;
-    if (query.isFetching) isFetching = true;
-    if (query.isError && firstError === null) {
-      firstError = query.error;
-    }
-  }
+  }, [query.data, siblingPolicyKeysSignature]);
 
   const refetchFailed = useCallback(async () => {
-    const failed = results.filter((q) => q.isError);
-    const targets = failed.length > 0 ? failed : results.filter((q) => !q.isSuccess);
-    await Promise.all(targets.map((q) => q.refetch()));
-  }, [results]);
+    if (!sinkId || !enabled) return;
+    await queryClient.refetchQueries({
+      queryKey: ['sinks', sinkId, 'policy-tables'],
+      exact: true,
+    });
+  }, [queryClient, sinkId, enabled]);
 
   return {
     policyTablesByKey,
-    isLoading,
-    isFetching,
-    hasError: firstError !== null,
-    error: firstError,
+    isLoading: enabled && query.isLoading,
+    isFetching: enabled && query.isFetching,
+    hasError: enabled && query.isError,
+    error: enabled && query.isError ? query.error : null,
     refetchFailed,
   };
 }
@@ -1323,7 +1321,12 @@ export function useCreatePipeline() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreatePipelineRequest) => apiCall('post', '/pipelines', { body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+    onSuccess: (created) => {
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({
+        queryKey: ['sinks', created.sink_id, 'policy-tables'],
+      });
+    },
   });
 }
 
@@ -1337,7 +1340,12 @@ export function useClonePipeline() {
       sourcePipelineId: string;
       body: ClonePipelineRequest;
     }) => apiCall('post', '/pipelines/{id}/clone', { path: { id: sourcePipelineId }, body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['pipelines'] }),
+    onSuccess: (cloned) => {
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({
+        queryKey: ['sinks', cloned.sink_id, 'policy-tables'],
+      });
+    },
   });
 }
 

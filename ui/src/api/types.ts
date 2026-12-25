@@ -98,6 +98,7 @@ export type TransformPresetRecord = Schemas['TransformPresetRecord'];
 export type CreateTransformPresetRequest = Schemas['CreateTransformPresetRequest'];
 export type UpdateTransformPresetRequest = Schemas['UpdateTransformPresetRequest'];
 export type PolicyExport = Schemas['PolicyExport'];
+export type SinkPolicyTablesEntry = Schemas['SinkPolicyTablesEntry'];
 export type ApprovalQueueEntry = Schemas['ApprovalQueueEntry'];
 export type PreviewSampleSource = Schemas['PreviewSampleSource'];
 export type PolicyPreviewRequest = Schemas['PolicyPreviewRequest'];

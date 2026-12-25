@@ -2994,6 +2994,8 @@ function ScheduleEditorFields({
   );
 }
 
+const EMPTY_PIPELINES: readonly Pipeline[] = [];
+
 function ClonePipelineModal({
   source,
   onClose,
@@ -3009,7 +3011,7 @@ function ClonePipelineModal({
   const sinksQuery = useSinks();
   const sinks = sinksQuery.data ?? [];
   const pipelinesQuery = usePipelines();
-  const allPipelines = pipelinesQuery.data ?? [];
+  const allPipelines = pipelinesQuery.data ?? EMPTY_PIPELINES;
 
   const [name, setName] = useState(() => (source ? `${source.name} (Copy)` : ''));
   const [policyId, setPolicyId] = useState(() => source?.policy_id ?? '');
@@ -3064,10 +3066,11 @@ function ClonePipelineModal({
   );
   const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map(siblingPolicyTables.policyTablesByKey);
-    if (policyId && effectiveVersion !== null && activePolicyTablesLoaded) {
-      map.set(`${policyId}:${effectiveVersion}`, policyTables);
+    if (!policyId || effectiveVersion === null || !activePolicyTablesLoaded) {
+      return siblingPolicyTables.policyTablesByKey;
     }
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    map.set(`${policyId}:${effectiveVersion}`, policyTables);
     return map;
   }, [
     siblingPolicyTables.policyTablesByKey,
@@ -3443,7 +3446,7 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   const sinksQuery = useSinks();
   const sinks = sinksQuery.data ?? [];
   const pipelinesQuery = usePipelines();
-  const allPipelines = pipelinesQuery.data ?? [];
+  const allPipelines = pipelinesQuery.data ?? EMPTY_PIPELINES;
 
   const [name, setName] = useState(pipeline.name);
   const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
@@ -3491,10 +3494,11 @@ function EditPipelineForm({ pipeline, onDone }: { pipeline: Pipeline; onDone: ()
   );
   const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map(siblingPolicyTables.policyTablesByKey);
-    if (activePolicyTablesLoaded) {
-      map.set(`${pipeline.policy_id}:${policyVersion}`, policyTables);
+    if (!activePolicyTablesLoaded) {
+      return siblingPolicyTables.policyTablesByKey;
     }
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    map.set(`${pipeline.policy_id}:${policyVersion}`, policyTables);
     return map;
   }, [
     siblingPolicyTables.policyTablesByKey,
@@ -4218,7 +4222,7 @@ function CreatePipelineForm({
   const sinksQuery = useSinks();
   const sinks = sinksQuery.data ?? [];
   const pipelinesQuery = usePipelines();
-  const allPipelines = pipelinesQuery.data ?? [];
+  const allPipelines = pipelinesQuery.data ?? EMPTY_PIPELINES;
   const create = useCreatePipeline();
   const [name, setName] = useState('');
   const [policyId, setPolicyId] = useState(() => initialPolicyId ?? '');
@@ -4286,10 +4290,11 @@ function CreatePipelineForm({
   const activePolicyId = policy?.id ?? null;
   const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
   const policyTablesByKey = useMemo(() => {
-    const map = new Map(siblingPolicyTables.policyTablesByKey);
-    if (activePolicyId && effectiveVersion !== null && activePolicyTablesLoaded) {
-      map.set(`${activePolicyId}:${effectiveVersion}`, policyTables);
+    if (!activePolicyId || effectiveVersion === null || !activePolicyTablesLoaded) {
+      return siblingPolicyTables.policyTablesByKey;
     }
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    map.set(`${activePolicyId}:${effectiveVersion}`, policyTables);
     return map;
   }, [
     siblingPolicyTables.policyTablesByKey,
