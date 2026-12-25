@@ -1,6 +1,7 @@
 import {
   Fragment,
   memo,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -50,7 +51,7 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { diffPathRules } from '../lib/policyDiff';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
-import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   actionSupportsKeyName,
   applyRuleActionChange,
@@ -270,6 +271,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const editable = editableProp && !isTablePreserved;
   const isOverrideMode = Boolean(conditionalOverride);
   const titleId = useId();
+  const dockedAsideRef = useRef<HTMLElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const cancelOverrideButtonRef = useRef<HTMLButtonElement | null>(null);
   const keepEditingButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -460,13 +462,42 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [effectiveConfirmingDiscard]);
 
-  const handleRequestClose = () => {
+  const armDockedFocusRestore = useDismissFocusRestore({
+    returnFocusRef,
+    restoreOnUnmount: docked,
+  });
+
+  const handleRequestClose = useCallback(() => {
     if (isOverrideMode && isOverrideDirty) {
       setIsConfirmingDiscard(true);
       return;
     }
+    if (docked) {
+      armDockedFocusRestore();
+    }
     onClose();
-  };
+  }, [isOverrideMode, isOverrideDirty, docked, armDockedFocusRestore, onClose]);
+
+  useEffect(() => {
+    if (!docked || presetFormMode || effectiveConfirmingDelete || effectiveConfirmingDiscard) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const aside = dockedAsideRef.current;
+      if (!aside || !aside.contains(document.activeElement)) return;
+      event.preventDefault();
+      handleRequestClose();
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [
+    docked,
+    presetFormMode,
+    effectiveConfirmingDelete,
+    effectiveConfirmingDiscard,
+    handleRequestClose,
+  ]);
 
   const handleKeepEditing = () => {
     setIsConfirmingDiscard(false);
@@ -475,6 +506,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
   const handleConfirmDiscard = () => {
     setIsConfirmingDiscard(false);
+    if (docked) {
+      armDockedFocusRestore();
+    }
     onClose();
   };
 
@@ -702,6 +736,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       ...(effectiveRule.preset_id ? { preset_id: effectiveRule.preset_id } : {}),
     };
     conditionalOverride.onApply(trimmedPredicate, finalSpec);
+    if (docked) {
+      armDockedFocusRestore();
+    }
     onClose();
   };
 
@@ -1087,6 +1124,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (docked) {
       return (
         <aside
+          ref={dockedAsideRef}
           data-testid="transform-preset-drawer"
           aria-labelledby={titleId}
           className="flex w-full shrink-0 flex-col self-start rounded-xl border border-slate-200 bg-white shadow-xs lg:w-[340px] lg:max-h-[calc(100vh-12rem)]"

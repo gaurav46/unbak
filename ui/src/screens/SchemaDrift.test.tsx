@@ -1333,4 +1333,23 @@ describe('Schema drift ledger UI', () => {
     expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /apply to draft/i })).not.toBeInTheDocument();
   });
+
+  it('restores focus to the filter search input when dismissing staged-draft-banner', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const legacyRow = (await screen.findByText('legacy_mrn')).closest('tr');
+    expect(legacyRow).not.toBeNull();
+
+    await user.click(within(legacyRow!).getByRole('button', { name: /^apply to draft$/i }));
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    await user.click(within(dialog).getByRole('button', { name: /^stage draft v4$/i }));
+
+    const banner = await screen.findByTestId('staged-draft-banner');
+    await user.click(within(banner).getByRole('button', { name: /dismiss staged draft notice/i }));
+
+    expect(screen.queryByTestId('staged-draft-banner')).not.toBeInTheDocument();
+    expect(screen.getByRole('searchbox', { name: /filter schema changes/i })).toHaveFocus();
+  });
 });
