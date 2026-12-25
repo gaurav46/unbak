@@ -5601,6 +5601,138 @@ pub struct UpdateWorkspaceSmtpSettingsRequest {
     pub secret_id: Option<Uuid>,
 }
 
+/// Execution mode performed by `POST /api/notifications/smtp/test`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SmtpTestMode {
+    /// Verified TCP connect, TLS/STARTTLS handshake, optional SMTP AUTH, and `NOOP` without
+    /// sending an email message.
+    ConnectionCheck,
+    /// Sent a synthetic metadata-only test email to `test_recipient`.
+    TestEmail,
+}
+
+/// Request body for `POST /api/notifications/smtp/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestWorkspaceSmtpSettingsRequest {
+    /// Draft or saved SMTP relay hostname (validated against `ProbePolicy` before any socket opens).
+    pub host: String,
+    /// Draft or saved SMTP relay TCP port (`1..=65535`).
+    pub port: u16,
+    /// TLS transport security mode (`starttls` or `tls`).
+    #[serde(default)]
+    pub tls_mode: SmtpTlsMode,
+    /// Validated RFC 5322 sender email address used in the `From:` header.
+    pub from_address: String,
+    /// Optional SMTP AUTH username.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    /// Optional envelope-encrypted `smtp_credential` secret reference ID (`keys:manage` required to
+    /// attach/change or redirect host/port while a secret is bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+    /// Optional RFC 5322 recipient email address. When provided, sends a synthetic metadata-only
+    /// test email; when omitted, performs a TLS/STARTTLS handshake and SMTP AUTH check only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_recipient: Option<String>,
+}
+
+/// Diagnostic response body for `POST /api/notifications/smtp/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestWorkspaceSmtpSettingsResponse {
+    /// Outcome status (`delivered`, `failed`, or `blocked`).
+    pub status: NotificationDeliveryStatus,
+    /// Whether the probe ran a connection/AUTH check or sent a synthetic test email.
+    pub mode: SmtpTestMode,
+    /// TLS transport mode verified during the test.
+    pub tls_mode: SmtpTlsMode,
+    /// Whether SMTP AUTH credentials were presented during the test.
+    pub authenticated: bool,
+    /// Wall-clock duration of the SMTP probe in milliseconds.
+    pub latency_ms: u64,
+    /// SMTP reply code observed from the relay (for example `250` or `535`), if received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smtp_status: Option<u16>,
+    /// Human-readable sanitized diagnostic summary (never contains credentials or secrets).
+    pub detail: String,
+    /// Sanitized, bounded SMTP server response snippet, if received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_snippet: Option<String>,
+    /// UTC timestamp when the SMTP test completed.
+    pub tested_at: Timestamp,
+}
+
+/// Request body for `POST /api/notifications/channels/test` (pre-save draft channel test).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TestNotificationChannelDraftRequest {
+    /// Optional channel display name (defaults to `"Draft alert channel"` when blank).
+    #[serde(default)]
+    pub name: String,
+    /// Target format (`generic_webhook`, `slack_webhook`, or `email`).
+    pub kind: NotificationChannelKind,
+    /// Target HTTPS endpoint URL (required for webhook channels; omit or leave empty for `email`).
+    #[serde(default)]
+    pub url: String,
+    /// Validated RFC 5322 recipient email addresses (required 1..=20 for `email`; omit for webhooks).
+    #[serde(default)]
+    pub recipients: Vec<String>,
+    /// Optional subscribed event kinds (first event is used for the synthetic test; defaults to
+    /// `run_failed` when omitted).
+    #[serde(default)]
+    pub events: Vec<crate::events::RealtimeEventKind>,
+    /// Optional envelope-encrypted `webhook_signing` secret ID for `generic_webhook` channels
+    /// (`keys:manage` required to attach/change or redirect URL while signed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Uuid>,
+    /// Optional existing channel UUID when testing in-place edits so RBAC secret-binding checks
+    /// compare against the saved channel's `(url, secret_id)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<Uuid>,
+}
+
+impl fmt::Debug for TestNotificationChannelDraftRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TestNotificationChannelDraftRequest")
+            .field("name", &self.name)
+            .field("kind", &self.kind)
+            .field("url", &redact_webhook_url_for_debug(&self.url))
+            .field("recipients", &self.recipients)
+            .field("events", &self.events)
+            .field("secret_id", &self.secret_id)
+            .field("channel_id", &self.channel_id)
+            .finish()
+    }
+}
+
+/// Diagnostic response body for `POST /api/notifications/channels/test`.
+///
+/// Draft tests never persist the channel or write to `notification_deliveries`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TestNotificationChannelDraftResponse {
+    /// Delivery outcome (`delivered`, `failed`, or `blocked`).
+    pub status: NotificationDeliveryStatus,
+    /// Target transport format tested.
+    pub channel_kind: NotificationChannelKind,
+    /// Synthetic domain event kind used for the test payload.
+    pub event_kind: crate::events::RealtimeEventKind,
+    /// Last HTTP or SMTP status code observed from the remote endpoint, if received.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
+    /// Wall-clock duration of the single delivery attempt in milliseconds.
+    pub latency_ms: u64,
+    /// Sanitized error or policy message when `status != delivered`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_detail: Option<String>,
+    /// Redacted, metadata-only JSON preview of the outbound request payload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_payload_preview: Option<String>,
+    /// Sanitized, bounded snippet of the remote receiver's response body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_body_snippet: Option<String>,
+    /// UTC timestamp when the draft test completed.
+    pub tested_at: Timestamp,
+}
+
 fn default_notification_enabled() -> bool {
     true
 }

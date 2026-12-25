@@ -184,10 +184,14 @@ export type AuditEntry = Schemas['AuditEntry'];
 export type SmtpTlsMode = Schemas['SmtpTlsMode'];
 export type WorkspaceSmtpSettings = Schemas['WorkspaceSmtpSettings'];
 export type UpdateWorkspaceSmtpSettingsRequest = Schemas['UpdateWorkspaceSmtpSettingsRequest'];
+export type TestWorkspaceSmtpSettingsRequest = Schemas['TestWorkspaceSmtpSettingsRequest'];
+export type TestWorkspaceSmtpSettingsResponse = Schemas['TestWorkspaceSmtpSettingsResponse'];
 export type NotificationChannelKind = Schemas['NotificationChannelKind'];
 export type NotificationChannel = Schemas['NotificationChannel'];
 export type CreateNotificationChannelRequest = Schemas['CreateNotificationChannelRequest'];
 export type UpdateNotificationChannelRequest = Schemas['UpdateNotificationChannelRequest'];
+export type TestNotificationChannelDraftRequest = Schemas['TestNotificationChannelDraftRequest'];
+export type TestNotificationChannelDraftResponse = Schemas['TestNotificationChannelDraftResponse'];
 export type NotificationDeliveryStatus = Schemas['NotificationDeliveryStatus'];
 export type NotificationDelivery = Schemas['NotificationDelivery'];
 

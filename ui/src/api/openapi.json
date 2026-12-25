@@ -7303,6 +7303,13 @@
         ],
         "type": "object"
       },
+      "SmtpTestMode": {
+        "enum": [
+          "connection_check",
+          "test_email"
+        ],
+        "type": "string"
+      },
       "SmtpTlsMode": {
         "enum": [
           "starttls",
@@ -7647,6 +7654,111 @@
         ],
         "type": "object"
       },
+      "TestNotificationChannelDraftRequest": {
+        "properties": {
+          "channel_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "events": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RealtimeEventKind"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotificationChannelKind"
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          },
+          "recipients": {
+            "default": [],
+            "items": {
+              "format": "email",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "default": "",
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "TestNotificationChannelDraftResponse": {
+        "properties": {
+          "channel_kind": {
+            "$ref": "#/components/schemas/NotificationChannelKind"
+          },
+          "error_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event_kind": {
+            "$ref": "#/components/schemas/RealtimeEventKind"
+          },
+          "http_status": {
+            "maximum": 599,
+            "minimum": 100,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "latency_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "request_payload_preview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response_body_snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/NotificationDeliveryStatus"
+          },
+          "tested_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "channel_kind",
+          "event_kind",
+          "latency_ms",
+          "tested_at"
+        ],
+        "type": "object"
+      },
       "TestSinkRequest": {
         "properties": {
           "config": {},
@@ -7682,6 +7794,103 @@
         },
         "required": [
           "kind"
+        ],
+        "type": "object"
+      },
+      "TestWorkspaceSmtpSettingsRequest": {
+        "properties": {
+          "from_address": {
+            "format": "email",
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "test_recipient": {
+            "format": "email",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tls_mode": {
+            "$ref": "#/components/schemas/SmtpTlsMode"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "host",
+          "port",
+          "tls_mode",
+          "from_address"
+        ],
+        "type": "object"
+      },
+      "TestWorkspaceSmtpSettingsResponse": {
+        "properties": {
+          "authenticated": {
+            "type": "boolean"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "latency_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/SmtpTestMode"
+          },
+          "response_snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "smtp_status": {
+            "maximum": 599,
+            "minimum": 100,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/NotificationDeliveryStatus"
+          },
+          "tested_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tls_mode": {
+            "$ref": "#/components/schemas/SmtpTlsMode"
+          }
+        },
+        "required": [
+          "status",
+          "mode",
+          "tls_mode",
+          "authenticated",
+          "latency_ms",
+          "detail",
+          "tested_at"
         ],
         "type": "object"
       },
@@ -13053,6 +13262,105 @@
         ]
       }
     },
+    "/api/notifications/channels/test": {
+      "post": {
+        "operationId": "testNotificationChannelDraft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestNotificationChannelDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestNotificationChannelDraftResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many concurrent outbound test requests in flight; retry shortly"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Send a synchronous SSRF-checked test alert to a draft Slack, generic HTTPS, or email channel without persisting the channel or writing to notification_deliveries (notifications:manage; keys:manage to bind or redirect a webhook_signing secret)",
+        "tags": [
+          "notifications"
+        ]
+      }
+    },
     "/api/notifications/channels/{id}": {
       "delete": {
         "operationId": "deleteNotificationChannel",
@@ -13780,6 +14088,105 @@
           }
         ],
         "summary": "Configure or update the workspace-level SMTP relay for outbound email alert channels (notifications:manage; keys:manage to attach or change an smtp_credential secret)",
+        "tags": [
+          "notifications"
+        ]
+      }
+    },
+    "/api/notifications/smtp/test": {
+      "post": {
+        "operationId": "testWorkspaceSmtpSettings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestWorkspaceSmtpSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestWorkspaceSmtpSettingsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many concurrent outbound test requests in flight; retry shortly"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Test a draft or saved workspace SMTP relay configuration via STARTTLS/TLS handshake and optional test email without persisting settings (notifications:manage; keys:manage to attach/change or redirect a bound smtp_credential secret)",
         "tags": [
           "notifications"
         ]

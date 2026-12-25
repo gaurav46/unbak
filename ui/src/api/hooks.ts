@@ -63,7 +63,9 @@ import type {
   SourceSnapshot,
   StartRunRequest,
   TestConnectionRequest,
+  TestNotificationChannelDraftRequest,
   TestSinkRequest,
+  TestWorkspaceSmtpSettingsRequest,
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
@@ -2051,6 +2053,13 @@ export function useClearWorkspaceSmtpSettings() {
   });
 }
 
+export function useTestWorkspaceSmtpSettings() {
+  return useMutation({
+    mutationFn: (body: TestWorkspaceSmtpSettingsRequest) =>
+      apiCall('post', '/notifications/smtp/test', { body }),
+  });
+}
+
 export function useNotificationChannels(enabled = true) {
   return useQuery({
     queryKey: ['notifications', 'channels'],
@@ -2103,6 +2112,13 @@ export function useTestNotificationChannel() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['notifications', 'deliveries'] });
     },
+  });
+}
+
+export function useTestNotificationChannelDraft() {
+  return useMutation({
+    mutationFn: (body: TestNotificationChannelDraftRequest) =>
+      apiCall('post', '/notifications/channels/test', { body }),
   });
 }
 

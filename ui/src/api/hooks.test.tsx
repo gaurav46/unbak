@@ -50,6 +50,8 @@ import {
   useSeedSampleDataset,
   useStartRun,
   useSubmitPolicyVersion,
+  useTestNotificationChannelDraft,
+  useTestWorkspaceSmtpSettings,
   useUpdateConnection,
   useUpdateKey,
   useUpdatePipeline,
@@ -2514,5 +2516,120 @@ describe('key mutation cache invalidation', () => {
     const deleteHook = renderHook(() => useDeleteKey(), { wrapper });
     await deleteHook.result.current.mutateAsync(secretId);
     expectKeyInvalidations();
+  });
+});
+
+describe('pre-save notification test mutations', () => {
+  it('useTestWorkspaceSmtpSettings posts draft SMTP payload without invalidating notification caches', async () => {
+    const receivedBodies: unknown[] = [];
+    server.use(
+      http.post(`${API_BASE}/notifications/smtp/test`, async ({ request }) => {
+        receivedBodies.push(await request.json());
+        return HttpResponse.json({
+          status: 'delivered',
+          mode: 'test_email',
+          tls_mode: 'starttls',
+          authenticated: true,
+          smtp_status: 250,
+          latency_ms: 42,
+          detail: 'Test email accepted by smtp.draft.example.com:587',
+          response_snippet: null,
+          tested_at: '2026-12-25T00:00:00Z',
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(['notifications', 'smtp'], { configured: true });
+    queryClient.setQueryData(['notifications', 'channels'], []);
+    queryClient.setQueryData(['notifications', 'deliveries'], []);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useTestWorkspaceSmtpSettings(), { wrapper });
+    const response = await result.current.mutateAsync({
+      host: 'smtp.draft.example.com',
+      port: 587,
+      tls_mode: 'starttls',
+      from_address: 'alerts@unbak.example.com',
+      username: 'alerts-relay',
+      secret_id: null,
+      test_recipient: 'ops@example.com',
+    });
+
+    expect(response.status).toBe('delivered');
+    expect(response.mode).toBe('test_email');
+    expect(receivedBodies).toEqual([
+      {
+        host: 'smtp.draft.example.com',
+        port: 587,
+        tls_mode: 'starttls',
+        from_address: 'alerts@unbak.example.com',
+        username: 'alerts-relay',
+        secret_id: null,
+        test_recipient: 'ops@example.com',
+      },
+    ]);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+  });
+
+  it('useTestNotificationChannelDraft posts draft channel payload without invalidating notification caches', async () => {
+    const receivedBodies: unknown[] = [];
+    server.use(
+      http.post(`${API_BASE}/notifications/channels/test`, async ({ request }) => {
+        receivedBodies.push(await request.json());
+        return HttpResponse.json({
+          channel_kind: 'generic_webhook',
+          event_kind: 'run_failed',
+          status: 'delivered',
+          http_status: 200,
+          latency_ms: 35,
+          error_detail: null,
+          request_payload_preview: null,
+          response_body_snippet: 'ok',
+          tested_at: '2026-12-25T00:00:00Z',
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    queryClient.setQueryData(['notifications', 'channels'], []);
+    queryClient.setQueryData(['notifications', 'deliveries'], []);
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useTestNotificationChannelDraft(), { wrapper });
+    const response = await result.current.mutateAsync({
+      channel_id: '00000000-0000-4000-8020-000000000001',
+      name: 'Draft SIEM Hook',
+      kind: 'generic_webhook',
+      url: 'https://siem.example.com/hook',
+      recipients: [],
+      events: ['run_failed'],
+      secret_id: null,
+    });
+
+    expect(response.status).toBe('delivered');
+    expect(response.http_status).toBe(200);
+    expect(receivedBodies).toEqual([
+      {
+        channel_id: '00000000-0000-4000-8020-000000000001',
+        name: 'Draft SIEM Hook',
+        kind: 'generic_webhook',
+        url: 'https://siem.example.com/hook',
+        recipients: [],
+        events: ['run_failed'],
+        secret_id: null,
+      },
+    ]);
+    expect(invalidateSpy).not.toHaveBeenCalled();
   });
 });

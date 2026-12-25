@@ -658,6 +658,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/notifications/channels/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Send a synchronous SSRF-checked test alert to a draft Slack, generic HTTPS, or email channel without persisting the channel or writing to notification_deliveries (notifications:manage; keys:manage to bind or redirect a webhook_signing secret) */
+        post: operations["testNotificationChannelDraft"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/notifications/channels/{id}": {
         parameters: {
             query?: never;
@@ -741,6 +758,23 @@ export interface paths {
         post?: never;
         /** Clear the workspace-level SMTP relay configuration (notifications:manage) */
         delete: operations["clearWorkspaceSmtpSettings"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/notifications/smtp/test": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Test a draft or saved workspace SMTP relay configuration via STARTTLS/TLS handshake and optional test email without persisting settings (notifications:manage; keys:manage to attach/change or redirect a bound smtp_credential secret) */
+        post: operations["testWorkspaceSmtpSettings"];
+        delete?: never;
         options?: never;
         head?: never;
         patch?: never;
@@ -3715,6 +3749,8 @@ export interface components {
             ssh_tunnel_secret_id?: string | null;
         };
         /** @enum {string} */
+        SmtpTestMode: "connection_check" | "test_email";
+        /** @enum {string} */
         SmtpTlsMode: "starttls" | "tls";
         SourceSnapshot: {
             backup_lsn?: string | null;
@@ -3794,6 +3830,36 @@ export interface components {
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
         };
+        TestNotificationChannelDraftRequest: {
+            /** Format: uuid */
+            channel_id?: string | null;
+            /** @default [] */
+            events: components["schemas"]["RealtimeEventKind"][];
+            kind: components["schemas"]["NotificationChannelKind"];
+            /** @default  */
+            name: string;
+            /** @default [] */
+            recipients: string[];
+            /** Format: uuid */
+            secret_id?: string | null;
+            /**
+             * Format: uri
+             * @default
+             */
+            url: string;
+        };
+        TestNotificationChannelDraftResponse: {
+            channel_kind: components["schemas"]["NotificationChannelKind"];
+            error_detail?: string | null;
+            event_kind: components["schemas"]["RealtimeEventKind"];
+            http_status?: number | null;
+            latency_ms: number;
+            request_payload_preview?: string | null;
+            response_body_snippet?: string | null;
+            status: components["schemas"]["NotificationDeliveryStatus"];
+            /** Format: date-time */
+            tested_at: string;
+        };
         TestSinkRequest: {
             config?: unknown;
             kind: string;
@@ -3803,6 +3869,30 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+        };
+        TestWorkspaceSmtpSettingsRequest: {
+            /** Format: email */
+            from_address: string;
+            host: string;
+            port: number;
+            /** Format: uuid */
+            secret_id?: string | null;
+            /** Format: email */
+            test_recipient?: string | null;
+            tls_mode: components["schemas"]["SmtpTlsMode"];
+            username?: string | null;
+        };
+        TestWorkspaceSmtpSettingsResponse: {
+            authenticated: boolean;
+            detail: string;
+            latency_ms: number;
+            mode: components["schemas"]["SmtpTestMode"];
+            response_snippet?: string | null;
+            smtp_status?: number | null;
+            status: components["schemas"]["NotificationDeliveryStatus"];
+            /** Format: date-time */
+            tested_at: string;
+            tls_mode: components["schemas"]["SmtpTlsMode"];
         };
         TransformParams: {
             consistent?: boolean | null;
@@ -7570,6 +7660,91 @@ export interface operations {
             };
         };
     };
+    testNotificationChannelDraft: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestNotificationChannelDraftRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestNotificationChannelDraftResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many concurrent outbound test requests in flight; retry shortly */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     deleteNotificationChannel: {
         parameters: {
             query?: never;
@@ -8174,6 +8349,91 @@ export interface operations {
             };
             /** @description Validation error */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    testWorkspaceSmtpSettings: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TestWorkspaceSmtpSettingsRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TestWorkspaceSmtpSettingsResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Too many concurrent outbound test requests in flight; retry shortly */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

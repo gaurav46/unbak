@@ -113,6 +113,10 @@ import type {
   SubsetEstimateRole,
   TablePrivacySummary,
   TableSubsetEstimate,
+  TestNotificationChannelDraftRequest,
+  TestNotificationChannelDraftResponse,
+  TestWorkspaceSmtpSettingsRequest,
+  TestWorkspaceSmtpSettingsResponse,
   TestConnectionRequest,
   TestSinkRequest,
   TransformParams,
@@ -9014,6 +9018,81 @@ export const handlers: HttpHandler[] = [
     };
     return { ...state.smtpSettings };
   }),
+  route('post', '/notifications/smtp/test', async ({ request, caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    const body = await jsonBody<TestWorkspaceSmtpSettingsRequest>(request);
+    const host = body.host?.trim() ?? '';
+    const fromAddress = body.from_address?.trim() ?? '';
+    const testRecipient = body.test_recipient?.trim() || null;
+    if (!host) throw validation('SMTP relay host must not be empty');
+    if (!Number.isInteger(body.port) || body.port < 1 || body.port > 65535) {
+      throw validation('SMTP relay port must be between 1 and 65535');
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(fromAddress)) {
+      throw validation('SMTP sender address must be a valid RFC 5322 email address');
+    }
+    if (testRecipient && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(testRecipient)) {
+      throw validation('SMTP test recipient address must be a valid RFC 5322 email address');
+    }
+    const nextSecretId = body.secret_id ?? null;
+    const secretChanged = nextSecretId !== (state.smtpSettings.secret_id ?? null);
+    const endpointChangedWithSecret =
+      nextSecretId !== null &&
+      (!state.smtpSettings.configured ||
+        host !== state.smtpSettings.host ||
+        body.port !== state.smtpSettings.port);
+    if ((secretChanged && nextSecretId !== null) || endpointChangedWithSecret) {
+      requirePermission(caller, 'keys:manage');
+    }
+    if (nextSecretId) {
+      const secret = state.secrets.find((s) => s.id === nextSecretId);
+      if (!secret) throw notFound('secret', nextSecretId);
+      if (secret.purpose !== 'smtp_credential') {
+        throw validation(
+          caller.permissions.includes('keys:read')
+            ? `SMTP relay authentication requires an \`smtp_credential\` secret (secret \`${secret.id}\` has purpose \`${secret.purpose}\`)`
+            : 'SMTP relay authentication requires an `smtp_credential` secret',
+        );
+      }
+    }
+    const tlsMode = body.tls_mode ?? 'starttls';
+    const tlsLabel = tlsMode === 'tls' ? 'Implicit TLS' : 'STARTTLS';
+    const authenticated = Boolean(body.username?.trim() || nextSecretId);
+    const mode = testRecipient ? 'test_email' : 'connection_check';
+    if (/^(localhost|127\.|10\.|192\.168\.|169\.254\.|\[::1\])/i.test(host)) {
+      const blocked: TestWorkspaceSmtpSettingsResponse = {
+        status: 'blocked',
+        mode,
+        tls_mode: tlsMode,
+        authenticated: false,
+        latency_ms: 4,
+        smtp_status: null,
+        detail: 'SMTP relay blocked by SSRF policy (loopback/private host)',
+        response_snippet: null,
+        tested_at: new Date().toISOString(),
+      };
+      return blocked;
+    }
+    const res: TestWorkspaceSmtpSettingsResponse = {
+      status: 'delivered',
+      mode,
+      tls_mode: tlsMode,
+      authenticated,
+      latency_ms: 142,
+      smtp_status: 250,
+      detail:
+        mode === 'test_email'
+          ? authenticated
+            ? `${tlsLabel} handshake, AUTH, and test email delivery succeeded`
+            : `${tlsLabel} handshake and test email delivery succeeded`
+          : authenticated
+            ? `${tlsLabel} handshake and AUTH succeeded`
+            : `${tlsLabel} handshake succeeded`,
+      response_snippet: mode === 'test_email' ? '250 2.0.0 OK queued' : '250 OK',
+      tested_at: new Date().toISOString(),
+    };
+    return res;
+  }),
   route('get', '/notifications/channels', ({ caller }) => {
     requirePermission(caller, 'notifications:manage');
     return [...state.notificationChannels];
@@ -9237,6 +9316,82 @@ export const handlers: HttpHandler[] = [
       severity: 'warning',
     });
     return { id: removed!.id, deleted: true };
+  }),
+  route('post', '/notifications/channels/test', async ({ request, caller }) => {
+    requirePermission(caller, 'notifications:manage');
+    const body = await jsonBody<TestNotificationChannelDraftRequest>(request);
+    const url = body.url?.trim() ?? '';
+    const rawRecipients = body.recipients ?? [];
+    const existing = body.channel_id
+      ? state.notificationChannels.find((c) => c.id === body.channel_id)
+      : undefined;
+    const nextSecretId = body.secret_id ?? null;
+    if (body.kind === 'email') {
+      if (url) {
+        throw validation('email notification channels must not specify a webhook URL');
+      }
+      if (nextSecretId) {
+        throw validation(
+          'email notification channels use workspace SMTP relay credentials and must not attach a webhook signing secret',
+        );
+      }
+      const validRecipients = rawRecipients
+        .map((r) => r.trim())
+        .filter((r) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(r));
+      if (validRecipients.length === 0) {
+        throw validation('email notification channel must include at least one recipient');
+      }
+    } else {
+      if (!url.startsWith('https://')) {
+        throw validation('notification webhook URL must use https://');
+      }
+      if (rawRecipients.length > 0) {
+        throw validation('recipients are only supported for email notification channels');
+      }
+      if (nextSecretId) {
+        if (body.kind !== 'generic_webhook') {
+          throw validation(
+            'secret_id is only supported for `generic_webhook` notification channels',
+          );
+        }
+        const secretChanged = (existing?.secret_id ?? null) !== nextSecretId;
+        const urlChanged = !existing || existing.url !== url;
+        if (secretChanged || urlChanged) {
+          requirePermission(caller, 'keys:manage');
+        }
+        const secret = state.secrets.find((s) => s.id === nextSecretId);
+        if (!secret) throw notFound('secret', nextSecretId);
+        if (secret.purpose !== 'webhook_signing') {
+          throw validation('webhook signing requires a `webhook_signing` secret');
+        }
+      }
+    }
+    const eventKind = body.events?.[0] ?? 'run_failed';
+    const isEmail = body.kind === 'email';
+    const smtpUnconfigured = isEmail && !state.smtpSettings.configured;
+    const isBlockedHost =
+      !isEmail && /^https:\/\/(localhost|127\.|10\.|192\.168\.|169\.254\.)/i.test(url);
+    const res: TestNotificationChannelDraftResponse = {
+      status: isBlockedHost ? 'blocked' : smtpUnconfigured ? 'failed' : 'delivered',
+      channel_kind: body.kind,
+      event_kind: eventKind,
+      http_status: isBlockedHost || smtpUnconfigured ? null : isEmail ? 250 : 200,
+      latency_ms: isBlockedHost ? 3 : 118,
+      error_detail: isBlockedHost
+        ? 'target blocked by SSRF policy (loopback/private host)'
+        : smtpUnconfigured
+          ? 'workspace SMTP relay is not configured'
+          : null,
+      request_payload_preview: JSON.stringify({
+        event_kind: eventKind,
+        summary: `Draft test notification for channel "${body.name?.trim() || 'Draft alert channel'}" from unbak Governance Console`,
+        is_test: true,
+      }),
+      response_body_snippet:
+        isBlockedHost || smtpUnconfigured ? null : isEmail ? '250 2.0.0 OK queued' : '{"ok":true}',
+      tested_at: new Date().toISOString(),
+    };
+    return res;
   }),
   route('post', '/notifications/channels/{id}/test', ({ params, caller }) => {
     requirePermission(caller, 'notifications:manage');
