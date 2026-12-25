@@ -3,8 +3,15 @@ import { useCallback, useEffect, useRef, type RefObject } from 'react';
 interface UseDismissFocusRestoreOptions {
   /** Whether the dismissible region is currently visible. Defaults to `true`. */
   isVisible?: boolean;
-  /** Optional element to focus after dismissal; falls back to `#main-content`. */
+  /** Optional element to focus after dismissal; falls back to `fallbackRef` or `#main-content`. */
   returnFocusRef?: RefObject<HTMLElement | null>;
+  /** Optional secondary element to focus when `returnFocusRef` is unavailable or disabled. */
+  fallbackRef?: RefObject<HTMLElement | null>;
+  /**
+   * Whether to fall back to `#main-content` if `returnFocusRef` and `fallbackRef` are unavailable.
+   * Defaults to `true`. Set to `false` inside modal dialogs so focus never escapes the dialog.
+   */
+  fallbackToMainContent?: boolean;
   /** When `true`, also restores focus on unmount if armed. Defaults to `false`. */
   restoreOnUnmount?: boolean;
 }
@@ -128,17 +135,23 @@ export function useListRemovalFocus({
 export function useDismissFocusRestore({
   isVisible = true,
   returnFocusRef,
+  fallbackRef,
+  fallbackToMainContent = true,
   restoreOnUnmount = false,
 }: UseDismissFocusRestoreOptions = {}): () => void {
   const wasVisibleRef = useRef(isVisible);
   const pendingFocusRestoreRef = useRef(false);
   const returnFocusRefRef = useRef(returnFocusRef);
+  const fallbackRefRef = useRef(fallbackRef);
+  const fallbackToMainContentRef = useRef(fallbackToMainContent);
   const restoreOnUnmountRef = useRef(restoreOnUnmount);
 
   useEffect(() => {
     returnFocusRefRef.current = returnFocusRef;
+    fallbackRefRef.current = fallbackRef;
+    fallbackToMainContentRef.current = fallbackToMainContent;
     restoreOnUnmountRef.current = restoreOnUnmount;
-  }, [returnFocusRef, restoreOnUnmount]);
+  }, [returnFocusRef, fallbackRef, fallbackToMainContent, restoreOnUnmount]);
 
   useEffect(() => {
     const wasVisible = wasVisibleRef.current;
@@ -149,7 +162,11 @@ export function useDismissFocusRestore({
       pendingFocusRestoreRef.current = false;
       const active = document.activeElement;
       if (shouldRestore && (active === null || active === document.body)) {
-        restoreFocusOrFallback(returnFocusRefRef.current);
+        focusFirstAvailable([
+          returnFocusRefRef.current?.current,
+          fallbackRefRef.current?.current,
+          fallbackToMainContentRef.current ? document.getElementById('main-content') : undefined,
+        ]);
       }
     }
   }, [isVisible]);
@@ -160,7 +177,11 @@ export function useDismissFocusRestore({
         pendingFocusRestoreRef.current = false;
         const active = document.activeElement;
         if (active === null || active === document.body) {
-          restoreFocusOrFallback(returnFocusRefRef.current);
+          focusFirstAvailable([
+            returnFocusRefRef.current?.current,
+            fallbackRefRef.current?.current,
+            fallbackToMainContentRef.current ? document.getElementById('main-content') : undefined,
+          ]);
         }
       }
     };
