@@ -3223,17 +3223,11 @@ async fn probe_iceberg_warehouse_write(
         .strip_prefix("s3://")
         .or_else(|| warehouse.strip_prefix("s3a://"))
     {
-        let (bucket, prefix) = match split_bucket_prefix(rest) {
-            Ok(parts) => parts,
-            Err(msg) => {
-                return fatal_step(
-                    "Warehouse Write Access",
-                    started,
-                    msg,
-                    Some("Use `s3://<bucket>/<prefix>`.".to_owned()),
-                );
-            }
-        };
+        let (bucket, prefix) =
+            match parse_warehouse_bucket_prefix(rest, "s3://<bucket>/<prefix>", false, started) {
+                Ok(parts) => parts,
+                Err(step) => return *step,
+            };
         let region = creds
             .and_then(|c| c.region.as_deref())
             .map(String::as_str)
@@ -3279,59 +3273,156 @@ async fn probe_iceberg_warehouse_write(
         );
     };
 
-    let PinnedHttpClient { client, host, port } = match runtime
-        .bootstrap_http_client(&target_url, "Invalid Iceberg warehouse endpoint URL", None)
+    let body = b"unbak-probe";
+    run_warehouse_marker_write_delete_probe(
+        runtime,
+        &target_url,
+        WarehouseMarkerProbeMessages {
+            invalid_url_message: "Invalid Iceberg warehouse endpoint URL",
+            invalid_url_hint: None,
+            upload_status_prefix: "Iceberg warehouse PUT marker failed",
+            upload_status_hint:
+                "Grant PutObject/DeleteObject permissions on the Iceberg warehouse prefix.",
+            upload_error_prefix: "Iceberg warehouse PUT request failed",
+            upload_error_hint:
+                "Verify Iceberg object-store endpoint reachability from the worker.",
+            pass_message:
+                "Verified non-destructive PUT and DELETE probe marker on Iceberg warehouse"
+                    .to_owned(),
+            delete_status_prefix: "Iceberg warehouse DELETE marker cleanup failed",
+            delete_status_hint: "Grant DeleteObject permission on the Iceberg warehouse prefix.",
+            delete_error_prefix: "Iceberg warehouse DELETE request failed",
+            delete_error_hint: None,
+        },
+        started,
+        |pinned| {
+            let put_req = pinned.client.put(&target_url).body(body.as_slice());
+            apply_s3_warehouse_auth(put_req, pinned, "PUT", sign_s3_path.as_ref(), body, creds)
+        },
+        |pinned| {
+            let del_req = pinned.client.delete(&target_url);
+            apply_s3_warehouse_auth(
+                del_req,
+                pinned,
+                "DELETE",
+                sign_s3_path.as_ref(),
+                b"",
+                creds,
+            )
+        },
+    )
+    .await
+}
+
+struct WarehouseMarkerProbeMessages {
+    invalid_url_message: &'static str,
+    invalid_url_hint: Option<&'static str>,
+    upload_status_prefix: &'static str,
+    upload_status_hint: &'static str,
+    upload_error_prefix: &'static str,
+    upload_error_hint: &'static str,
+    pass_message: String,
+    delete_status_prefix: &'static str,
+    delete_status_hint: &'static str,
+    delete_error_prefix: &'static str,
+    delete_error_hint: Option<&'static str>,
+}
+
+fn parse_warehouse_bucket_prefix<'a>(
+    rest: &'a str,
+    uri_example: &str,
+    reject_dot_segments: bool,
+    started: Instant,
+) -> std::result::Result<(&'a str, &'a str), Box<ProbeStepResult>> {
+    let (bucket, prefix) = split_bucket_prefix(rest).map_err(|msg| {
+        Box::new(fatal_step(
+            "Warehouse Write Access",
+            started,
+            msg,
+            Some(format!("Use `{uri_example}`.")),
+        ))
+    })?;
+    if reject_dot_segments && has_dot_path_segment(prefix) {
+        return Err(Box::new(fatal_step(
+            "Warehouse Write Access",
+            started,
+            "Object-store URI prefix must not contain `.` or `..` path segments.".to_owned(),
+            Some(format!("Use a normalized `{uri_example}` path.")),
+        )));
+    }
+    Ok((bucket, prefix))
+}
+
+fn apply_s3_warehouse_auth(
+    mut req: reqwest::RequestBuilder,
+    pinned: &PinnedHttpClient,
+    method: &str,
+    sign_s3_path: Option<&(String, String)>,
+    payload: &[u8],
+    creds: Option<&ProbeCredentials>,
+) -> reqwest::RequestBuilder {
+    if let (Some((path, region)), Some(c)) = (sign_s3_path, creds) {
+        if let (Some(ak), Some(sk)) = (c.access_key_id.as_deref(), c.secret_access_key.as_deref()) {
+            let host_header = if pinned.port == 80 || pinned.port == 443 {
+                pinned.host.clone()
+            } else {
+                format!("{}:{}", pinned.host, pinned.port)
+            };
+            if let Ok(headers) = sign_aws_sigv4(
+                method,
+                &host_header,
+                path,
+                "",
+                payload,
+                region,
+                "s3",
+                ak,
+                sk,
+                c.session_token.as_deref().map(String::as_str),
+            ) {
+                for (k, v) in headers {
+                    req = req.header(k, v);
+                }
+            }
+        }
+    } else if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
+        req = req.bearer_auth(token);
+    }
+    req
+}
+
+async fn run_warehouse_marker_write_delete_probe(
+    runtime: &WorkerProbeRuntime,
+    bootstrap_url: &str,
+    messages: WarehouseMarkerProbeMessages,
+    started: Instant,
+    build_upload: impl FnOnce(&PinnedHttpClient) -> reqwest::RequestBuilder,
+    build_delete: impl FnOnce(&PinnedHttpClient) -> reqwest::RequestBuilder,
+) -> ProbeStepResult {
+    let pinned = match runtime
+        .bootstrap_http_client(
+            bootstrap_url,
+            messages.invalid_url_message,
+            messages.invalid_url_hint,
+        )
         .await
     {
         Ok(pinned) => pinned,
         Err(err) => return err.into_fatal_step("Warehouse Write Access", started),
     };
 
-    let host_header = if port == 80 || port == 443 {
-        host.clone()
-    } else {
-        format!("{host}:{port}")
-    };
-    let body = b"unbak-probe";
-
-    let mut put_req = client.put(&target_url).body(body.as_slice());
-    if let (Some((path, region)), Some(c)) = (&sign_s3_path, creds) {
-        if let (Some(ak), Some(sk)) = (c.access_key_id.as_deref(), c.secret_access_key.as_deref())
-            && let Ok(headers) = sign_aws_sigv4(
-                "PUT",
-                &host_header,
-                path,
-                "",
-                body,
-                region,
-                "s3",
-                ak,
-                sk,
-                c.session_token.as_deref().map(String::as_str),
-            )
-        {
-            for (k, v) in headers {
-                put_req = put_req.header(k, v);
-            }
-        }
-    } else if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
-        put_req = put_req.bearer_auth(token);
-    }
-
-    match put_req.send().await {
+    match build_upload(&pinned).send().await {
         Ok(resp) if resp.status().is_success() => {}
         Ok(resp) => {
             return fatal_step(
                 "Warehouse Write Access",
                 started,
                 format!(
-                    "Iceberg warehouse PUT marker failed (HTTP {})",
+                    "{} (HTTP {})",
+                    messages.upload_status_prefix,
                     resp.status().as_u16()
                 ),
-                Some(
-                    "Grant PutObject/DeleteObject permissions on the Iceberg warehouse prefix."
-                        .to_owned(),
-                ),
+                Some(messages.upload_status_hint.to_owned()),
             );
         }
         Err(err) => {
@@ -3339,48 +3430,21 @@ async fn probe_iceberg_warehouse_write(
                 "Warehouse Write Access",
                 started,
                 format!(
-                    "Iceberg warehouse PUT request failed: {}",
+                    "{}: {}",
+                    messages.upload_error_prefix,
                     sanitize_reqwest_error(err)
                 ),
-                Some(
-                    "Verify Iceberg object-store endpoint reachability from the worker.".to_owned(),
-                ),
+                Some(messages.upload_error_hint.to_owned()),
             );
         }
     }
 
-    let mut del_req = client.delete(&target_url);
-    if let (Some((path, region)), Some(c)) = (&sign_s3_path, creds) {
-        if let (Some(ak), Some(sk)) = (c.access_key_id.as_deref(), c.secret_access_key.as_deref())
-            && let Ok(headers) = sign_aws_sigv4(
-                "DELETE",
-                &host_header,
-                path,
-                "",
-                b"",
-                region,
-                "s3",
-                ak,
-                sk,
-                c.session_token.as_deref().map(String::as_str),
-            )
-        {
-            for (k, v) in headers {
-                del_req = del_req.header(k, v);
-            }
-        }
-    } else if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
-        del_req = del_req.bearer_auth(token);
-    }
-
-    match del_req.send().await {
+    match build_delete(&pinned).send().await {
         Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 404 => {
             ProbeStepResult {
                 name: "Warehouse Write Access".to_owned(),
                 status: ProbeStepStatus::Pass,
-                message:
-                    "Verified non-destructive PUT and DELETE probe marker on Iceberg warehouse"
-                        .to_owned(),
+                message: messages.pass_message,
                 hint: None,
                 latency_ms: Some(elapsed_ms(started)),
             }
@@ -3389,19 +3453,21 @@ async fn probe_iceberg_warehouse_write(
             "Warehouse Write Access",
             started,
             format!(
-                "Iceberg warehouse DELETE marker cleanup failed (HTTP {})",
+                "{} (HTTP {})",
+                messages.delete_status_prefix,
                 resp.status().as_u16()
             ),
-            Some("Grant DeleteObject permission on the Iceberg warehouse prefix.".to_owned()),
+            Some(messages.delete_status_hint.to_owned()),
         ),
         Err(err) => fatal_step(
             "Warehouse Write Access",
             started,
             format!(
-                "Iceberg warehouse DELETE request failed: {}",
+                "{}: {}",
+                messages.delete_error_prefix,
                 sanitize_reqwest_error(err)
             ),
-            None,
+            messages.delete_error_hint.map(str::to_owned),
         ),
     }
 }
@@ -3431,25 +3497,11 @@ async fn probe_gcs_iceberg_warehouse_write(
     runtime: &WorkerProbeRuntime,
     started: Instant,
 ) -> ProbeStepResult {
-    let (bucket, prefix) = match split_bucket_prefix(rest) {
-        Ok(parts) => parts,
-        Err(msg) => {
-            return fatal_step(
-                "Warehouse Write Access",
-                started,
-                msg,
-                Some("Use `gs://<bucket>/<prefix>`.".to_owned()),
-            );
-        }
-    };
-    if has_dot_path_segment(prefix) {
-        return fatal_step(
-            "Warehouse Write Access",
-            started,
-            "Object-store URI prefix must not contain `.` or `..` path segments.".to_owned(),
-            Some("Use a normalized `gs://<bucket>/<prefix>` path.".to_owned()),
-        );
-    }
+    let (bucket, prefix) =
+        match parse_warehouse_bucket_prefix(rest, "gs://<bucket>/<prefix>", true, started) {
+            Ok(parts) => parts,
+            Err(step) => return *step,
+        };
     let base_url = custom_endpoint
         .unwrap_or("https://storage.googleapis.com")
         .trim_end_matches('/');
@@ -3459,97 +3511,49 @@ async fn probe_gcs_iceberg_warehouse_write(
         format!("{base_url}/upload/storage/v1/b/{bucket}/o?uploadType=media&name={encoded_key}");
     let delete_url = format!("{base_url}/storage/v1/b/{bucket}/o/{encoded_key}");
 
-    let PinnedHttpClient { client, .. } = match runtime
-        .bootstrap_http_client(
-            &upload_url,
-            "Invalid GCS endpoint URL",
-            Some("Check the GCS bucket or custom endpoint configuration."),
-        )
-        .await
-    {
-        Ok(pinned) => pinned,
-        Err(err) => return err.into_fatal_step("Warehouse Write Access", started),
-    };
-
-    let mut post_req = client
-        .post(&upload_url)
-        .header("content-type", "application/octet-stream")
-        .body(b"unbak-probe".as_slice());
-    if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
-        post_req = post_req.bearer_auth(token);
-    }
-    match post_req.send().await {
-        Ok(resp) if resp.status().is_success() => {}
-        Ok(resp) => {
-            return fatal_step(
-                "Warehouse Write Access",
-                started,
-                format!(
-                    "GCS Iceberg warehouse marker upload failed (HTTP {})",
-                    resp.status().as_u16()
-                ),
-                Some(
-                    "Grant GCS `storage.objects.create` and `storage.objects.delete` permissions on the Iceberg warehouse bucket/prefix."
-                        .to_owned(),
-                ),
-            );
-        }
-        Err(err) => {
-            return fatal_step(
-                "Warehouse Write Access",
-                started,
-                format!(
-                    "GCS Iceberg warehouse marker upload request failed: {}",
-                    sanitize_reqwest_error(err)
-                ),
-                Some(
-                    "Verify GCS endpoint reachability and credentials from the worker.".to_owned(),
-                ),
-            );
-        }
-    }
-
-    let mut del_req = client.delete(&delete_url);
-    if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
-        del_req = del_req.bearer_auth(token);
-    }
-    match del_req.send().await {
-        Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 404 => {
-            ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Pass,
-                message: format!(
-                    "Verified non-destructive GCS marker upload and delete on bucket `{bucket}`"
-                ),
-                hint: None,
-                latency_ms: Some(elapsed_ms(started)),
+    run_warehouse_marker_write_delete_probe(
+        runtime,
+        &upload_url,
+        WarehouseMarkerProbeMessages {
+            invalid_url_message: "Invalid GCS endpoint URL",
+            invalid_url_hint: Some("Check the GCS bucket or custom endpoint configuration."),
+            upload_status_prefix: "GCS Iceberg warehouse marker upload failed",
+            upload_status_hint:
+                "Grant GCS `storage.objects.create` and `storage.objects.delete` permissions on the Iceberg warehouse bucket/prefix.",
+            upload_error_prefix: "GCS Iceberg warehouse marker upload request failed",
+            upload_error_hint: "Verify GCS endpoint reachability and credentials from the worker.",
+            pass_message: format!(
+                "Verified non-destructive GCS marker upload and delete on bucket `{bucket}`"
+            ),
+            delete_status_prefix: "GCS Iceberg warehouse marker delete cleanup failed",
+            delete_status_hint:
+                "Grant GCS `storage.objects.delete` permission on the Iceberg warehouse bucket/prefix.",
+            delete_error_prefix: "GCS Iceberg warehouse marker delete request failed",
+            delete_error_hint: Some(
+                "Verify GCS endpoint reachability and `storage.objects.delete` permissions from the worker.",
+            ),
+        },
+        started,
+        |pinned| {
+            let mut post_req = pinned
+                .client
+                .post(&upload_url)
+                .header("content-type", "application/octet-stream")
+                .body(b"unbak-probe".as_slice());
+            if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
+                post_req = post_req.bearer_auth(token);
             }
-        }
-        Ok(resp) => fatal_step(
-            "Warehouse Write Access",
-            started,
-            format!(
-                "GCS Iceberg warehouse marker delete cleanup failed (HTTP {})",
-                resp.status().as_u16()
-            ),
-            Some(
-                "Grant GCS `storage.objects.delete` permission on the Iceberg warehouse bucket/prefix."
-                    .to_owned(),
-            ),
-        ),
-        Err(err) => fatal_step(
-            "Warehouse Write Access",
-            started,
-            format!(
-                "GCS Iceberg warehouse marker delete request failed: {}",
-                sanitize_reqwest_error(err)
-            ),
-            Some(
-                "Verify GCS endpoint reachability and `storage.objects.delete` permissions from the worker."
-                    .to_owned(),
-            ),
-        ),
-    }
+            post_req
+        },
+        |pinned| {
+            let mut del_req = pinned.client.delete(&delete_url);
+            if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
+                del_req = del_req.bearer_auth(token);
+            }
+            del_req
+        },
+    )
+    .await
 }
 
 async fn probe_azure_iceberg_warehouse_write(
@@ -3561,25 +3565,11 @@ async fn probe_azure_iceberg_warehouse_write(
     runtime: &WorkerProbeRuntime,
     started: Instant,
 ) -> ProbeStepResult {
-    let (container, prefix) = match split_bucket_prefix(rest) {
-        Ok(parts) => parts,
-        Err(msg) => {
-            return fatal_step(
-                "Warehouse Write Access",
-                started,
-                msg,
-                Some("Use `az://<container>/<prefix>`.".to_owned()),
-            );
-        }
-    };
-    if has_dot_path_segment(prefix) {
-        return fatal_step(
-            "Warehouse Write Access",
-            started,
-            "Object-store URI prefix must not contain `.` or `..` path segments.".to_owned(),
-            Some("Use a normalized `az://<container>/<prefix>` path.".to_owned()),
-        );
-    }
+    let (container, prefix) =
+        match parse_warehouse_bucket_prefix(rest, "az://<container>/<prefix>", true, started) {
+            Ok(parts) => parts,
+            Err(step) => return *step,
+        };
     let account = config
         .get("account_name")
         .and_then(serde_json::Value::as_str)
@@ -3638,105 +3628,58 @@ async fn probe_azure_iceberg_warehouse_write(
         full_url.push_str(sas);
     }
 
-    let PinnedHttpClient { client, .. } = match runtime
-        .bootstrap_http_client(
-            full_url.as_str(),
-            "Invalid Azure Blob endpoint URL",
-            Some("Check the Azure container or custom endpoint configuration."),
-        )
-        .await
-    {
-        Ok(pinned) => pinned,
-        Err(err) => return err.into_fatal_step("Warehouse Write Access", started),
-    };
-
-    let mut put_req = client
-        .put(full_url.as_str())
-        .header("x-ms-blob-type", "BlockBlob")
-        .header("x-ms-version", "2020-10-02")
-        .body(b"unbak-probe".as_slice());
-    if sas_trimmed.is_none()
-        && let Some(token) = creds.and_then(ProbeCredentials::effective_token)
-    {
-        put_req = put_req.bearer_auth(token);
-    }
-    match put_req.send().await {
-        Ok(resp) if resp.status().is_success() => {}
-        Ok(resp) => {
-            return fatal_step(
-                "Warehouse Write Access",
-                started,
-                format!(
-                    "Azure Blob Iceberg warehouse marker upload failed (HTTP {})",
-                    resp.status().as_u16()
-                ),
-                Some(
-                    "Grant Azure Blob write and delete permissions on the Iceberg warehouse container/prefix."
-                        .to_owned(),
-                ),
-            );
-        }
-        Err(err) => {
-            return fatal_step(
-                "Warehouse Write Access",
-                started,
-                format!(
-                    "Azure Blob Iceberg warehouse marker upload request failed: {}",
-                    sanitize_reqwest_error(err)
-                ),
-                Some(
-                    "Verify Azure Blob endpoint reachability and credentials from the worker."
-                        .to_owned(),
-                ),
-            );
-        }
-    }
-
-    let mut del_req = client
-        .delete(full_url.as_str())
-        .header("x-ms-version", "2020-10-02");
-    if sas_trimmed.is_none()
-        && let Some(token) = creds.and_then(ProbeCredentials::effective_token)
-    {
-        del_req = del_req.bearer_auth(token);
-    }
-    match del_req.send().await {
-        Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 404 => {
-            ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Pass,
-                message: format!(
-                    "Verified non-destructive Azure Blob marker upload and delete on container `{container}`"
-                ),
-                hint: None,
-                latency_ms: Some(elapsed_ms(started)),
+    run_warehouse_marker_write_delete_probe(
+        runtime,
+        full_url.as_str(),
+        WarehouseMarkerProbeMessages {
+            invalid_url_message: "Invalid Azure Blob endpoint URL",
+            invalid_url_hint: Some("Check the Azure container or custom endpoint configuration."),
+            upload_status_prefix: "Azure Blob Iceberg warehouse marker upload failed",
+            upload_status_hint:
+                "Grant Azure Blob write and delete permissions on the Iceberg warehouse container/prefix.",
+            upload_error_prefix: "Azure Blob Iceberg warehouse marker upload request failed",
+            upload_error_hint:
+                "Verify Azure Blob endpoint reachability and credentials from the worker.",
+            pass_message: format!(
+                "Verified non-destructive Azure Blob marker upload and delete on container `{container}`"
+            ),
+            delete_status_prefix: "Azure Blob Iceberg warehouse marker delete cleanup failed",
+            delete_status_hint:
+                "Grant Azure Blob delete permission on the Iceberg warehouse container/prefix.",
+            delete_error_prefix: "Azure Blob Iceberg warehouse marker delete request failed",
+            delete_error_hint: Some(
+                "Verify Azure Blob endpoint reachability and Azure Blob delete permissions from the worker.",
+            ),
+        },
+        started,
+        |pinned| {
+            let mut put_req = pinned
+                .client
+                .put(full_url.as_str())
+                .header("x-ms-blob-type", "BlockBlob")
+                .header("x-ms-version", "2020-10-02")
+                .body(b"unbak-probe".as_slice());
+            if sas_trimmed.is_none()
+                && let Some(token) = creds.and_then(ProbeCredentials::effective_token)
+            {
+                put_req = put_req.bearer_auth(token);
             }
-        }
-        Ok(resp) => fatal_step(
-            "Warehouse Write Access",
-            started,
-            format!(
-                "Azure Blob Iceberg warehouse marker delete cleanup failed (HTTP {})",
-                resp.status().as_u16()
-            ),
-            Some(
-                "Grant Azure Blob delete permission on the Iceberg warehouse container/prefix."
-                    .to_owned(),
-            ),
-        ),
-        Err(err) => fatal_step(
-            "Warehouse Write Access",
-            started,
-            format!(
-                "Azure Blob Iceberg warehouse marker delete request failed: {}",
-                sanitize_reqwest_error(err)
-            ),
-            Some(
-                "Verify Azure Blob endpoint reachability and Azure Blob delete permissions from the worker."
-                    .to_owned(),
-            ),
-        ),
-    }
+            put_req
+        },
+        |pinned| {
+            let mut del_req = pinned
+                .client
+                .delete(full_url.as_str())
+                .header("x-ms-version", "2020-10-02");
+            if sas_trimmed.is_none()
+                && let Some(token) = creds.and_then(ProbeCredentials::effective_token)
+            {
+                del_req = del_req.bearer_auth(token);
+            }
+            del_req
+        },
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -4602,5 +4545,311 @@ mod tests {
                 err_step.message
             );
         }
+    }
+
+    #[test]
+    fn parse_warehouse_bucket_prefix_enforces_optional_dot_segment_guard() {
+        let started = Instant::now();
+
+        let (bucket, prefix) = parse_warehouse_bucket_prefix(
+            "synth-bucket/warehouse/../nested",
+            "s3://<bucket>/<prefix>",
+            false,
+            started,
+        )
+        .expect("S3 branch must allow dot segments");
+        assert_eq!(bucket, "synth-bucket");
+        assert_eq!(prefix, "warehouse/../nested");
+
+        let dot_err = parse_warehouse_bucket_prefix(
+            "synth-bucket/warehouse/../escape",
+            "gs://<bucket>/<prefix>",
+            true,
+            started,
+        )
+        .expect_err("GCS branch must reject dot segments");
+        assert_eq!(dot_err.name, "Warehouse Write Access");
+        assert_eq!(dot_err.status, ProbeStepStatus::Fatal);
+        assert!(dot_err.message.contains("`.` or `..`"));
+        assert_eq!(
+            dot_err.hint.as_deref(),
+            Some("Use a normalized `gs://<bucket>/<prefix>` path.")
+        );
+
+        let split_err = parse_warehouse_bucket_prefix(
+            "/missing-container",
+            "az://<container>/<prefix>",
+            true,
+            started,
+        )
+        .expect_err("missing container must fail");
+        assert_eq!(split_err.status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            split_err.hint.as_deref(),
+            Some("Use `az://<container>/<prefix>`.")
+        );
+    }
+
+    #[tokio::test]
+    async fn run_warehouse_marker_write_delete_probe_skips_delete_builder_when_upload_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::put;
+        use tokio::net::TcpListener;
+
+        let app = Router::new().route("/marker", put(|| async { StatusCode::FORBIDDEN }));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+        let url = format!("http://127.0.0.1:{port}/marker");
+        let delete_built = AtomicBool::new(false);
+
+        let step = run_warehouse_marker_write_delete_probe(
+            &runtime,
+            &url,
+            WarehouseMarkerProbeMessages {
+                invalid_url_message: "Invalid URL",
+                invalid_url_hint: None,
+                upload_status_prefix: "Upload failed",
+                upload_status_hint: "Grant upload permission.",
+                upload_error_prefix: "Upload transport failed",
+                upload_error_hint: "Check endpoint.",
+                pass_message: "Passed".to_owned(),
+                delete_status_prefix: "Delete failed",
+                delete_status_hint: "Grant delete permission.",
+                delete_error_prefix: "Delete transport failed",
+                delete_error_hint: None,
+            },
+            Instant::now(),
+            |pinned| pinned.client.put(&url).body(b"unbak-probe".as_slice()),
+            |pinned| {
+                delete_built.store(true, Ordering::SeqCst);
+                pinned.client.delete(&url)
+            },
+        )
+        .await;
+
+        assert_eq!(step.status, ProbeStepStatus::Fatal);
+        assert_eq!(step.message, "Upload failed (HTTP 403)");
+        assert_eq!(step.hint.as_deref(), Some("Grant upload permission."));
+        assert!(
+            !delete_built.load(Ordering::SeqCst),
+            "delete request builder must not be invoked when upload fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn s3_iceberg_warehouse_probe_signs_put_and_delete_lazily_with_sigv4() {
+        use axum::Router;
+        use axum::extract::State;
+        use axum::http::{HeaderMap, StatusCode};
+        use axum::routing::put;
+        use sha2::{Digest, Sha256};
+        use tokio::net::TcpListener;
+
+        #[derive(Debug)]
+        struct RecordedS3Request {
+            method: String,
+            auth: Option<String>,
+            payload_hash: Option<String>,
+        }
+
+        #[derive(Clone)]
+        struct S3MockState {
+            put_status: StatusCode,
+            requests: Arc<tokio::sync::Mutex<Vec<RecordedS3Request>>>,
+        }
+
+        async fn record(method: &str, headers: &HeaderMap, state: &S3MockState) {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            let payload_hash = headers
+                .get("x-amz-content-sha256")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            state.requests.lock().await.push(RecordedS3Request {
+                method: method.to_owned(),
+                auth,
+                payload_hash,
+            });
+        }
+
+        async fn handle_put(State(state): State<S3MockState>, headers: HeaderMap) -> StatusCode {
+            record("PUT", &headers, &state).await;
+            state.put_status
+        }
+
+        async fn handle_delete(State(state): State<S3MockState>, headers: HeaderMap) -> StatusCode {
+            record("DELETE", &headers, &state).await;
+            StatusCode::NO_CONTENT
+        }
+
+        async fn spawn_s3_mock(
+            put_status: StatusCode,
+        ) -> (u16, Arc<tokio::sync::Mutex<Vec<RecordedS3Request>>>) {
+            let requests = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+            let app = Router::new()
+                .route("/{bucket}/{*key}", put(handle_put).delete(handle_delete))
+                .with_state(S3MockState {
+                    put_status,
+                    requests: Arc::clone(&requests),
+                });
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let port = listener.local_addr().expect("addr").port();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+            (port, requests)
+        }
+
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+        let creds = ProbeCredentials {
+            access_key_id: Some(Zeroizing::new(format!("AKIA{}", Uuid::new_v4().simple()))),
+            secret_access_key: Some(Zeroizing::new(Uuid::new_v4().simple().to_string())),
+            region: Some(Zeroizing::new("us-west-2".to_owned())),
+            ..ProbeCredentials::default()
+        };
+
+        // 1. PUT succeeds -> both PUT and DELETE are signed with SigV4 and expected payload hashes.
+        let (ok_port, ok_reqs) = spawn_s3_mock(StatusCode::OK).await;
+        let ok_cfg = json!({"endpoint": format!("http://127.0.0.1:{ok_port}")});
+        let ok_step = probe_iceberg_warehouse_write(
+            Some("s3://synth-bucket/warehouse"),
+            &ok_cfg,
+            Some(&creds),
+            &runtime,
+        )
+        .await;
+        assert_eq!(ok_step.status, ProbeStepStatus::Pass, "{ok_step:?}");
+
+        let expected_put_hash = hex::encode(Sha256::digest(b"unbak-probe"));
+        let expected_del_hash = hex::encode(Sha256::digest(b""));
+        let recorded = ok_reqs.lock().await;
+        assert_eq!(recorded.len(), 2, "expected PUT + DELETE: {recorded:?}");
+        assert_eq!(recorded[0].method, "PUT");
+        assert!(
+            recorded[0]
+                .auth
+                .as_deref()
+                .is_some_and(|a| a.starts_with("AWS4-HMAC-SHA256 ")
+                    && a.contains("/us-west-2/s3/aws4_request")),
+            "expected SigV4 auth on PUT: {:?}",
+            recorded[0].auth
+        );
+        assert_eq!(
+            recorded[0].payload_hash.as_deref(),
+            Some(expected_put_hash.as_str())
+        );
+        assert_eq!(recorded[1].method, "DELETE");
+        assert!(
+            recorded[1]
+                .auth
+                .as_deref()
+                .is_some_and(|a| a.starts_with("AWS4-HMAC-SHA256 ")
+                    && a.contains("/us-west-2/s3/aws4_request")),
+            "expected SigV4 auth on DELETE: {:?}",
+            recorded[1].auth
+        );
+        assert_eq!(
+            recorded[1].payload_hash.as_deref(),
+            Some(expected_del_hash.as_str())
+        );
+
+        // 2. PUT returns 403 -> Fatal with PUT hint and DELETE is never sent.
+        let (fail_port, fail_reqs) = spawn_s3_mock(StatusCode::FORBIDDEN).await;
+        let fail_cfg = json!({"endpoint": format!("http://127.0.0.1:{fail_port}")});
+        let fail_step = probe_iceberg_warehouse_write(
+            Some("s3://synth-bucket/warehouse"),
+            &fail_cfg,
+            Some(&creds),
+            &runtime,
+        )
+        .await;
+        assert_eq!(fail_step.status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            fail_step.message,
+            "Iceberg warehouse PUT marker failed (HTTP 403)"
+        );
+        let fail_recorded = fail_reqs.lock().await;
+        assert_eq!(
+            fail_recorded.len(),
+            1,
+            "DELETE must not be sent after PUT failure: {fail_recorded:?}"
+        );
+        assert_eq!(fail_recorded[0].method, "PUT");
+    }
+
+    #[tokio::test]
+    async fn s3_iceberg_warehouse_probe_returns_no_hint_on_delete_transport_failure() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let server_task = tokio::spawn(async move {
+            // First connection: accept PUT, respond 200 OK with Connection: close.
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0_u8; 512];
+                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let n = sock.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                let _ = sock.shutdown().await;
+            }
+            // Second connection: accept DELETE and drop immediately to trigger transport error.
+            if let Ok((sock, _)) = listener.accept().await {
+                drop(sock);
+            }
+        });
+
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+        let creds = ProbeCredentials {
+            access_key_id: Some(Zeroizing::new(format!("AKIA{}", Uuid::new_v4().simple()))),
+            secret_access_key: Some(Zeroizing::new(Uuid::new_v4().simple().to_string())),
+            region: Some(Zeroizing::new("us-east-1".to_owned())),
+            ..ProbeCredentials::default()
+        };
+        let cfg = json!({"endpoint": format!("http://127.0.0.1:{port}")});
+
+        let step = probe_iceberg_warehouse_write(
+            Some("s3://synth-bucket/warehouse"),
+            &cfg,
+            Some(&creds),
+            &runtime,
+        )
+        .await;
+        let _ = server_task.await;
+
+        assert_eq!(step.name, "Warehouse Write Access");
+        assert_eq!(step.status, ProbeStepStatus::Fatal);
+        assert!(
+            step.message
+                .starts_with("Iceberg warehouse DELETE request failed:"),
+            "unexpected message: {}",
+            step.message
+        );
+        assert!(
+            step.hint.is_none(),
+            "expected hint: None on S3 DELETE transport failure, got: {:?}",
+            step.hint
+        );
     }
 }
