@@ -135,22 +135,60 @@ pub struct PolicyPreviewContext {
     pub audit_entry_id: Option<Uuid>,
 }
 
-/// Row-aligned cached sample tuples resolved from the control-plane store for a table.
-pub struct TableCachedRows {
-    /// Whether these row tuples are masked or audited unmasked values.
-    pub source: PreviewSampleSource,
+/// Immutable row-aligned sample tuples stored in the control plane and shared via [`Arc`].
+///
+/// Row contents are zeroized on drop when the final [`Arc`] reference is released and are
+/// redacted from [`std::fmt::Debug`].
+pub struct StoredTableSampleRows {
     /// Ordered column names corresponding to each tuple position in `rows`.
     pub columns: Vec<String>,
     /// Up to [`MAX_PREVIEW_ROWS`] row-aligned tuples, zeroized on drop and redacted from `Debug`.
     pub rows: Sensitive<Zeroizing<Vec<Vec<Option<String>>>>>,
 }
 
+impl std::fmt::Debug for StoredTableSampleRows {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredTableSampleRows")
+            .field("columns", &self.columns)
+            .field("row_count", &self.rows.expose_secret().len())
+            .finish()
+    }
+}
+
+/// Row-aligned cached sample tuples resolved from the control-plane store for a table.
+pub struct TableCachedRows {
+    /// Whether these row tuples are masked or audited unmasked values.
+    pub source: PreviewSampleSource,
+    /// Shared handle to the stored column names and row-aligned sample tuples.
+    pub data: Arc<StoredTableSampleRows>,
+}
+
+impl TableCachedRows {
+    /// Construct a [`TableCachedRows`] sharing an existing [`Arc<StoredTableSampleRows>`].
+    #[must_use]
+    pub fn from_shared(source: PreviewSampleSource, data: Arc<StoredTableSampleRows>) -> Self {
+        Self { source, data }
+    }
+
+    /// Borrow the ordered column names.
+    #[must_use]
+    pub fn columns(&self) -> &[String] {
+        &self.data.columns
+    }
+
+    /// Borrow the row-aligned sample tuples.
+    #[must_use]
+    pub fn rows(&self) -> &[Vec<Option<String>>] {
+        self.data.rows.expose_secret().as_slice()
+    }
+}
+
 impl std::fmt::Debug for TableCachedRows {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TableCachedRows")
             .field("source", &self.source)
-            .field("columns", &self.columns)
-            .field("row_count", &self.rows.expose_secret().len())
+            .field("columns", &self.data.columns)
+            .field("row_count", &self.data.rows.expose_secret().len())
             .finish()
     }
 }
@@ -497,10 +535,7 @@ pub fn execute_policy_preview(
     // no row-aligned `table_rows` are cached, and per-column `column_samples` are available.
     if let Some(filter_col) = req.column.as_deref()
         && row_filter_trimmed.is_none()
-        && ctx
-            .table_rows
-            .as_ref()
-            .is_none_or(|t| t.rows.expose_secret().is_empty())
+        && ctx.table_rows.as_ref().is_none_or(|t| t.rows().is_empty())
         && ctx.column_samples.contains_key(filter_col)
     {
         let mut results = Vec::with_capacity(target_columns.len());
@@ -572,8 +607,10 @@ fn execute_row_aligned_preview(
     target_columns: &[&PolicyColumnRule],
     row_filter_trimmed: Option<&str>,
 ) -> Result<PolicyPreviewResponse> {
-    let (sample_source, source_col_names, source_rows) =
-        resolve_source_table_rows(ctx, table_rule, req.use_unmasked);
+    let resolved = resolve_source_table_rows(ctx, table_rule, req.use_unmasked);
+    let sample_source = resolved.source();
+    let source_col_names = resolved.columns();
+    let source_rows = resolved.rows();
     let total_cached_rows = source_rows.len();
 
     let source_col_index: BTreeMap<&str, usize> = source_col_names
@@ -585,8 +622,8 @@ fn execute_row_aligned_preview(
     let source_batch = if total_cached_rows > 0 && !source_col_names.is_empty() {
         Some(build_source_record_batch(
             ctx,
-            &source_col_names,
-            &source_rows,
+            source_col_names,
+            source_rows,
         )?)
     } else {
         None
@@ -618,7 +655,7 @@ fn execute_row_aligned_preview(
     let filtered_batch = if matched_rows > 0 && !source_col_names.is_empty() {
         Some(build_source_record_batch_refs(
             ctx,
-            &source_col_names,
+            source_col_names,
             &filtered_rows,
         )?)
     } else {
@@ -899,24 +936,102 @@ fn execute_row_aligned_preview(
     })
 }
 
-fn resolve_source_table_rows(
-    ctx: &PolicyPreviewContext,
+fn table_rows_need_masking(
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+    classifications: &BTreeMap<String, ClassificationLabel>,
+) -> bool {
+    let col_needs_mask: Vec<bool> = columns
+        .iter()
+        .map(|col_name| {
+            !matches!(
+                classifications.get(col_name).copied(),
+                Some(ClassificationLabel::Public)
+            )
+        })
+        .collect();
+    if col_needs_mask.iter().all(|&needs| !needs) {
+        return false;
+    }
+    rows.iter().take(MAX_PREVIEW_ROWS).any(|row| {
+        col_needs_mask.iter().enumerate().any(|(ci, &needs)| {
+            needs && matches!(row.get(ci), Some(Some(cell)) if !is_redacted_placeholder(cell))
+        })
+    })
+}
+
+enum ResolvedSourceRows<'a> {
+    Borrowed {
+        source: PreviewSampleSource,
+        columns: &'a [String],
+        rows: &'a [Vec<Option<String>>],
+    },
+    Owned {
+        source: PreviewSampleSource,
+        columns: &'a [String],
+        rows: Zeroizing<Vec<Vec<Option<String>>>>,
+    },
+    Synthetic {
+        columns: Vec<String>,
+        rows: Vec<Vec<Option<String>>>,
+    },
+}
+
+impl ResolvedSourceRows<'_> {
+    fn source(&self) -> PreviewSampleSource {
+        match self {
+            Self::Borrowed { source, .. } | Self::Owned { source, .. } => *source,
+            Self::Synthetic { .. } => PreviewSampleSource::Synthetic,
+        }
+    }
+
+    fn columns(&self) -> &[String] {
+        match self {
+            Self::Borrowed { columns, .. } | Self::Owned { columns, .. } => columns,
+            Self::Synthetic { columns, .. } => columns.as_slice(),
+        }
+    }
+
+    fn rows(&self) -> &[Vec<Option<String>>] {
+        match self {
+            Self::Borrowed { rows, .. } => rows,
+            Self::Owned { rows, .. } => rows.as_slice(),
+            Self::Synthetic { rows, .. } => rows.as_slice(),
+        }
+    }
+}
+
+fn resolve_source_table_rows<'a>(
+    ctx: &'a PolicyPreviewContext,
     table_rule: &PolicyTableRule,
     use_unmasked: bool,
-) -> (PreviewSampleSource, Vec<String>, Vec<Vec<Option<String>>>) {
+) -> ResolvedSourceRows<'a> {
     if let Some(ref cached) = ctx.table_rows {
-        let rows_ref = cached.rows.expose_secret();
-        if !rows_ref.is_empty() && !cached.columns.is_empty() {
-            let mut capped: Vec<Vec<Option<String>>> =
-                rows_ref.iter().take(MAX_PREVIEW_ROWS).cloned().collect();
-            if !use_unmasked || cached.source != PreviewSampleSource::CatalogUnmasked {
-                mask_table_rows_for_classifications(
-                    &cached.columns,
-                    &mut capped,
-                    &ctx.catalog_classifications,
-                );
+        let rows_ref = cached.rows();
+        let cols_ref = cached.columns();
+        if !rows_ref.is_empty() && !cols_ref.is_empty() {
+            let capped_len = rows_ref.len().min(MAX_PREVIEW_ROWS);
+            let slice = &rows_ref[..capped_len];
+            let skip_remask = use_unmasked && cached.source == PreviewSampleSource::CatalogUnmasked;
+            if skip_remask || !table_rows_need_masking(cols_ref, slice, &ctx.catalog_classifications)
+            {
+                return ResolvedSourceRows::Borrowed {
+                    source: cached.source,
+                    columns: cols_ref,
+                    rows: slice,
+                };
             }
-            return (cached.source, cached.columns.clone(), capped);
+            let mut capped = Zeroizing::new(slice.to_vec());
+            mask_table_rows_for_classifications(
+                cols_ref,
+                capped.as_mut_slice(),
+                &ctx.catalog_classifications,
+            );
+            return ResolvedSourceRows::Owned {
+                source: cached.source,
+                columns: cols_ref,
+                rows: capped,
+            };
         }
     }
 
@@ -1004,7 +1119,10 @@ fn resolve_source_table_rows(
         rows.push(tuple);
     }
 
-    (PreviewSampleSource::Synthetic, col_names, rows)
+    ResolvedSourceRows::Synthetic {
+        columns: col_names,
+        rows,
+    }
 }
 
 fn build_source_record_batch(
@@ -3886,16 +4004,18 @@ mod tests {
                 Some(state.to_owned()),
             ]);
         }
-        ctx.table_rows = Some(TableCachedRows {
-            source: PreviewSampleSource::CatalogMasked,
-            columns: vec![
-                "patient_id".to_owned(),
-                "first_name".to_owned(),
-                "last_name".to_owned(),
-                "state".to_owned(),
-            ],
-            rows: Sensitive::new(Zeroizing::new(rows)),
-        });
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogMasked,
+            Arc::new(StoredTableSampleRows {
+                columns: vec![
+                    "patient_id".to_owned(),
+                    "first_name".to_owned(),
+                    "last_name".to_owned(),
+                    "state".to_owned(),
+                ],
+                rows: Sensitive::new(Zeroizing::new(rows)),
+            }),
+        ));
 
         let table_rule = PolicyTableRule {
             mode: crate::models::TableMode::DeIdentify,
@@ -4731,13 +4851,15 @@ mod tests {
         column: &str,
         values: &[&str],
     ) -> PolicyPreviewContext {
-        ctx.table_rows = Some(TableCachedRows {
-            source: PreviewSampleSource::CatalogMasked,
-            columns: vec![column.to_owned()],
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogMasked,
+            Arc::new(StoredTableSampleRows {
+                columns: vec![column.to_owned()],
             rows: Sensitive::new(Zeroizing::new(
                 values.iter().map(|v| vec![Some((*v).to_owned())]).collect(),
             )),
-        });
+            }),
+        ));
         ctx
     }
 
@@ -5217,9 +5339,10 @@ mod tests {
             Some("SYNTH-CRED-003".to_owned()),
             Some("SYNTH-FREE-TEXT-004".to_owned()),
         ]];
-        ctx.table_rows = Some(TableCachedRows {
-            source: PreviewSampleSource::CatalogMasked,
-            columns: vec![
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogMasked,
+            Arc::new(StoredTableSampleRows {
+                columns: vec![
                 "patient_id".to_owned(),
                 "custom_note".to_owned(),
                 "unflagged_note".to_owned(),
@@ -5227,7 +5350,8 @@ mod tests {
                 "clinical_note".to_owned(),
             ],
             rows: Sensitive::new(Zeroizing::new(raw_rows)),
-        });
+            }),
+        ));
 
         let req = PolicyPreviewRequest {
             snapshot_id: ctx.snapshot_id,
@@ -5426,5 +5550,69 @@ mod tests {
             .expect_err("exceeding MAX_PREVIEW_COLUMNS must fail validation");
         assert!(matches!(err, ServerError::Validation(_)));
         assert_eq!(err.code(), "validation_error");
+    }
+
+    #[test]
+    fn resolve_source_table_rows_borrows_cached_arc_without_cloning() {
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let columns: Vec<String> = (0..64).map(|c| format!("col_{c:02}")).collect();
+        let rows: Vec<Vec<Option<String>>> = (0..(MAX_PREVIEW_ROWS + 5))
+            .map(|r| {
+                (0..64)
+                    .map(|c| Some("<redacted:12 chars>".to_owned()))
+                    .collect()
+            })
+            .collect();
+        let shared = Arc::new(StoredTableSampleRows {
+            columns,
+            rows: Sensitive::new(Zeroizing::new(rows)),
+        });
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogMasked,
+            Arc::clone(&shared),
+        ));
+
+        // Verify Debug redacts cell values.
+        let debug_str = format!("{:?}", ctx.table_rows.as_ref().expect("table_rows"));
+        assert!(!debug_str.contains("<redacted:"));
+
+        let table_rule = PolicyTableRule {
+            mode: crate::models::TableMode::DeIdentify,
+            schema_name: "dbo".to_owned(),
+            table_name: "Patients".to_owned(),
+            entity_type: Some("patient".to_owned()),
+            entity_key_column: Some("col_00".to_owned()),
+            columns: vec![PolicyColumnRule {
+                column: "col_00".to_owned(),
+                classification: Some(ClassificationLabel::Public),
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+            }],
+            rows: Vec::new(),
+        };
+
+        let resolved = resolve_source_table_rows(&ctx, &table_rule, false);
+        assert!(
+            matches!(resolved, ResolvedSourceRows::Borrowed { .. }),
+            "cached table_rows must be borrowed rather than cloned"
+        );
+        assert_eq!(resolved.source(), PreviewSampleSource::CatalogMasked);
+        assert_eq!(resolved.columns().len(), 64);
+        assert_eq!(resolved.rows().len(), MAX_PREVIEW_ROWS);
+        assert!(
+            std::ptr::eq(resolved.columns().as_ptr(), shared.columns.as_ptr()),
+            "columns slice must point directly into the shared Arc buffer"
+        );
+        assert!(
+            std::ptr::eq(
+                resolved.rows().as_ptr(),
+                shared.rows.expose_secret().as_ptr()
+            ),
+            "rows slice must point directly into the shared Arc buffer"
+        );
+        assert_eq!(Arc::strong_count(&shared), 2);
     }
 }
