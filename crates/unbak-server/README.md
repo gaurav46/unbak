@@ -110,7 +110,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `MetadataStore::evaluate_scheduled_pipelines`, enforces approved-policy governance, schema drift
     gates (`drift_policy`), and single-active-run overlap protection (`planned`, `running`,
     `committing`, `post_job`), writes `ML-DSA-65`-signed audit entries for both scheduled starts and skipped
-    ticks (`active_run_overlap`, `policy_not_approved`, `schema_drift_blocked`), broadcasts
+    ticks (`active_run_overlap`, `policy_not_approved`, `schema_drift_blocked`,
+    `freshness_check_timed_out`, `freshness_check_failed`, `freshness_check_cancelled`,
+    `discovery_queue_full`), broadcasts
     `run_started` and `pipeline_updated` events, and stops cleanly when `shutdown_token` cancels.
   - **Pipeline failure warning & auto-pause tracking:** pipelines track consecutive terminal run
     failures via `consecutive_failures`, `first_failure_at`, `failure_warning_sent_at`,
@@ -148,8 +150,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     offloaded (`spawn_blocking`) `ML-DSA-65` signature verification and subject-UID binding,
     preventing unauthenticated CPU amplification and store read-lock contention.
   - **Self-service personal API tokens (`GET /api/auth/tokens`, `POST /api/auth/tokens`, `DELETE /api/auth/tokens/{id}`):**
-    any authenticated user may mint up to 25 active named `ML-DSA-65` tokens with bounded preset
-    lifetimes (`7`, `30`, `90`, `180`, or `365` days), returned in cleartext once on creation.
+    require an interactive login session (unlike `GET /api/auth/me`, which still accepts bearer
+    personal API tokens); requests authenticated with a bearer personal API token receive HTTP
+    `403 Forbidden` via `AuthUser::require_interactive_session`. An interactive user may mint up to
+    25 active named `ML-DSA-65` tokens with bounded preset lifetimes (`7`, `30`, `90`, `180`, or
+    `365` days), returned in cleartext once on creation.
     `POST /api/auth/tokens` accepts optional immutable `scopes` (`Option<Vec<Permission>>`),
     validated by `validate_api_token_scopes` (rejecting empty lists or any permission not held by
     the caller and deduplicating into canonical order; omitting `scopes` / `None` preserves legacy
@@ -161,6 +166,15 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     isolated single-token revocation (closing matching WebSocket sessions with `4401` while
     preserving browser sessions), and are immediately revoked alongside browser sessions on admin
     `revoke-sessions`, password reset, deactivation, or permission reduction.
+  - **Self-service interactive session management (`GET /api/auth/sessions`, `DELETE /api/auth/sessions/{id}`, `POST /api/auth/logout-all`):**
+    require an interactive login session and reject bearer personal API tokens with HTTP
+    `403 Forbidden` via `AuthUser::require_interactive_session`. `GET /api/auth/sessions` lists the
+    caller's active interactive login sessions (flagging the current session),
+    `DELETE /api/auth/sessions/{id}` revokes a single interactive session (recording
+    `auth.session_revoked`), and `POST /api/auth/logout-all` revokes all other active interactive
+    sessions while preserving the current session and personal API tokens (recording
+    `auth.sessions_revoked_other`); both revocation routes broadcast `UserSessionsRevoked`
+    realtime events.
 - **Bounded Argon2id concurrency, login load shedding & HTTP timeouts:**
   - Simultaneous Argon2id hashing and verification tasks are bounded per server instance via
     `Argon2Limiter` (default cap `min(available_parallelism, 4).max(1)`), keeping `OwnedSemaphorePermit`
@@ -374,6 +388,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     healthcare sample dataset (source connection, target sink, discovered snapshot, 4 catalog
     tables, and 5 masked classification suggestions; also seedable at startup via
     `--seed-sample-dataset`), emitting connection, sink, and snapshot realtime events.
+    `DELETE /api/onboarding/sample-dataset` also accepts an optional `?cascade=true` query
+    parameter to remove sample-bound policies and pipelines (returning HTTP `409 Conflict` when
+    dependents exist and `?cascade=true` is omitted, or when an active run blocks cascading
+    deletion); passing `?cascade=true` additionally requires `policies:author` and
+    `pipelines:manage` alongside `connections:manage`.
   - `POST /api/connections/test`, `POST /api/connections/{id}/test`, `POST /api/sinks/test`, and
     `POST /api/sinks/{id}/test` (`connections:manage`) run control-plane-only pre-flight validation
     (`preflight_connection_probe_for_user` and `preflight_sink_probe_for_user`: configuration
@@ -397,7 +416,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     authentication via `config.tls_client_secret_id`; `ssh_tunnel_credential` is valid only for SSH
     bastion tunneling via `ssh_tunnel_secret_id`; `smtp_credential` is valid only for workspace SMTP
     relay settings; `webhook_signing` is valid only for notification channels).
-    (`POST /api/connections/test`, `POST /api/sinks/test`) requires `keys:manage` unless the secret
+    Attaching a secret to a draft probe (`POST /api/connections/test`, `POST /api/sinks/test`)
+    requires `keys:manage` unless the secret
     is already bound to a saved connection or sink with the same kind and canonical target endpoint
     (`extract_secret_target_binding`), and connection/sink updates that alter target-directing
     fields (`target_endpoint_changed`) enforce the same `keys:manage` / target-binding rule.
