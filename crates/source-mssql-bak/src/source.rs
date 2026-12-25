@@ -234,6 +234,7 @@ impl MssqlBakSource {
     ///
     /// # Errors
     /// Returns [`CoreError`] if the backup cannot be inspected or the partition spec is invalid.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn selective_read_stats(
         &self,
         ctx: &Ctx,
