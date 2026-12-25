@@ -2400,6 +2400,7 @@ describe('PipelinesRunsScreen', () => {
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
         destination_namespace_mode: 'destination_defined',
+        tags: [],
         created_at: '2026-11-19T09:00:00Z',
       },
       {
@@ -2433,6 +2434,7 @@ describe('PipelinesRunsScreen', () => {
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
         destination_namespace_mode: 'destination_defined',
+        tags: [],
         created_at: '2026-11-14T09:00:00Z',
       },
     ];
@@ -7543,6 +7545,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        tags: [],
         created_by: '00000000-0000-4000-8001-000000000002',
         created_at: '2026-11-19T09:00:00Z',
       },
@@ -7645,6 +7648,7 @@ describe('PipelinesRunsScreen', () => {
       retry_initial_delay_secs: 10,
       retry_max_delay_secs: 300,
       retry_backoff_multiplier: 2,
+      tags: [],
       created_by: '00000000-0000-4000-8001-000000000002',
       created_at: '2026-11-19T09:00:00Z',
     };
@@ -7859,6 +7863,7 @@ describe('PipelinesRunsScreen', () => {
       retry_initial_delay_secs: 10,
       retry_max_delay_secs: 300,
       retry_backoff_multiplier: 2,
+      tags: [],
       created_by: '00000000-0000-4000-8001-000000000002',
       created_at: '2026-11-19T09:00:00Z',
     };
@@ -8783,6 +8788,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        tags: [],
         created_by: '00000000-0000-4000-8001-000000000002',
         created_at: '2026-11-18T09:00:00Z',
       },
@@ -8822,6 +8828,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        tags: [],
         created_by: '00000000-0000-4000-8001-000000000002',
         created_at: '2026-11-19T09:00:00Z',
       },
@@ -9464,6 +9471,236 @@ describe('PipelinesRunsScreen', () => {
     expect(snapshotSelect).toHaveValue(snapshotId);
   });
 
+  it('opens Clear Destination modal from pipeline card and Table freshness row, validates confirmation, surfaces errors, and respects RBAC', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // 1. Open from pipeline card -> defaults to All policy tables; submit disabled until checkbox checked.
+    const clearCardBtn = screen.getByTestId(`clear-destination-btn-${PIPELINE_CLINICAL}`);
+    expect(clearCardBtn).toBeEnabled();
+    await user.click(clearCardBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /clear destination/i });
+    const submitBtn = within(dialog).getByTestId('clear-destination-submit');
+    const confirmCheckbox = within(dialog).getByTestId('clear-destination-confirm-checkbox');
+    expect(submitBtn).toBeDisabled();
+
+    // First verify inline server error display inside the modal.
+    server.use(
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clear`, () =>
+        HttpResponse.json(
+          { error: { code: 'conflict', message: 'destination clear blocked by maintenance lock' } },
+          { status: 409 },
+        ),
+      ),
+    );
+    await user.click(confirmCheckbox);
+    expect(submitBtn).toBeEnabled();
+    await user.click(submitBtn);
+    expect(await within(dialog).findByTestId('clear-destination-error')).toHaveTextContent(
+      /destination clear blocked by maintenance lock/i,
+    );
+
+    // Restore handlers and submit full destination clear.
+    server.resetHandlers();
+    let capturedBody: Record<string, unknown> | null = null;
+    server.use(
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clear`, async ({ request }) => {
+        capturedBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8040-000000009901',
+            pipeline_id: PIPELINE_CLINICAL,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: 2,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: [],
+            destination_targets: [],
+            selected_tables: null,
+            policy_tables_total: 2,
+            clear_only: true,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-20T12:00:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    await user.click(submitBtn);
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: /clear destination/i })).not.toBeInTheDocument(),
+    );
+    expect(capturedBody).toEqual({});
+
+    // 2. Expand Status & History -> click per-table Clear button -> modal pre-selects that single table.
+    server.resetHandlers();
+    const mockSyncSummary = {
+      pipeline_id: PIPELINE_CLINICAL,
+      limit: 8,
+      runs: [
+        {
+          run_id: '00000000-0000-4000-8040-000000000001',
+          status: 'committed',
+          started_at: '2026-12-20T10:00:00Z',
+          finished_at: '2026-12-20T10:00:30Z',
+          duration_secs: 30,
+          rows_in: 1000,
+          rows_out: 1000,
+          bytes_written: 65536,
+          tables_total: 2,
+          tables_synced: 2,
+          tables_failed: 0,
+        },
+      ],
+      tables: [
+        {
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          latest_status: 'committed',
+          last_committed_at: '2026-12-20T10:00:30Z',
+          latest_run_id: '00000000-0000-4000-8040-000000000001',
+          rows_out: 1000,
+          bytes_written: 65536,
+          error_kind: null,
+        },
+      ],
+    };
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/sync-summary`, () =>
+        HttpResponse.json(mockSyncSummary),
+      ),
+    );
+    const statusToggle = screen.getByRole('button', {
+      name: /status & history for clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(statusToggle);
+    const tableClearBtn = await screen.findByTestId('clear-table-btn-dbo.Patients');
+    await user.click(tableClearBtn);
+
+    const tableDialog = await screen.findByRole('dialog', { name: /clear destination/i });
+    const tableList = await within(tableDialog).findByTestId('clear-destination-table-list');
+    expect(within(tableList).getByText('dbo.Patients')).toBeInTheDocument();
+
+    let capturedScopedBody: Record<string, unknown> | null = null;
+    server.use(
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clear`, async ({ request }) => {
+        capturedScopedBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8040-000000009902',
+            pipeline_id: PIPELINE_CLINICAL,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: 1,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: [],
+            destination_targets: [],
+            selected_tables: ['dbo.Patients'],
+            policy_tables_total: 2,
+            clear_only: true,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-20T12:01:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    await user.click(within(tableDialog).getByTestId('clear-destination-confirm-checkbox'));
+    await user.click(within(tableDialog).getByTestId('clear-destination-submit'));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: /clear destination/i })).not.toBeInTheDocument(),
+    );
+    expect(capturedScopedBody).toEqual({ selected_tables: ['dbo.Patients'] });
+  });
+
+  it('disables Clear Destination and per-table Clear buttons for viewers without runs:execute', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/sync-summary`, () =>
+        HttpResponse.json({
+          pipeline_id: PIPELINE_CLINICAL,
+          limit: 8,
+          runs: [
+            {
+              run_id: '00000000-0000-4000-8040-000000000001',
+              status: 'committed',
+              started_at: '2026-12-20T10:00:00Z',
+              finished_at: '2026-12-20T10:00:30Z',
+              duration_secs: 30,
+              rows_in: 1000,
+              rows_out: 1000,
+              bytes_written: 65536,
+              tables_total: 2,
+              tables_synced: 2,
+              tables_failed: 0,
+            },
+          ],
+          tables: [
+            {
+              table_schema: 'dbo',
+              table_name: 'Patients',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: '00000000-0000-4000-8040-000000000001',
+              rows_out: 1000,
+              bytes_written: 65536,
+              error_kind: null,
+            },
+          ],
+        }),
+      ),
+    );
+    renderAppAs('pat.viewer', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    const clearCardBtn = screen.getByTestId(`clear-destination-btn-${PIPELINE_CLINICAL}`);
+    expect(clearCardBtn).toBeDisabled();
+    expect(clearCardBtn).toHaveAttribute(
+      'title',
+      'Clearing destination tables requires the Operator or Admin role.',
+    );
+
+    const statusToggle = screen.getByRole('button', {
+      name: /status & history for clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(statusToggle);
+    const tableClearBtn = await screen.findByTestId('clear-table-btn-dbo.Patients');
+    expect(tableClearBtn).toBeDisabled();
+    expect(tableClearBtn).toHaveAttribute(
+      'title',
+      'Clearing destination tables requires the Operator or Admin role.',
+    );
+  });
+
   it('shows degraded unverified warning with Retry when GET /pipelines fails in Create, Edit, and Clone forms without blocking submission', async () => {
     const user = userEvent.setup();
     let failUnfilteredPipelines = true;
@@ -9608,6 +9845,7 @@ describe('PipelinesRunsScreen', () => {
             failure_auto_disable_count: 30,
             failure_auto_disable_window_hours: 168,
             post_job_scripts: [],
+            tags: [],
             retry_max_attempts: 5,
             retry_initial_delay_secs: 10,
             retry_max_delay_secs: 300,

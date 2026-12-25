@@ -660,4 +660,70 @@ describe('parsePolicyImportJson', () => {
       );
     }
   });
+
+  it('accepts valid column comments, trims whitespace-only notes, and rejects invalid or oversized comments', () => {
+    const valid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [
+              {
+                column: 'mrn',
+                action: 'tokenize',
+                classification: 'phi.direct',
+                comment: '  Shared patient key for cohort joins  ',
+              },
+              {
+                column: 'patient_id',
+                action: 'keep',
+                classification: 'public',
+                comment: '   \n\t  ',
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.definition.tables[0]?.columns[0]?.comment).toBe(
+        'Shared patient key for cohort joins',
+      );
+      expect('comment' in (valid.definition.tables[0]?.columns[1] ?? {})).toBe(false);
+    }
+
+    const badType = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [{ column: 'mrn', action: 'tokenize', comment: 42 }],
+          },
+        ],
+      }),
+    );
+    expect(badType.ok).toBe(false);
+    if (!badType.ok) {
+      expect(badType.error).toMatch(/invalid comment for dbo\.Patients\.mrn/i);
+    }
+
+    const tooLong = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [{ column: 'mrn', action: 'tokenize', comment: 'x'.repeat(501) }],
+          },
+        ],
+      }),
+    );
+    expect(tooLong.ok).toBe(false);
+    if (!tooLong.ok) {
+      expect(tooLong.error).toMatch(/at most 500 characters/i);
+    }
+  });
 });
