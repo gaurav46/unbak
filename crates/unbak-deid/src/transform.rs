@@ -5,14 +5,16 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
-use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch};
+use arrow_array::{Array, ArrayRef, BooleanArray, RecordBatch, UInt32Array};
 use arrow_schema::{Schema, SchemaRef};
-use arrow_select::filter::{filter, filter_record_batch};
+use arrow_select::filter::filter_record_batch;
 use arrow_select::interleave::interleave;
+use arrow_select::take::take;
+#[cfg(test)]
 use arrow_select::zip::zip;
 use unbak_core::{KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
-    BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledTablePlan,
+    BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
     DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityType, RowPredicate, TableMode,
 };
 use unbak_types::LogicalType;
@@ -51,8 +53,9 @@ struct BatchDeidStats {
     fake_seeds: FakeSeedLookupStats,
     conditional_skipped_zero_match: usize,
     conditional_skipped_base_full_match: usize,
-    conditional_sparse_rows_transformed: usize,
-    conditional_full_rows_transformed: usize,
+    conditional_base_rows_transformed: usize,
+    conditional_override_rows_transformed: usize,
+    conditional_interleave_calls: usize,
     exclusion_skipped_zero_match: usize,
     exclusion_skipped_all_excluded: usize,
     exclusion_filtered_batches: usize,
@@ -454,6 +457,7 @@ impl DeidTransform {
         //    are never emitted).
         let mut out_arrays: Vec<ArrayRef> = Vec::with_capacity(self.plan.output_columns.len());
         let mut active_overrides = Vec::new();
+        let mut winning_slot = Vec::new();
         for (col_idx, col_plan) in self.plan.output_columns.iter().enumerate() {
             let input_idx = bound_schema
                 .output_column_indices
@@ -484,132 +488,16 @@ impl DeidTransform {
                 }
             }
 
-            let full_override_pos = active_overrides
-                .iter()
-                .rposition(|(_, _, mask)| mask.true_count() == n && mask.null_count() == 0);
-
-            let (mut current, start_override_idx) = if let Some(pos) = full_override_pos
-                && let Some(&(cond_idx, cond, _)) = active_overrides.get(pos)
-            {
-                #[cfg(test)]
-                {
-                    ctx.stats.conditional_skipped_base_full_match += 1;
-                }
-                let arr = self.apply_column_rule(
-                    col_plan,
-                    src_arr,
-                    &cond.rule,
-                    self.conditional_semi_structured
-                        .get(cond_idx)
-                        .and_then(Option::as_ref),
-                    self.conditional_regex_mask
-                        .get(cond_idx)
-                        .and_then(Option::as_ref),
-                    cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
-                    cond.entity_key_column
-                        .as_deref()
-                        .or(col_plan.entity_key_column.as_deref()),
-                    None,
-                    &mut ctx,
-                )?;
-                (arr, pos.saturating_add(1))
-            } else {
-                let arr = self.apply_column_rule(
-                    col_plan,
-                    src_arr,
-                    &col_plan.rule,
-                    self.base_semi_structured
-                        .get(col_idx)
-                        .and_then(Option::as_ref),
-                    self.base_regex_mask.get(col_idx).and_then(Option::as_ref),
-                    col_plan.entity_type.as_ref(),
-                    col_plan.entity_key_column.as_deref(),
-                    None,
-                    &mut ctx,
-                )?;
-                (arr, 0)
-            };
-
-            // Apply remaining active ConditionalColumn overrides targeting this column in order.
-            if let Some(remaining) = active_overrides.get(start_override_idx..) {
-                for &(cond_idx, cond, mask) in remaining {
-                    let true_count = mask.true_count();
-                    let ent = cond.entity_type.as_ref().or(col_plan.entity_type.as_ref());
-                    let key_col = cond
-                        .entity_key_column
-                        .as_deref()
-                        .or(col_plan.entity_key_column.as_deref());
-                    let compiled_semi = self
-                        .conditional_semi_structured
-                        .get(cond_idx)
-                        .and_then(Option::as_ref);
-                    let compiled_regex = self
-                        .conditional_regex_mask
-                        .get(cond_idx)
-                        .and_then(Option::as_ref);
-
-                    if true_count.saturating_mul(2) <= n {
-                        let sparse_src = filter(src_arr.as_ref(), mask)
-                            .map_err(|err| DeidError::arrow("conditional_column_filter", &err))?;
-                        let mut matching_rows = Vec::with_capacity(true_count);
-                        for row_idx in 0..n {
-                            if mask.is_valid(row_idx) && mask.value(row_idx) {
-                                matching_rows.push(row_idx);
-                            }
-                        }
-                        let sparse_override = self.apply_column_rule(
-                            col_plan,
-                            &sparse_src,
-                            &cond.rule,
-                            compiled_semi,
-                            compiled_regex,
-                            ent,
-                            key_col,
-                            Some(matching_rows.as_slice()),
-                            &mut ctx,
-                        )?;
-                        #[cfg(test)]
-                        {
-                            ctx.stats.conditional_sparse_rows_transformed += matching_rows.len();
-                        }
-                        let mut interleave_indices = Vec::with_capacity(n);
-                        let mut sparse_idx = 0_usize;
-                        for row_idx in 0..n {
-                            if mask.is_valid(row_idx) && mask.value(row_idx) {
-                                interleave_indices.push((1_usize, sparse_idx));
-                                sparse_idx += 1;
-                            } else {
-                                interleave_indices.push((0_usize, row_idx));
-                            }
-                        }
-                        current = interleave(
-                            &[current.as_ref(), sparse_override.as_ref()],
-                            &interleave_indices,
-                        )
-                        .map_err(|err| DeidError::arrow("conditional_column_interleave", &err))?;
-                    } else {
-                        let override_arr = self.apply_column_rule(
-                            col_plan,
-                            src_arr,
-                            &cond.rule,
-                            compiled_semi,
-                            compiled_regex,
-                            ent,
-                            key_col,
-                            None,
-                            &mut ctx,
-                        )?;
-                        #[cfg(test)]
-                        {
-                            ctx.stats.conditional_full_rows_transformed += n;
-                        }
-                        current = zip(mask, &override_arr, &current)
-                            .map_err(|err| DeidError::arrow("conditional_column_zip", &err))?;
-                    }
-                }
-            }
-
-            out_arrays.push(current);
+            let out_col = self.apply_column_with_overrides(
+                col_idx,
+                col_plan,
+                src_arr,
+                &active_overrides,
+                &mut winning_slot,
+                n,
+                &mut ctx,
+            )?;
+            out_arrays.push(out_col);
         }
 
         let out = RecordBatch::try_new(Arc::clone(&self.output_schema), out_arrays)
@@ -619,6 +507,277 @@ impl DeidTransform {
             *slot = ctx.stats;
         }
         Ok(out)
+    }
+
+    fn apply_column_slot<'a>(
+        &'a self,
+        col_idx: usize,
+        col_plan: &'a CompiledColumnPlan,
+        override_rule: Option<(usize, &'a CompiledConditionalRule)>,
+        src_arr: &ArrayRef,
+        row_indices: Option<&[usize]>,
+        ctx: &mut BatchDeidContext<'a>,
+    ) -> Result<ArrayRef> {
+        if let Some((cond_idx, cond)) = override_rule {
+            self.apply_column_rule(
+                col_plan,
+                src_arr,
+                &cond.rule,
+                self.conditional_semi_structured
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
+                self.conditional_regex_mask
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
+                cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
+                cond.entity_key_column
+                    .as_deref()
+                    .or(col_plan.entity_key_column.as_deref()),
+                row_indices,
+                ctx,
+            )
+        } else {
+            self.apply_column_rule(
+                col_plan,
+                src_arr,
+                &col_plan.rule,
+                self.base_semi_structured
+                    .get(col_idx)
+                    .and_then(Option::as_ref),
+                self.base_regex_mask.get(col_idx).and_then(Option::as_ref),
+                col_plan.entity_type.as_ref(),
+                col_plan.entity_key_column.as_deref(),
+                row_indices,
+                ctx,
+            )
+        }
+    }
+
+    /// Apply the base rule and any active `ConditionalColumn` overrides for one output column.
+    ///
+    /// Resolves the final winning rule per row in reverse declaration order (last-match-wins, with
+    /// SQL `NULL` predicate entries treated as non-matching), transforms each winning slot at most
+    /// once, and assembles the column with at most one `interleave` call.
+    ///
+    /// Because shadowed rows overwritten by a later rule are skipped, errors that would have been
+    /// raised by an earlier rule on those shadowed rows (for example `FailRun` parse or no-match
+    /// errors) are not triggered, matching existing full-match and zero-match skip behavior.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_column_with_overrides<'a>(
+        &'a self,
+        col_idx: usize,
+        col_plan: &'a CompiledColumnPlan,
+        src_arr: &ArrayRef,
+        active_overrides: &[(usize, &'a CompiledConditionalRule, &BooleanArray)],
+        winning_slot: &mut Vec<usize>,
+        n: usize,
+        ctx: &mut BatchDeidContext<'a>,
+    ) -> Result<ArrayRef> {
+        let full_override_pos = active_overrides
+            .iter()
+            .rposition(|(_, _, mask)| mask.true_count() == n && mask.null_count() == 0);
+
+        let (fallback_override, start_override_idx) = if let Some(pos) = full_override_pos
+            && let Some(&(cond_idx, cond, _)) = active_overrides.get(pos)
+        {
+            #[cfg(test)]
+            {
+                ctx.stats.conditional_skipped_base_full_match += 1;
+            }
+            (Some((cond_idx, cond)), pos.saturating_add(1))
+        } else {
+            (None, 0)
+        };
+
+        let remaining = active_overrides.get(start_override_idx..).unwrap_or(&[]);
+        if remaining.is_empty() {
+            let out =
+                self.apply_column_slot(col_idx, col_plan, fallback_override, src_arr, None, ctx)?;
+            #[cfg(test)]
+            if fallback_override.is_some() {
+                ctx.stats.conditional_override_rows_transformed += n;
+            }
+            return Ok(out);
+        }
+
+        // Resolve one winning rule slot per row in reverse declaration order
+        // (slot 0 = fallback rule; slots 1..=m = remaining overrides in declaration order).
+        let slot_count = remaining.len() + 1;
+        winning_slot.clear();
+        winning_slot.resize(n, 0_usize);
+        let mut slot_counts = vec![0_usize; slot_count];
+        let mut assigned = 0_usize;
+
+        for (rev_idx, &(_, _, mask)) in remaining.iter().enumerate().rev() {
+            let slot = rev_idx + 1;
+            let mut claimed = 0_usize;
+            if mask.null_count() == 0 {
+                for (row_idx, winner) in winning_slot.iter_mut().enumerate() {
+                    if *winner == 0 && mask.value(row_idx) {
+                        *winner = slot;
+                        claimed += 1;
+                    }
+                }
+            } else {
+                for (row_idx, winner) in winning_slot.iter_mut().enumerate() {
+                    if *winner == 0 && mask.is_valid(row_idx) && mask.value(row_idx) {
+                        *winner = slot;
+                        claimed += 1;
+                    }
+                }
+            }
+            if let Some(count_slot) = slot_counts.get_mut(slot) {
+                *count_slot = claimed;
+            }
+            assigned += claimed;
+            if assigned == n {
+                break;
+            }
+        }
+        if let Some(base_count) = slot_counts.first_mut() {
+            *base_count = n - assigned;
+        }
+        if fallback_override.is_none() && assigned == n {
+            #[cfg(test)]
+            {
+                ctx.stats.conditional_skipped_base_full_match += 1;
+            }
+        }
+
+        // If a single rule slot wins all `n` rows, run directly on `src_arr` without `take` or `interleave`.
+        if let Some(single_slot) = slot_counts.iter().position(|&count| count == n) {
+            let override_rule = if single_slot == 0 {
+                fallback_override
+            } else {
+                remaining
+                    .get(single_slot - 1)
+                    .map(|&(cond_idx, cond, _)| (cond_idx, cond))
+            };
+            let out =
+                self.apply_column_slot(col_idx, col_plan, override_rule, src_arr, None, ctx)?;
+            #[cfg(test)]
+            if single_slot == 0 && fallback_override.is_none() {
+                ctx.stats.conditional_base_rows_transformed += n;
+            } else {
+                ctx.stats.conditional_override_rows_transformed += n;
+            }
+            return Ok(out);
+        }
+
+        self.interleave_winning_slots(
+            col_idx,
+            col_plan,
+            src_arr,
+            fallback_override,
+            remaining,
+            winning_slot,
+            &slot_counts,
+            n,
+            ctx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn interleave_winning_slots<'a>(
+        &'a self,
+        col_idx: usize,
+        col_plan: &'a CompiledColumnPlan,
+        src_arr: &ArrayRef,
+        fallback_override: Option<(usize, &'a CompiledConditionalRule)>,
+        remaining: &[(usize, &'a CompiledConditionalRule, &BooleanArray)],
+        winning_slot: &[usize],
+        slot_counts: &[usize],
+        n: usize,
+        ctx: &mut BatchDeidContext<'a>,
+    ) -> Result<ArrayRef> {
+        if u32::try_from(n.saturating_sub(1)).is_err() {
+            return Err(DeidError::Arrow {
+                context: "conditional_column_take",
+                kind: "index_overflow",
+            });
+        }
+
+        let mut slot_to_array_idx: Vec<Option<usize>> = vec![None; slot_counts.len()];
+        let mut active_slots: Vec<usize> = Vec::with_capacity(slot_counts.len());
+        let mut slot_rows: Vec<Vec<usize>> = Vec::with_capacity(slot_counts.len());
+        let mut slot_take_indices: Vec<Vec<u32>> = Vec::with_capacity(slot_counts.len());
+        let mut interleave_indices: Vec<(usize, usize)> = Vec::with_capacity(n);
+
+        for (row_idx, &slot) in winning_slot.iter().enumerate() {
+            let row_u32 = u32::try_from(row_idx).map_err(|_| DeidError::Arrow {
+                context: "conditional_column_take",
+                kind: "index_overflow",
+            })?;
+            let slot_entry = slot_to_array_idx.get_mut(slot).ok_or(DeidError::Arrow {
+                context: "conditional_column_take",
+                kind: "invalid_slot",
+            })?;
+            let array_idx = if let Some(idx) = *slot_entry {
+                idx
+            } else {
+                let idx = active_slots.len();
+                *slot_entry = Some(idx);
+                let cap = slot_counts.get(slot).copied().unwrap_or(0);
+                active_slots.push(slot);
+                slot_rows.push(Vec::with_capacity(cap));
+                slot_take_indices.push(Vec::with_capacity(cap));
+                idx
+            };
+            let (Some(rows), Some(take_ids)) = (
+                slot_rows.get_mut(array_idx),
+                slot_take_indices.get_mut(array_idx),
+            ) else {
+                return Err(DeidError::Arrow {
+                    context: "conditional_column_take",
+                    kind: "invalid_slot",
+                });
+            };
+            let elem_idx = rows.len();
+            rows.push(row_idx);
+            take_ids.push(row_u32);
+            interleave_indices.push((array_idx, elem_idx));
+        }
+
+        let mut slot_outputs: Vec<ArrayRef> = Vec::with_capacity(active_slots.len());
+        for ((&slot, rows), take_ids) in active_slots
+            .iter()
+            .zip(slot_rows.iter())
+            .zip(slot_take_indices)
+        {
+            let indices = UInt32Array::from(take_ids);
+            let slot_src = take(src_arr.as_ref(), &indices, None)
+                .map_err(|err| DeidError::arrow("conditional_column_take", &err))?;
+            let override_rule = if slot == 0 {
+                fallback_override
+            } else {
+                remaining
+                    .get(slot - 1)
+                    .map(|&(cond_idx, cond, _)| (cond_idx, cond))
+            };
+            let out = self.apply_column_slot(
+                col_idx,
+                col_plan,
+                override_rule,
+                &slot_src,
+                Some(rows.as_slice()),
+                ctx,
+            )?;
+            #[cfg(test)]
+            if slot == 0 && fallback_override.is_none() {
+                ctx.stats.conditional_base_rows_transformed += rows.len();
+            } else {
+                ctx.stats.conditional_override_rows_transformed += rows.len();
+            }
+            slot_outputs.push(out);
+        }
+
+        let refs: Vec<&dyn Array> = slot_outputs.iter().map(ArrayRef::as_ref).collect();
+        #[cfg(test)]
+        {
+            ctx.stats.conditional_interleave_calls += 1;
+        }
+        interleave(&refs, &interleave_indices)
+            .map_err(|err| DeidError::arrow("conditional_column_interleave", &err))
     }
 
     fn bind_input_schema(
@@ -1597,9 +1756,11 @@ mod tests {
         let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
         assert_eq!(stats.conditional_skipped_zero_match, 1);
         assert_eq!(stats.conditional_skipped_base_full_match, 1);
-        // 3 sparse rows for `name` + 3 sparse rows for `visit_date` = 6 total (not 60!).
-        assert_eq!(stats.conditional_sparse_rows_transformed, 6);
-        assert_eq!(stats.conditional_full_rows_transformed, 0);
+        // `name`: 27 base + 3 override = 30; `ssn`: 0 base + 30 full override = 30 (0 interleaves);
+        // `visit_date`: 27 base + 3 override = 30. Total transformed = 90 across 3 columns.
+        assert_eq!(stats.conditional_base_rows_transformed, 54);
+        assert_eq!(stats.conditional_override_rows_transformed, 36);
+        assert_eq!(stats.conditional_interleave_calls, 2);
 
         // Verify byte-for-byte parity on `name`, `ssn`, and `visit_date`.
         let fake_key = keys.get_key("k-fake").await.expect("fake key");
@@ -1847,11 +2008,11 @@ mod tests {
             assert_eq!(compile_count_for_test(), 3);
             // Offset is computed once per row by columnar `admit_date` (10 computations),
             // then reused across:
-            // - base payload_json: 2 dates * 10 rows = 20 hits
+            // - base payload_json: 2 dates * 8 non-VIP rows = 16 hits (2 VIP rows shadowed by override)
             // - sparse conditional payload_json: 1 date * 2 VIP rows = 2 hits
             // - base payload_xml: 2 dates * 10 rows = 20 hits
             assert_eq!(stats.date_shift.computations, rows);
-            assert_eq!(stats.date_shift.cache_hits, 20 + 2 + 20);
+            assert_eq!(stats.date_shift.cache_hits, 16 + 2 + 20);
 
             // Verify VIP rows received conditional Null on `$.admit` while STD rows kept shifted date.
             let out_json = out
@@ -2418,13 +2579,13 @@ mod tests {
         // Present-key rows are rows 0..=6 (7 rows). Each is computed exactly once:
         // - first_name: 6 computations (row 2 is null, row 7 has absent key)
         // - last_name: 1 computation (row 2) + 6 hits (rows 0,1,3,4,5,6)
-        // - email base: 7 hits
+        // - email base (rows 1,2,3,4,6; VIP rows 0,5 shadowed by override): 5 hits
         // - email sparse VIP override (rows 0, 5): 2 hits
-        // - payload_json base (rows 0,1,2,3,5,6; row 4 is null): 6 * 3 = 18 hits
+        // - payload_json base (rows 1,2,3,6; row 4 is null, VIP rows 0,5 shadowed): 4 * 3 = 12 hits
         // - payload_json sparse VIP override (rows 0, 5; 1 fake leaf each): 2 hits
         // - payload_xml (rows 0,1,2,3,5,6; row 4 is null): 6 hits
         assert_eq!(stats.fake_seeds.computations, 7);
-        assert_eq!(stats.fake_seeds.cache_hits, 6 + 7 + 2 + 18 + 2 + 6);
+        assert_eq!(stats.fake_seeds.cache_hits, 6 + 5 + 2 + 12 + 2 + 6);
 
         let out_first = out
             .column(1)
@@ -3035,8 +3196,11 @@ mod tests {
 
         assert_eq!(stats.conditional_skipped_zero_match, 2);
         assert_eq!(stats.conditional_skipped_base_full_match, 1);
-        assert_eq!(stats.conditional_sparse_rows_transformed, 2);
-        assert_eq!(stats.conditional_full_rows_transformed, 4);
+        // col_a (4 rows): base wins 1 row, rule 1 wins 2 rows, rule 2 wins 1 row -> 1 interleave.
+        // col_b (4 rows): base skipped, full rule 3 wins 3 rows, rule 4 wins 1 row -> 1 interleave.
+        assert_eq!(stats.conditional_base_rows_transformed, 1);
+        assert_eq!(stats.conditional_override_rows_transformed, 7);
+        assert_eq!(stats.conditional_interleave_calls, 2);
 
         let out_a = out
             .column(2)
@@ -3568,5 +3732,444 @@ mod tests {
         assert!(xform.output_schema(&invalid_schema).is_err());
         let (_out2, stats2) = xform.apply_inner_with_stats(&batch).expect("batch 2");
         assert_eq!(stats2.schema_binds, 0);
+    }
+
+    fn sequential_oracle_column(
+        xform: &DeidTransform,
+        batch: &RecordBatch,
+        output_col_idx: usize,
+        input_col_idx: usize,
+    ) -> ArrayRef {
+        let col_plan = &xform.plan.output_columns[output_col_idx];
+        let src_arr = batch.column(input_col_idx);
+        let mut ctx = BatchDeidContext::new(batch);
+        let mut current = xform
+            .apply_column_slot(output_col_idx, col_plan, None, src_arr, None, &mut ctx)
+            .expect("oracle base");
+        for &cond_idx in &xform.conditional_rules_by_column[output_col_idx] {
+            let cond = &xform.plan.conditional_rules[cond_idx];
+            let mask = cond
+                .when
+                .bind(batch.schema_ref().as_ref())
+                .expect("bind")
+                .evaluate_mask(batch)
+                .expect("mask");
+            let override_arr = xform
+                .apply_column_slot(
+                    output_col_idx,
+                    col_plan,
+                    Some((cond_idx, cond)),
+                    src_arr,
+                    None,
+                    &mut ctx,
+                )
+                .expect("oracle override");
+            current = zip(&mask, &override_arr, &current).expect("oracle zip");
+        }
+        current
+    }
+
+    fn make_multi_override_meta(table_name: &str) -> TableMeta {
+        TableMeta {
+            id: TableId::new("dbo", table_name),
+            columns: vec![
+                col_meta(0, "patient_id", LogicalType::Utf8, false),
+                col_meta(1, "bucket", LogicalType::Int64, true),
+                col_meta(2, "val", LogicalType::Utf8, true),
+                col_meta(3, "visit_date", LogicalType::Date32, true),
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        }
+    }
+
+    async fn compile_multi_override_transform(
+        meta: &TableMeta,
+        columns: Vec<ColumnPolicy>,
+        row_rules: Vec<RowRule>,
+        keys: &EnvelopeKeyProvider,
+    ) -> DeidTransform {
+        let policy = PolicySpec {
+            subsetting: None,
+            id: format!("pol-{}", meta.id.name),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table: meta.id.clone(),
+                columns,
+                row_rules,
+                entity_binding: Some(EntityBinding {
+                    table: meta.id.clone(),
+                    primary_entity: EntityType::Patient,
+                    key_column: "patient_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let classifications = BTreeMap::from([
+            ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("bucket".to_owned(), ClassificationLabel::Public),
+            ("val".to_owned(), ClassificationLabel::PhiDirect),
+            ("visit_date".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile");
+        DeidTransform::from_plan(plan, keys).await.expect("xform")
+    }
+
+    fn make_multi_override_batch(rows: usize) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Utf8, false),
+            Field::new("bucket", DataType::Int64, true),
+            Field::new("val", DataType::Utf8, true),
+            Field::new("visit_date", DataType::Date32, true),
+        ]));
+        let ids: Vec<String> = (0..rows).map(|i| format!("PAT-{i:04}")).collect();
+        // Mix of buckets 0..5 plus NULL predicates every 6th row.
+        let buckets: Vec<Option<i64>> = (0..rows)
+            .map(|i| {
+                if i % 6 == 0 {
+                    None
+                } else {
+                    Some(i64::try_from(i % 6).expect("i64"))
+                }
+            })
+            .collect();
+        let vals: Vec<Option<String>> = (0..rows)
+            .map(|i| {
+                if i % 7 == 0 {
+                    None
+                } else {
+                    Some(format!("VAL-{i:04}-XYZ"))
+                }
+            })
+            .collect();
+        let dates: Vec<Option<i32>> = (0..rows)
+            .map(|i| {
+                if i % 9 == 0 {
+                    None
+                } else {
+                    Some(19_000 + i32::try_from(i).expect("i32"))
+                }
+            })
+            .collect();
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(ids)),
+                Arc::new(Int64Array::from(buckets)),
+                Arc::new(StringArray::from(vals)),
+                Arc::new(Date32Array::from(dates)),
+            ],
+        )
+        .expect("batch")
+    }
+
+    #[tokio::test]
+    async fn single_winner_parity_disjoint_overlapping_and_nullable_predicates() {
+        let keys = test_keys().await;
+        let meta = make_multi_override_meta("parity_disjoint_overlap");
+        let n = 48_usize;
+        let batch = make_multi_override_batch(n);
+        let redact = |mask_char: char, keep_last: usize| ColumnRule::Redact {
+            mask_char,
+            keep_last,
+        };
+        let row_rules = vec![
+            // Disjoint sparse rules on `val` (bucket = 1, bucket = 2)
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket = 1").expect("p1"),
+                column: "val".to_owned(),
+                rule: redact('#', 2),
+            },
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket = 2").expect("p2"),
+                column: "val".to_owned(),
+                rule: redact('@', 3),
+            },
+            // Overlapping dense rules on `val` (bucket >= 2, bucket >= 4) overriding earlier rules
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket >= 2").expect("p3"),
+                column: "val".to_owned(),
+                rule: redact('X', 4),
+            },
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket >= 4").expect("p4"),
+                column: "val".to_owned(),
+                rule: ColumnRule::Null,
+            },
+            // Zero-match rule on `val`
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket = 99").expect("p5"),
+                column: "val".to_owned(),
+                rule: redact('!', 1),
+            },
+        ];
+        let cols = vec![
+            ColumnPolicy::new("patient_id", ColumnRule::Drop),
+            ColumnPolicy::new("bucket", ColumnRule::Keep),
+            ColumnPolicy::new("val", redact('*', 4)),
+            ColumnPolicy::new("visit_date", ColumnRule::Keep),
+        ];
+        let xform = compile_multi_override_transform(&meta, cols, row_rules, &keys).await;
+
+        let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+        let expected_val = sequential_oracle_column(&xform, &batch, 1, 2);
+        assert_eq!(out.column(1).as_ref(), expected_val.as_ref());
+        assert_eq!(out.column(1).nulls(), expected_val.nulls());
+
+        assert_eq!(stats.conditional_skipped_zero_match, 1);
+        assert_eq!(stats.conditional_skipped_base_full_match, 0);
+        assert_eq!(
+            stats.conditional_base_rows_transformed + stats.conditional_override_rows_transformed,
+            n
+        );
+        assert_eq!(stats.conditional_interleave_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn single_winner_union_full_coverage_skips_base_rule() {
+        let keys = test_keys().await;
+        let meta = make_multi_override_meta("union_full_coverage");
+        let n = 36_usize;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Utf8, false),
+            Field::new("bucket", DataType::Int64, false),
+            Field::new("val", DataType::Utf8, true),
+            Field::new("visit_date", DataType::Date32, true),
+        ]));
+        let ids: Vec<String> = (0..n).map(|i| format!("PAT-{i:04}")).collect();
+        let buckets: Vec<i64> = (0..n).map(|i| i64::try_from(i % 3).expect("i64")).collect();
+        let vals: Vec<String> = (0..n).map(|i| format!("SECRET-{i:04}")).collect();
+        let dates: Vec<i32> = (0..n)
+            .map(|i| 19_000 + i32::try_from(i).expect("i32"))
+            .collect();
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(ids)),
+                Arc::new(Int64Array::from(buckets)),
+                Arc::new(StringArray::from(vals)),
+                Arc::new(Date32Array::from(dates)),
+            ],
+        )
+        .expect("batch");
+
+        // Three partial rules whose union covers 100% of rows; no single rule matches all `n` rows.
+        let row_rules = vec![
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket = 0").expect("p0"),
+                column: "val".to_owned(),
+                rule: ColumnRule::Redact {
+                    mask_char: '#',
+                    keep_last: 2,
+                },
+            },
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket = 1").expect("p1"),
+                column: "val".to_owned(),
+                rule: ColumnRule::Redact {
+                    mask_char: '@',
+                    keep_last: 3,
+                },
+            },
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket = 2").expect("p2"),
+                column: "val".to_owned(),
+                rule: ColumnRule::Null,
+            },
+        ];
+        let cols = vec![
+            ColumnPolicy::new("patient_id", ColumnRule::Drop),
+            ColumnPolicy::new("bucket", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "val",
+                ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                },
+            ),
+            ColumnPolicy::new("visit_date", ColumnRule::Keep),
+        ];
+        let xform = compile_multi_override_transform(&meta, cols, row_rules, &keys).await;
+
+        let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+        let expected_val = sequential_oracle_column(&xform, &batch, 1, 2);
+        assert_eq!(out.column(1).as_ref(), expected_val.as_ref());
+        assert_eq!(out.column(1).nulls(), expected_val.nulls());
+
+        assert_eq!(stats.conditional_skipped_base_full_match, 1);
+        assert_eq!(stats.conditional_base_rows_transformed, 0);
+        assert_eq!(stats.conditional_override_rows_transformed, n);
+        assert_eq!(stats.conditional_interleave_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn single_winner_parity_entity_keyed_fake_and_date_shift() {
+        let keys = test_keys().await;
+        let meta = make_multi_override_meta("entity_keyed_parity");
+        let n = 42_usize;
+        let batch = make_multi_override_batch(n);
+
+        let row_rules = vec![
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket >= 1").expect("f1"),
+                column: "val".to_owned(),
+                rule: ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::LastName,
+                    link_group: Some("grp".to_owned()),
+                },
+            },
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket >= 3").expect("f2"),
+                column: "val".to_owned(),
+                rule: ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FullName,
+                    link_group: Some("grp".to_owned()),
+                },
+            },
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket >= 2").expect("d1"),
+                column: "visit_date".to_owned(),
+                rule: ColumnRule::DateShift {
+                    key_ref: "k-shift".to_owned(),
+                    max_days: 60,
+                    entity_type: None,
+                    generalize_over_89: false,
+                },
+            },
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket = 5").expect("d2"),
+                column: "visit_date".to_owned(),
+                rule: ColumnRule::DateShift {
+                    key_ref: "k-shift".to_owned(),
+                    max_days: 15,
+                    entity_type: None,
+                    generalize_over_89: true,
+                },
+            },
+        ];
+        let cols = vec![
+            ColumnPolicy::new("patient_id", ColumnRule::Drop),
+            ColumnPolicy::new("bucket", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "val",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FirstName,
+                    link_group: Some("grp".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "visit_date",
+                ColumnRule::DateShift {
+                    key_ref: "k-shift".to_owned(),
+                    max_days: 120,
+                    entity_type: None,
+                    generalize_over_89: false,
+                },
+            ),
+        ];
+        let xform = compile_multi_override_transform(&meta, cols, row_rules, &keys).await;
+
+        let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+        let expected_val = sequential_oracle_column(&xform, &batch, 1, 2);
+        let expected_date = sequential_oracle_column(&xform, &batch, 2, 3);
+        assert_eq!(out.column(1).as_ref(), expected_val.as_ref());
+        assert_eq!(out.column(2).as_ref(), expected_date.as_ref());
+
+        // 2 columns with active overrides, each transforming at most `n` rows with 1 interleave.
+        assert_eq!(
+            stats.conditional_base_rows_transformed + stats.conditional_override_rows_transformed,
+            2 * n
+        );
+        assert_eq!(stats.conditional_interleave_calls, 2);
+    }
+
+    #[tokio::test]
+    async fn single_winner_skips_errors_on_shadowed_rows_and_fails_on_unshadowed_rows() {
+        use unbak_policy::{ParseErrorFallback, PathMaskRule};
+
+        let keys = test_keys().await;
+        let meta = make_multi_override_meta("shadowed_error_semantics");
+        let strict_json = ColumnRule::JsonMask {
+            path_rules: vec![PathMaskRule {
+                path: "$.name".to_owned(),
+                rule: Box::new(ColumnRule::Null),
+            }],
+            on_parse_error: ParseErrorFallback::FailRun,
+        };
+        let row_rules = vec![
+            // Earlier override also fails on invalid JSON for bucket >= 1.
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket >= 1").expect("p1"),
+                column: "val".to_owned(),
+                rule: strict_json.clone(),
+            },
+            // Later override shadows bucket = 2 with Null, so invalid JSON on bucket = 2 is skipped.
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("bucket = 2").expect("p2"),
+                column: "val".to_owned(),
+                rule: ColumnRule::Null,
+            },
+        ];
+        let cols = vec![
+            ColumnPolicy::new("patient_id", ColumnRule::Drop),
+            ColumnPolicy::new("bucket", ColumnRule::Keep),
+            ColumnPolicy::new("val", strict_json),
+            ColumnPolicy::new("visit_date", ColumnRule::Keep),
+        ];
+        let xform = compile_multi_override_transform(&meta, cols, row_rules, &keys).await;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Utf8, false),
+            Field::new("bucket", DataType::Int64, false),
+            Field::new("val", DataType::Utf8, true),
+            Field::new("visit_date", DataType::Date32, true),
+        ]));
+
+        // Row 0 has invalid JSON but bucket = 2 (shadowed by Null override) -> succeeds.
+        let shadowed_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["P-0", "P-1"])),
+                Arc::new(Int64Array::from(vec![2, 1])),
+                Arc::new(StringArray::from(vec!["{not-json", r#"{"name":"Alice"}"#])),
+                Arc::new(Date32Array::from(vec![19_000, 19_001])),
+            ],
+        )
+        .expect("shadowed batch");
+        let out = xform
+            .apply_inner(&shadowed_batch)
+            .expect("shadowed invalid row must be skipped");
+        let out_val = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("val");
+        assert!(out_val.is_null(0));
+        assert_eq!(out_val.value(1), r#"{"name":null}"#);
+
+        // Row 1 has invalid JSON and bucket = 1 (NOT shadowed) -> fails with ParseError on `val`.
+        let unshadowed_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["P-0", "P-1"])),
+                Arc::new(Int64Array::from(vec![2, 1])),
+                Arc::new(StringArray::from(vec!["{not-json", "{still-not-json"])),
+                Arc::new(Date32Array::from(vec![19_000, 19_001])),
+            ],
+        )
+        .expect("unshadowed batch");
+        assert!(matches!(
+            xform.apply_inner(&unshadowed_batch),
+            Err(DeidError::ParseError { ref column, .. }) if column == "val"
+        ));
     }
 }
