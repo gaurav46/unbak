@@ -434,7 +434,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.click(within(roleEditor).getByRole('button', { name: /confirm delete/i }));
     const roleDeletedStatus = await within(screen.getByRole('main')).findByRole('status');
     expect(roleDeletedStatus).toHaveTextContent(/deleted custom role "keyboard auditor"/i);
-    expect(roleDeletedStatus).toHaveFocus();
+    await waitFor(() => expect(roleDeletedStatus).toHaveFocus());
     expect(document.activeElement).not.toBe(document.body);
   });
 
