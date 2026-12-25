@@ -28,6 +28,7 @@ use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, ProbePolicy, build_router,
     hash_password_async, secret_string,
 };
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 struct CapturedSmtpMessage {

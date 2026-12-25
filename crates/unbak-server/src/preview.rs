@@ -16,7 +16,18 @@ use arrow_schema::{DataType, Field, Schema};
 use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
-    CategoricalProfiler, ColumnPolicy, ColumnRule, DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_REFERENCE_DATE_DAYS, DeidError, EntityBinding, EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, MICROS_PER_DAY, NoMatchFallback, NoiseMode, ParseErrorFallback, ParsedConstant, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule, SemiStructuredFormat, TablePolicy, cast_array, categorical_array, character_scramble_array, civil_from_days, constant_array, custom_categorical_array, date_shift_array, days_from_civil, fake_array_with_link_group, generalize_array, mask_semi_structured_array, noise_array, null_array, parse_constant_literal, redact_array, regex_mask_array, tokenize_array, use unbak_keys::derive_hybrid_kek;, use unbak_policy::{, };,
+    CategoricalProfiler, DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY,
+    SemiStructuredFormat, cast_array, categorical_array, character_scramble_array, civil_from_days,
+    constant_array, custom_categorical_array, date_shift_array, days_from_civil,
+    fake_array_with_link_group, generalize_array, mask_semi_structured_array, noise_array,
+    null_array, redact_array, regex_mask_array, tokenize_array,
+};
+use unbak_keys::derive_hybrid_kek;
+use unbak_policy::{
+    ColumnPolicy, ColumnRule, DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityBinding, EntityType,
+    EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode,
+    ParseErrorFallback, ParsedConstant, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState,
+    RegexMaskRule, RowPredicate, RowRule, TablePolicy, parse_constant_literal,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
@@ -5380,6 +5391,7 @@ mod tests {
                             ..Default::default()
                         }),
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "last_name".to_owned(),
@@ -5393,6 +5405,7 @@ mod tests {
                             ..Default::default()
                         }),
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "middle_name".to_owned(),
@@ -5406,6 +5419,7 @@ mod tests {
                             ..Default::default()
                         }),
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: Vec::new(),
@@ -5477,6 +5491,7 @@ mod tests {
                             ..Default::default()
                         }),
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "last_name".to_owned(),
@@ -5490,6 +5505,7 @@ mod tests {
                             ..Default::default()
                         }),
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: Vec::new(),

@@ -1508,9 +1508,7 @@ fn validate_composite_leaf_rule(
             }
         }
         ColumnRule::Categorical { .. } => {
-            unreachable!(
-                "nested categorical rules are rejected by leaf validation"
-            )
+            unreachable!("nested categorical rules are rejected by leaf validation")
         }
         ColumnRule::CustomCategorical {
             values,
@@ -2208,11 +2206,13 @@ mod semi_structured_tests {
                                     format_preserving: false,
                                 },
                                 entity_override: None,
+                                comment: None,
                             },
                             ColumnPolicy {
                                 name: "amount".to_owned(),
                                 rule,
                                 entity_override: None,
+                                comment: None,
                             },
                         ],
                         row_rules: Vec::new(),

@@ -194,6 +194,7 @@ pub(crate) enum CompiledLeafRule {
     Constant {
         value: String,
         preserve_nulls: bool,
+    },
     CustomCategorical {
         table: WeightedCategoryTable,
         consistent_prefix: Option<FramedHmacPrefix>,
@@ -694,6 +695,7 @@ pub(crate) fn apply_leaf_rule<'a>(
         }
         CompiledLeafRule::Constant { value, .. } => {
             Ok(LeafActionResult::ReplaceStr(value.as_str()))
+        }
         CompiledLeafRule::CustomCategorical {
             table,
             consistent_prefix,
