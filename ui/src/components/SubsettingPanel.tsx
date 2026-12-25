@@ -287,15 +287,17 @@ const WaveStepRow = memo(function WaveStepRow({
 
 interface SubsetVolumeTableRowProps {
   row: FormattedTableRow;
+  rowIndex: number;
   hasEstimateError: boolean;
 }
 
 const SubsetVolumeTableRow = memo(function SubsetVolumeTableRow({
   row,
+  rowIndex,
   hasEstimateError,
 }: SubsetVolumeTableRowProps) {
   return (
-    <tr className="hover:bg-slate-50/60">
+    <tr aria-rowindex={rowIndex + 2} className="hover:bg-slate-50/60">
       <td className="px-3 py-2 font-mono font-medium text-slate-900">{row.table_ref}</td>
       <td className="px-2.5 py-2 font-mono tabular-nums text-slate-600">
         Wave {row.wave_index + 1}
@@ -396,9 +398,15 @@ function SubsetVolumeTable({
       scrollPaddingTop={TABLE_HEADER_HEIGHT_PX}
       className="max-h-[420px] rounded-md border border-slate-200 bg-white"
     >
-      <table className="w-full border-collapse text-left text-xs">
+      <table
+        aria-rowcount={rows.length === 0 ? 2 : rows.length + 1}
+        className="w-full border-collapse text-left text-xs"
+      >
         <thead className="sticky top-0 z-10">
-          <tr className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600">
+          <tr
+            aria-rowindex={1}
+            className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold text-slate-600"
+          >
             <th scope="col" aria-sort={ariaSortFor('table')} className="px-3 py-2">
               <button
                 type="button"
@@ -489,7 +497,7 @@ function SubsetVolumeTable({
         </thead>
         <tbody className="divide-y divide-slate-100">
           {rows.length === 0 ? (
-            <tr>
+            <tr aria-rowindex={2}>
               <td colSpan={8} className="px-3 py-6 text-center text-xs text-slate-600">
                 No tables match the active filter.
               </td>
@@ -508,6 +516,7 @@ function SubsetVolumeTable({
                   <SubsetVolumeTableRow
                     key={row.table_ref}
                     row={row}
+                    rowIndex={virtualRow.index}
                     hasEstimateError={hasEstimateError}
                   />
                 );
