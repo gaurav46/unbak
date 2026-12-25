@@ -422,7 +422,10 @@ export function ConnectionsSnapshotsScreen({
     emptyForm: emptyConnectionForm,
     itemToForm: connectionToForm,
     validatePayload: (form, opts) => {
-      const built = validateAndBuildConnectionPayload(form, opts);
+      const built = validateAndBuildConnectionPayload(form, {
+        ...opts,
+        keys: connectorKeys,
+      });
       if (built.error) {
         return {
           error: built.error,
