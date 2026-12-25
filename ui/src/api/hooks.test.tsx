@@ -1592,6 +1592,7 @@ describe('usePolicyPrivacySummary', () => {
       tables: [],
       columns: [],
       recommendation_groups: [],
+      similar_column_groups: [],
     };
   }
 

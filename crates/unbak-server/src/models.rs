@@ -3451,6 +3451,48 @@ pub struct ColumnPrivacyStatus {
     pub confidence_score: Option<f64>,
 }
 
+/// A single column belonging to a server-computed cross-table similarity group.
+///
+/// Never contains raw or unmasked sample cell values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SimilarColumnMember {
+    /// Source schema name (for example `"dbo"` or `"public"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Schema-qualified table reference (`"schema.table"`).
+    pub table_ref: String,
+    /// Column name.
+    pub column_name: String,
+    /// Canonical `unbak-types` logical type string.
+    pub logical_type: String,
+    /// Whether the column's table is currently included in the policy allow-list.
+    pub table_included: bool,
+    /// Effective sensitivity classification label, if classified.
+    pub label: Option<ClassificationLabel>,
+    /// Current active policy action (`None` if table is excluded or column rule is missing).
+    pub current_action: Option<ColumnAction>,
+    /// Winning detector or profiler identifier when backed by a classification suggestion.
+    pub detector: Option<String>,
+    /// Deterministic pairwise similarity score in `[0.0, 1.0]` relative to other cross-table members.
+    pub similarity_score: f64,
+    /// Short deterministic reason tokens explaining why this column matched the group.
+    pub match_reasons: Vec<String>,
+}
+
+/// Deterministic cross-table group of similar columns computed from catalog and detector metadata.
+///
+/// Never contains raw or unmasked sample cell values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SimilarColumnGroup {
+    /// Stable deterministic group identifier derived from sorted member references.
+    pub group_id: String,
+    /// Short human-readable summary explaining why the group's columns matched.
+    pub match_reason: String,
+    /// Ordered member column references sorted deterministically by `(table_ref, column_name)`.
+    pub members: Vec<SimilarColumnMember>,
+}
+
 /// Policy-wide Privacy Hub coverage summary and grouped rule recommendations returned by
 /// `POST /api/policies/{id}/privacy-summary`.
 ///
@@ -3485,6 +3527,9 @@ pub struct PolicyPrivacySummaryResponse {
     pub recommendation_groups: Vec<SensitivityRecommendationGroup>,
     /// Total count of recommended column rules across all groups.
     pub total_recommendations: u32,
+    /// Deterministic cross-table similar column groups computed from metadata and detector signals.
+    #[serde(default)]
+    pub similar_column_groups: Vec<SimilarColumnGroup>,
 }
 
 /// Provenance of a subset volume estimate.

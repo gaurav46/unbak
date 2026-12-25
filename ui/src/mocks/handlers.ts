@@ -14,6 +14,7 @@ import {
   type SuccessBody,
 } from '../api/client';
 import { getRunPollIntervalMs } from '../api/hooks';
+import { computeMockSimilarColumnGroups } from '../lib/columnSimilarity';
 import {
   defaultNamespaceModeForSink,
   resolveDestinationTarget,
@@ -6792,6 +6793,7 @@ export const handlers: HttpHandler[] = [
       columns,
       recommendation_groups: recommendationGroups,
       total_recommendations: recommendationGroups.reduce((acc, g) => acc + g.column_count, 0),
+      similar_column_groups: computeMockSimilarColumnGroups(columns),
     };
     return summary;
   }),

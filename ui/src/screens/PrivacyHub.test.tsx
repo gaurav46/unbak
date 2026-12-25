@@ -484,6 +484,7 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
           tables: [],
           columns: [],
           recommendation_groups: [],
+          similar_column_groups: [],
         };
         return HttpResponse.json(emptySummary);
       }),
@@ -530,6 +531,7 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
           protected_pct: (protectedCols / 4) * 100,
           not_sensitive_pct: 25,
           total_recommendations: atRisk,
+          similar_column_groups: [],
           tables: [
             {
               schema_name: 'dbo',
@@ -697,6 +699,7 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
             },
           ],
           recommendation_groups: [],
+          similar_column_groups: [],
         };
         return HttpResponse.json(response);
       }),
@@ -796,6 +799,7 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
           protected_pct: 50,
           not_sensitive_pct: 0,
           total_recommendations: 1,
+          similar_column_groups: [],
           tables: [],
           columns: [
             {

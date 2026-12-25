@@ -1,0 +1,104 @@
+import { render, screen, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { describe, expect, it, vi } from 'vitest';
+import type { RowSimilarityInfo } from '../lib/columnSimilarity';
+import { SimilarColumnsPopover } from './SimilarColumnsPopover';
+
+const SAMPLE_SIMILARITY: RowSimilarityInfo = {
+  groupId: 'sim-email-01',
+  anchorTableKey: 'public.patients',
+  anchorColumnName: 'email',
+  matchReason: 'Matched by token synonym, utf8 type, and pii detector',
+  tableCount: 2,
+  memberRowKeys: new Set([
+    'public.patients.email',
+    'public.contacts.contact_mail',
+    'public.orders.customer_email',
+  ]),
+  similarColumns: [
+    {
+      schema_name: 'public',
+      table_name: 'contacts',
+      table_ref: 'public.contacts',
+      column_name: 'contact_mail',
+      logical_type: 'Utf8',
+      table_included: true,
+      label: 'pii',
+      current_action: 'keep',
+      detector: 'hipaa18.email',
+      similarity_score: 0.95,
+      match_reasons: ['token synonym', 'utf8 type'],
+    },
+    {
+      schema_name: 'public',
+      table_name: 'orders',
+      table_ref: 'public.orders',
+      column_name: 'customer_email',
+      logical_type: 'Utf8',
+      table_included: true,
+      label: 'pii',
+      current_action: 'redact',
+      detector: 'hipaa18.email',
+      similarity_score: 0.92,
+      match_reasons: ['token synonym', 'utf8 type'],
+    },
+  ],
+};
+
+describe('SimilarColumnsPopover', () => {
+  it('opens an accessible dialog on click, dismisses on Escape with focus restoration, and triggers filter pivot', async () => {
+    const user = userEvent.setup();
+    const onFilter = vi.fn();
+
+    render(
+      <SimilarColumnsPopover
+        similarity={SAMPLE_SIMILARITY}
+        ariaLabelName="public.patients.email"
+        onFilterSimilarColumns={onFilter}
+      />,
+    );
+
+    const badge = screen.getByRole('button', {
+      name: /2 similar columns for public\.patients\.email/i,
+    });
+    expect(badge).toHaveTextContent('2 similar');
+    expect(badge).toHaveAttribute('aria-expanded', 'false');
+
+    await user.click(badge);
+
+    const dialog = screen.getByRole('dialog');
+    expect(badge).toHaveAttribute('aria-expanded', 'true');
+    expect(within(dialog).getByText('2 similar columns across 2 tables')).toBeInTheDocument();
+    expect(
+      within(dialog).getByText('Matched by token synonym, utf8 type, and pii detector'),
+    ).toBeInTheDocument();
+    expect(within(dialog).getByText('public.contacts.contact_mail')).toBeInTheDocument();
+    expect(within(dialog).getByText('public.orders.customer_email')).toBeInTheDocument();
+    expect(within(dialog).getByText('keep')).toBeInTheDocument();
+    expect(within(dialog).getByText('redact')).toBeInTheDocument();
+
+    // Press Escape -> closes popover and restores focus to trigger badge.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(badge).toHaveFocus();
+
+    // Reopen and click "Filter similar columns".
+    await user.click(badge);
+    const filterBtn = screen.getByRole('button', { name: 'Filter similar columns' });
+    await user.click(filterBtn);
+
+    expect(onFilter).toHaveBeenCalledTimes(1);
+    expect(onFilter).toHaveBeenCalledWith(SAMPLE_SIMILARITY);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('renders nothing when similarColumns is empty', () => {
+    const { container } = render(
+      <SimilarColumnsPopover
+        similarity={{ ...SAMPLE_SIMILARITY, similarColumns: [], tableCount: 0 }}
+        ariaLabelName="public.patients.email"
+      />,
+    );
+    expect(container.firstChild).toBeNull();
+  });
+});

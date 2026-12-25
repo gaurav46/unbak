@@ -57,10 +57,15 @@ export function filterColumnRows<T extends ColumnRowView>(
   atRiskOnly = false,
   isRowAtRisk?: (row: T) => boolean,
   hidePreservedTables = false,
+  similarityMemberKeys?: ReadonlySet<string> | null,
 ): T[] {
   const term = nameQuery.trim().toLowerCase();
   const tableTerm = tableQuery.trim().toLowerCase();
   return candidateRows.filter((r) => {
+    if (similarityMemberKeys) {
+      const memberKey = r.tableKey ? `${r.tableKey}.${r.name}` : r.name;
+      if (!similarityMemberKeys.has(memberKey)) return false;
+    }
     if (atRiskOnly && isRowAtRisk && !isRowAtRisk(r)) return false;
     if (includedTablesOnly && r.tableIncluded === false) return false;
     if (hidePreservedTables && r.tablePreserved === true) return false;

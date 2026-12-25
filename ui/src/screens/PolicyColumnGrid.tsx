@@ -13,7 +13,9 @@ import type {
 import { Checkbox, Select, TextInput } from '../components/FormControls';
 import { SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
+import { SimilarColumnsPopover } from '../components/SimilarColumnsPopover';
 import { ClassificationBadge } from '../components/StatusBadge';
+import type { RowSimilarityInfo } from '../lib/columnSimilarity';
 import {
   asLabel,
   DENIED_ACTION_FILTER,
@@ -163,6 +165,7 @@ export interface PolicyColumnGridRow {
   isPreviewing: boolean;
   isConfiguring: boolean;
   allowDisabledTitle?: string;
+  similarity?: RowSimilarityInfo;
 }
 
 interface PolicyColumnGridProps {
@@ -190,6 +193,7 @@ interface PolicyColumnGridProps {
   onPatchColumn: (tableKey: string, columnName: string, patch: Partial<PolicyColumnRule>) => void;
   onConfigureColumn?: (tableKey: string, columnName: string, trigger: HTMLButtonElement) => void;
   onPreviewColumn?: (tableKey: string, columnName: string) => void;
+  onFilterSimilarColumns?: (similarity: RowSimilarityInfo) => void;
 }
 
 const GRID_LAYOUTS = {
@@ -240,6 +244,7 @@ export function PolicyColumnGrid({
   onPatchColumn,
   onConfigureColumn,
   onPreviewColumn,
+  onFilterSimilarColumns,
 }: PolicyColumnGridProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
@@ -367,6 +372,7 @@ export function PolicyColumnGrid({
                 isPreviewing,
                 isConfiguring,
                 allowDisabledTitle,
+                similarity,
               } = row;
               const isRowPreserved = Boolean(tablePreserved);
               const rowEditable = editable && !isRowPreserved;
@@ -471,6 +477,14 @@ export function PolicyColumnGrid({
                     <span className="font-mono truncate" title={name}>
                       {name}
                     </span>
+                    {similarity && similarity.similarColumns.length > 0 ? (
+                      <SimilarColumnsPopover
+                        similarity={similarity}
+                        ariaLabelName={ariaLabelName}
+                        onFilterSimilarColumns={onFilterSimilarColumns}
+                        scrollContainerRef={scrollContainerRef}
+                      />
+                    ) : null}
                     {drift ? <SchemaDriftInlineBadge change={drift} /> : null}
                   </div>
                   <div role="cell" aria-colindex={classificationColIndex} className="pr-2 min-w-0">

@@ -3063,6 +3063,7 @@ export interface components {
             protected_columns: number;
             protected_pct: number;
             recommendation_groups: components["schemas"]["SensitivityRecommendationGroup"][];
+            similar_column_groups: components["schemas"]["SimilarColumnGroup"][];
             /** Format: uuid */
             snapshot_id: string | null;
             tables: components["schemas"]["TablePrivacySummary"][];
@@ -3696,6 +3697,24 @@ export interface components {
             label: components["schemas"]["ClassificationLabel"];
             recommended_action: components["schemas"]["ColumnAction"];
             v1_action: string;
+        };
+        SimilarColumnGroup: {
+            group_id: string;
+            match_reason: string;
+            members: components["schemas"]["SimilarColumnMember"][];
+        };
+        SimilarColumnMember: {
+            column_name: string;
+            current_action: components["schemas"]["ColumnAction"] | null;
+            detector: string | null;
+            label: components["schemas"]["ClassificationLabel"] | null;
+            logical_type: string;
+            match_reasons: string[];
+            schema_name: string;
+            similarity_score: number;
+            table_included: boolean;
+            table_name: string;
+            table_ref: string;
         };
         SinkRecord: {
             config: unknown;

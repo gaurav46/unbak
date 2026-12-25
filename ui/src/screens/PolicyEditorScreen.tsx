@@ -33,6 +33,7 @@ import {
   Trash2,
   Upload,
   Users,
+  X,
   XCircle,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
@@ -134,6 +135,12 @@ import {
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
 import { formatNumber, formatTimestamp } from '../lib/format';
+import {
+  buildSimilarityLookupMap,
+  columnSimilarityKey,
+  type ActiveSimilarityFilter,
+  type RowSimilarityInfo,
+} from '../lib/columnSimilarity';
 import {
   asLabel,
   buildColumnRows,
@@ -1176,6 +1183,9 @@ function PolicyVersionEditor({
   const [localSelectedTable, setLocalSelectedTable] = useState<string | null>(null);
   const [tableSearch, setTableSearch] = useState('');
   const [editorViewMode, setEditorViewMode] = useState<'table' | 'all-columns'>('table');
+  const [activeSimilarityFilter, setActiveSimilarityFilter] =
+    useState<ActiveSimilarityFilter | null>(null);
+  const [similarityPivotVersion, setSimilarityPivotVersion] = useState(0);
   const [showConflictDiff, setShowConflictDiff] = useState(false);
   const [showBaselineDiff, setShowBaselineDiff] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -1513,6 +1523,29 @@ function PolicyVersionEditor({
     }
     return map;
   }, [privacySummary]);
+
+  const similarityByColumnKey = useMemo(
+    () => buildSimilarityLookupMap(privacySummary?.similar_column_groups),
+    [privacySummary?.similar_column_groups],
+  );
+
+  const handleFilterSimilarColumns = useCallback((info: RowSimilarityInfo) => {
+    setActiveSimilarityFilter({
+      groupId: info.groupId,
+      anchorTableKey: info.anchorTableKey,
+      anchorColumnName: info.anchorColumnName,
+      matchCount: info.similarColumns.length,
+      matchReason: info.matchReason,
+      memberRowKeys: info.memberRowKeys,
+    });
+    setSimilarityPivotVersion((v) => v + 1);
+    setAtRiskOnly(false);
+    setEditorViewMode('all-columns');
+  }, []);
+
+  const handleClearSimilarityFilter = useCallback(() => {
+    setActiveSimilarityFilter(null);
+  }, []);
 
   const effectiveRecommendationsOpen =
     recommendationsOpen ||
@@ -3352,6 +3385,11 @@ function PolicyVersionEditor({
               transformPresets={transformPresets}
               atRiskOnly={atRiskOnly}
               tablePrivacyByRef={tablePrivacyByRef}
+              similarityByColumnKey={similarityByColumnKey}
+              activeSimilarityFilter={activeSimilarityFilter}
+              similarityPivotVersion={similarityPivotVersion}
+              onFilterSimilarColumns={handleFilterSimilarColumns}
+              onClearSimilarityFilter={handleClearSimilarityFilter}
               onPreviewColumn={handlePreviewColumnForTable}
               onConfigureColumn={handleConfigureColumnForTable}
               onSelectTable={handleSelectTable}
@@ -3373,6 +3411,8 @@ function PolicyVersionEditor({
               previewColumn={activePreviewColumn?.column ?? null}
               atRiskOnly={atRiskOnly}
               atRiskColumnNames={activeAtRiskColumns}
+              similarityByColumnKey={similarityByColumnKey}
+              onFilterSimilarColumns={handleFilterSimilarColumns}
               activeParamColumn={activeParamColumn?.column ?? null}
               activeOverrideTarget={
                 overrideTarget && overrideTarget.tableKey === activeKey
@@ -3563,6 +3603,8 @@ interface TableRuleEditorProps {
   previewColumn: string | null;
   atRiskOnly?: boolean;
   atRiskColumnNames?: ReadonlySet<string>;
+  similarityByColumnKey?: ReadonlyMap<string, RowSimilarityInfo>;
+  onFilterSimilarColumns?: (similarity: RowSimilarityInfo) => void;
   activeParamColumn: string | null;
   activeOverrideTarget?: { rowRuleIndex: number; column: string } | null;
   transformPresets: readonly TransformPresetRecord[];
@@ -3733,6 +3775,8 @@ function TableRuleEditor({
   previewColumn,
   atRiskOnly = false,
   atRiskColumnNames,
+  similarityByColumnKey,
+  onFilterSimilarColumns,
   activeParamColumn,
   activeOverrideTarget = null,
   transformPresets,
@@ -4435,9 +4479,10 @@ function TableRuleEditor({
                   const item = visible[index];
                   if (!item) return undefined;
                   const { name, catalogLabel, rule: col } = item;
+                  const currentTableKey = tableKey(rule);
                   return {
                     rowKey: name,
-                    tableKey: tableKey(rule),
+                    tableKey: currentTableKey,
                     name,
                     ariaLabelName: name,
                     catalogLabel,
@@ -4448,6 +4493,9 @@ function TableRuleEditor({
                     selected: isRowSelected(name),
                     isPreviewing: previewColumn === name,
                     isConfiguring: activeParamColumn === name,
+                    similarity: similarityByColumnKey?.get(
+                      columnSimilarityKey(currentTableKey, name),
+                    ),
                   };
                 }}
                 allVisibleSelected={allVisibleSelected}
@@ -4469,6 +4517,7 @@ function TableRuleEditor({
                 onPreviewColumn={
                   onPreviewColumn ? (_tableKey, name) => onPreviewColumn(name) : undefined
                 }
+                onFilterSimilarColumns={onFilterSimilarColumns}
               />
             </section>
 
@@ -4732,6 +4781,11 @@ interface AllColumnsRuleEditorProps {
   transformPresets: readonly TransformPresetRecord[];
   atRiskOnly?: boolean;
   tablePrivacyByRef?: ReadonlyMap<string, { atRisk: number; atRiskColumns: ReadonlySet<string> }>;
+  similarityByColumnKey?: ReadonlyMap<string, RowSimilarityInfo>;
+  activeSimilarityFilter?: ActiveSimilarityFilter | null;
+  similarityPivotVersion?: number;
+  onFilterSimilarColumns?: (similarity: RowSimilarityInfo) => void;
+  onClearSimilarityFilter?: () => void;
   onPreviewColumn?: (targetTableKey: string, column: string) => void;
   onConfigureColumn?: (
     targetTableKey: string,
@@ -4818,6 +4872,11 @@ function AllColumnsRuleEditor({
   transformPresets,
   atRiskOnly = false,
   tablePrivacyByRef,
+  similarityByColumnKey,
+  activeSimilarityFilter = null,
+  similarityPivotVersion = 0,
+  onFilterSimilarColumns,
+  onClearSimilarityFilter,
   onPreviewColumn,
   onConfigureColumn,
   onSelectTable,
@@ -4845,8 +4904,21 @@ function AllColumnsRuleEditor({
   const [actionFilter, setActionFilter] = useState<ActionFilterValue>('');
   const [includedTablesOnly, setIncludedTablesOnly] = useState(false);
   const [hidePreservedTables, setHidePreservedTables] = useState(false);
+  const [lastAppliedPivotVersion, setLastAppliedPivotVersion] = useState(similarityPivotVersion);
 
   const [selectedRowKeys, setSelectedRowKeys] = useState<Set<string>>(() => new Set());
+
+  if (lastAppliedPivotVersion !== similarityPivotVersion) {
+    setLastAppliedPivotVersion(similarityPivotVersion);
+    setFilter('');
+    setTableFilter('');
+    setClassificationFilter('');
+    setAllowStateFilter('all');
+    setActionFilter('');
+    setIncludedTablesOnly(false);
+    setHidePreservedTables(false);
+    setSelectedRowKeys(new Set());
+  }
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
   const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
   const [bulkKeyName, setBulkKeyName] = useState('');
@@ -4870,6 +4942,8 @@ function AllColumnsRuleEditor({
     [tablePrivacyByRef],
   );
 
+  const similarityMemberKeys = activeSimilarityFilter?.memberRowKeys ?? null;
+
   const visible = useMemo(
     () =>
       filterColumnRows(
@@ -4883,6 +4957,7 @@ function AllColumnsRuleEditor({
         atRiskOnly,
         isCrossTableRowAtRisk,
         hidePreservedTables,
+        similarityMemberKeys,
       ),
     [
       rows,
@@ -4895,6 +4970,7 @@ function AllColumnsRuleEditor({
       atRiskOnly,
       isCrossTableRowAtRisk,
       hidePreservedTables,
+      similarityMemberKeys,
     ],
   );
 
@@ -4925,7 +5001,8 @@ function AllColumnsRuleEditor({
     allowStateFilter !== 'all' ||
     actionFilter !== '' ||
     includedTablesOnly ||
-    hidePreservedTables;
+    hidePreservedTables ||
+    activeSimilarityFilter !== null;
 
   const pruneSelectionToVisible = (nextVisible: ReadonlySet<string>) => {
     setSelectedRowKeys((prev) => {
@@ -4962,6 +5039,7 @@ function AllColumnsRuleEditor({
         atRiskOnly,
         isCrossTableRowAtRisk,
         nextHidePreserved,
+        similarityMemberKeys,
       ).map((r) => r.rowKey),
     );
     pruneSelectionToVisible(nextVisible);
@@ -4987,6 +5065,7 @@ function AllColumnsRuleEditor({
         atRiskOnly,
         isCrossTableRowAtRisk,
         hidePreservedTables,
+        similarityMemberKeys,
       ).map((r) => r.rowKey),
     );
     pruneSelectionToVisible(nextVisible);
@@ -5000,6 +5079,7 @@ function AllColumnsRuleEditor({
     setActionFilter('');
     setIncludedTablesOnly(false);
     setHidePreservedTables(false);
+    onClearSimilarityFilter?.();
   };
 
   const toggleSelectRow = (rowKey: string) => {
@@ -5487,6 +5567,30 @@ function AllColumnsRuleEditor({
                 />
                 Hide preserved tables
               </label>
+              {activeSimilarityFilter && (
+                <span
+                  data-testid="active-similarity-filter-chip"
+                  title={activeSimilarityFilter.matchReason}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-sky-50 pl-2.5 pr-1.5 py-0.5 text-xs font-medium text-sky-900"
+                >
+                  <span>
+                    Similar to{' '}
+                    <span className="font-mono font-semibold">
+                      {activeSimilarityFilter.anchorTableKey}.
+                      {activeSimilarityFilter.anchorColumnName}
+                    </span>{' '}
+                    ({activeSimilarityFilter.matchCount})
+                  </span>
+                  <button
+                    type="button"
+                    aria-label="Clear similar columns filter"
+                    onClick={() => onClearSimilarityFilter?.()}
+                    className="inline-flex h-4 w-4 items-center justify-center rounded-full text-sky-700 hover:bg-sky-200/70 hover:text-sky-950 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600 cursor-pointer"
+                  >
+                    <X className="h-3 w-3" aria-hidden="true" />
+                  </button>
+                </span>
+              )}
             </>
           }
           hasActiveFilters={hasActiveFilters}
@@ -5598,6 +5702,7 @@ function AllColumnsRuleEditor({
             selected: isRowSelected(rowKey),
             isPreviewing: previewTarget?.tableKey === tKey && previewTarget?.column === name,
             isConfiguring: paramTarget?.tableKey === tKey && paramTarget?.column === name,
+            similarity: similarityByColumnKey?.get(columnSimilarityKey(tKey, name)),
             allowDisabledTitle: !tableIncluded
               ? `${tKey} is excluded from the policy allow-list. Include the table in the sidebar or use bulk auto-include.`
               : tablePreserved
@@ -5619,6 +5724,7 @@ function AllColumnsRuleEditor({
         onPatchColumn={patchColumnForTable}
         onConfigureColumn={onConfigureColumn}
         onPreviewColumn={onPreviewColumn}
+        onFilterSimilarColumns={onFilterSimilarColumns}
       />
     </section>
   );

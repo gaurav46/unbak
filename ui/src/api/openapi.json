@@ -4532,6 +4532,12 @@
             },
             "type": "array"
           },
+          "similar_column_groups": {
+            "items": {
+              "$ref": "#/components/schemas/SimilarColumnGroup"
+            },
+            "type": "array"
+          },
           "snapshot_id": {
             "format": "uuid",
             "type": [
@@ -4568,7 +4574,8 @@
           "tables",
           "columns",
           "recommendation_groups",
-          "total_recommendations"
+          "total_recommendations",
+          "similar_column_groups"
         ],
         "type": "object"
       },
@@ -7243,6 +7250,101 @@
           "recommended_action",
           "column_count",
           "items"
+        ],
+        "type": "object"
+      },
+      "SimilarColumnGroup": {
+        "properties": {
+          "group_id": {
+            "type": "string"
+          },
+          "match_reason": {
+            "type": "string"
+          },
+          "members": {
+            "items": {
+              "$ref": "#/components/schemas/SimilarColumnMember"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "group_id",
+          "match_reason",
+          "members"
+        ],
+        "type": "object"
+      },
+      "SimilarColumnMember": {
+        "properties": {
+          "column_name": {
+            "type": "string"
+          },
+          "current_action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ColumnAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "detector": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "label": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClassificationLabel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "logical_type": {
+            "type": "string"
+          },
+          "match_reasons": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "similarity_score": {
+            "maximum": 1,
+            "minimum": 0,
+            "type": "number"
+          },
+          "table_included": {
+            "type": "boolean"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "table_ref": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_name",
+          "table_name",
+          "table_ref",
+          "column_name",
+          "logical_type",
+          "table_included",
+          "label",
+          "current_action",
+          "detector",
+          "similarity_score",
+          "match_reasons"
         ],
         "type": "object"
       },
