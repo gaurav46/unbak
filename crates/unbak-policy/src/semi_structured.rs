@@ -396,22 +396,17 @@ pub const fn validate_lower_env_parse_error_fallback(
     Ok(())
 }
 
-/// Validate a single semi-structured leaf sub-rule against `lower-env` sensitivity guardrails.
+/// Return `true` when `action` violates the `lower-env` sensitivity guardrail for `label`.
 ///
 /// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`, and `redact`
 ///   with `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`.
 /// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
 /// - All other classifications allow every leaf sub-rule action.
-///
-/// # Errors
-/// Returns [`SemiStructuredValidationError::LowerEnvSubRuleForbidden`] when `action` violates
-/// the `lower-env` guardrail for `label`.
-pub const fn validate_lower_env_semi_structured_sub_rule(
+pub(crate) const fn is_lower_env_leaf_action_forbidden(
     label: ClassificationLabel,
-    index: usize,
     action: SemiStructuredLeafAction,
-) -> std::result::Result<(), SemiStructuredValidationError> {
-    let forbidden = match label {
+) -> bool {
+    match label {
         ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi => match action {
             SemiStructuredLeafAction::Keep
             | SemiStructuredLeafAction::Cast
@@ -432,9 +427,25 @@ pub const fn validate_lower_env_semi_structured_sub_rule(
         | ClassificationLabel::Pii
         | ClassificationLabel::Confidential
         | ClassificationLabel::Public => false,
-    };
+    }
+}
 
-    if forbidden {
+/// Validate a single semi-structured leaf sub-rule against `lower-env` sensitivity guardrails.
+///
+/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`, and `redact`
+///   with `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`.
+/// - `secret` forbids `keep`, `cast`, `redact`, and `generalize`.
+/// - All other classifications allow every leaf sub-rule action.
+///
+/// # Errors
+/// Returns [`SemiStructuredValidationError::LowerEnvSubRuleForbidden`] when `action` violates
+/// the `lower-env` guardrail for `label`.
+pub const fn validate_lower_env_semi_structured_sub_rule(
+    label: ClassificationLabel,
+    index: usize,
+    action: SemiStructuredLeafAction,
+) -> std::result::Result<(), SemiStructuredValidationError> {
+    if is_lower_env_leaf_action_forbidden(label, action) {
         return Err(SemiStructuredValidationError::LowerEnvSubRuleForbidden {
             label,
             index,

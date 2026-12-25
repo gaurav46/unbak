@@ -1,6 +1,9 @@
 const FALLBACK_SERVER_URL = 'http://127.0.0.1:8080';
 const VITE_DEV_PORT = '5173';
 
+export const DEFAULT_REMEDIATION_KEK_FILE = '/path/to/kek.json';
+export const DEFAULT_REMEDIATION_ALLOWED_BACKUP_DIR = '/path/to/backups';
+
 export interface DefaultServerUrlOptions {
   envServerUrl?: string;
   isDev?: boolean;
@@ -8,6 +11,17 @@ export interface DefaultServerUrlOptions {
 }
 
 export type ServerUrlValidation = { ok: true; url: string } | { ok: false; error: string };
+
+export type WorkerPathValidation =
+  { ok: true; value: string | null } | { ok: false; error: string };
+
+export interface WorkerSnippetOptions {
+  kekFile?: string | null;
+  allowedBackupDir?: string | null;
+}
+
+export interface WorkerRemediationCommandOptions
+  extends DefaultServerUrlOptions, WorkerSnippetOptions {}
 
 export function hasControlCharacters(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
@@ -123,11 +137,48 @@ export function resolveDefaultServerUrl(options?: DefaultServerUrlOptions): stri
   return FALLBACK_SERVER_URL;
 }
 
+export function validateWorkerPath(raw: string, label: string): WorkerPathValidation {
+  if (hasControlCharacters(raw)) {
+    return {
+      ok: false,
+      error: `${label} must not contain control characters or newlines.`,
+    };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  return { ok: true, value: trimmed };
+}
+
 export function escapePosixSingleQuoted(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-export function buildWorkerRemediationCommand(options?: DefaultServerUrlOptions): string {
+export function buildWorkerRemediationCommand(options?: WorkerRemediationCommandOptions): string {
   const serverUrl = resolveDefaultServerUrl(options);
-  return `unbak-worker --server-url ${escapePosixSingleQuoted(serverUrl)} --worker-id worker-prod-1 --token-file /path/to/worker-token`;
+  const args = [
+    'unbak-worker',
+    '--server-url',
+    escapePosixSingleQuoted(serverUrl),
+    '--worker-id',
+    'worker-prod-1',
+    '--token-file',
+    '/path/to/worker-token',
+  ];
+  const rawKekFile =
+    options?.kekFile === undefined ? DEFAULT_REMEDIATION_KEK_FILE : options.kekFile;
+  const kekFile = rawKekFile?.trim();
+  if (kekFile) {
+    args.push('--kek-file', escapePosixSingleQuoted(kekFile));
+  }
+  const rawAllowedBackupDir =
+    options?.allowedBackupDir === undefined
+      ? DEFAULT_REMEDIATION_ALLOWED_BACKUP_DIR
+      : options.allowedBackupDir;
+  const allowedBackupDir = rawAllowedBackupDir?.trim();
+  if (allowedBackupDir) {
+    args.push('--allowed-backup-dir', escapePosixSingleQuoted(allowedBackupDir));
+  }
+  return args.join(' ');
 }

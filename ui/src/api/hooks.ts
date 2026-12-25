@@ -1421,6 +1421,7 @@ export function usePipelineSyncSummary(
   pipelineId: string | null,
   options?: { enabled?: boolean; limit?: number },
 ) {
+  const connectionState = useRealtimeConnectionState();
   const limit = options?.limit ?? 8;
   return useQuery({
     queryKey: ['pipeline-sync-summary', pipelineId, limit],
@@ -1431,6 +1432,10 @@ export function usePipelineSyncSummary(
         query: { limit },
         signal,
       }),
+    refetchInterval:
+      connectionState === 'connected'
+        ? false
+        : (query) => (query.state.data?.runs.some(isRunActive) ? runPollIntervalMs : false),
   });
 }
 

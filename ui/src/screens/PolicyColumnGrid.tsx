@@ -505,7 +505,14 @@ export function PolicyColumnGrid({
                         value={col.action}
                         onChange={(e) => {
                           const nextAction = e.target.value as ColumnAction;
-                          onPatchColumn(tKey, name, applyRuleActionChange(col, nextAction));
+                          onPatchColumn(
+                            tKey,
+                            name,
+                            applyRuleActionChange(col, nextAction, {
+                              environment,
+                              classification: col.classification,
+                            }),
+                          );
                         }}
                         className="w-full rounded-md px-2 py-1 text-xs"
                       >

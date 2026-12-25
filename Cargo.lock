@@ -3585,6 +3585,7 @@ dependencies = [
  "arrow-schema",
  "proptest",
  "regex",
+ "regex-syntax",
  "serde",
  "serde_json",
  "thiserror",

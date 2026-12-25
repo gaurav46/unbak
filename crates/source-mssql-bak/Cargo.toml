@@ -71,3 +71,7 @@ harness = false
 [[bench]]
 name = "lob_decode"
 harness = false
+
+[[bench]]
+name = "container_index"
+harness = false

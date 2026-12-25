@@ -22,7 +22,12 @@ import {
   validateDestinationNamingDraft,
 } from '../lib/destinationNaming';
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
-import { actionSupportsKeyName, normalizeRowOverride } from '../lib/transformParams';
+import {
+  actionSupportsKeyName,
+  compileRustRegexForJs,
+  inspectRegexPattern,
+  normalizeRowOverride,
+} from '../lib/transformParams';
 import type {
   AbortRunRequest,
   ApiTokenStatus,
@@ -7810,7 +7815,7 @@ export const handlers: HttpHandler[] = [
 
       let nextCron = source.schedule_cron;
       let nextTimezone = source.schedule_timezone ?? null;
-      if (Object.prototype.hasOwnProperty.call(body, 'schedule_timezone')) {
+      if (Object.hasOwn(body, 'schedule_timezone')) {
         const rawTz = body.schedule_timezone;
         if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
           nextTimezone = null;
@@ -7822,7 +7827,7 @@ export const handlers: HttpHandler[] = [
           nextTimezone = trimmedTz;
         }
       }
-      if (Object.prototype.hasOwnProperty.call(body, 'schedule_cron')) {
+      if (Object.hasOwn(body, 'schedule_cron')) {
         const raw = body.schedule_cron;
         if (raw === null || raw === undefined || raw.trim() === '') {
           nextCron = null;
@@ -7858,13 +7863,10 @@ export const handlers: HttpHandler[] = [
         body.pre_run_freshness_check_enabled ?? source.pre_run_freshness_check_enabled;
       const sink = state.sinks.find((s) => s.id === sinkId);
       const nextDestMode = body.destination_namespace_mode ?? source.destination_namespace_mode;
-      const nextDestFormat = Object.prototype.hasOwnProperty.call(
-        body,
-        'destination_namespace_format',
-      )
+      const nextDestFormat = Object.hasOwn(body, 'destination_namespace_format')
         ? body.destination_namespace_format?.trim() || null
         : (source.destination_namespace_format ?? null);
-      const nextDestPrefix = Object.prototype.hasOwnProperty.call(body, 'destination_table_prefix')
+      const nextDestPrefix = Object.hasOwn(body, 'destination_table_prefix')
         ? body.destination_table_prefix?.trim() || null
         : (source.destination_table_prefix ?? null);
       const namingValidation = validateDestinationNamingDraft(
@@ -8151,7 +8153,7 @@ export const handlers: HttpHandler[] = [
     let nextScheduleEnabled = existing.schedule_enabled;
     let nextRunAt = existing.next_run_at;
     let tzProvided = false;
-    if (Object.prototype.hasOwnProperty.call(body, 'schedule_timezone')) {
+    if (Object.hasOwn(body, 'schedule_timezone')) {
       tzProvided = true;
       const rawTz = body.schedule_timezone;
       if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
@@ -8250,13 +8252,10 @@ export const handlers: HttpHandler[] = [
 
     const sink = state.sinks.find((s) => s.id === nextSinkId);
     const nextDestMode = body.destination_namespace_mode ?? existing.destination_namespace_mode;
-    const nextDestFormat = Object.prototype.hasOwnProperty.call(
-      body,
-      'destination_namespace_format',
-    )
+    const nextDestFormat = Object.hasOwn(body, 'destination_namespace_format')
       ? body.destination_namespace_format?.trim() || null
       : (existing.destination_namespace_format ?? null);
-    const nextDestPrefix = Object.prototype.hasOwnProperty.call(body, 'destination_table_prefix')
+    const nextDestPrefix = Object.hasOwn(body, 'destination_table_prefix')
       ? body.destination_table_prefix?.trim() || null
       : (existing.destination_table_prefix ?? null);
     const namingValidation = validateDestinationNamingDraft(
@@ -8385,7 +8384,7 @@ export const handlers: HttpHandler[] = [
     const body = await jsonBody<UpdatePipelineScheduleRequest>(request);
 
     let nextTimezone = pipe.schedule_timezone ?? null;
-    if (Object.prototype.hasOwnProperty.call(body, 'schedule_timezone')) {
+    if (Object.hasOwn(body, 'schedule_timezone')) {
       const rawTz = body.schedule_timezone;
       if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
         nextTimezone = null;
@@ -8400,7 +8399,7 @@ export const handlers: HttpHandler[] = [
 
     let nextCron = pipe.schedule_cron;
     let cronProvided = false;
-    if (Object.prototype.hasOwnProperty.call(body, 'schedule_cron')) {
+    if (Object.hasOwn(body, 'schedule_cron')) {
       cronProvided = true;
       const raw = body.schedule_cron;
       if (raw === null || raw === undefined || raw.trim() === '') {
@@ -8439,15 +8438,12 @@ export const handlers: HttpHandler[] = [
       nextRunAt = validated.nextRunIso;
     }
 
-    const nextWarnCount = Object.prototype.hasOwnProperty.call(body, 'failure_warning_count')
+    const nextWarnCount = Object.hasOwn(body, 'failure_warning_count')
       ? (body.failure_warning_count ?? null)
       : (pipe.failure_warning_count ?? null);
     const nextWarnWindowHours =
       body.failure_warning_window_hours ?? pipe.failure_warning_window_hours;
-    const nextAutoDisableCount = Object.prototype.hasOwnProperty.call(
-      body,
-      'failure_auto_disable_count',
-    )
+    const nextAutoDisableCount = Object.hasOwn(body, 'failure_auto_disable_count')
       ? (body.failure_auto_disable_count ?? null)
       : (pipe.failure_auto_disable_count ?? null);
     const nextAutoDisableWindowHours =
@@ -10504,12 +10500,10 @@ function mockTransformSamples(
         let output: string | null = input;
 
         for (const rule of rules) {
-          let re: RegExp;
-          try {
-            re = new RegExp(rule.pattern, replaceAll ? 'gd' : 'd');
-          } catch {
-            continue;
-          }
+          const inspection = inspectRegexPattern(rule.pattern);
+          if (!inspection.valid) continue;
+          const re = compileRustRegexForJs(rule.pattern, replaceAll ? 'gd' : 'd');
+          if (!re) continue;
           const matches: RegExpExecArray[] = [];
           if (replaceAll) {
             let m: RegExpExecArray | null;
@@ -10543,7 +10537,8 @@ function mockTransformSamples(
             }
             let innerCursor = matchStart;
             for (let gIdx = 0; gIdx < rule.groups.length; gIdx += 1) {
-              const span = indices[gIdx + 1];
+              const captureIdx = inspection.topLevelCaptureIndices[gIdx];
+              const span = captureIdx !== undefined ? indices[captureIdx] : undefined;
               if (!span) continue;
               const [gStart, gEnd] = span;
               if (gStart < innerCursor) continue;

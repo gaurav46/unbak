@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -13,6 +13,7 @@ import type {
   PreviewSchemaChangesForDraftResponse,
   SchemaChange,
 } from '../api/types';
+import * as presentation from '../lib/presentation';
 import { CONN_CLINICAL, POLICY_CLINICAL, SINK_CLICKHOUSE, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
@@ -58,7 +59,7 @@ const PROD_POLICY: Policy = {
 function makeChange(
   id: string,
   tableName: string,
-  columnName: string,
+  columnName: string | null,
   kind: SchemaChange['change_kind'],
   nativeType = 'varchar(64)',
 ): SchemaChange {
@@ -77,7 +78,7 @@ function makeChange(
     previous_logical_type: kind === 'column_removed' ? 'utf8' : null,
     new_logical_type: kind === 'column_added' ? 'utf8' : null,
     status: 'unresolved',
-    details: `${kind} on public.${tableName}.${columnName}`,
+    details: `${kind} on public.${tableName}${columnName ? `.${columnName}` : ''}`,
     affected_policy_ids: [POLICY_CLINICAL],
     affected_policies: [
       {
@@ -216,6 +217,30 @@ function buildServerPreview(
   };
 }
 
+function buildBulkTablePreviewRows(tableCount: number, columnsPerTable: number): DriftPreviewRow[] {
+  const rows: DriftPreviewRow[] = [];
+  for (let i = 0; i < tableCount; i += 1) {
+    const tableName = `tbl_${String(i).padStart(4, '0')}`;
+    for (let colIdx = 0; colIdx < columnsPerTable; colIdx += 1) {
+      const isDirectPhi = colIdx === 1;
+      rows.push({
+        schema_change_id: `chg-${i}`,
+        schema_name: 'dbo',
+        table_name: tableName,
+        column_name: `col_${i}_${colIdx}`,
+        type_hint: 'nvarchar(100)',
+        change_kind: 'table_added',
+        classification: isDirectPhi ? 'phi.direct' : 'public',
+        default_action: isDirectPhi ? 'tokenize' : 'keep',
+        forbidden_actions: isDirectPhi ? ['keep', 'generalize', 'cast'] : [],
+        existing_rule: null,
+        editable: true,
+      });
+    }
+  }
+  return rows;
+}
+
 function renderDrawer(options?: {
   changes?: readonly SchemaChange[];
   policies?: readonly Policy[];
@@ -303,22 +328,22 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
 
     // Wait for server preview rows to render.
     const ssnSelect = await within(dialog).findByLabelText<HTMLSelectElement>(
-      /transform for public\.patients\.ssn/i,
+      /^default transform for public\.patients\.ssn$/i,
     );
     const notesSelect = within(dialog).getByLabelText<HTMLSelectElement>(
-      /transform for public\.patients\.clinical_notes/i,
+      /^default transform for public\.patients\.clinical_notes$/i,
     );
     const secretSelect = within(dialog).getByLabelText<HTMLSelectElement>(
-      /transform for public\.api_keys\.signing_secret/i,
+      /^default transform for public\.api_keys\.signing_secret$/i,
     );
     const usernameSelect = within(dialog).getByLabelText<HTMLSelectElement>(
-      /transform for public\.users\.username/i,
+      /^default transform for public\.users\.username$/i,
     );
     const hostnameSelect = within(dialog).getByLabelText<HTMLSelectElement>(
-      /transform for public\.hosts\.hostname/i,
+      /^default transform for public\.hosts\.hostname$/i,
     );
     const firstNameSelect = within(dialog).getByLabelText<HTMLSelectElement>(
-      /transform for public\.users\.first_name/i,
+      /^default transform for public\.users\.first_name$/i,
     );
 
     // Direct PHI & Possible PHI (Free Text): disable Keep, Generalize, Cast.
@@ -394,13 +419,13 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
     const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
 
     const firstNameSelect = await within(dialog).findByLabelText<HTMLSelectElement>(
-      /transform for public\.users\.first_name/i,
+      /^default transform for public\.users\.first_name$/i,
     );
     expect(firstNameSelect).toHaveValue('fake');
 
     // Override username in lower-env before switching policy.
     const usernameSelect = within(dialog).getByLabelText<HTMLSelectElement>(
-      /transform for public\.users\.username/i,
+      /^default transform for public\.users\.username$/i,
     );
     await user.selectOptions(usernameSelect, 'redact');
     expect(usernameSelect).toHaveValue('redact');
@@ -416,15 +441,15 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
 
     // Stale override cleared, first_name defaults to tokenize in prod-analytics, and ssn has no disabled options.
     await waitFor(() => {
-      expect(within(dialog).getByLabelText(/transform for public\.users\.first_name/i)).toHaveValue(
-        'tokenize',
-      );
+      expect(
+        within(dialog).getByLabelText(/^default transform for public\.users\.first_name$/i),
+      ).toHaveValue('tokenize');
     });
-    expect(within(dialog).getByLabelText(/transform for public\.users\.username/i)).toHaveValue(
-      'tokenize',
-    );
+    expect(
+      within(dialog).getByLabelText(/^default transform for public\.users\.username$/i),
+    ).toHaveValue('tokenize');
     const ssnSelect = within(dialog).getByLabelText<HTMLSelectElement>(
-      /transform for public\.patients\.ssn/i,
+      /^default transform for public\.patients\.ssn$/i,
     );
     expect(disabledOptionValues(ssnSelect)).toEqual([]);
     expect(requestedPolicyIds).toEqual([LOWER_POLICY.id, PROD_POLICY.id]);
@@ -466,12 +491,15 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
 
     const errorBanner = await within(dialog).findByTestId('apply-drift-preview-error');
     expect(errorBanner).toHaveTextContent(/preview backend temporarily unavailable/i);
+    expect(within(dialog).getByTestId('apply-drift-locked-preview')).toHaveTextContent(
+      /public\.patients\.ssn/i,
+    );
     expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toBeDisabled();
 
     // Click Retry preview and verify recovery.
     await user.click(within(errorBanner).getByRole('button', { name: /retry preview/i }));
     expect(
-      await within(dialog).findByLabelText(/transform for public\.patients\.ssn/i),
+      await within(dialog).findByLabelText(/^default transform for public\.patients\.ssn$/i),
     ).toHaveValue('tokenize');
     expect(within(dialog).getByRole('button', { name: /^stage draft v4$/i })).toBeEnabled();
   });
@@ -509,6 +537,201 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
       );
       const col = tbl?.columns.find((c) => c.column === row.column_name);
       expect(col?.action).toBe(row.default_action);
+    }
+  });
+
+  it('virtualizes 1,000+ preview rows with accessible list semantics and enforces server forbidden actions', async () => {
+    const bulkRows = buildBulkTablePreviewRows(260, 4);
+    const changes = Array.from({ length: 260 }, (_, idx) =>
+      makeChange(`chg-${idx}`, `tbl_${String(idx).padStart(4, '0')}`, null, 'table_added'),
+    );
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, () =>
+        HttpResponse.json({
+          policy_id: LOWER_POLICY.id,
+          policy_name: LOWER_POLICY.name,
+          environment: LOWER_POLICY.environment,
+          base_version: 3,
+          rows: bulkRows,
+        } satisfies PreviewSchemaChangesForDraftResponse),
+      ),
+    );
+
+    renderDrawer({ changes, policies: [LOWER_POLICY], defaultPolicyId: LOWER_POLICY.id });
+
+    const previewRegion = await screen.findByRole('region', { name: 'Selected Changes (1040)' });
+    expect(previewRegion).toHaveAttribute('data-testid', 'apply-drift-preview-list');
+
+    const mountedRows = previewRegion.querySelectorAll('[data-testid^="apply-drift-row-"]');
+    expect(mountedRows.length).toBeGreaterThan(0);
+    expect(mountedRows.length).toBeLessThan(1040);
+    expect(mountedRows.length).toBeLessThan(50);
+
+    const list = within(previewRegion).getByRole('list');
+    const listItems = within(list).getAllByRole('listitem');
+    expect(listItems).toHaveLength(mountedRows.length);
+
+    for (const item of listItems) {
+      const idx = Number(item.getAttribute('data-index'));
+      expect(item).toHaveAttribute('aria-setsize', '1040');
+      expect(item).toHaveAttribute('aria-posinset', String(idx + 1));
+      if (idx === 0) {
+        expect(item).not.toHaveClass('border-t');
+      } else {
+        expect(item).toHaveClass('border-t', 'border-slate-200');
+      }
+    }
+
+    // Server-reported forbidden actions remain enforced inside virtualized rows.
+    const phiSelect = within(previewRegion).getByLabelText<HTMLSelectElement>(
+      'Default transform for dbo.tbl_0000.col_0_1',
+    );
+    expect(disabledOptionValues(phiSelect)).toEqual(['generalize', 'cast', 'keep']);
+  });
+
+  it('submits off-screen action overrides in column_overrides after scrolling edited rows out of view', async () => {
+    const bulkRows = buildBulkTablePreviewRows(250, 4);
+    const changes = Array.from({ length: 250 }, (_, idx) =>
+      makeChange(`chg-${idx}`, `tbl_${String(idx).padStart(4, '0')}`, null, 'table_added'),
+    );
+    let capturedApplyBody: ApplySchemaChangesToDraftRequest | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, () =>
+        HttpResponse.json({
+          policy_id: LOWER_POLICY.id,
+          policy_name: LOWER_POLICY.name,
+          environment: LOWER_POLICY.environment,
+          base_version: 3,
+          rows: bulkRows,
+        } satisfies PreviewSchemaChangesForDraftResponse),
+      ),
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, async ({ request }) => {
+        capturedApplyBody = (await request.json()) as ApplySchemaChangesToDraftRequest;
+        return HttpResponse.json(
+          {
+            policy_id: LOWER_POLICY.id,
+            policy_name: LOWER_POLICY.name,
+            base_version: 3,
+            draft_version: {
+              id: '00000000-0000-4000-8000-000000000999',
+              policy_id: LOWER_POLICY.id,
+              version: 4,
+              definition: { tables: [] },
+              definition_hash: 'hash-v4',
+              state: 'draft',
+              author_id: '00000000-0000-4000-8000-000000000002',
+              created_at: '2026-04-10T10:05:00Z',
+              submitted_at: null,
+              finalized_at: null,
+            },
+            applied_schema_change_ids: capturedApplyBody.schema_change_ids,
+          } satisfies ApplySchemaChangesToDraftResponse,
+          { status: 201 },
+        );
+      }),
+    );
+
+    const onStaged = vi.fn();
+    renderDrawer({ changes, policies: [LOWER_POLICY], defaultPolicyId: LOWER_POLICY.id, onStaged });
+
+    const previewRegion = await screen.findByTestId('apply-drift-preview-list');
+
+    // Override the first row while it is mounted.
+    const firstSelect = within(previewRegion).getByLabelText<HTMLSelectElement>(
+      'Default transform for dbo.tbl_0000.col_0_0',
+    );
+    expect(firstSelect.value).toBe('keep');
+    fireEvent.change(firstSelect, { target: { value: 'redact' } });
+    expect(firstSelect.value).toBe('redact');
+
+    // Scroll far down so row 0 unmounts from the virtualized viewport.
+    Object.defineProperties(previewRegion, {
+      clientHeight: { configurable: true, value: 360 },
+      scrollHeight: { configurable: true, value: 96000 },
+    });
+    Object.defineProperty(previewRegion, 'scrollTop', {
+      configurable: true,
+      writable: true,
+      value: 4000,
+    });
+    fireEvent.scroll(previewRegion);
+
+    expect(within(previewRegion).queryByTestId('apply-drift-row-col_0_0')).not.toBeInTheDocument();
+
+    // Edit a currently mounted scrolled row as well.
+    const visibleSelects = previewRegion.querySelectorAll('select');
+    expect(visibleSelects.length).toBeGreaterThan(0);
+    const scrolledSelect = visibleSelects[0] as HTMLSelectElement;
+    const scrolledAriaLabel = scrolledSelect.getAttribute('aria-label') ?? '';
+    const scrolledMatch = /^Default transform for ([^.]+)\.([^.]+)\.(.+)$/.exec(scrolledAriaLabel);
+    expect(scrolledMatch).not.toBeNull();
+    fireEvent.change(scrolledSelect, { target: { value: 'null' } });
+
+    // Submit and verify both the off-screen and visible overrides are sent.
+    fireEvent.click(screen.getByRole('button', { name: /^stage draft v4$/i }));
+
+    await waitFor(() => {
+      expect(onStaged).toHaveBeenCalledTimes(1);
+    });
+    expect(capturedApplyBody).not.toBeNull();
+    expect(capturedApplyBody!.column_overrides).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          schema_name: 'dbo',
+          table_name: 'tbl_0000',
+          column_name: 'col_0_0',
+          action: 'redact',
+        }),
+        expect.objectContaining({
+          schema_name: scrolledMatch![1],
+          table_name: scrolledMatch![2],
+          column_name: scrolledMatch![3],
+          action: 'null',
+        }),
+      ]),
+    );
+  });
+
+  it('only re-renders the edited row when a single dropdown value changes', async () => {
+    const bulkRows = buildBulkTablePreviewRows(250, 4);
+    const changes = Array.from({ length: 250 }, (_, idx) =>
+      makeChange(`chg-${idx}`, `tbl_${String(idx).padStart(4, '0')}`, null, 'table_added'),
+    );
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, () =>
+        HttpResponse.json({
+          policy_id: LOWER_POLICY.id,
+          policy_name: LOWER_POLICY.name,
+          environment: LOWER_POLICY.environment,
+          base_version: 3,
+          rows: bulkRows,
+        } satisfies PreviewSchemaChangesForDraftResponse),
+      ),
+    );
+
+    const labelSpy = vi.spyOn(presentation, 'formatClassificationLabel');
+    try {
+      renderDrawer({ changes, policies: [LOWER_POLICY], defaultPolicyId: LOWER_POLICY.id });
+
+      const previewRegion = await screen.findByTestId('apply-drift-preview-list');
+      const mountedRows = previewRegion.querySelectorAll('[data-testid^="apply-drift-row-"]');
+      expect(mountedRows.length).toBeGreaterThan(1);
+
+      // Clear initial render calls, then update a single row's transform dropdown.
+      labelSpy.mockClear();
+
+      const firstSelect = within(previewRegion).getByLabelText(
+        'Default transform for dbo.tbl_0000.col_0_0',
+      );
+      fireEvent.change(firstSelect, { target: { value: 'redact' } });
+
+      // Memoized sibling rows must not re-render; only the edited row invokes formatClassificationLabel.
+      expect(labelSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      labelSpy.mockRestore();
     }
   });
 });
