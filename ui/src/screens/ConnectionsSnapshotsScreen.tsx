@@ -23,7 +23,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { apiCall, errorMessage } from '../api/client';
+import { ApiClientError, apiCall, errorMessage } from '../api/client';
 import {
   CONNECTIONS_HYDRATION_STALE_TIME_MS,
   useCancelDiscovery,
@@ -97,6 +97,18 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 
+type RemoveSampleErrorState =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'cascade-conflict' }
+  | { readonly kind: 'message'; readonly message: string };
+
+function isCascadeConflictError(err: unknown, usedCascade: boolean): boolean {
+  if (err instanceof ApiClientError && err.status === 409 && !usedCascade) {
+    return true;
+  }
+  return errorMessage(err, '').toLowerCase().includes('cascade=true');
+}
+
 interface ConnectionsSnapshotsScreenProps {
   selectedConnectionId?: string | null;
   selectedSinkId?: string | null;
@@ -160,7 +172,12 @@ export function ConnectionsSnapshotsScreen({
   const deleteSampleDataset = useDeleteSampleDataset();
   const [sampleActionError, setSampleActionError] = useState<string | null>(null);
   const [removeSampleDialogOpen, setRemoveSampleDialogOpen] = useState(false);
-  const [removeSampleError, setRemoveSampleError] = useState<string | null>(null);
+  const [removeSampleError, setRemoveSampleError] = useState<RemoveSampleErrorState>({
+    kind: 'none',
+  });
+  const removalPoliciesQuery = usePolicies(canReadCatalog && removeSampleDialogOpen, {
+    includeArchived: true,
+  });
 
   const connections = useMemo(
     () => connectionsQuery.data ?? overviewQuery.data?.map((entry) => entry.connection) ?? [],
@@ -194,6 +211,9 @@ export function ConnectionsSnapshotsScreen({
   const snapshotsSectionRef = useRef<HTMLElement | null>(null);
   const sourcesHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const loadSampleButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [removeSampleReturnFocusTarget, setRemoveSampleReturnFocusTarget] = useState<
+    'sources-heading' | 'load-sample-button'
+  >('sources-heading');
   const [dismissedUserIds, setDismissedUserIds] = useState<ReadonlySet<string>>(() => new Set());
   const [dismissedAnonymous, setDismissedAnonymous] = useState(false);
   const userId = user?.id ?? null;
@@ -213,13 +233,17 @@ export function ConnectionsSnapshotsScreen({
     [sampleConnections],
   );
   const sampleSinkIds = useMemo(() => new Set(sampleSinks.map((sink) => sink.id)), [sampleSinks]);
+  const sampleRemovalPolicies = useMemo(
+    () => removalPoliciesQuery.data ?? policies,
+    [removalPoliciesQuery.data, policies],
+  );
   const dependentSamplePolicies = useMemo(
     () =>
-      policies.filter(
+      sampleRemovalPolicies.filter(
         (policy) =>
           sampleConnectionIds.has(policy.connection_id) || sampleSinkIds.has(policy.sink_id),
       ),
-    [policies, sampleConnectionIds, sampleSinkIds],
+    [sampleRemovalPolicies, sampleConnectionIds, sampleSinkIds],
   );
   const dependentSamplePolicyIds = useMemo(
     () => new Set(dependentSamplePolicies.map((policy) => policy.id)),
@@ -235,6 +259,10 @@ export function ConnectionsSnapshotsScreen({
       ),
     [pipelines, sampleConnectionIds, sampleSinkIds, dependentSamplePolicyIds],
   );
+  const loadingSampleDependents =
+    removeSampleDialogOpen &&
+    canReadCatalog &&
+    (removalPoliciesQuery.isLoading || pipelinesQuery.isLoading);
   const hasSampleDependents =
     dependentSamplePolicies.length > 0 || dependentSamplePipelines.length > 0;
   const canCascadeDeleteSample = canAuthorPolicies && canManagePipelines;
@@ -283,20 +311,44 @@ export function ConnectionsSnapshotsScreen({
     handleLoadSampleDataset();
   };
 
-  const handleRemoveSampleDataset = () => {
+  const handleRemoveSampleDataset = (
+    fallbackTarget: 'sources-heading' | 'load-sample-button' = 'sources-heading',
+  ) => {
     setSampleActionError(null);
-    setRemoveSampleError(null);
+    setRemoveSampleError({ kind: 'none' });
+    setRemoveSampleReturnFocusTarget(fallbackTarget);
     setRemoveSampleDialogOpen(true);
   };
 
-  const handleConfirmRemoveSampleDataset = () => {
-    setRemoveSampleError(null);
-    deleteSampleDataset.mutate(hasSampleDependents ? { cascade: true } : undefined, {
+  const handleConfirmRemoveSampleDataset = (forceCascade = false) => {
+    const shouldCascade =
+      forceCascade || hasSampleDependents || removeSampleError.kind === 'cascade-conflict';
+    if (shouldCascade && !canCascadeDeleteSample) {
+      return;
+    }
+    const deletedSampleConnIds = sampleConnections.map((conn) => conn.id);
+    const deletedSampleSinkIds = sampleSinks.map((sink) => sink.id);
+    setRemoveSampleError({ kind: 'none' });
+    deleteSampleDataset.mutate(shouldCascade ? { cascade: true } : undefined, {
       onSuccess: () => {
+        for (const connId of deletedSampleConnIds) {
+          connCrud.clearEditingIfDeleted(connId);
+        }
+        for (const sinkId of deletedSampleSinkIds) {
+          sinkCrud.clearEditingIfDeleted(sinkId);
+        }
         setRemoveSampleDialogOpen(false);
-        setRemoveSampleError(null);
+        setRemoveSampleError({ kind: 'none' });
       },
-      onError: (err) => setRemoveSampleError(errorMessage(err)),
+      onError: (err) => {
+        if (isCascadeConflictError(err, shouldCascade)) {
+          setRemoveSampleError({ kind: 'cascade-conflict' });
+          void removalPoliciesQuery.refetch();
+          void pipelinesQuery.refetch();
+          return;
+        }
+        setRemoveSampleError({ kind: 'message', message: errorMessage(err) });
+      },
     });
   };
   const hasSnapshots = snapshotQueries.some((q) => (q.data?.length ?? 0) > 0);
@@ -817,7 +869,7 @@ export function ConnectionsSnapshotsScreen({
                       disabled={isSampleBusy}
                       pending={deleteSampleDataset.isPending}
                       pendingLabel="Removing…"
-                      onClick={handleRemoveSampleDataset}
+                      onClick={() => handleRemoveSampleDataset('load-sample-button')}
                       icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
                       className="rounded-full px-3 py-1.5 text-xs font-semibold"
                     >
@@ -992,7 +1044,7 @@ export function ConnectionsSnapshotsScreen({
                   disabled={isSampleBusy}
                   pending={deleteSampleDataset.isPending}
                   pendingLabel="Removing…"
-                  onClick={handleRemoveSampleDataset}
+                  onClick={() => handleRemoveSampleDataset('sources-heading')}
                   icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
                   className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                 >
@@ -1255,18 +1307,29 @@ export function ConnectionsSnapshotsScreen({
         sampleConnectionNames={sampleConnections.map((conn) => conn.name)}
         sampleSinkNames={sampleSinks.map((sink) => sink.name)}
         sampleSnapshotCount={sampleSnapshotCount}
-        dependentPolicyNames={dependentSamplePolicies.map((policy) => policy.name)}
+        dependentPolicies={dependentSamplePolicies.map((policy) => ({
+          id: policy.id,
+          name: policy.name,
+          archived: Boolean(policy.archived_at),
+        }))}
         dependentPipelineNames={dependentSamplePipelines.map((pipeline) => pipeline.name)}
+        loadingDependents={loadingSampleDependents}
         canCascadeDelete={canCascadeDeleteSample}
         missingCascadePermissionsLabel={missingCascadePermissionsLabel}
         deleting={deleteSampleDataset.isPending}
-        error={removeSampleError}
-        returnFocusRef={loadSampleButtonRef}
+        error={removeSampleError.kind === 'message' ? removeSampleError.message : null}
+        conflictRequiresCascade={removeSampleError.kind === 'cascade-conflict'}
+        onRetryWithCascade={() => handleConfirmRemoveSampleDataset(true)}
+        returnFocusRef={
+          removeSampleReturnFocusTarget === 'load-sample-button'
+            ? loadSampleButtonRef
+            : sourcesHeadingRef
+        }
         onCancel={() => {
           setRemoveSampleDialogOpen(false);
-          setRemoveSampleError(null);
+          setRemoveSampleError({ kind: 'none' });
         }}
-        onConfirm={handleConfirmRemoveSampleDataset}
+        onConfirm={() => handleConfirmRemoveSampleDataset(false)}
       />
 
       <DeleteResourceDialog
