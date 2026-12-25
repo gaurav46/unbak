@@ -3,7 +3,7 @@
 //! - Both integer (`Int64`) and string (`Utf8`) entity keys
 //! - Partial redaction (`Redact`), HIPAA Safe Harbor ZIP3 generalization, fakes, and tokenization
 //! - Sparse, zero-match, and full-match `ConditionalColumn` overrides
-//! - Zero-match `ExcludeWhen` row exclusions
+//! - Zero-match and partial-match (single & multi-predicate) `ExcludeWhen` row exclusions
 //! - Ordered capture-group `RegexMask` (`replace_all` true/false and `NoMatchFallback::Redact`)
 //!
 //! Run with:
@@ -1275,6 +1275,139 @@ async fn build_regex_mask_transform(
         .expect("build regex_mask transform")
 }
 
+fn build_regex_mask_multi_rule_low_match_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "regex_mask_multi_rule_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Int64, false),
+            col_meta(1, "clinical_note", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Int64, false),
+        Field::new("clinical_note", DataType::Utf8, false),
+    ]));
+
+    let ids: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(100_000 + i).expect("i64"))
+        .collect();
+    // ~5% match rate hitting the 8th rule; ~95% non-matching free text.
+    let notes: Vec<String> = (0..rows)
+        .map(|i| match i % 20 {
+            0 => format!(
+                "Follow-up visit summary for encounter {:06}; callback number (555) {:03}-{:04} confirmed.",
+                100_000 + i,
+                200 + (i % 700),
+                1000 + (i % 9000),
+            ),
+            _ => format!(
+                "Routine clinical progress note {:06}: vitals stable, medication list reviewed, follow up in thirty days.",
+                100_000 + i,
+            ),
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(notes)),
+        ],
+    )
+    .expect("regex_mask multi-rule bench batch");
+
+    (meta, batch)
+}
+
+async fn build_regex_mask_multi_rule_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let redact_rule = || {
+        vec![ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: 2,
+        }]
+    };
+    let policy = PolicySpec {
+        subsetting: None,
+        id: "pol-bench-regex-mask-multi-rule".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id,
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "clinical_note",
+                    ColumnRule::RegexMask {
+                        regex_rules: vec![
+                            RegexMaskRule {
+                                pattern: r"([0-9]{3}-[0-9]{2}-[0-9]{4})".to_owned(),
+                                group_rules: redact_rule(),
+                            },
+                            RegexMaskRule {
+                                pattern: r"([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})"
+                                    .to_owned(),
+                                group_rules: redact_rule(),
+                            },
+                            RegexMaskRule {
+                                pattern: r"([0-9]{4}-[0-9]{2}-[0-9]{2})".to_owned(),
+                                group_rules: redact_rule(),
+                            },
+                            RegexMaskRule {
+                                pattern: r"([0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{4})".to_owned(),
+                                group_rules: redact_rule(),
+                            },
+                            RegexMaskRule {
+                                pattern: r"([0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3})"
+                                    .to_owned(),
+                                group_rules: redact_rule(),
+                            },
+                            RegexMaskRule {
+                                pattern: r"([0-9]{5}-[0-9]{4})".to_owned(),
+                                group_rules: redact_rule(),
+                            },
+                            RegexMaskRule {
+                                pattern: r"([A-Z]{2}[0-9]{6})".to_owned(),
+                                group_rules: redact_rule(),
+                            },
+                            RegexMaskRule {
+                                pattern: r"(\([0-9]{3}\) [0-9]{3}-[0-9]{4})".to_owned(),
+                                group_rules: redact_rule(),
+                            },
+                        ],
+                        replace_all: true,
+                        on_no_match: NoMatchFallback::Null,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::Public),
+        ("clinical_note".to_owned(), ClassificationLabel::PhiDirect),
+    ]);
+
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build regex_mask multi-rule transform")
+}
+
 fn bench_scenario(label: &str, transform: &DeidTransform, batch: &RecordBatch) {
     for _ in 0..WARMUP_ITERS {
         let out = transform.apply(batch.clone()).expect("warmup apply");
@@ -1353,38 +1486,75 @@ fn main() {
             &batch_i64,
         );
 
-        let keep_policy = PolicySpec {
-            subsetting: None,
-            id: "pol-bench-zero-exclude-keep".to_owned(),
-            version: 1,
-            state: PolicyState::Approved,
-            environment: EnvironmentTag::LowerEnv,
-            tables: vec![TablePolicy {
-                mode: unbak_policy::TableMode::DeIdentify,
-                table: meta_i64.id.clone(),
-                columns: meta_i64
-                    .columns
-                    .iter()
-                    .map(|c| ColumnPolicy::new(&c.name, ColumnRule::Keep))
-                    .collect(),
-                row_rules: zero_exclude_rules,
-                entity_binding: None,
-                extra_entity_keys: BTreeMap::new(),
-            }],
+        let build_keep_exclude_transform = |policy_id: &str, row_rules: Vec<RowRule>| {
+            let policy = PolicySpec {
+                subsetting: None,
+                id: policy_id.to_owned(),
+                version: 1,
+                state: PolicyState::Approved,
+                environment: EnvironmentTag::LowerEnv,
+                tables: vec![TablePolicy {
+                    mode: unbak_policy::TableMode::DeIdentify,
+                    table: meta_i64.id.clone(),
+                    columns: meta_i64
+                        .columns
+                        .iter()
+                        .map(|c| ColumnPolicy::new(&c.name, ColumnRule::Keep))
+                        .collect(),
+                    row_rules,
+                    entity_binding: None,
+                    extra_entity_keys: BTreeMap::new(),
+                }],
+            };
+            let classifications: BTreeMap<String, ClassificationLabel> = meta_i64
+                .columns
+                .iter()
+                .map(|c| (c.name.clone(), ClassificationLabel::Public))
+                .collect();
+            let plan = PolicyCompiler::compile(&policy, &meta_i64, &classifications)
+                .expect("compile keep policy");
+            DeidTransform::from_plan(plan, &keys)
         };
-        let keep_classifications: BTreeMap<String, ClassificationLabel> = meta_i64
-            .columns
-            .iter()
-            .map(|c| (c.name.clone(), ClassificationLabel::Public))
-            .collect();
-        let keep_plan = PolicyCompiler::compile(&keep_policy, &meta_i64, &keep_classifications)
-            .expect("compile keep policy");
-        let t_zero_exclude_keep = DeidTransform::from_plan(keep_plan, &keys)
-            .await
-            .expect("build keep transform");
+
+        let t_zero_exclude_keep =
+            build_keep_exclude_transform("pol-bench-zero-exclude-keep", zero_exclude_rules)
+                .await
+                .expect("build keep transform");
         bench_scenario(
             "zero_match_exclude_keep_9cols",
             &t_zero_exclude_keep,
+            &batch_i64,
+        );
+
+        // 3c. Partial-match ExcludeWhen row exclusions (single and multi-predicate).
+        let partial_single_rules = vec![RowRule::ExcludeWhen(
+            RowPredicate::parse("program_flag = 'VIP'").expect("partial single exclude pred"),
+        )];
+        let t_partial_single =
+            build_keep_exclude_transform("pol-bench-partial-single-exclude", partial_single_rules)
+                .await
+                .expect("build partial single exclude transform");
+        bench_scenario(
+            "partial_exclude_single_keep_9cols",
+            &t_partial_single,
+            &batch_i64,
+        );
+
+        let partial_multi_rules = vec![
+            RowRule::ExcludeWhen(
+                RowPredicate::parse("program_flag = 'VIP'").expect("partial multi pred 1"),
+            ),
+            RowRule::ExcludeWhen(
+                RowPredicate::parse("patient_id >= 103000").expect("partial multi pred 2"),
+            ),
+        ];
+        let t_partial_multi =
+            build_keep_exclude_transform("pol-bench-partial-multi-exclude", partial_multi_rules)
+                .await
+                .expect("build partial multi exclude transform");
+        bench_scenario(
+            "partial_exclude_multi_keep_9cols",
+            &t_partial_multi,
             &batch_i64,
         );
 
@@ -1441,5 +1611,14 @@ fn main() {
             build_regex_mask_transform(&meta_rm_nomatch, &keys, true, NoMatchFallback::Redact)
                 .await;
         bench_scenario("regex_mask_no_match_redact", &t_rm_redact, &batch_rm_nomatch);
+
+        let (meta_rm_multi, batch_rm_multi) =
+            build_regex_mask_multi_rule_low_match_batch(ROWS_PER_BATCH);
+        let t_rm_multi = build_regex_mask_multi_rule_transform(&meta_rm_multi, &keys).await;
+        bench_scenario(
+            "regex_mask_multi_rule_8_low_match",
+            &t_rm_multi,
+            &batch_rm_multi,
+        );
     });
 }

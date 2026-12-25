@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -2558,5 +2558,257 @@ describe('TransformPresetDrawer', () => {
     // Entering an invalid lookahead pattern shows inline alert error.
     fireEvent.change(patternInput, { target: { value: '(?=foo)([0-9]+)' } });
     expect(within(dialog).getByRole('alert')).toHaveTextContent(/lookahead/i);
+  });
+
+  it.each([
+    {
+      action: 'json_mask' as const,
+      label: /JSONPath expression/i,
+      validPath: '$.patient.ssn',
+      invalidPath: 'patient.ssn',
+      invalidMessage: /JSONPath must start with `\$/i,
+    },
+    {
+      action: 'xml_mask' as const,
+      label: /XPath expression/i,
+      validPath: '/record/patient/ssn',
+      invalidPath: 'record/patient/ssn',
+      invalidMessage: /XPath must start with `\//i,
+    },
+  ])(
+    'wires aria-invalid and aria-describedby on $action path inputs only when syntax is invalid',
+    async ({ action, label, validPath, invalidPath, invalidMessage }) => {
+      const user = userEvent.setup();
+      renderHarness({
+        canPreview: false,
+        initialColumnRule: {
+          column: 'clinical_payload',
+          action,
+          classification: 'phi.direct',
+          transform_params: {
+            path_rules: [
+              {
+                path: validPath,
+                action: 'redact',
+                transform_params: { mask_char: '*', keep_last: 4 },
+              },
+            ],
+            on_parse_error: 'null',
+          },
+        },
+      });
+
+      await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+      const dialog = screen.getByRole('dialog');
+      const card = within(dialog).getByTestId('path-rule-0');
+      const pathInput = within(card).getByLabelText(label);
+
+      // Valid path omits aria-invalid and aria-describedby.
+      expect(pathInput).not.toHaveAttribute('aria-invalid');
+      expect(pathInput).not.toHaveAttribute('aria-describedby');
+
+      // Clearing the path sets aria-invalid="true" and links aria-describedby to the error element.
+      await user.clear(pathInput);
+      expect(pathInput).toHaveAttribute('aria-invalid', 'true');
+      const requiredDescribedBy = pathInput.getAttribute('aria-describedby');
+      expect(requiredDescribedBy).toBeTruthy();
+      const requiredErrorEl = document.getElementById(requiredDescribedBy ?? '');
+      expect(requiredErrorEl).not.toBeNull();
+      expect(requiredErrorEl).toHaveAttribute('aria-live', 'polite');
+      expect(requiredErrorEl).toHaveTextContent(/Path expression is required\./i);
+
+      // Invalid syntax prefix keeps aria-invalid="true" and updates the linked error message.
+      await user.paste(invalidPath);
+      expect(pathInput).toHaveAttribute('aria-invalid', 'true');
+      const syntaxDescribedBy = pathInput.getAttribute('aria-describedby');
+      expect(syntaxDescribedBy).toBe(requiredDescribedBy);
+      expect(document.getElementById(syntaxDescribedBy ?? '')).toHaveTextContent(invalidMessage);
+
+      // Restoring a valid path clears aria-invalid and omits aria-describedby.
+      await user.clear(pathInput);
+      await user.paste(validPath);
+      expect(pathInput).not.toHaveAttribute('aria-invalid');
+      expect(pathInput).not.toHaveAttribute('aria-describedby');
+    },
+  );
+
+  it('supports Escape dismissal when focus is inside docked aside, respects nested preset form Escape, ignores outside Escape, and restores returnFocusRef on explicit close', async () => {
+    const user = userEvent.setup();
+
+    function DockedHarness() {
+      const [open, setOpen] = useState(false);
+      const [columnRule, setColumnRule] = useState<PolicyColumnRule>(SAMPLE_COLUMN_RULE);
+      const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+      return (
+        <div>
+          <button ref={triggerRef} type="button" onClick={() => setOpen(true)}>
+            Open docked mrn panel
+          </button>
+          <input aria-label="Outside filter" type="text" />
+          {open && (
+            <TransformPresetDrawer
+              docked
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={{ ...SAMPLE_TABLE_RULE, columns: [columnRule] }}
+              columnRule={columnRule}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              returnFocusRef={triggerRef}
+              onUpdateColumn={(patch) => setColumnRule((prev) => ({ ...prev, ...patch }))}
+              onClose={() => setOpen(false)}
+            />
+          )}
+        </div>
+      );
+    }
+
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <DockedHarness />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const trigger = screen.getByRole('button', { name: /open docked mrn panel/i });
+    const outsideInput = screen.getByLabelText(/outside filter/i);
+
+    await user.click(trigger);
+    const aside = screen.getByTestId('transform-preset-drawer');
+    expect(aside.tagName).toBe('ASIDE');
+
+    // Escape while focus is outside the docked aside must not close it.
+    await user.click(outsideInput);
+    expect(outsideInput).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.getByTestId('transform-preset-drawer')).toBeInTheDocument();
+    expect(outsideInput).toHaveFocus();
+
+    // Nested Save as preset form intercepts Escape first without closing the docked drawer.
+    const savePresetBtn = within(aside).getByRole('button', { name: /save as preset/i });
+    await user.click(savePresetBtn);
+    const presetNameInput = within(aside).getByLabelText(/preset name/i);
+    await user.click(presetNameInput);
+    await user.keyboard('{Escape}');
+    expect(within(aside).queryByLabelText(/preset name/i)).not.toBeInTheDocument();
+    expect(screen.getByTestId('transform-preset-drawer')).toBeInTheDocument();
+    expect(savePresetBtn).toHaveFocus();
+
+    // Pressing Escape again while focus is inside the docked aside closes it and restores trigger focus.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('transform-preset-drawer')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+
+    // Closing via the explicit close button also restores focus to the trigger.
+    await user.click(trigger);
+    const reopenedAside = screen.getByTestId('transform-preset-drawer');
+    await user.click(
+      within(reopenedAside).getByRole('button', { name: /close column rule panel for mrn/i }),
+    );
+    expect(screen.queryByTestId('transform-preset-drawer')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it('supports inline flags, non-capturing and nested groups, lower-env secret defaults, and blocked group actions in regex_mask', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: true,
+      initialColumnRule: {
+        column: 'api_token',
+        action: 'regex_mask',
+        classification: 'secret',
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+
+    // Default groups on a lower-env secret column must not use `redact`.
+    const group0Select = within(dialog).getByLabelText<HTMLSelectElement>('Rule 1 Group 1 action');
+    const group1Select = within(dialog).getByLabelText<HTMLSelectElement>('Rule 1 Group 2 action');
+    expect(group0Select.value).toBe('character_scramble');
+    expect(group1Select.value).toBe('character_scramble');
+
+    // Blocked lower-env secret actions are disabled and labeled.
+    for (const blocked of ['redact', 'keep', 'cast', 'generalize']) {
+      const opt = within(group0Select).getByRole<HTMLOptionElement>('option', {
+        name: `${blocked} (blocked in lower-env)`,
+      });
+      expect(opt.disabled).toBe(true);
+    }
+    const scrambleOpt = within(group0Select).getByRole<HTMLOptionElement>('option', {
+      name: 'character_scramble',
+    });
+    expect(scrambleOpt.disabled).toBe(false);
+
+    // Pattern with inline flag, non-capturing group, and nested capture validates cleanly.
+    const patternInput = within(dialog).getByTestId('regex-pattern-input-0');
+    fireEvent.change(patternInput, {
+      target: { value: '(?i)(?:productid:)?([0-9]{2}([0-9]))-buyerid:([0-9]{3})' },
+    });
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('regex-pattern-capture-summary-0')).toHaveTextContent(
+      /2 top-level capture groups detected/i,
+    );
+
+    // Live preview highlights both top-level captures (`123` and `234`, not nested `3`).
+    await waitFor(() => {
+      const before = within(dialog).getByTestId('regex-preview-before');
+      const spans = Array.from(before.querySelectorAll('span')).map((el) => el.textContent);
+      expect(spans).toEqual(['123', '234']);
+    });
+
+    // Adding a second rule on a lower-env secret column defaults to character_scramble (not redact).
+    await user.click(within(dialog).getByTestId('add-regex-rule-button'));
+    const rule2Group1Select =
+      within(dialog).getByLabelText<HTMLSelectElement>('Rule 2 Group 1 action');
+    expect(rule2Group1Select.value).toBe('character_scramble');
+
+    // Expanding capture groups on Rule 2 also defaults newly added groups to character_scramble.
+    const rule2Pattern = within(dialog).getByTestId('regex-pattern-input-1');
+    fireEvent.change(rule2Pattern, { target: { value: '(?:tok-)?([0-9]{4})-([A-Z]{2})' } });
+    const rule2Group2Select =
+      within(dialog).getByLabelText<HTMLSelectElement>('Rule 2 Group 2 action');
+    expect(rule2Group2Select.value).toBe('character_scramble');
+  });
+
+  it('disables keep/cast/generalize while permitting redact (keep_last <= 4) for lower-env phi.direct regex groups', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'mrn',
+        action: 'regex_mask',
+        classification: 'phi.direct',
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+    const group0Select = within(dialog).getByLabelText<HTMLSelectElement>('Rule 1 Group 1 action');
+
+    for (const blocked of ['keep', 'cast', 'generalize']) {
+      const opt = within(group0Select).getByRole<HTMLOptionElement>('option', {
+        name: `${blocked} (blocked in lower-env)`,
+      });
+      expect(opt.disabled).toBe(true);
+    }
+    const redactOpt = within(group0Select).getByRole<HTMLOptionElement>('option', {
+      name: 'redact',
+    });
+    expect(redactOpt.disabled).toBe(false);
+
+    // Group 2 defaults to redact with keep_last capped at 0–4 in lower-env.
+    const group1Card = within(dialog).getByTestId('regex-rule-0-group-1');
+    expect(within(group1Card).getByLabelText(/keep last \(0–4\)/i)).toBeInTheDocument();
   });
 });

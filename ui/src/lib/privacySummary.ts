@@ -1,5 +1,36 @@
-import type { PolicyDefinition, PolicyPrivacySummaryRequest } from '../api/types';
+import type {
+  PolicyDefinition,
+  PolicyPrivacySummaryRequest,
+  PolicyPrivacySummaryResponse,
+} from '../api/types';
 import { hashDeterministicValue } from './deterministicHash';
+
+/**
+ * Bound Privacy Hub coverage summary and the exact policy version, draft, snapshot,
+ * and request hash metadata it was resolved for.
+ */
+export interface ResolvedPrivacySummary {
+  summary: PolicyPrivacySummaryResponse;
+  versionLabel: string;
+  isDraft: boolean;
+  snapshotId: string | null;
+  requestHash: string;
+}
+
+/**
+ * Normalize the human-readable policy version label for Privacy Hub exports.
+ * Brand-new policies with no saved version (`viewedVersionNumber <= 0`) and no
+ * draft edits use `'unversioned'` instead of `'v0'`.
+ */
+export function formatPrivacySummaryVersionLabel(
+  viewedVersionNumber: number,
+  isDraft: boolean,
+): string {
+  if (isDraft) {
+    return viewedVersionNumber > 0 ? `v${viewedVersionNumber}-draft` : 'draft';
+  }
+  return viewedVersionNumber > 0 ? `v${viewedVersionNumber}` : 'unversioned';
+}
 
 /**
  * Project a {@link PolicyDefinition} down to the minimal subset of fields inspected by

@@ -1266,10 +1266,10 @@ describe('Schema drift ledger UI', () => {
     );
 
     const pronounsSelect = within(dialog).getByLabelText(
-      /transform for dbo\.patients\.preferred_pronouns/i,
+      /^default transform for dbo\.patients\.preferred_pronouns$/i,
     );
     const telehealthSelect = within(dialog).getByLabelText(
-      /transform for dbo\.encounters\.telehealth_url/i,
+      /^default transform for dbo\.encounters\.telehealth_url$/i,
     );
     expect(pronounsSelect).toHaveValue('drop');
     expect(telehealthSelect).toHaveValue('drop');
@@ -1332,5 +1332,356 @@ describe('Schema drift ledger UI', () => {
     await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
     expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /apply to draft/i })).not.toBeInTheDocument();
+  });
+
+  it('restores focus to the filter search input when dismissing staged-draft-banner', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const legacyRow = (await screen.findByText('legacy_mrn')).closest('tr');
+    expect(legacyRow).not.toBeNull();
+
+    await user.click(within(legacyRow!).getByRole('button', { name: /^apply to draft$/i }));
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    await user.click(within(dialog).getByRole('button', { name: /^stage draft v4$/i }));
+
+    const banner = await screen.findByTestId('staged-draft-banner');
+    await user.click(within(banner).getByRole('button', { name: /dismiss staged draft notice/i }));
+
+    expect(screen.queryByTestId('staged-draft-banner')).not.toBeInTheDocument();
+    expect(screen.getByRole('searchbox', { name: /filter schema changes/i })).toHaveFocus();
+  });
+
+  it('keeps row and bulk Apply to Draft buttons visible and disabled with loading tooltips while policiesQuery loads', async () => {
+    const deferred: { finish: (() => void) | null } = { finish: null };
+    server.use(
+      http.get(
+        `${API_BASE}/policies`,
+        () =>
+          new Promise<Response | undefined>((resolve) => {
+            deferred.finish = () => resolve(undefined);
+          }),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const legacyRow = (await screen.findByText('legacy_mrn')).closest('tr');
+    expect(legacyRow).not.toBeNull();
+
+    // Row Apply to Draft stays visible and disabled with a loading tooltip while policies load.
+    const rowApplyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft$/i });
+    expect(rowApplyBtn).toBeDisabled();
+    expect(rowApplyBtn).toHaveAttribute('title', 'Loading active policies…');
+
+    // Bulk Apply to Draft Policy states that policies are loading (not the no-policy tooltip).
+    await user.click(screen.getByLabelText(/select dbo\.patients legacy_mrn/i));
+    const bulkApplyBtn = within(screen.getByTestId('bulk-triage-bar')).getByRole('button', {
+      name: /^apply to draft policy \(1\)$/i,
+    });
+    expect(bulkApplyBtn).toBeDisabled();
+    expect(bulkApplyBtn).toHaveAttribute('title', 'Loading active policies…');
+
+    // Once policies resolve, both row and bulk Apply buttons become enabled.
+    deferred.finish?.();
+    await waitFor(() => {
+      expect(rowApplyBtn).toBeEnabled();
+      expect(bulkApplyBtn).toBeEnabled();
+    });
+  });
+
+  it('shows warning banner with Retry when policiesQuery fails and recovers Apply actions on retry', async () => {
+    let failPolicies = true;
+    let policiesRequests = 0;
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => {
+        policiesRequests += 1;
+        if (failPolicies) {
+          return HttpResponse.json(
+            { error: { code: 'service_unavailable', message: 'Policies service unavailable' } },
+            { status: 503 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const legacyRow = (await screen.findByText('legacy_mrn')).closest('tr');
+    expect(legacyRow).not.toBeNull();
+
+    const warningBanner = await screen.findByTestId('policies-load-error-banner');
+    expect(warningBanner).toHaveTextContent(
+      /active policies could not be loaded\. apply to draft actions are paused\./i,
+    );
+
+    // Row Apply button remains visible and disabled with an error tooltip.
+    const rowApplyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft$/i });
+    expect(rowApplyBtn).toBeDisabled();
+    expect(rowApplyBtn).toHaveAttribute(
+      'title',
+      'Active policies could not be loaded. Retry above to apply changes to a draft.',
+    );
+
+    // Bulk Apply button stays disabled and does NOT claim no active policy exists.
+    await user.click(screen.getByLabelText(/select dbo\.patients legacy_mrn/i));
+    const bulkApplyBtn = within(screen.getByTestId('bulk-triage-bar')).getByRole('button', {
+      name: /^apply to draft policy \(1\)$/i,
+    });
+    expect(bulkApplyBtn).toBeDisabled();
+    expect(bulkApplyBtn).not.toHaveAttribute('title', expect.stringMatching(/no active policy/i));
+    expect(bulkApplyBtn).toHaveAttribute(
+      'title',
+      'Active policies could not be loaded. Retry above to apply changes to a draft.',
+    );
+
+    // Clicking Retry refetches policiesQuery and enables Apply actions on recovery.
+    const countBeforeRetry = policiesRequests;
+    failPolicies = false;
+    await user.click(within(warningBanner).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(policiesRequests).toBeGreaterThan(countBeforeRetry);
+      expect(screen.queryByTestId('policies-load-error-banner')).not.toBeInTheDocument();
+      expect(rowApplyBtn).toBeEnabled();
+      expect(bulkApplyBtn).toBeEnabled();
+    });
+  });
+
+  it('shows LoadingStatus and disables Stage Draft while drawer prerequisite queries load', async () => {
+    const deferredExport: { finish: (() => void) | null } = { finish: null };
+    server.use(
+      http.get(
+        `${API_BASE}/policies/:id/export`,
+        () =>
+          new Promise<Response | undefined>((resolve) => {
+            deferredExport.finish = () => resolve(undefined);
+          }),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const zipRow = (await screen.findByText('zip_code')).closest('tr');
+    expect(zipRow).not.toBeNull();
+    await user.click(within(zipRow!).getByRole('button', { name: /^apply to draft$/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    expect(within(dialog).getByTestId('apply-drift-prerequisites-loading')).toHaveAttribute(
+      'role',
+      'status',
+    );
+    expect(
+      within(dialog).queryByText(/preserves existing policy rule in the staged draft/i),
+    ).not.toBeInTheDocument();
+    expect(within(dialog).queryByTestId('apply-drift-preview-list')).not.toBeInTheDocument();
+
+    const stageBtn = within(dialog).getByRole('button', { name: /^stage draft v4$/i });
+    expect(stageBtn).toBeDisabled();
+
+    // Resolving the base policy version unlocks the preview and enables Stage Draft.
+    deferredExport.finish?.();
+    await waitFor(() => {
+      expect(within(dialog).getByTestId('apply-drift-preview-list')).toBeInTheDocument();
+      expect(stageBtn).toBeEnabled();
+    });
+    expect(
+      within(dialog).getByLabelText(/^transform action for dbo\.patients\.zip_code$/i),
+    ).toBeInTheDocument();
+  });
+
+  it('lists failed drawer prerequisite sources, locks preview, disables Stage Draft, and retries only failed queries', async () => {
+    let catalogRequests = 0;
+    let classificationsRequests = 0;
+    let exportRequests = 0;
+    let failClassifications = true;
+    let failExport = true;
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/catalog`, () => {
+        catalogRequests += 1;
+        return undefined;
+      }),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () => {
+        classificationsRequests += 1;
+        if (failClassifications) {
+          return HttpResponse.json(
+            { error: { code: 'timeout', message: 'Classifications timed out' } },
+            { status: 504 },
+          );
+        }
+        return undefined;
+      }),
+      http.get(`${API_BASE}/policies/:id/export`, () => {
+        exportRequests += 1;
+        if (failExport) {
+          return HttpResponse.json(
+            { error: { code: 'service_unavailable', message: 'Base policy export down' } },
+            { status: 503 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const pronounsRow = (await screen.findByText('preferred_pronouns')).closest('tr');
+    expect(pronounsRow).not.toBeNull();
+    await user.click(within(pronounsRow!).getByRole('button', { name: /^apply to draft$/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const policySelect = within(dialog).getByLabelText(/target policy/i);
+    await user.selectOptions(policySelect, POLICY_CLINICAL);
+
+    const errorAlert = await within(dialog).findByTestId('apply-drift-prerequisites-error');
+    expect(errorAlert).toHaveAttribute('role', 'alert');
+    expect(errorAlert).toHaveTextContent(/unable to load draft prerequisites/i);
+    await waitFor(() => {
+      expect(errorAlert).toHaveTextContent(/classifications: classifications timed out/i);
+      expect(errorAlert).toHaveTextContent(/base policy v2: base policy export down/i);
+    });
+    expect(errorAlert).not.toHaveTextContent(/catalog:/i);
+
+    expect(within(dialog).getByTestId('apply-drift-locked-preview')).toHaveTextContent(
+      /dbo\.patients\.preferred_pronouns/i,
+    );
+    expect(within(dialog).queryByTestId('apply-drift-preview-list')).not.toBeInTheDocument();
+
+    const stageBtn = within(dialog).getByRole('button', { name: /^stage draft v4$/i });
+    expect(stageBtn).toBeDisabled();
+
+    // Retry only failed queries (classifications + export), not catalog.
+    const catalogCountBeforeRetry = catalogRequests;
+    const classificationsCountBeforeRetry = classificationsRequests;
+    const exportCountBeforeRetry = exportRequests;
+    failClassifications = false;
+    failExport = false;
+
+    await user.click(within(errorAlert).getByRole('button', { name: /retry failed checks/i }));
+
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByTestId('apply-drift-prerequisites-error'),
+      ).not.toBeInTheDocument();
+      expect(within(dialog).getByTestId('apply-drift-preview-list')).toBeInTheDocument();
+      expect(stageBtn).toBeEnabled();
+    });
+    expect(catalogRequests).toBe(catalogCountBeforeRetry);
+    expect(classificationsRequests).toBeGreaterThan(classificationsCountBeforeRetry);
+    expect(exportRequests).toBeGreaterThan(exportCountBeforeRetry);
+  });
+
+  it('always includes explicit drop selection in column_overrides even when defaultAction is drop', async () => {
+    let capturedBody: {
+      policy_id: string;
+      schema_change_ids: string[];
+      column_overrides: Array<{
+        schema_name: string;
+        table_name: string;
+        column_name: string;
+        action: string;
+      }>;
+    } | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, async ({ request }) => {
+        capturedBody = (await request.clone().json()) as typeof capturedBody;
+        return undefined;
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    const pronounsRow = (await screen.findByText('preferred_pronouns')).closest('tr');
+    expect(pronounsRow).not.toBeNull();
+    await user.click(within(pronounsRow!).getByRole('button', { name: /^apply to draft$/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const policySelect = within(dialog).getByLabelText(/target policy/i);
+    await user.selectOptions(policySelect, POLICY_CLINICAL);
+
+    const pronounsSelect = await within(dialog).findByLabelText(
+      /transform for dbo\.patients\.preferred_pronouns/i,
+    );
+    expect(pronounsSelect).toHaveValue('drop');
+
+    // Change away and explicitly select drop so actionOverrides records 'drop' matching defaultAction.
+    await user.selectOptions(pronounsSelect, 'redact');
+    await user.selectOptions(pronounsSelect, 'drop');
+    expect(pronounsSelect).toHaveValue('drop');
+
+    await user.click(within(dialog).getByRole('button', { name: /^stage draft v4$/i }));
+
+    await waitFor(() => {
+      expect(capturedBody).not.toBeNull();
+    });
+    expect(capturedBody!.column_overrides).toContainEqual(
+      expect.objectContaining({
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        column_name: 'preferred_pronouns',
+        action: 'drop',
+      }),
+    );
+  });
+
+  it('renders a keyboard-focusable ScrollableRegion body and prefixes transform select labels with visible label text', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('zip_code')).toBeInTheDocument();
+
+    // Select both a type_changed row (Transform action) and a column_added row (Default transform).
+    await user.click(screen.getByLabelText(/select dbo\.patients zip_code/i));
+    await user.click(screen.getByLabelText(/select dbo\.patients preferred_pronouns/i));
+
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    await user.click(
+      within(bulkBar).getByRole('button', {
+        name: /^apply to draft policy \(2\)$/i,
+      }),
+    );
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const heading = within(dialog).getByRole('heading', { name: /apply drift to draft policy/i });
+    expect(heading.id).toBeTruthy();
+
+    // Initial focus must stay on the close button in the header slot, not the scrollable body.
+    const closeBtn = within(dialog).getByRole('button', { name: /close drawer/i });
+    await waitFor(() => {
+      expect(closeBtn).toHaveFocus();
+    });
+
+    // Drawer body must use ScrollableRegion (role="region", tabIndex="0", aria-labelledby=heading.id).
+    const scrollRegion = within(dialog).getByRole('region', {
+      name: /apply drift to draft policy/i,
+    });
+    expect(scrollRegion).toHaveAttribute('tabindex', '0');
+    expect(scrollRegion).toHaveAttribute('aria-labelledby', heading.id);
+
+    // Accessible names for editable transform selects must start with their visible label text.
+    const zipSelect = within(scrollRegion).getByRole('combobox', {
+      name: /^transform action for dbo\.patients\.zip_code$/i,
+    });
+    const pronounsSelect = within(scrollRegion).getByRole('combobox', {
+      name: /^default transform for dbo\.patients\.preferred_pronouns$/i,
+    });
+    expect(zipSelect).toBeInTheDocument();
+    expect(pronounsSelect).toBeInTheDocument();
   });
 });

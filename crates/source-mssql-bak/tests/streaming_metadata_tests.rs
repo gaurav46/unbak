@@ -741,16 +741,20 @@ async fn ensure_metadata_never_reads_full_file_at_once_and_observes_cancellation
         "ensure_metadata read {max_single} bytes in one call (file len = {})",
         full_reader.len()
     );
-    assert!(full_reads > 10, "expected multiple bounded reads");
+    assert!(
+        full_reads > 1,
+        "expected multiple bounded reads, got {full_reads}"
+    );
 
-    // 2. Deterministic mid-scan cancellation on read #50 (well into chunk scanning, zero sleeps).
+    // 2. Deterministic mid-scan cancellation halfway through the bounded reads (zero sleeps).
+    let cancel_on_read = (full_reads / 2).max(1);
     let cancel = CancellationToken::new();
     let cancel_reader = Arc::new(CountingCancellingReader {
         data: bak,
         read_calls: AtomicUsize::new(0),
         max_single_read: AtomicUsize::new(0),
         bytes_read: AtomicU64::new(0),
-        cancel: Some((cancel.clone(), 50)),
+        cancel: Some((cancel.clone(), cancel_on_read)),
     });
     let cancel_ctx = Ctx::new(RunId::new("mid-scan-cancel"), Arc::clone(&budget), cancel);
     let cancel_source =

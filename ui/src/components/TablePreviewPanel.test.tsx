@@ -424,4 +424,224 @@ describe('TablePreviewPanel', () => {
 
     stringifySpy.mockRestore();
   });
+
+  it('exposes polite live regions for row count, persistent policy warnings, and empty filter results', async () => {
+    let returnWarnings = false;
+    let returnEmpty = false;
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () => {
+        const resp: PolicyPreviewResponse = {
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: null,
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          sample_source: 'catalog_masked',
+          total_cached_rows: 25,
+          matched_rows: returnEmpty ? 0 : 25,
+          audit_entry_id: null,
+          columns: [
+            {
+              column: 'first_name',
+              action: 'fake',
+              classification: 'phi.direct',
+              dropped: false,
+              key_name: 'patient-key',
+              logical_type: 'string',
+              sample_source: 'catalog_masked',
+              samples: [],
+              warnings: returnWarnings
+                ? ['link_group "person" should include all direct identifiers']
+                : [],
+            },
+          ],
+          rows: returnEmpty
+            ? []
+            : [
+                {
+                  row_index: 0,
+                  excluded: false,
+                  cells: {
+                    patient_id: { input: '1', output: '1', dropped: false, overridden: false },
+                    first_name: {
+                      input: 'E***',
+                      output: 'Avery',
+                      dropped: false,
+                      overridden: false,
+                    },
+                    last_name: {
+                      input: 'S***',
+                      output: 'Chen',
+                      dropped: false,
+                      overridden: false,
+                    },
+                    zip_code: {
+                      input: '94107',
+                      output: '94107',
+                      dropped: false,
+                      overridden: false,
+                    },
+                  },
+                },
+              ],
+        };
+        return HttpResponse.json(resp);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderTablePreview();
+
+    await screen.findByTestId('table-preview-grid');
+
+    // 1. Row count badge exposes polite live region attributes and stays mounted across updates.
+    const rowCount = screen.getByTestId('table-preview-row-count');
+    expect(rowCount.tagName).toBe('SPAN');
+    expect(rowCount).toHaveAttribute('role', 'status');
+    expect(rowCount).toHaveAttribute('aria-live', 'polite');
+    expect(rowCount).toHaveAttribute('aria-atomic', 'true');
+    expect(rowCount).toHaveTextContent('25 of 25 cached rows');
+
+    // 2. Policy warnings container stays mounted and empty before the first warning arrives.
+    const warningsLiveRegion = screen.getByTestId('table-preview-warnings-live-region');
+    expect(warningsLiveRegion).toHaveAttribute('role', 'status');
+    expect(warningsLiveRegion).toHaveAttribute('aria-live', 'polite');
+    expect(warningsLiveRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(warningsLiveRegion).toBeEmptyDOMElement();
+    expect(screen.queryByTestId('table-preview-warnings')).not.toBeInTheDocument();
+
+    // Trigger a preview refresh that returns both a policy warning and zero matching rows.
+    returnWarnings = true;
+    returnEmpty = true;
+    const filterInput = screen.getByTestId('table-preview-row-filter');
+    await user.type(filterInput, "zip_code = '00000'");
+
+    await waitFor(() => {
+      expect(screen.getByTestId('table-preview-row-count')).toHaveTextContent(
+        '0 of 25 cached rows',
+      );
+    });
+    expect(screen.getByTestId('table-preview-row-count')).toBe(rowCount);
+
+    // Same persistent warnings live region now contains the warnings summary.
+    expect(screen.getByTestId('table-preview-warnings-live-region')).toBe(warningsLiveRegion);
+    const warningsBanner = within(warningsLiveRegion).getByTestId('table-preview-warnings');
+    expect(warningsBanner).toHaveTextContent('1 policy validation warning');
+    expect(warningsBanner).toHaveTextContent(
+      'link_group "person" should include all direct identifiers',
+    );
+
+    // 3. Empty filter cell keeps native <td> semantics and wraps the message in a polite status span.
+    const emptyCell = screen.getByTestId('table-preview-no-matching-rows');
+    expect(emptyCell.tagName).toBe('TD');
+    expect(emptyCell).not.toHaveAttribute('role');
+    expect(emptyCell).not.toHaveAttribute('aria-live');
+
+    const emptyStatus = within(emptyCell).getByRole('status');
+    expect(emptyStatus.tagName).toBe('SPAN');
+    expect(emptyStatus).toHaveAttribute('aria-live', 'polite');
+    expect(emptyStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(emptyStatus).toHaveTextContent('No cached rows match the current filter predicate.');
+  });
+
+  it('wires aria-invalid and aria-describedby on the row filter input only when a filter error is active', async () => {
+    const user = userEvent.setup();
+    renderTablePreview();
+
+    await screen.findByTestId('table-preview-grid');
+    const filterInput = screen.getByTestId('table-preview-row-filter');
+
+    // Valid initial state: no aria-describedby and aria-invalid is cleared.
+    expect(filterInput).toHaveAttribute('aria-invalid', 'false');
+    expect(filterInput).not.toHaveAttribute('aria-describedby');
+
+    // Enter an invalid RowPredicate expression — input links to the error paragraph by ID.
+    await user.click(filterInput);
+    await user.paste("zip_code = '94107");
+
+    const errorEl = await screen.findByTestId('table-preview-filter-error');
+    expect(errorEl.id).toBeTruthy();
+    expect(filterInput).toHaveAttribute('aria-invalid', 'true');
+    expect(filterInput).toHaveAttribute('aria-describedby', errorEl.id);
+
+    // Fixing the predicate removes the error alert, omits aria-describedby, and clears aria-invalid.
+    await user.clear(filterInput);
+    await user.paste("zip_code = '94107'");
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('table-preview-filter-error')).not.toBeInTheDocument();
+    });
+    expect(filterInput).toHaveAttribute('aria-invalid', 'false');
+    expect(filterInput).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('closes the docked drawer on Escape inside the aside, restores focus to the triggering column header, and preserves focus when switching columns', async () => {
+    const user = userEvent.setup();
+    renderTablePreview();
+
+    await screen.findByTestId('table-preview-grid');
+    const zipHeader = screen.getByTestId('table-preview-col-header-zip_code');
+    const firstNameHeader = screen.getByTestId('table-preview-col-header-first_name');
+    const filterInput = screen.getByTestId('table-preview-row-filter');
+
+    await user.click(zipHeader);
+    const drawer = await screen.findByTestId('transform-preset-drawer');
+
+    // Escape outside the docked drawer (in the row filter) must not close the drawer.
+    await user.click(filterInput);
+    expect(filterInput).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.getByTestId('transform-preset-drawer')).toBeInTheDocument();
+
+    // Moving focus inside the docked drawer and pressing Escape closes it and restores zip_code header focus.
+    const actionSelect = within(drawer).getByLabelText(/^Action$/i);
+    await user.click(actionSelect);
+    expect(actionSelect).toHaveFocus();
+    await user.keyboard('{Escape}');
+
+    expect(screen.queryByTestId('transform-preset-drawer')).not.toBeInTheDocument();
+    expect(zipHeader).toHaveFocus();
+
+    // Switching directly from zip_code to first_name remounts the drawer without stealing focus from first_name.
+    await user.click(zipHeader);
+    await screen.findByTestId('transform-preset-drawer');
+    await user.click(firstNameHeader);
+    expect(firstNameHeader).toHaveFocus();
+
+    // Closing via the docked drawer close button returns focus to first_name header.
+    const nextDrawer = await screen.findByTestId('transform-preset-drawer');
+    await user.click(
+      within(nextDrawer).getByRole('button', { name: /close column rule panel for first_name/i }),
+    );
+    expect(screen.queryByTestId('transform-preset-drawer')).not.toBeInTheDocument();
+    expect(firstNameHeader).toHaveFocus();
+  });
+
+  it('restores focus across unmask cancel, submit, and return-to-masked transitions', async () => {
+    const user = userEvent.setup();
+    renderTablePreview({ username: 'morgan.approver' });
+
+    await screen.findByTestId('table-preview-grid');
+
+    // Opening the unmask form and clicking Cancel returns focus to Unmask samples.
+    await user.click(screen.getByTestId('table-preview-unmask-btn'));
+    const unmaskForm = screen.getByTestId('table-preview-unmask-form');
+    await user.click(within(unmaskForm).getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByTestId('table-preview-unmask-form')).not.toBeInTheDocument();
+    expect(screen.getByTestId('table-preview-unmask-btn')).toHaveFocus();
+
+    // Submitting a business reason moves focus to Return to masked.
+    await user.click(screen.getByTestId('table-preview-unmask-btn'));
+    const reasonInput = screen.getByLabelText(/Business reason for audited unmasked preview/i);
+    await user.type(reasonInput, 'Verify clinical QA alignment');
+    await user.click(screen.getByTestId('table-preview-unmask-submit'));
+
+    const returnMaskedBtn = await screen.findByTestId('table-preview-return-masked-btn');
+    expect(returnMaskedBtn).toHaveFocus();
+
+    // Clicking Return to masked returns focus to Unmask samples.
+    await user.click(returnMaskedBtn);
+    const unmaskBtn = await screen.findByTestId('table-preview-unmask-btn');
+    expect(unmaskBtn).toHaveFocus();
+  });
 });

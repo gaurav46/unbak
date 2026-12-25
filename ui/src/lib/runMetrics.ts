@@ -1,5 +1,5 @@
 import type { Run, RunPartition } from '../api/types';
-import { formatDuration, formatNumber } from './format';
+import { formatDuration, formatNumber, formatQualifiedTableName } from './format';
 
 export type TableRollupStatus = 'failed' | 'running' | 'stopped' | 'pending' | 'completed';
 
@@ -156,7 +156,7 @@ export function buildStaticTableRollups(
 ): StaticTableRollup[] {
   const groups = new Map<string, RunPartition[]>();
   for (const part of partitions) {
-    const key = `${part.table_schema}.${part.table_name}`;
+    const key = formatQualifiedTableName(part.table_schema, part.table_name);
     const existing = groups.get(key);
     if (existing) {
       existing.push(part);
