@@ -33,9 +33,9 @@ use unbak_core::{
 use crate::arrow_builder::ProjectedBatchBuilder;
 use crate::catalog::{CatalogAccumulator, DiscoveredBackup, PhysicalColumn, TablePhysicalLayout};
 use crate::container::{
-    BakContainer, CONTAINER_HEADER_READ_BUF_BYTES, ChunkKind, CompressedChunkDesc, ContainerFormat,
+    BakContainer, ChunkKind, CompressedChunkDesc, ContainerFormat,
     DEFAULT_COALESCED_CHUNK_SPAN_BYTES, MAX_TOTAL_UNCOMPRESSED_BYTES,
-    coalesced_chunk_scratch_bytes,
+    coalesced_chunk_scratch_bytes, container_header_window_bytes,
 };
 use crate::error::{BakError, BakResult};
 use crate::fuzzy::{FuzzyBackupReport, StreamingFuzzyLsnAccumulator};
@@ -341,10 +341,11 @@ impl MssqlBakSource {
 
         let reader = Arc::new(self.open_reader(ctx).await?);
 
-        // Phase 1: Index container headers (`TAPE` or `MSSQLBAK` v2) without reading payloads.
+        // Phase 1: Index container headers (`TAPE` or `MSSQLBAK` v2 via a bounded sliding window).
+        let header_buf_bytes = container_header_window_bytes(reader.len());
         let header_permit = ctx
             .budget()
-            .acquire_cancellable(CONTAINER_HEADER_READ_BUF_BYTES, ctx.cancel())
+            .acquire_cancellable(header_buf_bytes, ctx.cancel())
             .await?;
         let reader_for_hdr = Arc::clone(&reader);
         let cancel_for_hdr = ctx.cancel().clone();
