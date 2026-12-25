@@ -2,7 +2,7 @@
 //! scanning in [`MssqlBakSource`].
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::HashSet;
 use std::io;

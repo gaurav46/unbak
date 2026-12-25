@@ -1,7 +1,5 @@
 //! Scaling and timing regression tests for multi-table policy compilation and wave scheduling.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
-
 use std::collections::BTreeMap;
 use std::time::Instant;
 

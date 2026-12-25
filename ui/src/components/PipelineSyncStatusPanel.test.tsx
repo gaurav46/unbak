@@ -1,12 +1,16 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
+import type { ProfilerOnRenderCallback } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { getRunPollIntervalMs, setRunPollIntervalMs } from '../api/hooks';
-import type { PipelineSyncSummaryResponse } from '../api/types';
+import type { PipelineSyncSummaryResponse, PipelineTimelineResponse } from '../api/types';
 import { server } from '../mocks/server';
-import { PipelineSyncStatusPanel } from './PipelineSyncStatusPanel';
+import {
+  PipelineSyncStatusPanel,
+  PipelineSyncStatusPanelProfilerProvider,
+} from './PipelineSyncStatusPanel';
 
 const PIPELINE_ID = '00000000-0000-4000-8030-000000000001';
 const RUN_ID = '00000000-0000-4000-8040-000000000001';
@@ -65,6 +69,7 @@ describe('PipelineSyncStatusPanel', () => {
   const originalPollIntervalMs = getRunPollIntervalMs();
 
   afterEach(() => {
+    vi.useRealTimers();
     setRunPollIntervalMs(originalPollIntervalMs);
   });
 
@@ -292,6 +297,191 @@ describe('PipelineSyncStatusPanel', () => {
     expect(fetchCount).toBe(settledCount + 1);
   });
 
+  it('defaults to Sync Status, lazily loads Timeline on tab switch, filters by category and timeframe, paginates, and deep-links View run', async () => {
+    const timelineRequests: {
+      event_types: string | null;
+      from: string | null;
+      limit: string | null;
+      offset: string | null;
+    }[] = [];
+
+    const mockItems: PipelineTimelineResponse['items'] = [
+      {
+        id: 'audit:10',
+        category: 'auto_pause',
+        action: 'pipeline.schedule.auto_disabled',
+        occurred_at: '2026-12-24T14:18:00Z',
+        actor_display: 'System',
+        actor_role: 'system:scheduler',
+        summary: 'Schedule auto-paused after 3 consecutive failures',
+        run_id: null,
+        schema_change_id: null,
+        metadata: { consecutive_failures: 3 },
+      },
+      {
+        id: `run:${RUN_ID}`,
+        category: 'run',
+        action: 'run.failed',
+        occurred_at: '2026-12-24T14:17:00Z',
+        actor_display: 'riley.operator',
+        actor_role: 'operator',
+        summary: 'Run run-000000 failed (2 of 4 tables committed)',
+        run_id: RUN_ID,
+        schema_change_id: null,
+        metadata: { status: 'failed' },
+      },
+      {
+        id: 'schema:1',
+        category: 'schema_change',
+        action: 'schema_change.detected',
+        occurred_at: '2026-12-24T14:02:00Z',
+        actor_display: 'System',
+        actor_role: 'system:discovery',
+        summary: 'Breaking schema change detected on dbo.Patients (column_removed)',
+        run_id: null,
+        schema_change_id: '00000000-0000-4000-8090-000000000001',
+        metadata: { severity: 'breaking' },
+      },
+      {
+        id: 'audit:5',
+        category: 'config_schedule',
+        action: 'pipeline.schedule.updated',
+        occurred_at: '2026-12-23T18:45:00Z',
+        actor_display: 'riley.operator',
+        actor_role: 'operator',
+        summary: 'Schedule updated to 0 */6 * * * (UTC)',
+        run_id: null,
+        schema_change_id: null,
+        metadata: {},
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/timeline`, ({ request }) => {
+        const url = new URL(request.url);
+        const eventTypes = url.searchParams.get('event_types');
+        const from = url.searchParams.get('from');
+        const limit = url.searchParams.get('limit');
+        const offset = url.searchParams.get('offset');
+        timelineRequests.push({ event_types: eventTypes, from, limit, offset });
+
+        const filtered = eventTypes
+          ? mockItems.filter((item) => eventTypes.split(',').includes(item.category))
+          : mockItems;
+        const offsetNum = Number(offset ?? '0');
+        const total = eventTypes ? filtered.length : 30;
+        const pageItems = offsetNum === 0 ? filtered : [mockItems[3]!];
+
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          items: pageItems,
+          total,
+          limit: Number(limit ?? '25'),
+          offset: offsetNum,
+          has_more: offsetNum + pageItems.length < total,
+        } satisfies PipelineTimelineResponse);
+      }),
+    );
+
+    const onSelectRun = vi.fn();
+    renderPanel(onSelectRun);
+
+    // Sync Status is selected by default and Timeline API has NOT been called yet.
+    const syncTab = await screen.findByTestId(`pipeline-sync-tab-${PIPELINE_ID}`);
+    const timelineTab = screen.getByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`);
+    expect(syncTab).toHaveAttribute('aria-selected', 'true');
+    expect(timelineTab).toHaveAttribute('aria-selected', 'false');
+    expect(timelineRequests).toHaveLength(0);
+
+    // Switching to Timeline lazily fetches `/timeline` with default Last 7d timeframe (`from` set).
+    fireEvent.click(timelineTab);
+    expect(
+      await screen.findByText('Schedule auto-paused after 3 consecutive failures'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Run run-000000 failed (2 of 4 tables committed)')).toBeInTheDocument();
+    expect(screen.getByText('Showing 1–4 of 30 events')).toBeInTheDocument();
+    expect(timelineRequests).toHaveLength(1);
+    expect(timelineRequests[0]!.event_types).toBeNull();
+    expect(timelineRequests[0]!.from).not.toBeNull();
+    expect(timelineRequests[0]!.offset).toBe('0');
+
+    // Clicking "View run" deep-links to the run details drawer via onSelectRun.
+    fireEvent.click(screen.getByTestId(`timeline-view-run-run:${RUN_ID}`));
+    expect(onSelectRun).toHaveBeenCalledWith(RUN_ID);
+
+    // Pagination Next advances offset to 25, then Previous returns to 0.
+    const nextBtn = screen.getByTestId(`pipeline-timeline-next-${PIPELINE_ID}`);
+    const prevBtn = screen.getByTestId(`pipeline-timeline-prev-${PIPELINE_ID}`);
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).not.toBeDisabled();
+
+    fireEvent.click(nextBtn);
+    await waitFor(() => {
+      expect(timelineRequests.at(-1)?.offset).toBe('25');
+    });
+    expect(prevBtn).not.toBeDisabled();
+
+    // Filtering by category passes event_types and resets offset to 0.
+    fireEvent.click(screen.getByTestId(`pipeline-timeline-filter-auto_pause-${PIPELINE_ID}`));
+    await waitFor(() => {
+      expect(timelineRequests.at(-1)?.event_types).toBe('auto_pause');
+      expect(timelineRequests.at(-1)?.offset).toBe('0');
+    });
+    expect(
+      screen.getByText('Schedule auto-paused after 3 consecutive failures'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('Run run-000000 failed (2 of 4 tables committed)'),
+    ).not.toBeInTheDocument();
+
+    // Changing timeframe to All time clears `from`.
+    fireEvent.change(screen.getByTestId(`pipeline-timeline-timeframe-${PIPELINE_ID}`), {
+      target: { value: 'all' },
+    });
+    await waitFor(() => {
+      expect(timelineRequests.at(-1)?.from).toBeNull();
+      expect(timelineRequests.at(-1)?.offset).toBe('0');
+    });
+  });
+
+  it('renders Timeline error and empty states with recovery actions', async () => {
+    let shouldFail = true;
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/timeline`, () => {
+        if (shouldFail) {
+          return HttpResponse.json({ error: 'timeline_unavailable' }, { status: 500 });
+        }
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          items: [],
+          total: 0,
+          limit: 25,
+          offset: 0,
+          has_more: false,
+        } satisfies PipelineTimelineResponse);
+      }),
+    );
+
+    renderPanel();
+    fireEvent.click(await screen.findByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`));
+
+    const errorBanner = await screen.findByTestId(`pipeline-timeline-error-${PIPELINE_ID}`);
+    expect(errorBanner).toBeInTheDocument();
+
+    shouldFail = false;
+    fireEvent.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+
+    const emptyState = await screen.findByTestId(`pipeline-timeline-empty-${PIPELINE_ID}`);
+    expect(within(emptyState).getByText('No matching timeline events')).toBeInTheDocument();
+    expect(within(emptyState).getByRole('button', { name: 'Show all events' })).toBeInTheDocument();
+  });
+
   it('renders per-table Clear button when onClearTable is provided and disables with role tooltip when unauthorized', async () => {
     server.use(
       http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
@@ -447,9 +637,9 @@ describe('PipelineSyncStatusPanel', () => {
       within(warningBanner).getByText('Server temporarily unavailable (503).'),
     ).toBeInTheDocument();
 
-    // Verify warning banner is rendered directly after statusStrip inside the panel.
+    // Verify warning banner is rendered directly after panelHeader (statusStrip) inside the panel.
     const statusStrip = screen.getByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
-    expect(statusStrip.nextElementSibling).toBe(warningBanner);
+    expect(statusStrip.parentElement?.nextElementSibling?.firstElementChild).toBe(warningBanner);
     expect(panel).toContainElement(statusStrip);
     expect(panel).toContainElement(warningBanner);
 
@@ -561,7 +751,7 @@ describe('PipelineSyncStatusPanel', () => {
       `pipeline-sync-summary-refresh-error-${PIPELINE_ID}`,
     );
     const statusStrip = screen.getByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
-    expect(statusStrip.nextElementSibling).toBe(warningBanner);
+    expect(statusStrip.parentElement?.nextElementSibling).toBe(warningBanner);
     expect(emptyPanel).toContainElement(warningBanner);
     expect(screen.getByText('No sync history yet')).toBeInTheDocument();
     expect(
@@ -577,5 +767,200 @@ describe('PipelineSyncStatusPanel', () => {
     });
     expect(screen.getByText('No sync history yet')).toBeInTheDocument();
     expect(fetchCount).toBe(3);
+  });
+
+  it('isolates 1-second clock ticks to UpdatedAgoBadge, steps down to 60s cadence after 1 minute, and resumes 1s ticks on manual refresh', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(new Date('2026-12-20T10:01:00.000Z'));
+
+    const idleSummary: PipelineSyncSummaryResponse = {
+      ...PARTIAL_SYNC_SUMMARY,
+      runs: [{ ...PARTIAL_SYNC_SUMMARY.runs[0]!, status: 'committed' }],
+    };
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(idleSummary),
+      ),
+    );
+
+    const renderCounts = {
+      badge: 0,
+      streams: 0,
+      rows: 0,
+      tables: 0,
+    };
+    const onSectionRender: ProfilerOnRenderCallback = (id) => {
+      if (id === 'updated-ago-badge') renderCounts.badge += 1;
+      else if (id === 'streams-status-chart') renderCounts.streams += 1;
+      else if (id === 'rows-loaded-chart') renderCounts.rows += 1;
+      else if (id === 'table-freshness-section') renderCounts.tables += 1;
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PipelineSyncStatusPanelProfilerProvider value={onSectionRender}>
+          <PipelineSyncStatusPanel
+            pipelineId={PIPELINE_ID}
+            pipelineName="clinical-warehouse-sync"
+            selectedRunId={null}
+            onSelectRun={vi.fn()}
+          />
+        </PipelineSyncStatusPanelProfilerProvider>
+      </QueryClientProvider>,
+    );
+
+    const statusStrip = await screen.findByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
+    expect(within(statusStrip).getByText('0s ago')).toBeInTheDocument();
+
+    const baselineCounts = { ...renderCounts };
+    expect(baselineCounts.badge).toBeGreaterThanOrEqual(1);
+    expect(baselineCounts.streams).toBeGreaterThanOrEqual(1);
+    expect(baselineCounts.rows).toBeGreaterThanOrEqual(1);
+    expect(baselineCounts.tables).toBeGreaterThanOrEqual(1);
+
+    // 5 one-second ticks advance Updated 0s ago -> 5s ago without re-rendering charts or table rows.
+    for (let tick = 1; tick <= 5; tick += 1) {
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      expect(within(statusStrip).getByText(`${tick}s ago`)).toBeInTheDocument();
+    }
+
+    expect(renderCounts.badge).toBe(baselineCounts.badge + 5);
+    expect(renderCounts.streams).toBe(baselineCounts.streams);
+    expect(renderCounts.rows).toBe(baselineCounts.rows);
+    expect(renderCounts.tables).toBe(baselineCounts.tables);
+
+    // Advance past 60 seconds -> displays 1m ago and switches to 60-second cadence.
+    act(() => {
+      vi.advanceTimersByTime(55_000);
+    });
+
+    expect(within(statusStrip).getByText('1m ago')).toBeInTheDocument();
+    expect(renderCounts.streams).toBe(baselineCounts.streams);
+    expect(renderCounts.rows).toBe(baselineCounts.rows);
+    expect(renderCounts.tables).toBe(baselineCounts.tables);
+
+    const atOneMinuteBadgeRenders = renderCounts.badge;
+
+    // Advancing 30 seconds after crossing 1 minute produces 0 re-renders (1-second ticks stopped).
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(renderCounts.badge).toBe(atOneMinuteBadgeRenders);
+    expect(within(statusStrip).getByText('1m ago')).toBeInTheDocument();
+
+    // Advancing another 30 seconds hits the 60-second tick and updates to 2m ago.
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(renderCounts.badge).toBe(atOneMinuteBadgeRenders + 1);
+    expect(within(statusStrip).getByText('2m ago')).toBeInTheDocument();
+
+    // Manual refresh refetches at a new timestamp and switches back to 1-second cadence.
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    const refreshBtn = screen.getByTestId(`pipeline-sync-summary-refresh-${PIPELINE_ID}`);
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(within(statusStrip).getByText('0s ago')).toBeInTheDocument();
+    });
+
+    const postRefreshBadgeRenders = renderCounts.badge;
+    for (let tick = 1; tick <= 2; tick += 1) {
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      expect(within(statusStrip).getByText(`${tick}s ago`)).toBeInTheDocument();
+    }
+    expect(renderCounts.badge).toBe(postRefreshBadgeRenders + 2);
+  });
+
+  it('isolates chart hover, focus, and bar selection so sibling charts and table freshness do not re-render', async () => {
+    const idleSummary: PipelineSyncSummaryResponse = {
+      ...PARTIAL_SYNC_SUMMARY,
+      runs: [{ ...PARTIAL_SYNC_SUMMARY.runs[0]!, status: 'committed' }],
+    };
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(idleSummary),
+      ),
+    );
+
+    const renderCounts = {
+      badge: 0,
+      streams: 0,
+      rows: 0,
+      tables: 0,
+    };
+    const onSectionRender: ProfilerOnRenderCallback = (id) => {
+      if (id === 'updated-ago-badge') renderCounts.badge += 1;
+      else if (id === 'streams-status-chart') renderCounts.streams += 1;
+      else if (id === 'rows-loaded-chart') renderCounts.rows += 1;
+      else if (id === 'table-freshness-section') renderCounts.tables += 1;
+    };
+
+    const onSelectRun = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <PipelineSyncStatusPanelProfilerProvider value={onSectionRender}>
+          <PipelineSyncStatusPanel
+            pipelineId={PIPELINE_ID}
+            pipelineName="clinical-warehouse-sync"
+            selectedRunId={null}
+            onSelectRun={onSelectRun}
+          />
+        </PipelineSyncStatusPanelProfilerProvider>
+      </QueryClientProvider>,
+    );
+
+    const streamsBar = await screen.findByTestId(`streams-bar-${RUN_ID}`);
+    const rowsBar = screen.getByTestId(`rows-bar-${RUN_ID}`);
+
+    const afterMount = { ...renderCounts };
+
+    // Hovering a streams bar updates only StreamsStatusChart.
+    fireEvent.mouseEnter(streamsBar);
+    expect(screen.getByTestId(`streams-chart-tooltip-${PIPELINE_ID}`)).toBeInTheDocument();
+    expect(renderCounts.streams).toBe(afterMount.streams + 1);
+    expect(renderCounts.rows).toBe(afterMount.rows);
+    expect(renderCounts.tables).toBe(afterMount.tables);
+    expect(renderCounts.badge).toBe(afterMount.badge);
+
+    // Focusing a rows bar updates only RowsLoadedChart.
+    fireEvent.focus(rowsBar);
+    expect(screen.getByTestId(`rows-chart-tooltip-${PIPELINE_ID}`)).toBeInTheDocument();
+    expect(renderCounts.rows).toBe(afterMount.rows + 1);
+    expect(renderCounts.streams).toBe(afterMount.streams + 1);
+    expect(renderCounts.tables).toBe(afterMount.tables);
+    expect(renderCounts.badge).toBe(afterMount.badge);
+
+    // Updating selectedRunId re-renders the charts without reconciling TableFreshnessSection or UpdatedAgoBadge.
+    const beforeSelect = { ...renderCounts };
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <PipelineSyncStatusPanelProfilerProvider value={onSectionRender}>
+          <PipelineSyncStatusPanel
+            pipelineId={PIPELINE_ID}
+            pipelineName="clinical-warehouse-sync"
+            selectedRunId={RUN_ID}
+            onSelectRun={onSelectRun}
+          />
+        </PipelineSyncStatusPanelProfilerProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(renderCounts.streams).toBe(beforeSelect.streams + 1);
+    expect(renderCounts.rows).toBe(beforeSelect.rows + 1);
+    expect(renderCounts.tables).toBe(beforeSelect.tables);
+    expect(renderCounts.badge).toBe(beforeSelect.badge);
   });
 });

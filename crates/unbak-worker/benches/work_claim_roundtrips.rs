@@ -7,7 +7,7 @@
 //!   and `POST /api/worker/partitions/{id}/complete`).
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

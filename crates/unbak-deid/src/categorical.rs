@@ -391,7 +391,6 @@ fn uniform_u64_from_seed(seed: &[u8; 32], total_weight: u64) -> u64 {
 /// Returns [`DeidError::UnsupportedType`] for non-UTF-8 columns, [`DeidError::LengthMismatch`] if
 /// `entity_keys` length mismatches `array.len()`, or [`DeidError::RngFailed`] if the OS CSPRNG
 /// fails in unkeyed mode.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn categorical_array_with_profile(
     column: &str,
     array: &dyn Array,
@@ -459,7 +458,6 @@ pub(crate) fn categorical_array_with_profile(
 /// Returns [`DeidError::UnsupportedType`] for non-UTF-8 columns, [`DeidError::LengthMismatch`] if
 /// `entity_keys` length mismatches `array.len()`, or [`DeidError::RngFailed`] if the OS CSPRNG
 /// fails in unkeyed mode.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn custom_categorical_array_with_table(
     column: &str,
     array: &dyn Array,
@@ -570,7 +568,7 @@ pub fn custom_categorical_array(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn resample_string_array<'a, O, F>(
     column: &str,
     operation: &'static str,
@@ -704,7 +702,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn two_pass_categorical_preserves_frequencies_nulls_and_consistency() {
         let table_id = TableId::new("dbo", "Patients");
         let meta = TableMeta {

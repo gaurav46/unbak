@@ -1,7 +1,7 @@
 //! Integration tests and before/after memory & latency regression checks for streaming
 //! `PostgresSource::read` inside `WorkerRunner::execute_partition` under a tight `ByteBudget`.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::expect_used)]
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};

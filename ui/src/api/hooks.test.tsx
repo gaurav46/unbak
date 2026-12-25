@@ -28,8 +28,10 @@ import {
   useBulkResolveSchemaChanges,
   useCatalog,
   useClearPipeline,
+  useClonePipeline,
   useCreateConnection,
   useCreateKey,
+  useCreatePipeline,
   useCreatePolicy,
   useCreatePolicyVersion,
   useDeleteConnection,
@@ -49,6 +51,7 @@ import {
   useRun,
   useRunLogs,
   useSeedSampleDataset,
+  useSiblingPolicyTables,
   useStartRun,
   useSubmitPolicyVersion,
   useTestNotificationChannelDraft,
@@ -60,6 +63,7 @@ import {
 import * as privacySummaryLib from '../lib/privacySummary';
 import type {
   CatalogResponse,
+  Pipeline,
   PolicyPrivacySummaryRequest,
   PolicyPrivacySummaryResponse,
 } from './types';
@@ -1595,6 +1599,7 @@ describe('usePolicyPrivacySummary', () => {
       tables: [],
       columns: [],
       recommendation_groups: [],
+      similar_column_groups: [],
     };
   }
 
@@ -2678,5 +2683,297 @@ describe('useClearPipeline', () => {
         body: { selected_tables: ['dbo.DoesNotExist'] },
       }),
     ).rejects.toThrow(/unknown table in selected_tables/i);
+  });
+});
+
+describe('useSiblingPolicyTables', () => {
+  function makePipe(
+    overrides: Partial<Pipeline> &
+      Pick<Pipeline, 'id' | 'sink_id' | 'policy_id' | 'policy_version'>,
+  ): Pipeline {
+    return {
+      name: `pipe-${overrides.id}`,
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      target_mode: 'raw',
+      drift_policy: 'warn',
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: null,
+      pre_run_freshness_check_enabled: true,
+      pre_run_freshness_limit_secs: 900,
+      pending_freshness_discovery_job_id: null,
+      pending_freshness_scheduled_for: null,
+      pending_freshness_snapshot_at: null,
+      schedule_cron: null,
+      schedule_timezone: null,
+      schedule_enabled: false,
+      next_run_at: null,
+      last_scheduled_at: null,
+      consecutive_failures: 0,
+      first_failure_at: null,
+      failure_warning_sent_at: null,
+      auto_disabled_at: null,
+      auto_disable_reason: null,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      post_job_scripts: [],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-12-01T00:00:00Z',
+      tags: [],
+      ...overrides,
+    };
+  }
+
+  it('issues one sink projection request, filters excludePipelineId in memory on shared cache, and keeps policyTablesByKey and refetchFailed stable across re-renders', async () => {
+    const sinkId = '00000000-0000-4000-8003-000000000777';
+    const pol1 = '00000000-0000-4000-8007-000000000101';
+    const pol2 = '00000000-0000-4000-8007-000000000102';
+    const pipe1 = makePipe({ id: 'pipe-1', sink_id: sinkId, policy_id: pol1, policy_version: 1 });
+    const pipe2 = makePipe({ id: 'pipe-2', sink_id: sinkId, policy_id: pol2, policy_version: 2 });
+    const pipe3 = makePipe({ id: 'pipe-3', sink_id: sinkId, policy_id: pol1, policy_version: 1 });
+
+    let sinkProjectionCalls = 0;
+    let exportCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/sinks/${sinkId}/policy-tables`, () => {
+        sinkProjectionCalls += 1;
+        return HttpResponse.json([
+          {
+            policy_id: pol1,
+            policy_version: 1,
+            state: 'approved',
+            tables: [{ schema_name: 'dbo', table_name: 'Patients' }],
+          },
+          {
+            policy_id: pol2,
+            policy_version: 2,
+            state: 'approved',
+            tables: [{ schema_name: 'billing', table_name: 'Claims' }],
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/policies/:id/export`, () => {
+        exportCalls += 1;
+        return HttpResponse.json({ error: 'should not be called' }, { status: 500 });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result, rerender } = renderHook(
+      ({
+        pipelines,
+        excludePipelineId,
+      }: {
+        pipelines: readonly Pipeline[];
+        excludePipelineId?: string;
+      }) =>
+        useSiblingPolicyTables(
+          sinkId,
+          pipelines,
+          excludePipelineId ? { excludePipelineId } : undefined,
+        ),
+      {
+        wrapper,
+        initialProps: {
+          pipelines: [pipe1, pipe2, pipe3] as readonly Pipeline[],
+          excludePipelineId: undefined as string | undefined,
+        },
+      },
+    );
+
+    await waitFor(() => {
+      expect(result.current.policyTablesByKey.size).toBe(2);
+    });
+    expect(sinkProjectionCalls).toBe(1);
+    expect(exportCalls).toBe(0);
+    expect(result.current.policyTablesByKey.get(`${pol1}:1`)).toEqual([
+      { schema_name: 'dbo', table_name: 'Patients' },
+    ]);
+    expect(result.current.policyTablesByKey.get(`${pol2}:2`)).toEqual([
+      { schema_name: 'billing', table_name: 'Claims' },
+    ]);
+
+    const firstMap = result.current.policyTablesByKey;
+    const firstRefetch = result.current.refetchFailed;
+
+    // Re-render with a fresh array instance containing the same sibling policy keys -> zero new allocations.
+    rerender({ pipelines: [pipe1, pipe2, pipe3], excludePipelineId: undefined });
+    expect(result.current.policyTablesByKey).toBe(firstMap);
+    expect(result.current.refetchFailed).toBe(firstRefetch);
+    expect(sinkProjectionCalls).toBe(1);
+
+    // Exclude pipe2 (the only pipeline on pol2:2) -> filtered in memory using the SAME cached sink query.
+    rerender({ pipelines: [pipe1, pipe2, pipe3], excludePipelineId: 'pipe-2' });
+    expect(result.current.policyTablesByKey.size).toBe(1);
+    expect(result.current.policyTablesByKey.has(`${pol1}:1`)).toBe(true);
+    expect(result.current.policyTablesByKey.has(`${pol2}:2`)).toBe(false);
+    expect(sinkProjectionCalls).toBe(1);
+  });
+
+  it('retries the single sink projection query via refetchFailed after a transient error', async () => {
+    const sinkId = '00000000-0000-4000-8003-000000000778';
+    const pol1 = '00000000-0000-4000-8007-000000000201';
+    const pipe1 = makePipe({
+      id: 'pipe-err-1',
+      sink_id: sinkId,
+      policy_id: pol1,
+      policy_version: 1,
+    });
+    let shouldFail = true;
+    let calls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/sinks/${sinkId}/policy-tables`, () => {
+        calls += 1;
+        if (shouldFail) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'transient error' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            policy_id: pol1,
+            policy_version: 1,
+            state: 'approved',
+            tables: [{ schema_name: 'dbo', table_name: 'Orders' }],
+          },
+        ]);
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+
+    const { result } = renderHook(() => useSiblingPolicyTables(sinkId, [pipe1]), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.hasError).toBe(true);
+    });
+    expect(calls).toBe(1);
+    expect(result.current.policyTablesByKey.size).toBe(0);
+
+    shouldFail = false;
+    await act(async () => {
+      await result.current.refetchFailed();
+    });
+
+    await waitFor(() => {
+      expect(result.current.hasError).toBe(false);
+      expect(result.current.policyTablesByKey.get(`${pol1}:1`)).toEqual([
+        { schema_name: 'dbo', table_name: 'Orders' },
+      ]);
+    });
+    expect(calls).toBe(2);
+  });
+
+  it('invalidates [sinks, sinkId, policy-tables] on pipeline create, clone, update, and delete mutations', async () => {
+    const sinkId = '00000000-0000-4000-8003-000000000779';
+    const pol1 = '00000000-0000-4000-8007-000000000301';
+    const createdPipe = makePipe({
+      id: 'pipe-created',
+      sink_id: sinkId,
+      policy_id: pol1,
+      policy_version: 1,
+    });
+    const clonedPipe = makePipe({
+      id: 'pipe-cloned',
+      sink_id: sinkId,
+      policy_id: pol1,
+      policy_version: 1,
+    });
+
+    server.use(
+      http.post(`${API_BASE}/pipelines`, () => HttpResponse.json(createdPipe, { status: 201 })),
+      http.post(`${API_BASE}/pipelines/pipe-created/clone`, () =>
+        HttpResponse.json(clonedPipe, { status: 201 }),
+      ),
+      http.patch(`${API_BASE}/pipelines/pipe-created`, () => HttpResponse.json(createdPipe)),
+      http.delete(`${API_BASE}/pipelines/pipe-created`, () =>
+        HttpResponse.json({ pipeline_id: 'pipe-created', deleted: true }),
+      ),
+    );
+
+    const makeSeeded = () => {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      qc.setQueryData(['sinks', sinkId, 'policy-tables'], []);
+      return qc;
+    };
+
+    // Create
+    {
+      const qc = makeSeeded();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useCreatePipeline(), { wrapper });
+      await result.current.mutateAsync({
+        name: 'pipe-created',
+        connection_id: '00000000-0000-4000-8002-000000000001',
+        sink_id: sinkId,
+        policy_id: pol1,
+        policy_version: 1,
+        target_mode: 'raw',
+      });
+      expect(qc.getQueryState(['sinks', sinkId, 'policy-tables'])?.isInvalidated).toBe(true);
+    }
+
+    // Clone
+    {
+      const qc = makeSeeded();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useClonePipeline(), { wrapper });
+      await result.current.mutateAsync({
+        sourcePipelineId: 'pipe-created',
+        body: { name: 'pipe-cloned' },
+      });
+      expect(qc.getQueryState(['sinks', sinkId, 'policy-tables'])?.isInvalidated).toBe(true);
+    }
+
+    // Update
+    {
+      const qc = makeSeeded();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useUpdatePipeline(), { wrapper });
+      await result.current.mutateAsync({
+        pipelineId: 'pipe-created',
+        body: { policy_version: 2 },
+      });
+      expect(qc.getQueryState(['sinks', sinkId, 'policy-tables'])?.isInvalidated).toBe(true);
+    }
+
+    // Delete
+    {
+      const qc = makeSeeded();
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useDeletePipeline(), { wrapper });
+      await result.current.mutateAsync('pipe-created');
+      expect(qc.getQueryState(['sinks', sinkId, 'policy-tables'])?.isInvalidated).toBe(true);
+    }
   });
 });

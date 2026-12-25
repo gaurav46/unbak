@@ -3855,7 +3855,7 @@ async fn probe_azure_iceberg_warehouse_write(
 // Minimal AWS SigV4 Signer (pure Rust, zero OpenSSL)
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn sign_aws_sigv4(
     method: &str,
     host: &str,
@@ -4015,7 +4015,6 @@ fn sanitize_reqwest_error(err: reqwest::Error) -> String {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use async_trait::async_trait;
     use serde_json::json;

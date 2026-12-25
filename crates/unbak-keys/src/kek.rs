@@ -149,7 +149,7 @@ impl FileKekProvider {
     /// [`KeyError::InvalidKeyFile`], or [`KeyError::Io`].
     pub fn from_env() -> Result<Self> {
         // ADR 0008 designates `UNBAK_KEK_FILE` as the mounted secret file path (never the raw key).
-        #[allow(clippy::disallowed_methods)]
+        #[expect(clippy::disallowed_methods)]
         let path = env::var(UNBAK_KEK_FILE_ENV).map_err(|_| KeyError::MissingEnvVar {
             var: UNBAK_KEK_FILE_ENV,
         })?;

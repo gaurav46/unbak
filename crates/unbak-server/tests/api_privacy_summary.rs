@@ -8,7 +8,7 @@
 //!   receiving any raw or masked sample values
 //! - Unauthenticated callers are rejected with HTTP 401 and unknown policies with HTTP 404
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -1006,4 +1006,178 @@ async fn wide_catalog_privacy_summary_offloads_compute_and_supports_concurrent_w
     let parsed_r2: PolicyPrivacySummaryResponse = serde_json::from_value(r2.1).expect("r2");
     assert_eq!(parsed_r1, summary);
     assert_eq!(parsed_r2, summary);
+}
+
+#[tokio::test]
+async fn privacy_summary_returns_cross_table_similar_column_groups_without_raw_values() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let admin_tok = create_and_login(&app, &store, "sim_admin", vec![Role::Admin]).await;
+
+    let (st, conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "sim-source",
+            "kind": "postgres",
+            "config": { "host": "db.example.com", "port": 5432, "database": "synth" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, sink) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "sim-sink",
+            "kind": "clickhouse",
+            "config": { "url": "https://ch.example.com:8443", "database": "synth" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let col_email = Uuid::new_v4();
+    let col_contact_mail = Uuid::new_v4();
+    let col_dob = Uuid::new_v4();
+    let col_birth_date = Uuid::new_v4();
+
+    let snapshot = store
+        .register_snapshot(
+            conn_id,
+            "snap-sim-v1".to_owned(),
+            None,
+            None,
+            vec![
+                CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "public".to_owned(),
+                    table_name: "patients".to_owned(),
+                    primary_key: vec![],
+                    estimated_rows: Some(100),
+                    estimated_bytes: Some(4096),
+                    columns: vec![
+                        CatalogColumnDto {
+                            id: col_email,
+                            ordinal: 0,
+                            name: "email".to_owned(),
+                            native_type: "varchar(255)".to_owned(),
+                            logical_type: "utf8".to_owned(),
+                            nullable: true,
+                            is_primary_key: false,
+                            unsupported_reason: None,
+                            classification_label: Some("pii".to_owned()),
+                            description: None,
+                        },
+                        CatalogColumnDto {
+                            id: col_dob,
+                            ordinal: 1,
+                            name: "dob".to_owned(),
+                            native_type: "date".to_owned(),
+                            logical_type: "date32".to_owned(),
+                            nullable: true,
+                            is_primary_key: false,
+                            unsupported_reason: None,
+                            classification_label: Some("phi.quasi".to_owned()),
+                            description: None,
+                        },
+                    ],
+                    foreign_keys: vec![],
+                    description: None,
+                },
+                CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "public".to_owned(),
+                    table_name: "contacts".to_owned(),
+                    primary_key: vec![],
+                    estimated_rows: Some(80),
+                    estimated_bytes: Some(2048),
+                    columns: vec![CatalogColumnDto {
+                        id: col_contact_mail,
+                        ordinal: 0,
+                        name: "contact_mail".to_owned(),
+                        native_type: "varchar(255)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: true,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: Some("pii".to_owned()),
+                        description: None,
+                    }],
+                    foreign_keys: vec![],
+                    description: None,
+                },
+                CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "public".to_owned(),
+                    table_name: "claims".to_owned(),
+                    primary_key: vec![],
+                    estimated_rows: Some(60),
+                    estimated_bytes: Some(2048),
+                    columns: vec![CatalogColumnDto {
+                        id: col_birth_date,
+                        ordinal: 0,
+                        name: "birth_date".to_owned(),
+                        native_type: "date".to_owned(),
+                        logical_type: "date32".to_owned(),
+                        nullable: true,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: Some("phi.quasi".to_owned()),
+                        description: None,
+                    }],
+                    foreign_keys: vec![],
+                    description: None,
+                },
+            ],
+        )
+        .await
+        .expect("register snapshot");
+
+    let (st, policy) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "sim-policy",
+            "description": "Tests cross-table similar column groups",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let policy_id: Uuid = serde_json::from_value(policy["id"].clone()).expect("policy id");
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/privacy-summary"),
+        Some(&admin_tok),
+        Some(json!({ "snapshot_id": snapshot.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "privacy summary failed: {body}");
+    let summary: PolicyPrivacySummaryResponse =
+        serde_json::from_value(body).expect("parse privacy summary");
+
+    assert_eq!(summary.similar_column_groups.len(), 2);
+    assert!(summary.similar_column_groups.iter().any(|g| {
+        let names: Vec<&str> = g.members.iter().map(|m| m.column_name.as_str()).collect();
+        names == vec!["contact_mail", "email"]
+    }));
+    assert!(summary.similar_column_groups.iter().any(|g| {
+        let names: Vec<&str> = g.members.iter().map(|m| m.column_name.as_str()).collect();
+        names == vec!["birth_date", "dob"]
+    }));
 }

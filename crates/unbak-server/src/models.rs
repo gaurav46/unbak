@@ -1796,6 +1796,29 @@ pub struct DeleteSinkResponse {
     pub deleted: bool,
 }
 
+/// Lightweight source table reference (`schema_name` and `table_name` only).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyTableRef {
+    /// Source schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+}
+
+/// Compact projection of a policy version's table list for pipelines targeting a sink,
+/// returned by `GET /api/sinks/{id}/policy-tables`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SinkPolicyTablesEntry {
+    /// Policy identifier.
+    pub policy_id: Uuid,
+    /// Bound policy version number.
+    pub policy_version: u32,
+    /// Lifecycle state of the bound policy version.
+    pub state: PolicyVersionState,
+    /// Source tables selected by this policy version (schema and table names only).
+    pub tables: Vec<PolicyTableRef>,
+}
+
 /// Request body for `POST /api/connections/test`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestConnectionRequest {
@@ -3854,6 +3877,48 @@ pub struct ColumnPrivacyStatus {
     pub policy_comment: Option<String>,
 }
 
+/// A single column belonging to a server-computed cross-table similarity group.
+///
+/// Never contains raw or unmasked sample cell values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SimilarColumnMember {
+    /// Source schema name (for example `"dbo"` or `"public"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Schema-qualified table reference (`"schema.table"`).
+    pub table_ref: String,
+    /// Column name.
+    pub column_name: String,
+    /// Canonical `unbak-types` logical type string.
+    pub logical_type: String,
+    /// Whether the column's table is currently included in the policy allow-list.
+    pub table_included: bool,
+    /// Effective sensitivity classification label, if classified.
+    pub label: Option<ClassificationLabel>,
+    /// Current active policy action (`None` if table is excluded or column rule is missing).
+    pub current_action: Option<ColumnAction>,
+    /// Winning detector or profiler identifier when backed by a classification suggestion.
+    pub detector: Option<String>,
+    /// Deterministic pairwise similarity score in `[0.0, 1.0]` relative to other cross-table members.
+    pub similarity_score: f64,
+    /// Short deterministic reason tokens explaining why this column matched the group.
+    pub match_reasons: Vec<String>,
+}
+
+/// Deterministic cross-table group of similar columns computed from catalog and detector metadata.
+///
+/// Never contains raw or unmasked sample cell values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SimilarColumnGroup {
+    /// Stable deterministic group identifier derived from sorted member references.
+    pub group_id: String,
+    /// Short human-readable summary explaining why the group's columns matched.
+    pub match_reason: String,
+    /// Ordered member column references sorted deterministically by `(table_ref, column_name)`.
+    pub members: Vec<SimilarColumnMember>,
+}
+
 /// Policy-wide Privacy Hub coverage summary and grouped rule recommendations returned by
 /// `POST /api/policies/{id}/privacy-summary`.
 ///
@@ -3888,6 +3953,9 @@ pub struct PolicyPrivacySummaryResponse {
     pub recommendation_groups: Vec<SensitivityRecommendationGroup>,
     /// Total count of recommended column rules across all groups.
     pub total_recommendations: u32,
+    /// Deterministic cross-table similar column groups computed from metadata and detector signals.
+    #[serde(default)]
+    pub similar_column_groups: Vec<SimilarColumnGroup>,
 }
 
 /// Provenance of a subset volume estimate.
@@ -4935,6 +5003,42 @@ pub struct PartitionWriteManifest {
     pub artifact_ids: Vec<String>,
 }
 
+/// Maximum number of per-attempt execution intervals retained on a [`RunPartition`].
+pub const MAX_PARTITION_ATTEMPT_HISTORY: usize = 32;
+
+/// Execution outcome of a single partition lease attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartitionAttemptOutcome {
+    /// Attempt is currently leased by a worker.
+    Running,
+    /// Attempt completed and persisted its write manifest.
+    Completed,
+    /// Attempt failed with a retryable or terminal error.
+    Failed,
+    /// Attempt lease expired before completion and was reclaimed by another worker.
+    LeaseExpired,
+}
+
+/// Bounded per-attempt execution interval recorded on a [`RunPartition`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PartitionAttemptInterval {
+    /// 1-based attempt number.
+    pub attempt: u32,
+    /// Worker identifier that leased this attempt.
+    pub worker_id: String,
+    /// UTC timestamp when the worker leased this attempt.
+    pub started_at: Timestamp,
+    /// UTC timestamp when this attempt completed, failed, or expired (`None` while running).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<Timestamp>,
+    /// Current or final outcome of this attempt.
+    pub outcome: PartitionAttemptOutcome,
+    /// Optional value-free error classification (`"data"`, `"transient"`, `"bug"`, `"aborted"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_kind: Option<String>,
+}
+
 /// Single leaseable partition row in the distributed queue (ADR 0010).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunPartition {
@@ -4977,6 +5081,12 @@ pub struct RunPartition {
     /// UTC timestamp when this partition completed or permanently failed.
     #[serde(default)]
     pub finished_at: Option<Timestamp>,
+    /// Zero-based topological execution wave index planned for this partition's table.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wave_index: Option<u32>,
+    /// Bounded history of per-attempt lease intervals recorded for this partition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempt_history: Vec<PartitionAttemptInterval>,
 }
 
 /// Resolved destination namespace and table name snapshotted at run start.
@@ -5028,6 +5138,18 @@ pub struct Run {
     pub started_at: Timestamp,
     /// Run completion timestamp.
     pub finished_at: Option<Timestamp>,
+    /// UTC timestamp when sink commit started (recorded during commit or post-job transition).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_started_at: Option<Timestamp>,
+    /// UTC timestamp when sink data commit completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit_finished_at: Option<Timestamp>,
+    /// UTC timestamp when post-job SQL script execution started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_job_started_at: Option<Timestamp>,
+    /// Ordered topological table execution waves (`wave_order[wave_index]` lists qualified `schema.table` names).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub wave_order: Vec<Vec<String>>,
     /// Total number of partitions planned for this run.
     #[serde(default)]
     pub partitions_total: u32,
@@ -5161,6 +5283,93 @@ pub struct PipelineSyncSummaryResponse {
     pub runs: Vec<PipelineSyncRunPoint>,
     /// Deduplicated per-table freshness entries sorted by `(table_schema, table_name)`.
     pub tables: Vec<PipelineTableFreshness>,
+}
+
+/// High-level event category for entries returned by `GET /api/pipelines/{id}/timeline`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineTimelineCategory {
+    /// Pipeline execution run lifecycle events.
+    Run,
+    /// Pipeline configuration, schedule, and post-job script updates.
+    ConfigSchedule,
+    /// Automatic schedule pause events triggered by consecutive failure thresholds.
+    AutoPause,
+    /// Policy-scoped schema drift detections and draft policy applications.
+    SchemaChange,
+}
+
+impl PipelineTimelineCategory {
+    /// Canonical lowercase snake_case wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::ConfigSchedule => "config_schedule",
+            Self::AutoPause => "auto_pause",
+            Self::SchemaChange => "schema_change",
+        }
+    }
+
+    /// Parse a category token from a query parameter.
+    #[must_use]
+    pub fn parse_query_token(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "run" => Some(Self::Run),
+            "config_schedule" => Some(Self::ConfigSchedule),
+            "auto_pause" => Some(Self::AutoPause),
+            "schema_change" => Some(Self::SchemaChange),
+            _ => None,
+        }
+    }
+}
+
+/// Sanitized, pipeline-scoped timeline entry returned by `GET /api/pipelines/{id}/timeline`.
+///
+/// Omits raw audit hash-chain fields (`prev_hash`, `entry_hash`, `pqc_signature_b64`) and any
+/// internal secrets or raw data samples.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineTimelineItem {
+    /// Stable deterministic entry identifier (for example `audit:<uuid>`, `run:<uuid>`, or `schema_change:<uuid>`).
+    pub id: String,
+    /// UTC timestamp when the event occurred.
+    pub occurred_at: Timestamp,
+    /// Normalized timeline category.
+    pub category: PipelineTimelineCategory,
+    /// Specific action identifier (for example `run.commit`, `pipeline.schedule.update`, `pipeline.schedule.auto_disabled`, `schema_change.detected`).
+    pub action: String,
+    /// Human-readable, metadata-only summary of the event.
+    pub summary: String,
+    /// Actor display label (username or `"System"`).
+    pub actor_display: String,
+    /// Optional primary actor role label (for example `"operator"`, `"admin"`, `"system:scheduler"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_role: Option<String>,
+    /// Associated run UUID when this entry relates to a pipeline run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<Uuid>,
+    /// Associated schema change UUID when this entry relates to a schema change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_change_id: Option<Uuid>,
+    /// Safe, sanitized summary metadata for UI rendering.
+    pub metadata: serde_json::Value,
+}
+
+/// Paginated response returned by `GET /api/pipelines/{id}/timeline`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineTimelineResponse {
+    /// Owning pipeline UUID.
+    pub pipeline_id: Uuid,
+    /// Matching timeline entries for the requested page, ordered newest first (`occurred_at DESC, id DESC`).
+    pub items: Vec<PipelineTimelineItem>,
+    /// Total number of matching timeline entries prior to pagination.
+    pub total: u64,
+    /// Effective page size limit applied to this response (`1..=100`).
+    pub limit: u64,
+    /// Zero-based starting offset applied to this response.
+    pub offset: u64,
+    /// Whether additional matching entries exist beyond `offset + items.len()`.
+    pub has_more: bool,
 }
 
 /// Request body for `POST /api/pipelines/{id}/runs`.
@@ -6833,5 +7042,90 @@ mod tests {
             serde_json::from_str(r#"{"reason":"quarterly"}"#).expect("rotate pqc req");
         assert!(rot_req.rotate_kem);
         assert!(rot_req.rotate_signing);
+    }
+
+    #[test]
+    fn run_and_partition_timeline_fields_are_backwards_compatible() {
+        let now = Timestamp::now();
+        let run_id = Uuid::new_v4();
+        let part_id = Uuid::new_v4();
+        let pvid = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+
+        // Historical JSON lacking commit timestamps, wave_order, wave_index, and attempt_history.
+        let legacy_json = serde_json::json!({
+            "id": run_id,
+            "pipeline_id": null,
+            "snapshot_id": null,
+            "policy_version_id": pvid,
+            "status": "committed",
+            "read_mode": "selective",
+            "stage_id": "stage_legacy",
+            "commit_id": "commit_legacy",
+            "key_versions": {},
+            "rows_in": 100,
+            "rows_out": 100,
+            "bytes_written": 2048,
+            "triggered_by": actor_id,
+            "started_at": now,
+            "finished_at": now,
+            "partitions": [{
+                "id": part_id,
+                "run_id": run_id,
+                "partition_id": "p0",
+                "table_schema": "dbo",
+                "table_name": "patients",
+                "spec": {},
+                "status": "completed",
+                "lease_owner": null,
+                "lease_expires_at": null,
+                "attempts": 1,
+                "max_attempts": 3,
+                "checkpoint": null,
+                "write_manifest": null,
+                "error_kind": null,
+                "error_detail": null
+            }]
+        });
+
+        let parsed: Run =
+            serde_json::from_value(legacy_json).expect("legacy Run JSON must deserialize cleanly");
+        assert!(parsed.commit_started_at.is_none());
+        assert!(parsed.commit_finished_at.is_none());
+        assert!(parsed.post_job_started_at.is_none());
+        assert!(parsed.wave_order.is_empty());
+        assert_eq!(parsed.partitions.len(), 1);
+        assert!(parsed.partitions[0].wave_index.is_none());
+        assert!(parsed.partitions[0].attempt_history.is_empty());
+
+        // Serializing populated timeline fields round-trips accurately.
+        let mut instrumented = parsed;
+        instrumented.commit_started_at = Some(now);
+        instrumented.commit_finished_at = Some(now);
+        instrumented.post_job_started_at = Some(now);
+        instrumented.wave_order = vec![
+            vec!["dbo.patients".to_owned()],
+            vec!["dbo.encounters".to_owned()],
+        ];
+        instrumented.partitions[0].wave_index = Some(0);
+        instrumented.partitions[0].attempt_history = vec![PartitionAttemptInterval {
+            attempt: 1,
+            worker_id: "worker-1".to_owned(),
+            started_at: now,
+            finished_at: Some(now),
+            outcome: PartitionAttemptOutcome::Completed,
+            error_kind: None,
+        }];
+
+        let serialized = serde_json::to_value(&instrumented).expect("serialize instrumented Run");
+        assert_eq!(serialized["wave_order"][0][0], "dbo.patients");
+        assert_eq!(serialized["wave_order"][1][0], "dbo.encounters");
+        assert_eq!(serialized["partitions"][0]["wave_index"], 0);
+        assert_eq!(
+            serialized["partitions"][0]["attempt_history"][0]["outcome"],
+            "completed"
+        );
+        let round_trip: Run = serde_json::from_value(serialized).expect("round-trip Run");
+        assert_eq!(round_trip, instrumented);
     }
 }

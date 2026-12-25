@@ -1464,7 +1464,7 @@ impl DecodeContext {
     /// `batch_reserve` pool on contention, and returns [`PageDecodeOutcome::NeedBlockingSend`]
     /// only if `batch_reserve` cannot cover the batch so the caller can release all permits before
     /// waiting cooperatively on `ByteBudget::acquire_cancellable`.
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn decode_page_slots(
         &mut self,
         page: &Page<'_>,
@@ -5295,7 +5295,7 @@ impl Source for MssqlBakSource {
             .await
     }
 
-    #[allow(clippy::too_many_lines, clippy::cast_precision_loss)]
+    #[expect(clippy::too_many_lines, clippy::cast_precision_loss)]
     async fn plan(&self, ctx: &Ctx, sel: &Selection) -> CoreResult<ReadPlan> {
         if ctx.is_cancelled() {
             return Err(CoreError::Cancelled);
@@ -8574,7 +8574,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn v2_decoders_retain_lob_decomp_scratch_chunk_cache_across_windows() {
         // 8 distinct LOB pages packed into 1-2 compressed ZSTD chunks, referenced by 8 data pages
         // separated by 16 pad pages so Selective, SampleIndexed, and Streaming all span multiple
@@ -8752,7 +8752,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn lob_decomp_scratch_evicts_on_over_cap_capacity_and_budget_contention() {
         let fixture = build_multi_lob_page_v2_fixture(2, 2, 128);
         let source_handle = MssqlBakSource::from_bytes(fixture.v2.clone());
@@ -8914,7 +8914,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn v2_decoders_release_lob_decomp_scratch_on_need_blocking_send() {
         let fixture = build_spaced_lob_fixture(12, 2, 8, 128);
         let source_handle = MssqlBakSource::from_bytes(fixture.v2.clone());

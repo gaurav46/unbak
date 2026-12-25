@@ -2130,7 +2130,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     async fn execute_post_commit_sql_respects_duckdb_flag_and_renders_committed_views() {
         use std::sync::Mutex as StdMutex;
         use std::time::Duration;

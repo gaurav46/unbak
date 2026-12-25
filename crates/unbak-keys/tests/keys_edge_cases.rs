@@ -1,7 +1,7 @@
 //! Comprehensive edge-case and error-path tests for `unbak-keys`.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::fs;

@@ -11,6 +11,7 @@ import type { SnapshotSelection } from '../components/SnapshotPicker';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatNumber } from '../lib/format';
 import { formatClassificationLabel } from '../lib/presentation';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
   buildCatalogTableColumns,
@@ -150,7 +151,10 @@ function CatalogVirtualizedGrid({
           <div role="rowgroup">
             <div role="row" aria-rowindex={2}>
               <div role="cell" aria-colindex={1} aria-colspan={columnCount} className="p-4">
-                <div className="sticky left-4 inline-flex flex-wrap items-center gap-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3">
+                <div
+                  role="alert"
+                  className="sticky left-4 inline-flex flex-wrap items-center gap-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3"
+                >
                   <div className="flex items-center gap-2.5 min-w-0 text-xs text-rose-900">
                     <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" aria-hidden="true" />
                     <span className="font-medium">
@@ -160,8 +164,12 @@ function CatalogVirtualizedGrid({
                   {onRetry && (
                     <OutlinedButton
                       tone="danger"
-                      disabled={isRetrying}
-                      onClick={onRetry}
+                      aria-disabled={isRetrying}
+                      aria-busy={isRetrying}
+                      onClick={() => {
+                        if (isRetrying) return;
+                        onRetry();
+                      }}
                       className="inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium shrink-0 transition-colors"
                     >
                       <RefreshCw
@@ -343,6 +351,7 @@ export function CatalogColumnPanel({
   const [unsupportedOnly, setUnsupportedOnly] = useState(false);
   const hasFilteredRef = useRef(false);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const columnFilterInputRef = useRef<HTMLInputElement | null>(null);
 
   const activeColumns = useMemo<CatalogColumnRow[]>(() => {
     if (allTablesMode) {
@@ -436,11 +445,39 @@ export function CatalogColumnPanel({
     !error &&
     (allTablesMode ? tables.length > 0 : Boolean(activeTable));
 
+  const isClearFilterVisible =
+    !isLoading &&
+    !error &&
+    Boolean(selection.snapshotId) &&
+    tables.length > 0 &&
+    rows.length === 0 &&
+    hasActiveFilter;
+  const isErrorBannerVisible = Boolean(error) && !isLoading;
+
+  const armClearFilterFocusRestore = useDismissFocusRestore({
+    isVisible: isClearFilterVisible,
+    returnFocusRef: columnFilterInputRef,
+  });
+  const armRetryFocusRestore = useDismissFocusRestore({
+    isVisible: isErrorBannerVisible,
+    returnFocusRef: columnFilterInputRef,
+    restoreOnUnmount: true,
+  });
+
   const handleClearFilter = () => {
+    armClearFilterFocusRestore();
     hasFilteredRef.current = true;
     setColumnFilter('');
     setUnsupportedOnly(false);
   };
+
+  const handleRetry = onRetry
+    ? () => {
+        if (isRetrying) return;
+        armRetryFocusRestore();
+        onRetry();
+      }
+    : undefined;
 
   return (
     <section
@@ -507,6 +544,7 @@ export function CatalogColumnPanel({
               aria-hidden="true"
             />
             <TextInput
+              ref={columnFilterInputRef}
               type="search"
               aria-label="Filter columns by name, type, or label"
               value={columnFilter}
@@ -543,7 +581,7 @@ export function CatalogColumnPanel({
             isLoading={isLoading}
             error={error}
             isRetrying={isRetrying}
-            onRetry={onRetry}
+            onRetry={handleRetry}
             hasActiveFilter={hasActiveFilter}
             onClearFilter={handleClearFilter}
             snapshotId={selection.snapshotId}

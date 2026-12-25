@@ -246,7 +246,6 @@ impl OffsetLookup<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn shift_timestamp_value(
     column: &str,
     value: i64,
@@ -280,7 +279,6 @@ fn shift_timestamp_value(
         })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn shift_timestamp_array<T: ArrowTimestampType>(
     column: &str,
     array: &dyn Array,
@@ -326,7 +324,7 @@ fn shift_timestamp_array<T: ArrowTimestampType>(
 /// # Errors
 /// Returns [`DeidError::LengthMismatch`] if `entity_keys.len() != array.len()`,
 /// [`DeidError::UnsupportedType`], or [`DeidError::DateOverflow`].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn date_shift_array(
     column: &str,
     array: &dyn Array,
@@ -359,7 +357,7 @@ pub fn date_shift_array(
 
 /// Apply per-entity date shift using a borrowed [`EntityKeyColumn`], hoisted [`DateShiftRef`],
 /// optional sparse `row_indices`, and optional per-batch offset cache (`0_i32` sentinel).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn date_shift_array_with_cache(
     column: &str,
     array: &dyn Array,

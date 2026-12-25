@@ -7,7 +7,7 @@
 //! `cargo bench -p unbak-worker --bench subset_hot_path`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used, clippy::cast_precision_loss)]
 
 use std::sync::{Arc, Barrier};
 use std::thread;

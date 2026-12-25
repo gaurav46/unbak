@@ -1,6 +1,6 @@
 //! Shared benchmark fixture setup helpers for `unbak-server` benchmarks.
 
-#![allow(clippy::expect_used)]
+#![expect(clippy::expect_used)]
 
 use serde_json::json;
 use unbak_core::ClassificationLabel;

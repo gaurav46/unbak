@@ -4,7 +4,7 @@ import { useRef, useState } from 'react';
 import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { ModalDialog } from './ModalDialog';
+import { ModalDialog, useModalFocusContext } from './ModalDialog';
 
 function TestHarness({
   useInitialFocusRef = false,
@@ -618,5 +618,128 @@ describe('ModalDialog', () => {
     fireEvent.mouseDown(backdrop!);
     expect(onPreventedClose).toHaveBeenCalledTimes(2);
     expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('advances Tab and Shift+Tab in DOM order from a focused aria-disabled element while excluding aria-disabled from wrap targets', async () => {
+    const user = userEvent.setup();
+    render(
+      <ModalDialog open onClose={() => {}} labelledBy="aria-disabled-tab-title">
+        <h2 id="aria-disabled-tab-title">Aria Disabled Tab Modal</h2>
+        <button type="button" aria-disabled="true">
+          Leading busy
+        </button>
+        <button type="button">Close</button>
+        <button type="button" aria-disabled="true">
+          Retrying…
+        </button>
+        <button type="button">Cancel</button>
+        <button type="button" aria-disabled="true">
+          Trailing busy
+        </button>
+      </ModalDialog>,
+    );
+
+    const leadingBusy = screen.getByRole('button', { name: 'Leading busy' });
+    const closeBtn = screen.getByRole('button', { name: 'Close' });
+    const retryingBtn = screen.getByRole('button', { name: 'Retrying…' });
+    const cancelBtn = screen.getByRole('button', { name: 'Cancel' });
+    const trailingBusy = screen.getByRole('button', { name: 'Trailing busy' });
+
+    // Middle aria-disabled control: Tab -> Cancel, Shift+Tab -> Close.
+    retryingBtn.focus();
+    expect(document.activeElement).toBe(retryingBtn);
+    await user.keyboard('{Tab}');
+    expect(document.activeElement).toBe(cancelBtn);
+
+    retryingBtn.focus();
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(document.activeElement).toBe(closeBtn);
+
+    // Leading aria-disabled control: Tab -> Close, Shift+Tab wraps to Cancel (skipping trailing busy).
+    leadingBusy.focus();
+    await user.keyboard('{Tab}');
+    expect(document.activeElement).toBe(closeBtn);
+
+    leadingBusy.focus();
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(document.activeElement).toBe(cancelBtn);
+
+    // Trailing aria-disabled control: Tab wraps to Close (skipping leading busy), Shift+Tab -> Cancel.
+    trailingBusy.focus();
+    await user.keyboard('{Tab}');
+    expect(document.activeElement).toBe(closeBtn);
+
+    trailingBusy.focus();
+    await user.keyboard('{Shift>}{Tab}{/Shift}');
+    expect(document.activeElement).toBe(cancelBtn);
+  });
+
+  it('exposes restoreModalFocus via useModalFocusContext targeting initialFocusRef, first enabled control, or dialogRef', async () => {
+    const user = userEvent.setup();
+
+    function RestoreButton() {
+      const modalFocus = useModalFocusContext();
+      return (
+        <button type="button" onClick={() => modalFocus?.restoreModalFocus()}>
+          Restore focus
+        </button>
+      );
+    }
+
+    function ContextHarness({
+      useInitialFocus = false,
+      disableControls = false,
+    }: {
+      useInitialFocus?: boolean;
+      disableControls?: boolean;
+    }) {
+      const initialRef = useRef<HTMLButtonElement | null>(null);
+      return (
+        <ModalDialog
+          open
+          onClose={() => {}}
+          labelledBy="context-modal-title"
+          initialFocusRef={useInitialFocus ? initialRef : undefined}
+        >
+          <h2 id="context-modal-title">Context Modal</h2>
+          <button type="button" disabled={disableControls}>
+            First Enabled
+          </button>
+          <button ref={initialRef} type="button" disabled={disableControls}>
+            Preferred Initial
+          </button>
+          {!disableControls && <RestoreButton />}
+        </ModalDialog>
+      );
+    }
+
+    const withInitial = render(<ContextHarness useInitialFocus />);
+    await user.click(screen.getByRole('button', { name: 'Restore focus' }));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Preferred Initial' }));
+    withInitial.unmount();
+
+    const withFirstEnabled = render(<ContextHarness />);
+    await user.click(screen.getByRole('button', { name: 'Restore focus' }));
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'First Enabled' }));
+    withFirstEnabled.unmount();
+
+    function DialogFallbackHarness() {
+      const modalFocus = useModalFocusContext();
+      return (
+        <button type="button" aria-disabled="true" onClick={() => modalFocus?.restoreModalFocus()}>
+          Only Busy
+        </button>
+      );
+    }
+
+    render(
+      <ModalDialog open onClose={() => {}} labelledBy="dialog-fallback-title">
+        <h2 id="dialog-fallback-title">Dialog Fallback Modal</h2>
+        <DialogFallbackHarness />
+      </ModalDialog>,
+    );
+    const dialog = screen.getByRole('dialog', { name: 'Dialog Fallback Modal' });
+    await user.click(screen.getByRole('button', { name: 'Only Busy' }));
+    expect(document.activeElement).toBe(dialog);
   });
 });

@@ -8,7 +8,7 @@
 //! `cargo bench -p unbak-server --bench retry_failed_partitions_latency`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used, clippy::cast_precision_loss)]
 
 mod common;
 
@@ -61,6 +61,8 @@ fn build_failed_run(
             error_detail: Some("synthetic timeout".to_owned()),
             started_at: Some(now),
             finished_at: Some(now),
+            wave_index: None,
+            attempt_history: Vec::new(),
         });
     }
     let finished_at = (status == RunStatus::Failed).then_some(now);
@@ -81,6 +83,10 @@ fn build_failed_run(
         triggered_by: template.triggered_by,
         started_at: now,
         finished_at,
+        commit_started_at: None,
+        commit_finished_at: None,
+        post_job_started_at: None,
+        wave_order: Vec::new(),
         partitions_total: u32::try_from(TOTAL_PARTITIONS).expect("partition count fits u32"),
         partitions_completed: 0,
         data_committed: false,

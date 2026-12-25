@@ -364,6 +364,64 @@ describe('useDismissFocusRestore', () => {
     expect(document.getElementById('main-content')).not.toHaveFocus();
     noMainEscape.unmount();
   });
+
+  it('invokes onFallbackFocus when returnFocusRef and fallbackRef are unavailable', async () => {
+    const user = userEvent.setup();
+
+    function InnerBanner({
+      onFallbackFocus,
+      onDismiss,
+    }: {
+      onFallbackFocus: () => boolean;
+      onDismiss: () => void;
+    }) {
+      const armFocusRestore = useDismissFocusRestore({
+        onFallbackFocus,
+        fallbackToMainContent: false,
+        restoreOnUnmount: true,
+      });
+
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            armFocusRestore();
+            onDismiss();
+          }}
+        >
+          Dismiss inner
+        </button>
+      );
+    }
+
+    function CustomFallbackHarness() {
+      const [mounted, setMounted] = useState(true);
+      const modalCloseRef = useRef<HTMLButtonElement | null>(null);
+
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <div role="dialog" aria-label="Custom fallback modal">
+            <button ref={modalCloseRef} type="button">
+              Modal close
+            </button>
+            {mounted && (
+              <InnerBanner
+                onFallbackFocus={() => {
+                  modalCloseRef.current?.focus();
+                  return document.activeElement === modalCloseRef.current;
+                }}
+                onDismiss={() => setMounted(false)}
+              />
+            )}
+          </div>
+        </main>
+      );
+    }
+
+    render(<CustomFallbackHarness />);
+    await user.click(screen.getByRole('button', { name: 'Dismiss inner' }));
+    expect(screen.getByRole('button', { name: 'Modal close' })).toHaveFocus();
+  });
 });
 
 interface ListHarnessItem {

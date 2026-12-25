@@ -8,7 +8,7 @@
 //! - Pre-auth message size cap (`WS_MAX_MESSAGE_SIZE`), concurrent connection cap (`429`), and graceful shutdown (`1001` / `503`)
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::expect_used, clippy::panic)]
 
 use std::sync::Arc;
 use std::time::Duration;

@@ -26,7 +26,7 @@ pub fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
     let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * DAYS_PER_ERA + doe - UNIX_EPOCH_OFFSET_DAYS;
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     {
         days as i32
     }
@@ -40,7 +40,7 @@ pub fn days_from_civil(year: i32, month: u32, day: u32) -> i32 {
 #[must_use]
 pub fn civil_from_days(days: i32) -> (i32, u32, u32) {
     let (year, month, day) = civil_from_unix_days(i64::from(days));
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     {
         (year as i32, month, day)
     }
@@ -64,7 +64,7 @@ pub fn civil_from_unix_days(days_since_1970: i64) -> (i64, u32, u32) {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = y + i64::from(m <= 2);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     {
         (year, m as u32, d as u32)
     }

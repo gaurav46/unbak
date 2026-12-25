@@ -1,11 +1,27 @@
 import {
+  createContext,
+  useCallback,
+  useContext,
   useEffect,
+  useMemo,
   useRef,
   type ComponentPropsWithoutRef,
   type ReactNode,
   type RefObject,
 } from 'react';
 import { ScrollableRegion } from './ScrollableRegion';
+
+export interface ModalFocusContextValue {
+  /** Moves focus to `initialFocusRef`, the first enabled interactive control, or the dialog container. */
+  restoreModalFocus: () => boolean;
+}
+
+const ModalFocusContext = createContext<ModalFocusContextValue | null>(null);
+
+/** Returns the enclosing `ModalDialog` focus context, or `null` when rendered outside a modal. */
+export function useModalFocusContext(): ModalFocusContextValue | null {
+  return useContext(ModalFocusContext);
+}
 
 const FOCUSABLE_SELECTOR =
   'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
@@ -138,6 +154,34 @@ export function ModalDialog({
     restoreFocusRefRef.current = restoreFocusRef;
   }, [onClose, preventClose, onPreventedClose, initialFocusRef, returnFocusRef, restoreFocusRef]);
 
+  const restoreModalFocus = useCallback((): boolean => {
+    const dialog = dialogRef.current;
+    if (!dialog || !dialog.isConnected) return false;
+
+    const requestedInitial = initialFocusRefRef.current?.current ?? null;
+    if (
+      requestedInitial &&
+      dialog.contains(requestedInitial) &&
+      isElementFocusable(requestedInitial, dialog)
+    ) {
+      requestedInitial.focus();
+      if (document.activeElement === requestedInitial) return true;
+    }
+
+    const focusable = getFocusableElements(dialog);
+    const bodyScrollEl = bodyScrollRef.current;
+    const firstInteractive =
+      bodyScrollEl !== null ? focusable.find((el) => el !== bodyScrollEl) : focusable[0];
+    const target = firstInteractive ?? focusable[0] ?? dialog;
+    target.focus();
+    return document.activeElement === target;
+  }, []);
+
+  const modalFocusContextValue = useMemo<ModalFocusContextValue>(
+    () => ({ restoreModalFocus }),
+    [restoreModalFocus],
+  );
+
   useEffect(() => {
     if (!open) return;
 
@@ -152,19 +196,7 @@ export function ModalDialog({
       restoreFocusRefRef.current.current = true;
     }
 
-    const dialog = dialogRef.current;
-    if (dialog) {
-      const requestedInitial = initialFocusRefRef.current?.current ?? null;
-      if (requestedInitial && isElementFocusable(requestedInitial, dialog)) {
-        requestedInitial.focus();
-      } else {
-        const focusable = getFocusableElements(dialog);
-        const bodyScrollEl = bodyScrollRef.current;
-        const firstInteractive =
-          bodyScrollEl !== null ? focusable.find((el) => el !== bodyScrollEl) : focusable[0];
-        (firstInteractive ?? focusable[0] ?? dialog).focus();
-      }
-    }
+    restoreModalFocus();
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (!isTopmostDialog(dialogId)) {
@@ -202,6 +234,33 @@ export function ModalDialog({
         const last = focusable[focusable.length - 1]!;
         const active = document.activeElement;
         const activeIndex = active instanceof HTMLElement ? focusable.indexOf(active) : -1;
+
+        if (
+          activeIndex === -1 &&
+          active instanceof HTMLElement &&
+          active !== currentDialog &&
+          currentDialog.contains(active)
+        ) {
+          event.preventDefault();
+          if (event.shiftKey) {
+            let prevTarget: HTMLElement | undefined;
+            for (let i = focusable.length - 1; i >= 0; i -= 1) {
+              if (
+                active.compareDocumentPosition(focusable[i]!) & Node.DOCUMENT_POSITION_PRECEDING
+              ) {
+                prevTarget = focusable[i];
+                break;
+              }
+            }
+            (prevTarget ?? last).focus();
+          } else {
+            const nextTarget = focusable.find((el) =>
+              Boolean(active.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING),
+            );
+            (nextTarget ?? first).focus();
+          }
+          return;
+        }
 
         if (event.shiftKey) {
           if (activeIndex <= 0) {
@@ -248,7 +307,7 @@ export function ModalDialog({
       }
       previousFocusRef.current = null;
     };
-  }, [open]);
+  }, [open, restoreModalFocus]);
 
   if (!open) return null;
 
@@ -315,29 +374,31 @@ export function ModalDialog({
         aria-describedby={describedBy}
         className={resolvedDialogClassName}
       >
-        {hasSlots ? (
-          <>
-            {header !== undefined && <div className="shrink-0">{header}</div>}
-            {formProps ? (
-              <form
-                {...formProps}
-                className={joinClasses('flex min-h-0 flex-1 flex-col', formProps.className)}
-              >
-                {bodyNode}
-                {footer !== undefined && <div className="shrink-0">{footer}</div>}
-              </form>
-            ) : (
-              <>
-                {bodyNode}
-                {footer !== undefined && <div className="shrink-0">{footer}</div>}
-              </>
-            )}
-          </>
-        ) : formProps ? (
-          <form {...formProps}>{children}</form>
-        ) : (
-          children
-        )}
+        <ModalFocusContext.Provider value={modalFocusContextValue}>
+          {hasSlots ? (
+            <>
+              {header !== undefined && <div className="shrink-0">{header}</div>}
+              {formProps ? (
+                <form
+                  {...formProps}
+                  className={joinClasses('flex min-h-0 flex-1 flex-col', formProps.className)}
+                >
+                  {bodyNode}
+                  {footer !== undefined && <div className="shrink-0">{footer}</div>}
+                </form>
+              ) : (
+                <>
+                  {bodyNode}
+                  {footer !== undefined && <div className="shrink-0">{footer}</div>}
+                </>
+              )}
+            </>
+          ) : formProps ? (
+            <form {...formProps}>{children}</form>
+          ) : (
+            children
+          )}
+        </ModalFocusContext.Provider>
       </div>
     </div>
   );

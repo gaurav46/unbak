@@ -90,7 +90,7 @@ fn error_responses() -> Value {
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn op(
     operation_id: &str,
     tag: &str,
@@ -659,6 +659,21 @@ fn build_paths() -> Value {
         json!({
             "patch": op("updateSink", "sinks", "Update a target sink (connections:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateSinkRequest")), "200", ref_schema("SinkRecord")),
             "delete": op("deleteSink", "sinks", "Delete an unused target sink (connections:manage; 409 Conflict if referenced)", true, json!([id_param.clone()]), None, "200", ref_schema("DeleteSinkResponse"))
+        }),
+    );
+    add(
+        "/api/sinks/{id}/policy-tables",
+        json!({
+            "get": op(
+                "listSinkPolicyTables",
+                "sinks",
+                "List deduplicated policy-version table-name projections for pipelines targeting a sink (catalog:read)",
+                true,
+                json!([id_param.clone()]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("SinkPolicyTablesEntry") })
+            )
         }),
     );
     add(
@@ -1360,6 +1375,58 @@ fn build_paths() -> Value {
                 None,
                 "200",
                 ref_schema("PipelineSyncSummaryResponse"),
+            )
+        }),
+    );
+    add(
+        "/api/pipelines/{id}/timeline",
+        json!({
+            "get": op(
+                "getPipelineTimeline",
+                "pipelines",
+                "Return a normalized, newest-first timeline of pipeline runs, config/schedule edits, auto-pause events, and policy-scoped schema changes (catalog:read)",
+                true,
+                json!([
+                    id_param.clone(),
+                    {
+                        "name": "event_types",
+                        "in": "query",
+                        "required": false,
+                        "description": "Comma-separated timeline categories to include (`run`, `config_schedule`, `auto_pause`, `schema_change`)",
+                        "schema": { "type": "string" }
+                    },
+                    {
+                        "name": "from",
+                        "in": "query",
+                        "required": false,
+                        "description": "Inclusive UTC RFC 3339 lower bound on `occurred_at`",
+                        "schema": { "type": "string", "format": "date-time" }
+                    },
+                    {
+                        "name": "to",
+                        "in": "query",
+                        "required": false,
+                        "description": "Inclusive UTC RFC 3339 upper bound on `occurred_at`",
+                        "schema": { "type": "string", "format": "date-time" }
+                    },
+                    {
+                        "name": "limit",
+                        "in": "query",
+                        "required": false,
+                        "description": "Maximum number of timeline entries to return (default 25, maximum 100)",
+                        "schema": { "type": "integer", "minimum": 1, "maximum": 100, "default": 25 }
+                    },
+                    {
+                        "name": "offset",
+                        "in": "query",
+                        "required": false,
+                        "description": "Zero-based pagination offset (default 0)",
+                        "schema": { "type": "integer", "minimum": 0, "default": 0 }
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("PipelineTimelineResponse"),
             )
         }),
     );
@@ -4284,6 +4351,30 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PolicyTableRef",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "SinkPolicyTablesEntry",
+        json!({
+            "type": "object",
+            "required": ["policy_id", "policy_version", "state", "tables"],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_version": { "type": "integer", "format": "uint32", "minimum": 0 },
+                "state": ref_schema("PolicyVersionState"),
+                "tables": { "type": "array", "items": ref_schema("PolicyTableRef") }
+            }
+        }),
+    );
+    add(
         "ApprovalQueueEntry",
         json!({
             "type": "object",
@@ -4650,6 +4741,54 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "SimilarColumnMember",
+        json!({
+            "type": "object",
+            "required": [
+                "schema_name",
+                "table_name",
+                "table_ref",
+                "column_name",
+                "logical_type",
+                "table_included",
+                "label",
+                "current_action",
+                "detector",
+                "similarity_score",
+                "match_reasons"
+            ],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "table_ref": { "type": "string" },
+                "column_name": { "type": "string" },
+                "logical_type": { "type": "string" },
+                "table_included": { "type": "boolean" },
+                "label": { "anyOf": [ref_schema("ClassificationLabel"), { "type": "null" }] },
+                "current_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
+                "detector": { "type": ["string", "null"] },
+                "similarity_score": { "type": "number", "minimum": 0, "maximum": 1 },
+                "match_reasons": { "type": "array", "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "SimilarColumnGroup",
+        json!({
+            "type": "object",
+            "required": [
+                "group_id",
+                "match_reason",
+                "members"
+            ],
+            "properties": {
+                "group_id": { "type": "string" },
+                "match_reason": { "type": "string" },
+                "members": { "type": "array", "items": ref_schema("SimilarColumnMember") }
+            }
+        }),
+    );
+    add(
         "PolicyPrivacySummaryResponse",
         json!({
             "type": "object",
@@ -4667,7 +4806,8 @@ fn build_schemas() -> Value {
                 "tables",
                 "columns",
                 "recommendation_groups",
-                "total_recommendations"
+                "total_recommendations",
+                "similar_column_groups"
             ],
             "properties": {
                 "policy_id": { "type": "string", "format": "uuid" },
@@ -4683,7 +4823,8 @@ fn build_schemas() -> Value {
                 "tables": { "type": "array", "items": ref_schema("TablePrivacySummary") },
                 "columns": { "type": "array", "items": ref_schema("ColumnPrivacyStatus") },
                 "recommendation_groups": { "type": "array", "items": ref_schema("SensitivityRecommendationGroup") },
-                "total_recommendations": { "type": "integer", "minimum": 0 }
+                "total_recommendations": { "type": "integer", "minimum": 0 },
+                "similar_column_groups": { "type": "array", "items": ref_schema("SimilarColumnGroup") }
             }
         }),
     );
@@ -5307,6 +5448,25 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PartitionAttemptOutcome",
+        json!({ "type": "string", "enum": ["running", "completed", "failed", "lease_expired"] }),
+    );
+    add(
+        "PartitionAttemptInterval",
+        json!({
+            "type": "object",
+            "required": ["attempt", "worker_id", "started_at", "outcome"],
+            "properties": {
+                "attempt": { "type": "integer", "minimum": 1 },
+                "worker_id": { "type": "string" },
+                "started_at": { "type": "string", "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "outcome": ref_schema("PartitionAttemptOutcome"),
+                "error_kind": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "RunPartition",
         json!({
             "type": "object",
@@ -5329,7 +5489,9 @@ fn build_schemas() -> Value {
                 "error_kind": { "type": ["string", "null"] },
                 "error_detail": { "type": ["string", "null"] },
                 "started_at": { "type": ["string", "null"], "format": "date-time" },
-                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+                "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "wave_index": { "type": ["integer", "null"], "minimum": 0 },
+                "attempt_history": { "type": "array", "items": ref_schema("PartitionAttemptInterval") }
             }
         }),
     );
@@ -5355,6 +5517,10 @@ fn build_schemas() -> Value {
                 "triggered_by": { "type": "string", "format": "uuid" },
                 "started_at": { "type": "string", "format": "date-time" },
                 "finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "commit_started_at": { "type": ["string", "null"], "format": "date-time" },
+                "commit_finished_at": { "type": ["string", "null"], "format": "date-time" },
+                "post_job_started_at": { "type": ["string", "null"], "format": "date-time" },
+                "wave_order": { "type": "array", "items": { "type": "array", "items": { "type": "string" } } },
                 "partitions_total": { "type": "integer", "minimum": 0 },
                 "partitions_completed": { "type": "integer", "minimum": 0 },
                 "data_committed": { "type": "boolean" },
@@ -5828,6 +5994,57 @@ fn build_schemas() -> Value {
                 "limit": { "type": "integer", "minimum": 1, "maximum": 30 },
                 "runs": { "type": "array", "items": ref_schema("PipelineSyncRunPoint") },
                 "tables": { "type": "array", "items": ref_schema("PipelineTableFreshness") }
+            }
+        }),
+    );
+    add(
+        "PipelineTimelineCategory",
+        json!({
+            "type": "string",
+            "enum": ["run", "config_schedule", "auto_pause", "schema_change"]
+        }),
+    );
+    add(
+        "PipelineTimelineItem",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "id",
+                "occurred_at",
+                "category",
+                "action",
+                "summary",
+                "actor_display",
+                "metadata"
+            ],
+            "properties": {
+                "id": { "type": "string" },
+                "occurred_at": { "type": "string", "format": "date-time" },
+                "category": ref_schema("PipelineTimelineCategory"),
+                "action": { "type": "string" },
+                "summary": { "type": "string" },
+                "actor_display": { "type": "string" },
+                "actor_role": { "type": ["string", "null"] },
+                "run_id": { "type": ["string", "null"], "format": "uuid" },
+                "schema_change_id": { "type": ["string", "null"], "format": "uuid" },
+                "metadata": { "type": "object", "additionalProperties": true }
+            }
+        }),
+    );
+    add(
+        "PipelineTimelineResponse",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["pipeline_id", "items", "total", "limit", "offset", "has_more"],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "items": { "type": "array", "items": ref_schema("PipelineTimelineItem") },
+                "total": { "type": "integer", "minimum": 0 },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 100 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "has_more": { "type": "boolean" }
             }
         }),
     );

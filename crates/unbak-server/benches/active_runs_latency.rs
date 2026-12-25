@@ -7,7 +7,7 @@
 //! `cargo bench -p unbak-server --bench active_runs_latency`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used)]
 
 mod common;
 
@@ -75,6 +75,10 @@ fn make_run(
         triggered_by,
         started_at,
         finished_at,
+        commit_started_at: None,
+        commit_finished_at: None,
+        post_job_started_at: None,
+        wave_order: Vec::new(),
         partitions_total: 0,
         partitions_completed: 0,
         data_committed: false,

@@ -55,7 +55,7 @@ import {
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { NotificationChannelsPanel } from '../components/NotificationChannelsPanel';
-import { restoreFocusOrFallback } from '../lib/useDismissFocusRestore';
+import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SystemStatusPanel } from '../components/SystemStatusPanel';
@@ -316,11 +316,16 @@ export function SecurityAuditScreen({
   const lastSelectedTriggerRef = useRef<HTMLButtonElement | null>(null);
   const auditBannersContainerRef = useRef<HTMLDivElement | null>(null);
   const auditHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const actionFilterRef = useRef<HTMLInputElement | null>(null);
   const actorFilterRef = useRef<HTMLElement | null>(null);
   const resourceFilterRef = useRef<HTMLSelectElement | null>(null);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportTruncatedNotice, setExportTruncatedNotice] = useState<string | null>(null);
   const [exportingFormat, setExportingFormat] = useState<'csv' | 'json' | null>(null);
+  const [retryingDirectory, setRetryingDirectory] = useState<{ users: boolean; roles: boolean }>({
+    users: false,
+    roles: false,
+  });
 
   const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
   const trimmedActorId = actorIdFilter.trim();
@@ -439,6 +444,7 @@ export function SecurityAuditScreen({
     setClientVerifyError(null);
     setExportError(null);
     setExportTruncatedNotice(null);
+    restoreFocusOrFallback(actionFilterRef);
   };
 
   const updateFilter = (setter: (value: string) => void) => (value: string) => {
@@ -555,6 +561,7 @@ export function SecurityAuditScreen({
   };
 
   const handleConfirmRotate = async () => {
+    if (rotateKeys.isPending) return;
     setRotateFeedback(null);
     setRotateModalError(null);
     abortClientVerify();
@@ -651,8 +658,10 @@ export function SecurityAuditScreen({
     canReadUsers &&
     Boolean(trimmedActorId) &&
     !actorSelectOptions.some((user) => user.id === trimmedActorId);
-  const usersDirectoryError = canReadUsers && Boolean(usersQuery.error);
-  const rolesDirectoryError = canReadRoles && Boolean(rolesQuery.error);
+  const usersDirectoryError =
+    canReadUsers && (Boolean(usersQuery.error) || retryingDirectory.users);
+  const rolesDirectoryError =
+    canReadRoles && (Boolean(rolesQuery.error) || retryingDirectory.roles);
   const directoryFilterErrorMessage =
     usersDirectoryError && rolesDirectoryError
       ? 'Unable to load user directory and custom roles for actor filters.'
@@ -662,14 +671,28 @@ export function SecurityAuditScreen({
           ? 'Unable to load custom roles for actor role filters.'
           : null;
   const isRetryingDirectoryFilters =
+    retryingDirectory.users ||
+    retryingDirectory.roles ||
     (usersDirectoryError && usersQuery.isFetching) ||
     (rolesDirectoryError && rolesQuery.isFetching);
+  const armDirectoryErrorFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(directoryFilterErrorMessage),
+    returnFocusRef: actorFilterRef,
+  });
   const handleRetryDirectoryFilters = () => {
+    if (isRetryingDirectoryFilters) return;
+    armDirectoryErrorFocusRestore();
     if (usersDirectoryError) {
-      void usersQuery.refetch();
+      setRetryingDirectory((prev) => ({ ...prev, users: true }));
+      void usersQuery.refetch().finally(() => {
+        setRetryingDirectory((prev) => ({ ...prev, users: false }));
+      });
     }
     if (rolesDirectoryError) {
-      void rolesQuery.refetch();
+      setRetryingDirectory((prev) => ({ ...prev, roles: true }));
+      void rolesQuery.refetch().finally(() => {
+        setRetryingDirectory((prev) => ({ ...prev, roles: false }));
+      });
     }
   };
   const serverChainStatus = getServerChainStatus({
@@ -1012,7 +1035,7 @@ export function SecurityAuditScreen({
                         <div className="flex justify-end gap-2 pt-1">
                           <OutlinedButton
                             ref={cancelRotateModalRef}
-                            disabled={rotateKeys.isPending}
+                            aria-disabled={rotateKeys.isPending || undefined}
                             onClick={closeRotateModal}
                             className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
                           >
@@ -1020,10 +1043,10 @@ export function SecurityAuditScreen({
                           </OutlinedButton>
                           <button
                             type="button"
-                            disabled={rotateKeys.isPending}
+                            aria-disabled={rotateKeys.isPending || undefined}
                             aria-busy={rotateKeys.isPending || undefined}
                             onClick={() => void handleConfirmRotate()}
-                            className="rounded-full bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 disabled:opacity-50"
+                            className="rounded-full bg-amber-700 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-amber-800 aria-disabled:cursor-not-allowed aria-disabled:opacity-50"
                           >
                             {rotateKeys.isPending ? 'Rotating…' : 'Confirm PQC Rotation'}
                           </button>
@@ -1171,6 +1194,7 @@ export function SecurityAuditScreen({
                         Action
                       </label>
                       <TextInput
+                        ref={actionFilterRef}
                         id="audit-filter-action"
                         type="search"
                         list="audit-action-options"
@@ -1353,7 +1377,8 @@ export function SecurityAuditScreen({
                       </div>
                       <OutlinedButton
                         tone="danger"
-                        disabled={isRetryingDirectoryFilters}
+                        aria-disabled={isRetryingDirectoryFilters || undefined}
+                        aria-busy={isRetryingDirectoryFilters || undefined}
                         onClick={handleRetryDirectoryFilters}
                         className="rounded-md px-2.5 py-1 text-xs font-medium shrink-0 transition-colors"
                       >
@@ -1517,7 +1542,10 @@ export function SecurityAuditScreen({
                             auditOffset > 0
                               ? {
                                   label: 'Return to first page',
-                                  onClick: () => goToAuditOffset(0),
+                                  onClick: () => {
+                                    goToAuditOffset(0);
+                                    restoreFocusOrFallback(actionFilterRef);
+                                  },
                                 }
                               : undefined
                           }

@@ -2245,7 +2245,7 @@ impl PreparedTableCompilerInput {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn apply_preview_transform(
     policy_id: Uuid,
     table_ref: &str,
@@ -2272,7 +2272,7 @@ fn apply_preview_transform(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn apply_preview_transform_with_entity_keys(
     policy_id: Uuid,
     table_ref: &str,
@@ -5763,7 +5763,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn preview_executes_noise_and_constant_rules_including_decimal() {
         let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
         ctx.catalog_columns.insert(

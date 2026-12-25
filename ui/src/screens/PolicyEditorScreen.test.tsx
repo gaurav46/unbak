@@ -3624,6 +3624,7 @@ describe('PolicyEditorScreen', () => {
       tables: [],
       columns: [],
       recommendation_groups: [],
+      similar_column_groups: [],
     });
 
     server.use(
@@ -3838,6 +3839,7 @@ describe('PolicyEditorScreen', () => {
       tables: [],
       columns: [],
       recommendation_groups: [],
+      similar_column_groups: [],
     });
 
     // Edge case 1: policy.latest_version === 0
@@ -4809,6 +4811,120 @@ describe('PolicyEditorScreen', () => {
     await user.click(within(filterGroup).getByRole('button', { name: /^excluded$/i }));
     expect(within(tableList).getByTestId('policy-table-match-count')).toHaveTextContent(
       /showing 2 of 4 tables/i,
+    );
+  });
+
+  it('shows row similarity badge, opens popover, pivots to All Columns with active chip, and preserves bulk guardrails', async () => {
+    const user = userEvent.setup();
+
+    // Return a privacy summary with one cross-table similarity group linking dbo.Patients.date_of_birth
+    // with dbo.Encounters.admit_date (included) and dbo.FeatureKeys.secret_value (excluded).
+    server.use(
+      http.post(`${API_BASE}/policies/:id/privacy-summary`, ({ params }) => {
+        const response: PolicyPrivacySummaryResponse = {
+          policy_id: String(params.id),
+          snapshot_id: SNAP_CLINICAL_FULL,
+          environment: 'lower-env',
+          total_columns: 16,
+          at_risk_columns: 2,
+          protected_columns: 8,
+          not_sensitive_columns: 6,
+          at_risk_pct: 12.5,
+          protected_pct: 50,
+          not_sensitive_pct: 37.5,
+          total_recommendations: 1,
+          tables: [],
+          columns: [],
+          recommendation_groups: [],
+          similar_column_groups: [
+            {
+              group_id: 'sim-test-dob',
+              match_reason: 'Matched by token synonym, date32 type, and phi.quasi classification',
+              members: [
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Encounters',
+                  table_ref: 'dbo.Encounters',
+                  column_name: 'admit_date',
+                  logical_type: 'timestamp[us]',
+                  table_included: true,
+                  label: 'phi.quasi',
+                  current_action: 'date_shift',
+                  detector: 'hipaa18.date',
+                  similarity_score: 0.94,
+                  match_reasons: ['token synonym', 'temporal type'],
+                },
+                {
+                  schema_name: 'dbo',
+                  table_name: 'FeatureKeys',
+                  table_ref: 'dbo.FeatureKeys',
+                  column_name: 'secret_value',
+                  logical_type: 'utf8',
+                  table_included: false,
+                  label: 'confidential',
+                  current_action: null,
+                  detector: null,
+                  similarity_score: 0.78,
+                  match_reasons: ['token synonym'],
+                },
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Patients',
+                  table_ref: 'dbo.Patients',
+                  column_name: 'date_of_birth',
+                  logical_type: 'date32',
+                  table_included: true,
+                  label: 'phi.quasi',
+                  current_action: 'date_shift',
+                  detector: 'hipaa18.date',
+                  similarity_score: 0.94,
+                  match_reasons: ['token synonym', 'temporal type'],
+                },
+              ],
+            },
+          ],
+        };
+        return HttpResponse.json(response);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // In single-table mode (dbo.Patients), `date_of_birth` renders the "2 similar" badge while `patient_id` renders none.
+    const dobBadge = await screen.findByTestId('similar-columns-badge-dbo.Patients.date_of_birth');
+    expect(dobBadge).toHaveTextContent('2 similar');
+    expect(
+      screen.queryByTestId('similar-columns-badge-dbo.Patients.patient_id'),
+    ).not.toBeInTheDocument();
+
+    // Open the popover and inspect matching columns and actions.
+    await user.click(dobBadge);
+    const popover = screen.getByTestId('similar-columns-popover');
+    expect(within(popover).getByText('2 similar columns across 2 tables')).toBeInTheDocument();
+    expect(within(popover).getByText('dbo.Encounters.admit_date')).toBeInTheDocument();
+    expect(within(popover).getByText('dbo.FeatureKeys.secret_value')).toBeInTheDocument();
+
+    // Click "Filter similar columns" -> switches to All Columns mode, shows active chip, isolates 3 rows.
+    await user.click(within(popover).getByRole('button', { name: 'Filter similar columns' }));
+
+    expect(await screen.findByRole('heading', { name: /all columns/i })).toBeInTheDocument();
+    const chip = screen.getByTestId('active-similarity-filter-chip');
+    expect(chip).toHaveTextContent(/Similar to dbo\.Patients\.date_of_birth \(2\)/i);
+    expect(screen.getByTestId('policy-all-columns-match-count')).toHaveTextContent(
+      /showing 3 matching columns/i,
+    );
+
+    // Select all 3 isolated rows -> excluded table guardrail still appears for dbo.FeatureKeys.
+    const allGrid = screen.getByTestId('policy-all-columns-grid');
+    await user.click(within(allGrid).getByRole('checkbox', { name: 'Select all visible columns' }));
+    expect(screen.getByTestId('excluded-tables-guardrail-note')).toBeInTheDocument();
+
+    // Clicking "Clear filters" removes the similarity chip and restores all columns.
+    await user.click(screen.getByRole('button', { name: 'Clear filters' }));
+    expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
+    expect(screen.getByTestId('policy-all-columns-match-count')).not.toHaveTextContent(
+      /showing 3 matching columns/i,
     );
   });
 });

@@ -1433,7 +1433,7 @@ impl ColumnBuilders {
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn append_value(
         &mut self,
         col_idx: usize,
@@ -1859,7 +1859,7 @@ fn make_builder(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines)]
 fn encode_cell(
     out: &mut Vec<u8>,
     col: &dyn Array,
@@ -2063,7 +2063,6 @@ fn write_field(out: &mut Vec<u8>, payload: &[u8], offset: usize) -> PgResult<()>
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use arrow_schema::Schema;
 
@@ -3355,7 +3354,7 @@ mod tests {
         );
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn mixed_19_type_batch(n: usize) -> (SchemaRef, RecordBatch) {
         let schema = schema_from_specs(&[
             ("c_bool", LogicalType::Boolean, true),

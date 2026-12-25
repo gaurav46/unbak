@@ -258,7 +258,7 @@ impl LabelEvidence {
         }
     }
 
-    #[allow(clippy::cast_possible_truncation)]
+    #[expect(clippy::cast_possible_truncation)]
     fn into_suggestion(
         mut self,
         table: &str,
@@ -334,7 +334,7 @@ fn select_winning_candidate(
     candidates.into_iter().next()
 }
 
-#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
 fn score_sort_key(score: f32) -> u32 {
     if !score.is_finite() {
         return 0;

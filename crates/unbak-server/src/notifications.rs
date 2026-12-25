@@ -1365,7 +1365,7 @@ pub async fn send_transactional_email(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn send_single_attempt(
     store: &dyn MetadataStore,
     channel: &NotificationChannel,
@@ -1564,7 +1564,7 @@ pub async fn deliver_to_channel(
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn deliver_to_channel_inner(
     store: &dyn MetadataStore,
     channel: &NotificationChannel,
@@ -2534,7 +2534,6 @@ pub fn spawn_notification_dispatcher(
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 

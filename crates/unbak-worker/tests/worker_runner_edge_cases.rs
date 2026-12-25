@@ -2,7 +2,7 @@
 //! budget enforcement, early sink drop, worker panic recovery + sink abort, and
 //! `run_lease_loop_with_discovery`.
 
-#![allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+#![expect(clippy::expect_used, clippy::panic)]
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -541,6 +541,8 @@ fn mk_run_partition(pid: &str) -> RunPartition {
         error_detail: None,
         started_at: None,
         finished_at: None,
+        wave_index: None,
+        attempt_history: Vec::new(),
     }
 }
 

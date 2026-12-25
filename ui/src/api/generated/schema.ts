@@ -1125,6 +1125,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pipelines/{id}/timeline": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Return a normalized, newest-first timeline of pipeline runs, config/schedule edits, auto-pause events, and policy-scoped schema changes (catalog:read) */
+        get: operations["getPipelineTimeline"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/policies": {
         parameters: {
             query?: never;
@@ -1724,6 +1741,23 @@ export interface paths {
         head?: never;
         /** Update a target sink (connections:manage) */
         patch: operations["updateSink"];
+        trace?: never;
+    };
+    "/api/sinks/{id}/policy-tables": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List deduplicated policy-version table-name projections for pipelines targeting a sink (catalog:read) */
+        get: operations["listSinkPolicyTables"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/sinks/{id}/test": {
@@ -3177,6 +3211,18 @@ export interface components {
         NotificationDeliveryStatus: "delivered" | "failed" | "blocked";
         /** @enum {string} */
         ParseErrorFallback: "null" | "redact" | "fail_run" | "keep";
+        PartitionAttemptInterval: {
+            attempt: number;
+            error_kind?: string | null;
+            /** Format: date-time */
+            finished_at?: string | null;
+            outcome: components["schemas"]["PartitionAttemptOutcome"];
+            /** Format: date-time */
+            started_at: string;
+            worker_id: string;
+        };
+        /** @enum {string} */
+        PartitionAttemptOutcome: "running" | "completed" | "failed" | "lease_expired";
         /** @enum {string} */
         PartitionStatus: "pending" | "leased" | "completed" | "failed";
         PartitionWriteManifest: {
@@ -3315,6 +3361,34 @@ export interface components {
         /** @enum {string} */
         PipelineTagColor: "blue" | "purple" | "emerald" | "amber" | "rose" | "slate";
         /** @enum {string} */
+        PipelineTimelineCategory: "run" | "config_schedule" | "auto_pause" | "schema_change";
+        PipelineTimelineItem: {
+            action: string;
+            actor_display: string;
+            actor_role?: string | null;
+            category: components["schemas"]["PipelineTimelineCategory"];
+            id: string;
+            metadata: {
+                [key: string]: unknown;
+            };
+            /** Format: date-time */
+            occurred_at: string;
+            /** Format: uuid */
+            run_id?: string | null;
+            /** Format: uuid */
+            schema_change_id?: string | null;
+            summary: string;
+        };
+        PipelineTimelineResponse: {
+            has_more: boolean;
+            items: components["schemas"]["PipelineTimelineItem"][];
+            limit: number;
+            offset: number;
+            /** Format: uuid */
+            pipeline_id: string;
+            total: number;
+        };
+        /** @enum {string} */
         PlannedReadMode: "streaming" | "selective" | "columnstore";
         Policy: {
             /** Format: date-time */
@@ -3414,6 +3488,7 @@ export interface components {
             protected_columns: number;
             protected_pct: number;
             recommendation_groups: components["schemas"]["SensitivityRecommendationGroup"][];
+            similar_column_groups: components["schemas"]["SimilarColumnGroup"][];
             /** Format: uuid */
             snapshot_id: string | null;
             tables: components["schemas"]["TablePrivacySummary"][];
@@ -3466,6 +3541,10 @@ export interface components {
             seed_ref: string;
             targets: components["schemas"]["PolicySubsetTarget"][];
             virtual_foreign_keys?: components["schemas"]["PolicyVirtualForeignKey"][];
+        };
+        PolicyTableRef: {
+            schema_name: string;
+            table_name: string;
         };
         PolicyTableRule: {
             columns: components["schemas"]["PolicyColumnRule"][];
@@ -3886,7 +3965,11 @@ export interface components {
         Run: {
             bytes_written: number;
             clear_only?: boolean;
+            /** Format: date-time */
+            commit_finished_at?: string | null;
             commit_id?: string | null;
+            /** Format: date-time */
+            commit_started_at?: string | null;
             data_committed: boolean;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"] | null;
@@ -3909,6 +3992,8 @@ export interface components {
             /** Format: uuid */
             policy_version_id: string;
             post_job_results: components["schemas"]["PostJobScriptExecution"][];
+            /** Format: date-time */
+            post_job_started_at?: string | null;
             read_mode: components["schemas"]["PlannedReadMode"];
             rows_in: number;
             rows_out: number;
@@ -3921,6 +4006,7 @@ export interface components {
             status: components["schemas"]["RunStatus"];
             /** Format: uuid */
             triggered_by: string;
+            wave_order?: string[][];
         };
         RunDestinationTarget: {
             destination_namespace: string;
@@ -3969,6 +4055,7 @@ export interface components {
             truncated: boolean;
         };
         RunPartition: {
+            attempt_history?: components["schemas"]["PartitionAttemptInterval"][];
             attempts: number;
             checkpoint?: unknown;
             error_detail?: string | null;
@@ -3992,6 +4079,7 @@ export interface components {
             status: components["schemas"]["PartitionStatus"];
             table_name: string;
             table_schema: string;
+            wave_index?: number | null;
             write_manifest?: components["schemas"]["PartitionWriteManifest"] | null;
         };
         /** @enum {string} */
@@ -4072,6 +4160,32 @@ export interface components {
             label: components["schemas"]["ClassificationLabel"];
             recommended_action: components["schemas"]["ColumnAction"];
             v1_action: string;
+        };
+        SimilarColumnGroup: {
+            group_id: string;
+            match_reason: string;
+            members: components["schemas"]["SimilarColumnMember"][];
+        };
+        SimilarColumnMember: {
+            column_name: string;
+            current_action: components["schemas"]["ColumnAction"] | null;
+            detector: string | null;
+            label: components["schemas"]["ClassificationLabel"] | null;
+            logical_type: string;
+            match_reasons: string[];
+            schema_name: string;
+            similarity_score: number;
+            table_included: boolean;
+            table_name: string;
+            table_ref: string;
+        };
+        SinkPolicyTablesEntry: {
+            /** Format: uuid */
+            policy_id: string;
+            /** Format: uint32 */
+            policy_version: number;
+            state: components["schemas"]["PolicyVersionState"];
+            tables: components["schemas"]["PolicyTableRef"][];
         };
         SinkRecord: {
             config: unknown;
@@ -10775,6 +10889,92 @@ export interface operations {
             };
         };
     };
+    getPipelineTimeline: {
+        parameters: {
+            query?: {
+                /** @description Comma-separated timeline categories to include (`run`, `config_schedule`, `auto_pause`, `schema_change`) */
+                event_types?: string;
+                /** @description Inclusive UTC RFC 3339 lower bound on `occurred_at` */
+                from?: string;
+                /** @description Inclusive UTC RFC 3339 upper bound on `occurred_at` */
+                to?: string;
+                /** @description Maximum number of timeline entries to return (default 25, maximum 100) */
+                limit?: number;
+                /** @description Zero-based pagination offset (default 0) */
+                offset?: number;
+            };
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PipelineTimelineResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     listPolicies: {
         parameters: {
             query?: {
@@ -13985,6 +14185,81 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["SinkRecord"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listSinkPolicyTables: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SinkPolicyTablesEntry"][];
                 };
             };
             /** @description Unauthorized */

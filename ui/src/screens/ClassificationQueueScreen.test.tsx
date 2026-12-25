@@ -2019,4 +2019,201 @@ describe('ClassificationQueueScreen', () => {
     resolveUnmask();
     expect(await within(card).findByText('900-12-4821')).toBeInTheDocument();
   });
+
+  it('announces debounced filter counts and zero-match status without announcing on mount or overwriting review confirmations', async () => {
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    const announcer = screen.getByTestId('live-announcer');
+
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+
+    // Initial mount does not emit an unsolicited filter count announcement.
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(announcer).toHaveTextContent('');
+
+    // Status filter -> zero-match announcement after 300 ms debounce.
+    const statusGroup = screen.getByRole('group', { name: /filter by status/i });
+    fireEvent.click(within(statusGroup).getByRole('button', { name: /^rejected$/i }));
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(announcer).toHaveTextContent('');
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(announcer).toHaveTextContent(
+      'No suggestions match the current filters. Showing 0 of 5 suggestions.',
+    );
+
+    // Clear filters -> announces restored count.
+    const filterRegion = screen.getByRole('region', { name: /filter classification suggestions/i });
+    fireEvent.click(within(filterRegion).getByRole('button', { name: /clear filters/i }));
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(announcer).toHaveTextContent('Showing 5 of 5 suggestions.');
+
+    // Search filter -> debounced match count.
+    const searchInput = screen.getByLabelText(/filter suggestions by table or column/i);
+    fireEvent.change(searchInput, { target: { value: 's' } });
+    act(() => {
+      vi.advanceTimersByTime(150);
+    });
+    fireEvent.change(searchInput, { target: { value: 'ssn' } });
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    // Still debounced from the second change; previous announcement remains.
+    expect(announcer).toHaveTextContent('Showing 5 of 5 suggestions.');
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(announcer).toHaveTextContent('Showing 1 of 5 suggestions.');
+
+    // Clear search, then filter by table, label, and minimum score.
+    fireEvent.change(searchInput, { target: { value: '' } });
+    const tableSelect = screen.getByLabelText(/filter by table/i);
+    fireEvent.change(tableSelect, { target: { value: 'dbo.Patients' } });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(announcer.textContent?.trim()).toMatch(/^Showing \d+ of 5 suggestions\.$/);
+
+    const labelSelect = screen.getByLabelText(/filter by classification label/i);
+    fireEvent.change(labelSelect, { target: { value: 'phi.direct' } });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(announcer.textContent?.trim()).toMatch(/^Showing \d+ of 5 suggestions\.$/);
+
+    const minScoreSelect = screen.getByLabelText(/minimum confidence score/i);
+    fireEvent.change(minScoreSelect, { target: { value: '95' } });
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(announcer.textContent?.trim()).toMatch(
+      /^(No suggestions match the current filters\. Showing 0 of 5 suggestions\.|Showing \d+ of 5 suggestions\.)$/,
+    );
+
+    // Clear filters, switch to pending, then accept a card and ensure the review confirmation
+    // is not overwritten 300 ms later by a filter announcement.
+    fireEvent.click(within(filterRegion).getByRole('button', { name: /clear filters/i }));
+    fireEvent.click(within(statusGroup).getByRole('button', { name: /^pending$/i }));
+    act(() => {
+      vi.advanceTimersByTime(300);
+    });
+    expect(announcer).toHaveTextContent('Showing 5 of 5 suggestions.');
+
+    const refreshedSsnCard = screen.getByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+    await act(async () => {
+      fireEvent.click(within(refreshedSsnCard).getByRole('button', { name: /^accept$/i }));
+      await Promise.resolve();
+    });
+    const statusRegion = screen.getByTestId('classification-status-region');
+    const matchCount = screen.getByTestId('classification-match-count');
+    for (
+      let i = 0;
+      i < 20 &&
+      (!statusRegion.textContent?.includes('Accepted dbo.Patients.ssn.') ||
+        !matchCount.textContent?.includes('Showing 4 of 5 suggestions'));
+      i += 1
+    ) {
+      await act(async () => {
+        await Promise.resolve();
+        vi.advanceTimersByTime(10);
+      });
+    }
+    expect(statusRegion).toHaveTextContent('Accepted dbo.Patients.ssn.');
+    expect(matchCount).toHaveTextContent('Showing 4 of 5 suggestions');
+
+    // Advancing past the 300 ms debounce must not emit a spurious filter announcement for the review.
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(announcer).toHaveTextContent('Showing 5 of 5 suggestions.');
+  });
+
+  it('restores keyboard focus to Unmask (Audited) when activating Re-mask Samples via keyboard', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'classifications');
+
+    const card = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    await user.click(within(card).getByRole('button', { name: /unmask \(audited\)/i }));
+    await user.paste('Keyboard remask focus check');
+    await user.click(within(card).getByRole('button', { name: /confirm audited unmask/i }));
+    expect(await within(card).findByText('900-12-4821')).toBeInTheDocument();
+
+    const remaskBtn = within(card).getByRole('button', { name: /re-mask samples/i });
+    expect(remaskBtn).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+
+    expect(
+      within(card).queryByRole('button', { name: /re-mask samples/i }),
+    ).not.toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: /unmask \(audited\)/i })).toHaveFocus();
+  });
+
+  it('restores focus to Unmask (Audited) on auto-expiry only when focus is on Re-mask Samples', async () => {
+    renderAppAs('morgan.approver', 'classifications');
+
+    const card = await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Patients\.ssn/i,
+    });
+
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+
+    const triggerUnmask = async () => {
+      fireEvent.click(within(card).getByRole('button', { name: /unmask \(audited\)/i }));
+      fireEvent.change(within(card).getByLabelText(/audit justification/i), {
+        target: { value: 'Auto-expiry focus check' },
+      });
+      await act(async () => {
+        fireEvent.click(within(card).getByRole('button', { name: /confirm audited unmask/i }));
+        await Promise.resolve();
+      });
+      for (let i = 0; i < 10 && !within(card).queryByText('900-12-4821'); i += 1) {
+        await act(async () => {
+          await Promise.resolve();
+          vi.advanceTimersByTime(10);
+        });
+      }
+      expect(within(card).getByText('900-12-4821')).toBeInTheDocument();
+    };
+
+    // Case 1: Focus is on Re-mask Samples when auto-expiry fires -> restores to Unmask (Audited).
+    await triggerUnmask();
+    const firstRemaskBtn = within(card).getByRole('button', { name: /re-mask samples/i });
+    firstRemaskBtn.focus();
+    expect(firstRemaskBtn).toHaveFocus();
+
+    act(() => {
+      vi.advanceTimersByTime(UNMASK_VISIBLE_MS + 100);
+    });
+    expect(within(card).queryByText('900-12-4821')).not.toBeInTheDocument();
+    expect(within(card).getByRole('button', { name: /unmask \(audited\)/i })).toHaveFocus();
+
+    // Case 2: Focus moved away to document.body before auto-expiry -> does not steal focus.
+    await triggerUnmask();
+    const secondRemaskBtn = within(card).getByRole('button', { name: /re-mask samples/i });
+    secondRemaskBtn.focus();
+    secondRemaskBtn.blur();
+    expect(document.activeElement).toBe(document.body);
+
+    act(() => {
+      vi.advanceTimersByTime(UNMASK_VISIBLE_MS + 100);
+    });
+    expect(within(card).queryByText('900-12-4821')).not.toBeInTheDocument();
+    expect(document.activeElement).toBe(document.body);
+  });
 });

@@ -5,7 +5,7 @@
 //! `cargo bench -p unbak-server --bench list_runs_latency`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used, clippy::cast_precision_loss)]
 
 mod common;
 
@@ -70,6 +70,8 @@ async fn run_benchmark() {
                 error_detail: None,
                 started_at: None,
                 finished_at: None,
+                wave_index: None,
+                attempt_history: Vec::new(),
             });
         }
         let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
@@ -96,6 +98,10 @@ async fn run_benchmark() {
                 triggered_by: op.id(),
                 started_at: run_ts,
                 finished_at: Some(run_ts),
+                commit_started_at: None,
+                commit_finished_at: None,
+                post_job_started_at: None,
+                wave_order: Vec::new(),
                 partitions_total: 256,
                 partitions_completed: 256,
                 data_committed: true,
@@ -259,6 +265,10 @@ async fn run_high_history_benchmark() {
                 triggered_by: op.id(),
                 started_at: run_ts,
                 finished_at: Some(run_ts),
+                commit_started_at: None,
+                commit_finished_at: None,
+                post_job_started_at: None,
+                wave_order: Vec::new(),
                 partitions_total: 1,
                 partitions_completed: 1,
                 data_committed: false,

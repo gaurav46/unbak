@@ -6,7 +6,7 @@
 //! - Audited `sample.preview_unmasked` logging with zero raw PHI in audit metadata
 //! - Statelessness (no `PolicyVersion` mutation)
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::sync::Arc;
 

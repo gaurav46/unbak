@@ -12,8 +12,9 @@
 use crate::error::{BakError, BakResult};
 use crate::record::VarColumnSlice;
 use crate::values::{
-    decode_cp1252_into, decode_date, decode_datetime_us, decode_datetime2_ns, decode_datetime2_us,
-    decode_smalldatetime_us, decode_time_ns, decode_uniqueidentifier, decode_utf16le_into,
+    decode_cp1252_into_scratch, decode_date, decode_datetime_us, decode_datetime2_ns,
+    decode_datetime2_us, decode_smalldatetime_us, decode_time_ns, decode_uniqueidentifier,
+    decode_utf16le_into,
 };
 
 /// Mask selecting the 3-bit CD record format tag in header byte 0.
@@ -311,7 +312,7 @@ pub fn parse_cd_record_page_into<'a, 's>(
     Ok(meta.with_borrowed_offsets(&scratch.col_offsets))
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 fn parse_cd_record_into_scratch<'a>(
     record_bytes: &'a [u8],
     bit_columns: &'a [bool],
@@ -598,7 +599,6 @@ impl<'a> ParsedCdRecordRef<'a, '_> {
     /// # Errors
     /// Returns [`BakError::InvalidRecord`] if short/long offsets are malformed or out of bounds
     /// (including if `col_idx` exceeds the `max_col_idx` bound passed to [`parse_cd_record_into`]).
-    #[allow(clippy::too_many_lines)]
     pub fn column_value(&self, col_idx: usize) -> BakResult<CdColumnValue<'a>> {
         if col_idx >= usize::from(self.num_columns) {
             return Ok(CdColumnValue::Null);
@@ -949,6 +949,21 @@ pub fn decode_cd_decimal(raw: &[u8], column: &str, sql_type: &str) -> BakResult<
     }
 }
 
+const ASCII_SPACES_64: &str = "                                                                ";
+const _: () = assert!(ASCII_SPACES_64.len() == 64);
+
+#[inline]
+fn push_ascii_spaces(scratch: &mut String, mut count: usize) {
+    scratch.reserve(count);
+    while count >= ASCII_SPACES_64.len() {
+        scratch.push_str(ASCII_SPACES_64);
+        count -= ASCII_SPACES_64.len();
+    }
+    if count > 0 {
+        scratch.push_str(&ASCII_SPACES_64[..count]);
+    }
+}
+
 /// Decode a `ROW`-compressed `char(n)` or `varchar(n)` value (CP1252) into `scratch`.
 ///
 /// For fixed-length `char(n)` (`fixed_char_len = Some(n)`), trailing ASCII spaces stripped by
@@ -958,30 +973,16 @@ pub fn decode_cd_char_into<'a>(
     fixed_char_len: Option<usize>,
     scratch: &'a mut String,
 ) -> &'a str {
-    scratch.clear();
-    if raw.is_ascii()
-        && let Ok(s) = std::str::from_utf8(raw)
-    {
-        if let Some(target_len) = fixed_char_len {
-            scratch.reserve(target_len.max(s.len()));
-            scratch.push_str(s);
-            for _ in s.len()..target_len {
-                scratch.push(' ');
-            }
-        } else {
-            scratch.push_str(s);
-        }
-        return scratch.as_str();
-    }
-
-    let _ = decode_cp1252_into(raw, scratch);
     if let Some(target_len) = fixed_char_len {
-        let char_count = scratch.chars().count();
+        scratch.clear();
+        scratch.reserve(target_len.max(raw.len()));
+    }
+    decode_cp1252_into_scratch(raw, scratch);
+    if let Some(target_len) = fixed_char_len {
+        // Every CP1252 byte maps to exactly one Unicode scalar value.
+        let char_count = raw.len();
         if char_count < target_len {
-            scratch.reserve(target_len - char_count);
-            for _ in char_count..target_len {
-                scratch.push(' ');
-            }
+            push_ascii_spaces(scratch, target_len - char_count);
         }
     }
     scratch.as_str()
@@ -1003,12 +1004,16 @@ pub fn decode_cd_nchar_into<'a>(
 ) -> BakResult<&'a str> {
     let _ = decode_utf16le_into(raw, scratch, column, sql_type)?;
     if let Some(target_len) = fixed_char_len {
-        let char_count = scratch.chars().count();
+        let code_units = raw.len() / 2;
+        // Every non-ASCII UTF-16LE code unit (or surrogate pair) encodes to >= 2 UTF-8 bytes per
+        // code unit, so `scratch.len() == code_units` holds iff every decoded character is ASCII.
+        let char_count = if scratch.len() == code_units {
+            code_units
+        } else {
+            scratch.chars().count()
+        };
         if char_count < target_len {
-            scratch.reserve(target_len - char_count);
-            for _ in char_count..target_len {
-                scratch.push(' ');
-            }
+            push_ascii_spaces(scratch, target_len - char_count);
         }
     }
     Ok(scratch.as_str())
@@ -1379,7 +1384,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::too_many_lines)]
+    #[expect(clippy::too_many_lines)]
     fn parses_4096_column_row_and_page_records_out_of_order_and_rejects_truncation() {
         // Build a MAX_CD_COLUMNS (4096) ROW record with mixed Null, ShortZero, Bit(false),
         // Bit(true), Short (1..=8 bytes), and Long (plain & complex) columns.
@@ -1855,6 +1860,108 @@ mod tests {
         assert!(matches!(
             parse_cd_record_into(&rec, &bits, 1, 3, 0, Some(7), &mut scratch),
             Err(BakError::InvalidRecord { .. })
+        ));
+    }
+
+    #[test]
+    fn decode_cd_char_and_nchar_padding_and_edge_cases() {
+        let mut scratch = String::from("stale");
+
+        // Empty slices with and without padding across 64-byte chunk boundaries.
+        for pad in [
+            None,
+            Some(0),
+            Some(1),
+            Some(63),
+            Some(64),
+            Some(65),
+            Some(193),
+        ] {
+            let expected = " ".repeat(pad.unwrap_or(0));
+            scratch.push_str("dirty");
+            assert_eq!(decode_cd_char_into(&[], pad, &mut scratch), expected);
+            scratch.push_str("dirty");
+            assert_eq!(
+                decode_cd_nchar_into(&[], pad, &mut scratch, "nc", "nchar").expect("empty nchar"),
+                expected
+            );
+        }
+
+        // Pure ASCII CP1252 and mixed CP1252 (including undefined bytes) with padding <, ==, > len.
+        let mixed_cp = [b'A', 0x80, 0x81, 0x8D, 0x8F, 0x90, 0x9D, b'Z']; // 8 chars, > 8 UTF-8 bytes
+        let decoded_no_pad =
+            crate::values::decode_cp1252_into(&mixed_cp, &mut String::new()).to_owned();
+        assert_eq!(decoded_no_pad.chars().count(), mixed_cp.len());
+        for pad in [
+            None,
+            Some(0),
+            Some(4),
+            Some(8),
+            Some(9),
+            Some(72),
+            Some(200),
+        ] {
+            let extra = pad.unwrap_or(0usize).saturating_sub(mixed_cp.len());
+            let expected = format!("{decoded_no_pad}{}", " ".repeat(extra));
+            scratch.push_str("dirty");
+            assert_eq!(decode_cd_char_into(&mixed_cp, pad, &mut scratch), expected);
+        }
+
+        // Pure ASCII UTF-16LE (exercises scratch.len() == raw.len() / 2 fast path).
+        let ascii_u16: Vec<u8> = "hello_world"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for pad in [
+            None,
+            Some(0),
+            Some(5),
+            Some(11),
+            Some(12),
+            Some(75),
+            Some(200),
+        ] {
+            let extra = pad.unwrap_or(0usize).saturating_sub(11);
+            let expected = format!("hello_world{}", " ".repeat(extra));
+            scratch.push_str("dirty");
+            assert_eq!(
+                decode_cd_nchar_into(&ascii_u16, pad, &mut scratch, "nc", "nchar").expect("ascii"),
+                expected
+            );
+        }
+
+        // Mixed BMP + surrogate pair UTF-16LE (exercises chars().count() fallback because
+        // scratch.len() > raw.len() / 2).
+        let unicode = "Café😀Ω"; // 6 Unicode scalars, 7 UTF-16 code units, 11 UTF-8 bytes
+        let unicode_u16: Vec<u8> = unicode.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for pad in [None, Some(0), Some(6), Some(7), Some(70), Some(200)] {
+            let extra = pad
+                .unwrap_or(0usize)
+                .saturating_sub(unicode.chars().count());
+            let expected = format!("{unicode}{}", " ".repeat(extra));
+            scratch.push_str("dirty");
+            assert_eq!(
+                decode_cd_nchar_into(&unicode_u16, pad, &mut scratch, "nc", "nchar")
+                    .expect("unicode"),
+                expected
+            );
+        }
+
+        // Odd length and unpaired surrogate errors propagate cleanly.
+        assert!(matches!(
+            decode_cd_nchar_into(&[0x41, 0x00, 0x42], Some(10), &mut scratch, "nc", "nchar"),
+            Err(BakError::InvalidValue {
+                detail: "UTF-16LE payload has odd byte length",
+                ..
+            })
+        ));
+        let bad_surrogate = [0x3Du8, 0xD8, 0x41, 0x00];
+        assert!(matches!(
+            decode_cd_nchar_into(&bad_surrogate, Some(10), &mut scratch, "nc", "nchar"),
+            Err(BakError::InvalidValue {
+                detail: "invalid UTF-16LE code unit / unpaired surrogate",
+                ..
+            })
         ));
     }
 }

@@ -1064,7 +1064,6 @@ fn compute_column_payload_len(col: &ColumnPlan<'_>, num_rows: usize) -> Result<u
     }
 }
 
-#[cfg_attr(target_endian = "little", allow(dead_code))]
 trait NativeLeBytes: Copy {
     const ZERO: Self;
     fn write_le_bytes(self, out: &mut Vec<u8>);

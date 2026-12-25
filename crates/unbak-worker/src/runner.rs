@@ -678,7 +678,7 @@ impl WorkerRunner {
     ///
     /// Guarantees that 1 worker and N concurrent workers pass the exact same ordered
     /// `Vec<PartitionWrite>` to `sink.commit` (ADR 0010).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub async fn run_coordinated_pool(
         ctx: &Ctx,
         worker_count: usize,
@@ -831,7 +831,7 @@ async fn wait_for_backoff_poll(
     should_continue
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 async fn handle_poll_error(
     worker_id: &str,
     fallback_operation: &'static str,
@@ -2188,6 +2188,8 @@ mod tests {
             error_detail: None,
             started_at: None,
             finished_at: None,
+            wave_index: None,
+            attempt_history: Vec::new(),
         }
     }
 

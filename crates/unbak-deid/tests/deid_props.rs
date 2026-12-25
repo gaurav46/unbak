@@ -1,6 +1,6 @@
 //! Property-based tests, unit tests, and end-to-end canary leak-scan tests for `unbak-deid`.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

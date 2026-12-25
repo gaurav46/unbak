@@ -7,7 +7,7 @@
 //! `UNBAK_TESTDATA_CACHE=<path> cargo bench -p source-mssql-bak --bench decode_throughput`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::disallowed_methods)]
+#![expect(clippy::expect_used, clippy::disallowed_methods)]
 
 use std::env;
 use std::fs;
@@ -21,8 +21,12 @@ use futures::TryStreamExt;
 use source_mssql_bak::{
     BakContainer, CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, CdRecordScratch, MssqlBakSource,
     PAGE_SYM_ANCHOR_PREFIX, PageCompressionInfoRef, SliceReader, XpressHuffmanDecoder,
-    discover_catalog, extract_mqda_pages, page_compression::build_ci_bytes, parse_cd_record_into,
-    parse_cd_record_page_into, resolve_page_cd_column_ref,
+    discover_catalog, extract_mqda_pages,
+    page_compression::build_ci_bytes,
+    parse_cd_record_into, parse_cd_record_page_into,
+    record_cd::{decode_cd_char_into, decode_cd_nchar_into},
+    resolve_page_cd_column_ref,
+    values::{decode_cp1252_into, decode_utf16le_into},
 };
 use tokio_util::sync::CancellationToken;
 use unbak_core::{ByteBudget, Ctx, Projection, RunId, Selection, Source, TableId};
@@ -30,6 +34,174 @@ use unbak_core::{ByteBudget, Ctx, Projection, RunId, Selection, Source, TableId}
 const TARGET_THROUGHPUT_MB_PER_SEC: f64 = 1400.0; // ~1.4 GB/s (10 TB / 2 h)
 const MIN_BENCH_DURATION: Duration = Duration::from_secs(2);
 const WIDE_CD_BENCH_DURATION: Duration = Duration::from_millis(500);
+const STRING_BENCH_DURATION: Duration = Duration::from_millis(300);
+
+fn build_cp1252_input(len: usize, mixed: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        if mixed && i % 20 == 5 {
+            // Alternate between CP1252 euro (0x80) and accented e (0xE9).
+            out.push(if (i / 20).is_multiple_of(2) {
+                0x80
+            } else {
+                0xE9
+            });
+        } else {
+            out.push(b'a' + u8::try_from(i % 26).expect("mod 26 fits u8"));
+        }
+    }
+    out
+}
+
+fn build_utf16le_input(byte_len: usize, mixed: bool) -> Vec<u8> {
+    assert!(byte_len.is_multiple_of(2));
+    let units = byte_len / 2;
+    let mut out = Vec::with_capacity(byte_len);
+    let mut i = 0;
+    while i < units {
+        if mixed && i % 20 == 5 {
+            if (i / 20).is_multiple_of(2) && i + 1 < units {
+                // U+1F600 (surrogate pair: 0xD83D, 0xDE00)
+                out.extend_from_slice(&0xD83Du16.to_le_bytes());
+                out.extend_from_slice(&0xDE00u16.to_le_bytes());
+                i += 2;
+                continue;
+            }
+            // U+00E9 ('é')
+            out.extend_from_slice(&0x00E9u16.to_le_bytes());
+        } else {
+            let ascii = u16::from(b'a' + u8::try_from(i % 26).expect("mod 26 fits u8"));
+            out.extend_from_slice(&ascii.to_le_bytes());
+        }
+        i += 1;
+    }
+    out
+}
+
+#[expect(clippy::cast_precision_loss)]
+fn bench_string_case<F>(label: &str, bytes_per_iter: usize, mut f: F)
+where
+    F: FnMut() -> usize,
+{
+    // Warmup + verify work happens.
+    let decoded_len = f();
+    assert!(decoded_len > 0, "{label} produced empty output");
+
+    let mut iters: u64 = 0;
+    let start = Instant::now();
+    while start.elapsed() < STRING_BENCH_DURATION {
+        for _ in 0..64 {
+            black_box(f());
+        }
+        iters += 64;
+    }
+    let elapsed = start.elapsed().as_secs_f64();
+    let mb_per_sec = (iters as f64 * bytes_per_iter as f64) / (1_000_000.0 * elapsed);
+    println!("  {label:<42} {mb_per_sec:9.2} MB/s ({iters} iters in {elapsed:.2} s)");
+}
+
+fn run_string_decode_benchmarks() {
+    println!("\n=== String decode microbenchmarks (CP1252, UTF-16LE, CD char/nchar) ===");
+    let mut scratch = String::with_capacity(8192);
+
+    for &(size_label, size) in &[("16B", 16usize), ("128B", 128usize), ("4KiB", 4096usize)] {
+        let utf16_ascii = build_utf16le_input(size, false);
+        let utf16_mixed = build_utf16le_input(size, true);
+        let cp1252_ascii = build_cp1252_input(size, false);
+        let cp1252_mixed = build_cp1252_input(size, true);
+
+        bench_string_case(
+            &format!("decode_utf16le_into ascii  {size_label}"),
+            size,
+            || {
+                decode_utf16le_into(black_box(&utf16_ascii), &mut scratch, "c", "nvarchar")
+                    .expect("utf16 ascii")
+                    .len()
+            },
+        );
+        bench_string_case(
+            &format!("decode_utf16le_into mixed  {size_label}"),
+            size,
+            || {
+                decode_utf16le_into(black_box(&utf16_mixed), &mut scratch, "c", "nvarchar")
+                    .expect("utf16 mixed")
+                    .len()
+            },
+        );
+        bench_string_case(
+            &format!("decode_cp1252_into  ascii  {size_label}"),
+            size,
+            || decode_cp1252_into(black_box(&cp1252_ascii), &mut scratch).len(),
+        );
+        bench_string_case(
+            &format!("decode_cp1252_into  mixed  {size_label}"),
+            size,
+            || decode_cp1252_into(black_box(&cp1252_mixed), &mut scratch).len(),
+        );
+        bench_string_case(
+            &format!("decode_cd_char_into ascii  {size_label}"),
+            size,
+            || decode_cd_char_into(black_box(&cp1252_ascii), None, &mut scratch).len(),
+        );
+        bench_string_case(
+            &format!("decode_cd_char_into mixed  {size_label}"),
+            size,
+            || decode_cd_char_into(black_box(&cp1252_mixed), None, &mut scratch).len(),
+        );
+        bench_string_case(
+            &format!("decode_cd_nchar_into ascii {size_label}"),
+            size,
+            || {
+                decode_cd_nchar_into(black_box(&utf16_ascii), None, &mut scratch, "c", "nvarchar")
+                    .expect("cd nchar ascii")
+                    .len()
+            },
+        );
+        bench_string_case(
+            &format!("decode_cd_nchar_into mixed {size_label}"),
+            size,
+            || {
+                decode_cd_nchar_into(black_box(&utf16_mixed), None, &mut scratch, "c", "nvarchar")
+                    .expect("cd nchar mixed")
+                    .len()
+            },
+        );
+    }
+
+    // Fixed-length CD padding paths (ROW-compressed trailing-space restoration).
+    let char_short_ascii = build_cp1252_input(16, false);
+    let char_short_mixed = build_cp1252_input(16, true);
+    let nchar_short_ascii = build_utf16le_input(32, false);
+    let nchar_short_mixed = build_utf16le_input(32, true);
+    bench_string_case("decode_cd_char_into  pad 16->256 ascii", 256, || {
+        decode_cd_char_into(black_box(&char_short_ascii), Some(256), &mut scratch).len()
+    });
+    bench_string_case("decode_cd_char_into  pad 16->256 mixed", 256, || {
+        decode_cd_char_into(black_box(&char_short_mixed), Some(256), &mut scratch).len()
+    });
+    bench_string_case("decode_cd_nchar_into pad 16->256 ascii", 256, || {
+        decode_cd_nchar_into(
+            black_box(&nchar_short_ascii),
+            Some(256),
+            &mut scratch,
+            "c",
+            "nchar",
+        )
+        .expect("cd nchar pad ascii")
+        .len()
+    });
+    bench_string_case("decode_cd_nchar_into pad 16->256 mixed", 256, || {
+        decode_cd_nchar_into(
+            black_box(&nchar_short_mixed),
+            Some(256),
+            &mut scratch,
+            "c",
+            "nchar",
+        )
+        .expect("cd nchar pad mixed")
+        .len()
+    });
+}
 
 fn build_synthetic_cd(descriptors: &[u8], short_region: &[u8], long_entries: &[&[u8]]) -> Vec<u8> {
     let mut rec = Vec::new();
@@ -165,7 +337,7 @@ fn build_wide_page_prefix_cd(num_cols: usize) -> (Vec<u8>, Vec<u8>, Vec<bool>) {
     (ci_bytes, data_cd, bit_cols)
 }
 
-#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+#[expect(clippy::cast_precision_loss, clippy::too_many_lines)]
 fn run_wide_cd_benchmarks() {
     println!("\n=== Wide-CD column lookup benchmark (ROW & PAGE prefix-compressed) ===");
     let mut row_scratch = CdRecordScratch::new();
@@ -322,8 +494,9 @@ fn resolve_xpress_bak() -> Option<PathBuf> {
     None
 }
 
-#[allow(clippy::cast_precision_loss)]
+#[expect(clippy::cast_precision_loss)]
 fn main() {
+    run_string_decode_benchmarks();
     run_wide_cd_benchmarks();
 
     let Some(bak_path) = resolve_xpress_bak() else {

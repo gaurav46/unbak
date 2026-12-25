@@ -2,7 +2,7 @@
 //! concurrent workers produces byte-identical sink output to executing on 1 worker, respects
 //! `ByteBudget`, and releases all budget permits on cancellation.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

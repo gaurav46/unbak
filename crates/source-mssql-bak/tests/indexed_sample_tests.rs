@@ -16,7 +16,7 @@
 //!   cyclic LOB chains still fail with an error.
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used)]
+#![expect(clippy::expect_used)]
 
 mod common;
 

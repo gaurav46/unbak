@@ -3,6 +3,7 @@ import { useState } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 
 import type { DestinationNamespaceMode, Pipeline, SinkRecord } from '../api/types';
+import * as destinationNamingLib from '../lib/destinationNaming';
 import type { DestinationNamingDraft } from '../lib/destinationNaming';
 import { DestinationNamingSection } from './DestinationNamingSection';
 
@@ -548,5 +549,65 @@ describe('DestinationNamingSection', () => {
     );
 
     expect(screen.getByText(/No collisions on sink/i)).toBeInTheDocument();
+  });
+
+  it('does not rerun detectDestinationCollisions when parent re-renders with unrelated state and stable policyTablesByKey', () => {
+    const siblingPipe = {
+      id: 'pipe-other',
+      name: 'existing-orders-ch',
+      sink_id: 'sink-ch-1',
+      policy_id: 'pol-other',
+      policy_version: 3,
+      destination_namespace_mode: 'destination_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: 'stg_',
+    } as Pipeline;
+    const otherPipelines = [siblingPipe];
+    const policyTablesByKey = new Map([
+      ['pol-other:3', [{ schema_name: 'public', table_name: 'orders' }]],
+    ]);
+    const stableDraft: DestinationNamingDraft = {
+      mode: 'destination_defined',
+      format: '',
+      tablePrefix: 'stg_',
+    };
+    const onChange = vi.fn();
+    const collisionSpy = vi.spyOn(destinationNamingLib, 'detectDestinationCollisions');
+
+    try {
+      function ParentForm() {
+        const [pipelineName, setPipelineName] = useState('initial-name');
+        return (
+          <div>
+            <input
+              aria-label="Pipeline name"
+              value={pipelineName}
+              onChange={(e) => setPipelineName(e.target.value)}
+            />
+            <DestinationNamingSection
+              idPrefix="stable-test"
+              sink={CLICKHOUSE_SINK}
+              tables={TABLES}
+              draft={stableDraft}
+              onChange={onChange}
+              otherPipelines={otherPipelines}
+              policyTablesByKey={policyTablesByKey}
+            />
+          </div>
+        );
+      }
+
+      render(<ParentForm />);
+      expect(collisionSpy).toHaveBeenCalledTimes(1);
+
+      const input = screen.getByLabelText('Pipeline name');
+      fireEvent.change(input, { target: { value: 'renamed-1' } });
+      fireEvent.change(input, { target: { value: 'renamed-2' } });
+      fireEvent.change(input, { target: { value: 'renamed-3' } });
+
+      expect(collisionSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      collisionSpy.mockRestore();
+    }
   });
 });

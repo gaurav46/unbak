@@ -40,7 +40,7 @@ pub struct AuditEvent {
 }
 
 /// Compute the deterministic canonical SHA-256 hex digest for an audit entry.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn compute_entry_hash(
     seq: u64,
     id: Uuid,

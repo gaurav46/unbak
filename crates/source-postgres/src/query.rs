@@ -768,7 +768,6 @@ fn render_literal_sql(lit: &Literal, table_name: &str) -> PgResult<String> {
 }
 
 #[cfg(test)]
-#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod tests {
     use unbak_core::{ColumnMeta, Projection};
     use unbak_types::{LogicalType, NativeType};

@@ -296,15 +296,19 @@ describe('PreSubmitDiffDialog', () => {
     expect(versionsListRequests).toEqual([]);
   });
 
-  it('shows QueryErrorBanner when baseline export fails and retries via baselineExportQuery', async () => {
+  it('shows QueryErrorBanner when baseline export fails, retains focus while retrying, and restores focus inside the dialog on recovery', async () => {
     const user = userEvent.setup();
     const policy = makePolicy({ latest_version: 4, latest_approved_version: 2 });
     const candidate = makeVersion(4, CANDIDATE_DEFINITION);
     const baseline = makeVersion(2, BASELINE_DEFINITION, { state: 'approved' });
     let attempts = 0;
+    let resolveRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => {
+      resolveRetry = resolve;
+    });
 
     server.use(
-      http.get(`${API_BASE}/policies/${POLICY_ID}/export`, () => {
+      http.get(`${API_BASE}/policies/${POLICY_ID}/export`, async () => {
         attempts += 1;
         if (attempts === 1) {
           return HttpResponse.json(
@@ -312,6 +316,7 @@ describe('PreSubmitDiffDialog', () => {
             { status: 500 },
           );
         }
+        await retryGate;
         const body: PolicyExport = {
           export_version: '1',
           policy,
@@ -331,11 +336,26 @@ describe('PreSubmitDiffDialog', () => {
     expect(alert).toHaveTextContent(/unable to load baseline version for diff preview\./i);
     expect(attempts).toBe(1);
 
-    await user.click(within(alert).getByRole('button', { name: /retry/i }));
+    const retryButton = within(alert).getByRole('button', { name: /retry/i });
+    retryButton.focus();
+    expect(document.activeElement).toBe(retryButton);
+
+    await user.keyboard('{Enter}');
+    expect(attempts).toBe(2);
+
+    // When PreSubmitDiffDialog unmounts QueryErrorBanner for the loading state, focus restores
+    // inside the dialog (Cancel) instead of dropping to document.body.
+    expect(document.activeElement).not.toBe(document.body);
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(within(dialog).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+    resolveRetry();
 
     const table = await within(dialog).findByTestId('pre-submit-diff-table');
     expect(within(table).getByText('column dob')).toBeInTheDocument();
     expect(attempts).toBe(2);
+    expect(document.activeElement).not.toBe(document.body);
+    expect(dialog.contains(document.activeElement)).toBe(true);
   });
 
   it('shows zero-Approver callout with Open Users & Access for admins and hides it when hasApprover is true', async () => {

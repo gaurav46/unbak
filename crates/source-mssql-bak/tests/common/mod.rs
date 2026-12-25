@@ -1,7 +1,7 @@
 //! Shared synthetic SQL Server page, catalog, MTF, and `MSSQLBAK` v2 container builders for
 //! `source-mssql-bak` integration tests.
 
-#![allow(dead_code, clippy::expect_used)]
+#![expect(dead_code, clippy::expect_used)]
 
 use std::borrow::Cow;
 

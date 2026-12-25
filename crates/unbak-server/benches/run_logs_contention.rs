@@ -5,7 +5,7 @@
 //! `cargo bench -p unbak-server --bench run_logs_contention`
 
 #![forbid(unsafe_code)]
-#![allow(clippy::expect_used, clippy::cast_precision_loss)]
+#![expect(clippy::expect_used, clippy::cast_precision_loss)]
 
 mod common;
 

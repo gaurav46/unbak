@@ -280,6 +280,7 @@ export function WorkerFleetHeaderControl({ onNavigate }: WorkerFleetHeaderContro
               title="Unable to load system status"
               onRetry={handleRetry}
               isRetrying={isRetrying}
+              returnFocusRef={triggerRef}
               className="px-3 py-2.5"
               testId="system-status-popover-error"
             />

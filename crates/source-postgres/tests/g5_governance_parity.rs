@@ -22,7 +22,7 @@
 //! 6. **Full PostgreSQL type matrix** round-trips losslessly through `PostgresTypeMapper`,
 //!    `encode_copy_binary`, and `PostgresSource`, plus `proptest` numeric/temporal round-trips.
 
-#![allow(clippy::expect_used, clippy::unwrap_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;

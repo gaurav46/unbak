@@ -2,7 +2,7 @@
 //! heartbeat resilience, fatal auth fail-fast, bounded grace-period drop, shutdown propagation,
 //! and end-to-end server `abort_run` revocation.
 
-#![allow(clippy::expect_used)]
+#![expect(clippy::expect_used)]
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -59,6 +59,8 @@ fn mk_run_partition(partition_id: &str) -> RunPartition {
         error_detail: None,
         started_at: None,
         finished_at: None,
+        wave_index: None,
+        attempt_history: Vec::new(),
     }
 }
 

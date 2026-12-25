@@ -1,8 +1,6 @@
 //! Unit and property tests for `unbak-policy` compilation, deny-by-default, lower-env guards,
 //! JSON/YAML round-tripping, and row-predicate parsing & Arrow evaluation.
 
-#![allow(clippy::unwrap_used, clippy::expect_used)]
-
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
