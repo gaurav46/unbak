@@ -1220,3 +1220,298 @@ describe('TestResultBox', () => {
     expect(screen.getByTestId('live-announcer')).toHaveTextContent('');
   });
 });
+
+describe('UrlAliasConflictNotice focus restoration', () => {
+  function renderConnectionWithConflict() {
+    const initial = connectionToForm({
+      id: '00000000-0000-4000-8001-000000000091',
+      name: 'bak-conflict',
+      kind: 'mssql-bak',
+      config: {
+        uri: 's3://synthetic-backups/daily.bak',
+        endpoint_url: 'https://s3-primary.synthetic.example',
+        endpoint: 'https://s3-alias.synthetic.example',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+
+    function Harness() {
+      const [form, setForm] = useState(initial);
+      return (
+        <ConnectionStructuredFields
+          idPrefix="conn-conflict"
+          value={form}
+          onChange={setForm}
+          canReadKeys={false}
+          canManageKeys={false}
+          keys={[]}
+        />
+      );
+    }
+
+    return render(<Harness />);
+  }
+
+  function renderClickHouseSinkWithConflict() {
+    const initial = sinkToForm({
+      id: '00000000-0000-4000-8002-000000000091',
+      name: 'ch-conflict',
+      kind: 'clickhouse',
+      object_store_url: null,
+      config: {
+        endpoint: 'http://primary.synthetic.example:8123',
+        url: 'http://alias.synthetic.example:8123',
+        database: 'clinical_sandbox',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+
+    function Harness() {
+      const [form, setForm] = useState(initial);
+      return (
+        <SinkStructuredFields
+          idPrefix="ch-conflict"
+          value={form}
+          onChange={setForm}
+          canReadKeys={false}
+          canManageKeys={false}
+          keys={[]}
+        />
+      );
+    }
+
+    return render(<Harness />);
+  }
+
+  function renderIcebergSinkWithConflicts() {
+    const initial = sinkToForm({
+      id: '00000000-0000-4000-8002-000000000092',
+      name: 'iceberg-conflict',
+      kind: 'iceberg',
+      object_store_url: 's3://synthetic-warehouse/iceberg/',
+      config: {
+        namespace: 'claims_lake',
+        catalog_uri: 'https://catalog-primary.synthetic.example',
+        catalog_url: 'https://catalog-alias.synthetic.example',
+        endpoint_url: 'https://s3-primary.synthetic.example',
+        endpoint: 'https://s3-alias.synthetic.example',
+      },
+      secret_id: null,
+      created_by: '00000000-0000-4000-8000-000000000001',
+      created_at: '2026-01-01T00:00:00Z',
+    });
+
+    function Harness() {
+      const [form, setForm] = useState(initial);
+      return (
+        <SinkStructuredFields
+          idPrefix="iceberg-conflict"
+          value={form}
+          onChange={setForm}
+          canReadKeys={false}
+          canManageKeys={false}
+          keys={[]}
+        />
+      );
+    }
+
+    return render(<Harness />);
+  }
+
+  it.each([
+    {
+      label: 'canonical button with Enter',
+      buttonName: 'Use endpoint_url: https://s3-primary.synthetic.example',
+      key: '{Enter}',
+      expectedValue: 'https://s3-primary.synthetic.example',
+    },
+    {
+      label: 'alias button with Space',
+      buttonName: 'Use endpoint: https://s3-alias.synthetic.example',
+      key: ' ',
+      expectedValue: 'https://s3-alias.synthetic.example',
+    },
+  ])(
+    'restores focus to mssql-bak Endpoint URL input when activating $label',
+    async ({ buttonName, key, expectedValue }) => {
+      const user = userEvent.setup();
+      renderConnectionWithConflict();
+
+      const button = screen.getByRole('button', { name: buttonName });
+      button.focus();
+      expect(button).toHaveFocus();
+
+      await user.keyboard(key);
+
+      expect(screen.queryByRole('button', { name: buttonName })).not.toBeInTheDocument();
+      const input = screen.getByLabelText('Endpoint URL (optional)');
+      expect(input).toHaveValue(expectedValue);
+      expect(input).toHaveFocus();
+    },
+  );
+
+  it.each([
+    {
+      label: 'canonical button with Enter',
+      buttonName: 'Use endpoint: http://primary.synthetic.example:8123',
+      key: '{Enter}',
+      expectedValue: 'http://primary.synthetic.example:8123',
+    },
+    {
+      label: 'alias button with Space',
+      buttonName: 'Use url: http://alias.synthetic.example:8123',
+      key: ' ',
+      expectedValue: 'http://alias.synthetic.example:8123',
+    },
+  ])(
+    'restores focus to ClickHouse Endpoint URL input when activating $label',
+    async ({ buttonName, key, expectedValue }) => {
+      const user = userEvent.setup();
+      renderClickHouseSinkWithConflict();
+
+      const button = screen.getByRole('button', { name: buttonName });
+      button.focus();
+      expect(button).toHaveFocus();
+
+      await user.keyboard(key);
+
+      expect(screen.queryByRole('button', { name: buttonName })).not.toBeInTheDocument();
+      const input = screen.getByLabelText('Endpoint URL');
+      expect(input).toHaveValue(expectedValue);
+      expect(input).toHaveFocus();
+    },
+  );
+
+  it.each([
+    {
+      label: 'canonical button with Enter',
+      buttonName: 'Use catalog_uri: https://catalog-primary.synthetic.example',
+      key: '{Enter}',
+      expectedValue: 'https://catalog-primary.synthetic.example',
+    },
+    {
+      label: 'alias button with Space',
+      buttonName: 'Use catalog_url: https://catalog-alias.synthetic.example',
+      key: ' ',
+      expectedValue: 'https://catalog-alias.synthetic.example',
+    },
+  ])(
+    'restores focus to Iceberg Catalog URI input when activating $label',
+    async ({ buttonName, key, expectedValue }) => {
+      const user = userEvent.setup();
+      renderIcebergSinkWithConflicts();
+
+      const button = screen.getByRole('button', { name: buttonName });
+      button.focus();
+      expect(button).toHaveFocus();
+
+      await user.keyboard(key);
+
+      expect(screen.queryByRole('button', { name: buttonName })).not.toBeInTheDocument();
+      const input = screen.getByLabelText('Catalog URI (optional)');
+      expect(input).toHaveValue(expectedValue);
+      expect(input).toHaveFocus();
+    },
+  );
+
+  it.each([
+    {
+      label: 'canonical button with Enter',
+      buttonName: 'Use endpoint_url: https://s3-primary.synthetic.example',
+      key: '{Enter}',
+      expectedValue: 'https://s3-primary.synthetic.example',
+    },
+    {
+      label: 'alias button with Space',
+      buttonName: 'Use endpoint: https://s3-alias.synthetic.example',
+      key: ' ',
+      expectedValue: 'https://s3-alias.synthetic.example',
+    },
+  ])(
+    'restores focus to Iceberg Endpoint URL input when activating $label',
+    async ({ buttonName, key, expectedValue }) => {
+      const user = userEvent.setup();
+      renderIcebergSinkWithConflicts();
+
+      const button = screen.getByRole('button', { name: buttonName });
+      button.focus();
+      expect(button).toHaveFocus();
+
+      await user.keyboard(key);
+
+      expect(screen.queryByRole('button', { name: buttonName })).not.toBeInTheDocument();
+      const input = screen.getByLabelText('Endpoint URL (optional)');
+      expect(input).toHaveValue(expectedValue);
+      expect(input).toHaveFocus();
+    },
+  );
+
+  it('keeps focus on the URL input when editing directly clears the conflict notice', async () => {
+    const user = userEvent.setup();
+    renderClickHouseSinkWithConflict();
+
+    const input = screen.getByLabelText('Endpoint URL');
+    expect(
+      screen.getByRole('button', {
+        name: 'Use endpoint: http://primary.synthetic.example:8123',
+      }),
+    ).toBeInTheDocument();
+
+    await user.click(input);
+    await user.paste('/custom');
+
+    expect(
+      screen.queryByRole('button', {
+        name: 'Use endpoint: http://primary.synthetic.example:8123',
+      }),
+    ).not.toBeInTheDocument();
+    expect(input).toHaveValue('http://primary.synthetic.example:8123/custom');
+    expect(input).toHaveFocus();
+  });
+
+  it('does not steal focus when changing connector kind unmounts the conflict notice', async () => {
+    const user = userEvent.setup();
+    renderConnectionWithConflict();
+
+    const kindSelect = screen.getByLabelText('Source Kind');
+    expect(
+      screen.getByRole('button', {
+        name: 'Use endpoint_url: https://s3-primary.synthetic.example',
+      }),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(kindSelect, 'postgres');
+
+    expect(
+      screen.queryByRole('button', {
+        name: 'Use endpoint_url: https://s3-primary.synthetic.example',
+      }),
+    ).not.toBeInTheDocument();
+    expect(kindSelect).toHaveFocus();
+  });
+
+  it('does not steal focus when changing sink kind unmounts the conflict notice', async () => {
+    const user = userEvent.setup();
+    renderClickHouseSinkWithConflict();
+
+    const kindSelect = screen.getByLabelText('Sink Engine');
+    expect(
+      screen.getByRole('button', {
+        name: 'Use endpoint: http://primary.synthetic.example:8123',
+      }),
+    ).toBeInTheDocument();
+
+    await user.selectOptions(kindSelect, 'iceberg');
+
+    expect(
+      screen.queryByRole('button', {
+        name: 'Use endpoint: http://primary.synthetic.example:8123',
+      }),
+    ).not.toBeInTheDocument();
+    expect(kindSelect).toHaveFocus();
+  });
+});
