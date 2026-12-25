@@ -305,7 +305,11 @@ impl CompiledLeafRule {
                     let kr = key_ref.as_deref().unwrap_or("");
                     let key = lookup_key(keys, kr)?;
                     let entity_tag = column_entity_type.domain_tag().as_bytes();
-                    Some(FramedHmacPrefix::new(key, DOMAIN_NOISE).with_part(entity_tag))
+                    Some(
+                        FramedHmacPrefix::new(key, DOMAIN_NOISE)
+                            .with_part(entity_tag)
+                            .with_part(column.as_bytes()),
+                    )
                 } else {
                     None
                 };
@@ -675,6 +679,7 @@ pub(crate) fn apply_leaf_rule<'a>(
                     *min,
                     *max,
                     consistent_prefix.as_ref(),
+                    &mut ctx.scratch.noise,
                 )?;
                 ctx.scratch.out_buf.clear();
                 if !trimmed.contains('.')
@@ -1301,6 +1306,7 @@ pub(crate) fn mutate_json_leaf<'a>(
             *min,
             *max,
             consistent_prefix.as_ref(),
+            &mut ctx.scratch.noise,
         )?;
         if let Some(num) = serde_json::Number::from_f64(perturbed) {
             *val = Value::Number(num);

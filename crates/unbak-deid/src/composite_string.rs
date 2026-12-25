@@ -24,6 +24,7 @@ use crate::error::{DeidError, Result};
 #[cfg(test)]
 use crate::fake::FakeSeedLookupStats;
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey};
+use crate::noise::NoiseScratch;
 use crate::path_automaton::PathAutomatonScratch;
 use crate::tokenize::FpeScratch;
 
@@ -33,6 +34,7 @@ use crate::tokenize::FpeScratch;
 pub(crate) struct SemiStructuredScratch {
     pub(crate) fpe: FpeScratch,
     pub(crate) scramble: ScrambleScratch,
+    pub(crate) noise: NoiseScratch,
     pub(crate) out_buf: String,
     pub(crate) serialize_buf: String,
     pub(crate) path_automaton: PathAutomatonScratch,
