@@ -41,6 +41,7 @@ export interface SubsetCascadeGraphProps {
   viewportRef: React.RefObject<HTMLDivElement | null>;
   onLayoutSizeChange?: (size: { width: number; height: number }) => void;
   editable: boolean;
+  firstCycleBreakBtnRef?: React.RefObject<HTMLButtonElement | null>;
   onAddCycleBreak: (edge: PolicyCycleBreakEdge) => void;
   onRemoveVirtualFkByName: (name: string) => void;
   roleBadgeClass: (role: SubsetPreviewRole, isUnionTarget?: boolean) => string;
@@ -75,6 +76,7 @@ export function SubsetCascadeGraph({
   viewportRef,
   onLayoutSizeChange,
   editable,
+  firstCycleBreakBtnRef,
   onAddCycleBreak,
   onRemoveVirtualFkByName,
   roleBadgeClass,
@@ -279,11 +281,15 @@ export function SubsetCascadeGraph({
   };
 
   if (isCycleMode && cyclicLayout) {
-    const renderCycleActionButton = (cand: SubsetCycleEdgeCandidate) => {
+    const renderCycleActionButton = (
+      cand: SubsetCycleEdgeCandidate,
+      buttonRef?: React.RefObject<HTMLButtonElement | null>,
+    ) => {
       if (!editable) return null;
       if (cand.origin === 'virtual') {
         return (
           <button
+            ref={buttonRef}
             type="button"
             onClick={() => onRemoveVirtualFkByName(cand.constraintName)}
             className="w-full rounded-md border border-violet-300 bg-white px-2.5 py-1.5 text-left font-mono text-[11px] font-medium text-violet-800 hover:bg-violet-50 transition-colors"
@@ -294,6 +300,7 @@ export function SubsetCascadeGraph({
       }
       return (
         <button
+          ref={buttonRef}
           type="button"
           onClick={() =>
             onAddCycleBreak({
@@ -499,7 +506,7 @@ export function SubsetCascadeGraph({
                     {activeCycleEdge.fromId} → {activeCycleEdge.toId}
                   </p>
                 </div>
-                {renderCycleActionButton(activeCycleEdge.candidate)}
+                {renderCycleActionButton(activeCycleEdge.candidate, firstCycleBreakBtnRef)}
               </div>
             ) : (
               <div className="space-y-2">
@@ -508,7 +515,7 @@ export function SubsetCascadeGraph({
                   cycle.
                 </p>
                 <div className="space-y-2">
-                  {cyclicLayout.edges.map((edge) => (
+                  {cyclicLayout.edges.map((edge, index) => (
                     <div
                       key={`inspect:${edge.id}`}
                       className="rounded-lg border border-slate-200 bg-slate-50/60 p-2.5 space-y-2"
@@ -527,7 +534,10 @@ export function SubsetCascadeGraph({
                           {edge.origin === 'virtual' ? 'Virtual' : 'Physical'}
                         </span>
                       </div>
-                      {renderCycleActionButton(edge.candidate)}
+                      {renderCycleActionButton(
+                        edge.candidate,
+                        index === 0 ? firstCycleBreakBtnRef : undefined,
+                      )}
                     </div>
                   ))}
                 </div>

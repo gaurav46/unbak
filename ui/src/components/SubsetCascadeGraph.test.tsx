@@ -476,4 +476,47 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
     await user.click(within(inspector).getByRole('button', { name: 'Clear filters' }));
     expect(onClearFilters).toHaveBeenCalledTimes(2);
   });
+
+  it('forwards firstCycleBreakBtnRef to the first Cycle Inspector action button in list and selected-edge views', async () => {
+    const user = userEvent.setup();
+    const firstBtnRef: { current: HTMLButtonElement | null } = { current: null };
+
+    function RefHarness() {
+      const viewportRef = useRef<HTMLDivElement | null>(null);
+      return (
+        <SubsetCascadeGraph
+          preview={CYCLE_PREVIEW}
+          estimateByTable={ESTIMATES}
+          activeRoleFilter={null}
+          searchQuery=""
+          selectedTable={null}
+          onSelectTable={vi.fn()}
+          zoom={1}
+          viewportRef={viewportRef}
+          editable={true}
+          firstCycleBreakBtnRef={firstBtnRef}
+          onAddCycleBreak={vi.fn()}
+          onRemoveVirtualFkByName={vi.fn()}
+          roleBadgeClass={roleBadgeClass}
+          roleLabel={roleLabel}
+          formatTableRowFlow={formatFlow}
+          formatTableByteFlow={formatFlow}
+        />
+      );
+    }
+
+    render(<RefHarness />);
+    const inspector = screen.getByTestId('subset-table-inspector');
+    const firstPhysicalBtn = within(inspector).getByRole('button', {
+      name: /Break physical edge \(fk_users_account\)/i,
+    });
+    expect(firstBtnRef.current).toBe(firstPhysicalBtn);
+
+    // Selecting the virtual edge moves firstCycleBreakBtnRef to the selected edge's action button.
+    await user.click(screen.getByRole('button', { name: 'Virtual · vfk_accounts_owner' }));
+    const virtualActionBtn = within(inspector).getByRole('button', {
+      name: /Remove virtual FK \(vfk_accounts_owner\)/i,
+    });
+    expect(firstBtnRef.current).toBe(virtualActionBtn);
+  });
 });

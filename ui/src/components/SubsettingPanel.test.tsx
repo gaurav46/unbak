@@ -242,8 +242,9 @@ describe('SubsettingPanel', () => {
     expect(alert).toHaveTextContent(/cycle/i);
     expect(within(alert).queryByRole('button')).not.toBeInTheDocument();
 
-    const breakBtn = within(previewRegion).getByRole('button', {
-      name: /break edge: dbo\.orders \(FK_Orders_Invoices\)/i,
+    const inspector = within(previewRegion).getByTestId('subset-table-inspector');
+    const breakBtn = within(inspector).getByRole('button', {
+      name: /break physical edge \(FK_Orders_Invoices\)/i,
     });
     await user.click(breakBtn);
 
@@ -362,11 +363,11 @@ describe('SubsettingPanel', () => {
     });
     expect(removeSecond).toHaveFocus();
 
-    // Remove last chip -> cycle reappears, so focus falls back to the first Break edge button.
+    // Remove last chip -> cycle reappears in Graph view, so focus falls back to the first Cycle Inspector action button.
     await user.keyboard('{Enter}');
     expect(document.activeElement).not.toBe(document.body);
     expect(
-      screen.getByRole('button', { name: /break edge: dbo\.invoices \(FK_Invoices_Orders\)/i }),
+      screen.getByRole('button', { name: /break physical edge \(FK_Invoices_Orders\)/i }),
     ).toHaveFocus();
   });
 
@@ -860,7 +861,7 @@ describe('SubsettingPanel', () => {
     expect(preview).toHaveTextContent('Downstream FK');
     expect(preview).toHaveTextContent('Virtual');
 
-    // Add a second virtual FK creating a cycle (dbo.customers -> dbo.orders), then remove it from the cycle banner.
+    // Add a second virtual FK creating a cycle (dbo.customers -> dbo.orders), then remove it from the Cycle Inspector.
     await user.click(screen.getByRole('button', { name: /add virtual fk/i }));
     const cycleEditor = screen.getByTestId('virtual-fk-editor');
     await user.selectOptions(
@@ -875,8 +876,8 @@ describe('SubsettingPanel', () => {
     await user.type(within(cycleEditor).getByRole('combobox', { name: 'Parent column' }), 'id');
     await user.click(within(cycleEditor).getByRole('button', { name: 'Save' }));
 
-    const removeCycleVfkBtn = screen.getByRole('button', {
-      name: /remove virtual fk: dbo\.customers \(vfk_customers_orders\)/i,
+    const removeCycleVfkBtn = within(preview).getByRole('button', {
+      name: /remove virtual fk \(vfk_customers_orders\)/i,
     });
     await user.click(removeCycleVfkBtn);
     expect(preview).toHaveTextContent('2 execution waves');
@@ -2502,7 +2503,19 @@ describe('SubsettingPanel', () => {
 
     render(<CyclicGraphHarness />);
     const preview = screen.getByTestId('fk-cascade-preview');
-    await user.click(within(preview).getByRole('button', { name: 'Graph' }));
+
+    // Graph view opens automatically when a cycle exists without requiring a click on Graph.
+    const graphBtn = within(preview).getByRole('button', { name: 'Graph' });
+    const wavesBtn = within(preview).getByRole('button', { name: 'Waves' });
+    const tableBtn = within(preview).getByRole('button', { name: 'Table' });
+    expect(graphBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(wavesBtn).toBeDisabled();
+    expect(tableBtn).toBeDisabled();
+    expect(wavesBtn).toHaveAccessibleDescription('Resolve cycle to view waves and table');
+    expect(tableBtn).toHaveAccessibleDescription('Resolve cycle to view waves and table');
+
+    // Top alert banner does not repeat cycle-break pill buttons.
+    expect(within(preview).queryByRole('button', { name: /break edge:/i })).not.toBeInTheDocument();
 
     const graph = within(preview).getByTestId('subset-dag-graph');
     expect(within(graph).getByTestId('subset-graph-node-dbo.Orders')).toBeInTheDocument();
@@ -2519,9 +2532,166 @@ describe('SubsettingPanel', () => {
       }),
     );
 
-    // Cycle is now resolved and the valid layered DAG renders.
+    // Cycle is now resolved and the default valid Waves view is restored.
     expect(within(preview).queryByRole('alert')).not.toBeInTheDocument();
     expect(within(preview).getByText('2 execution waves')).toBeInTheDocument();
+    expect(within(preview).getByRole('button', { name: 'Waves' })).toBeEnabled();
+    expect(within(preview).getByRole('button', { name: 'Waves' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(preview).getByRole('button', { name: 'Table' })).toBeEnabled();
+  });
+
+  it('remembers the user valid-state viewMode (Table or Graph) across a cycle and restores it when resolved', async () => {
+    const user = userEvent.setup();
+    const cyclicCatalog: CatalogTable[] = [
+      {
+        id: 'c1',
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['order_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Orders_Invoices',
+            columns: ['invoice_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Invoices',
+            referenced_columns: ['invoice_id'],
+          },
+        ],
+        columns: [],
+      },
+      {
+        id: 'c2',
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['invoice_id'],
+        foreign_keys: [
+          {
+            constraint_name: 'FK_Invoices_Orders',
+            columns: ['order_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Orders',
+            referenced_columns: ['order_id'],
+          },
+        ],
+        columns: [],
+      },
+    ];
+    const cyclicTables: PolicyTableRule[] = [
+      {
+        schema_name: 'dbo',
+        table_name: 'Orders',
+        mode: 'de_identify',
+        columns: [{ column: 'order_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'Invoices',
+        mode: 'de_identify',
+        columns: [{ column: 'invoice_id', action: 'keep', classification: 'public' }],
+        rows: [],
+      },
+    ];
+
+    function ViewRestoreHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Orders',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
+        seed_ref: 'seed-view-restore',
+        lookup_mode: 'full',
+        cycle_break_edges: [
+          {
+            from_schema: 'dbo',
+            from_table: 'Orders',
+            constraint_name: 'FK_Orders_Invoices',
+          },
+        ],
+      });
+      return (
+        <SubsettingPanel
+          tables={cyclicTables}
+          catalogTables={cyclicCatalog}
+          subsetting={subsetting}
+          editable={true}
+          onChange={setSubsetting}
+        />
+      );
+    }
+
+    render(<ViewRestoreHarness />);
+    const preview = screen.getByTestId('fk-cascade-preview');
+    const viewSwitcher = within(preview).getByRole('group', { name: 'Cascade preview view' });
+
+    // Switch to Table view while valid.
+    await user.click(within(viewSwitcher).getByRole('button', { name: 'Table' }));
+    expect(within(viewSwitcher).getByRole('button', { name: 'Table' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(preview).getByRole('table')).toBeInTheDocument();
+
+    // Remove the cycle-breaking edge chip to reintroduce the cycle -> auto-switches to Graph.
+    await user.click(
+      screen.getByRole('button', { name: 'Remove cycle-breaking edge FK_Orders_Invoices' }),
+    );
+    expect(within(preview).getByTestId('subset-dag-graph')).toBeInTheDocument();
+    expect(within(viewSwitcher).getByRole('button', { name: 'Graph' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(viewSwitcher).getByRole('button', { name: 'Table' })).toBeDisabled();
+    expect(within(viewSwitcher).getByRole('button', { name: 'Waves' })).toBeDisabled();
+
+    // Clicking the already-active Graph button during a cycle does not clobber the remembered Table view.
+    await user.click(within(viewSwitcher).getByRole('button', { name: 'Graph' }));
+
+    // Break the cycle from the Cycle Inspector -> restores Table view automatically.
+    const inspector = within(preview).getByTestId('subset-table-inspector');
+    await user.click(
+      within(inspector).getByRole('button', {
+        name: /Break physical edge \(FK_Orders_Invoices\)/i,
+      }),
+    );
+    expect(within(viewSwitcher).getByRole('button', { name: 'Table' })).toBeEnabled();
+    expect(within(viewSwitcher).getByRole('button', { name: 'Table' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(preview).getByRole('table')).toBeInTheDocument();
+
+    // Switch to Graph view while valid, reintroduce cycle, resolve -> remains in Graph view.
+    await user.click(within(viewSwitcher).getByRole('button', { name: 'Graph' }));
+    expect(within(preview).getByTestId('subset-dag-graph')).toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole('button', { name: 'Remove cycle-breaking edge FK_Orders_Invoices' }),
+    );
+    const inspector2 = within(preview).getByTestId('subset-table-inspector');
+    await user.click(
+      within(inspector2).getByRole('button', {
+        name: /Break physical edge \(FK_Orders_Invoices\)/i,
+      }),
+    );
+    expect(within(viewSwitcher).getByRole('button', { name: 'Graph' })).toHaveAttribute(
+      'aria-pressed',
+      'true',
+    );
+    expect(within(preview).getByTestId('subset-dag-graph')).toBeInTheDocument();
   });
 
   it('renders Clear table search with >= 24px target classes and restores focus on pointer and keyboard activation', async () => {
