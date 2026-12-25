@@ -2167,4 +2167,246 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       }
     }
   });
+
+  it('restores focus to the Action filter on toolbar reset, empty-state reset, and empty-state page return', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/audit`, ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        const resourceKind = url.searchParams.get('resource_kind');
+        const entries =
+          resourceKind === 'glossary' || offset > 0
+            ? []
+            : [
+                {
+                  id: 'audit-focus-page-1-entry',
+                  seq: 150,
+                  actor_id: null,
+                  actor_role: 'admin',
+                  action: 'audit.focus.event',
+                  resource_kind: 'doc',
+                  resource_id: 'dbo.focus_doc',
+                  metadata: {},
+                  prev_hash: '0'.repeat(64),
+                  entry_hash: 'a'.repeat(64),
+                  pqc_key_id: null,
+                  pqc_algorithm: null,
+                  pqc_signature_b64: null,
+                  occurred_at: '2026-12-07T09:00:00Z',
+                },
+              ];
+
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries,
+          total: resourceKind === 'glossary' ? 0 : 150,
+          limit: 100,
+          offset,
+          has_more: resourceKind !== 'glossary' && offset === 0,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+    const filterBar = within(auditSection).getByRole('search', { name: /filter audit log/i });
+    const actionInput = within(filterBar).getByLabelText(/^action$/i);
+    const resourceSelect = within(filterBar).getByLabelText(/^resource$/i);
+
+    expect(await within(auditSection).findByText('audit.focus.event')).toBeInTheDocument();
+
+    // 1. Toolbar Reset filters moves focus to #audit-filter-action instead of dropping to document.body.
+    await user.selectOptions(resourceSelect, 'doc');
+    const toolbarResetBtn = within(filterBar).getByRole('button', { name: /^reset filters$/i });
+    expect(toolbarResetBtn).toBeEnabled();
+    toolbarResetBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(toolbarResetBtn).toBeDisabled();
+    expect(actionInput).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // 2. Empty-state Reset filters moves focus to #audit-filter-action before unmounting.
+    await user.selectOptions(resourceSelect, 'glossary');
+    expect(
+      await within(auditSection).findByText(/no audit entries match the current filters/i),
+    ).toBeInTheDocument();
+    const resetButtons = within(auditSection).getAllByRole('button', { name: /^reset filters$/i });
+    const emptyStateResetBtn = resetButtons.find((btn) => !filterBar.contains(btn));
+    expect(emptyStateResetBtn).toBeDefined();
+    emptyStateResetBtn!.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(
+        within(auditSection).queryByText(/no audit entries match the current filters/i),
+      ).not.toBeInTheDocument();
+    });
+    expect(actionInput).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // 3. Empty-state Return to first page moves focus to #audit-filter-action before unmounting.
+    const paginationNav = await within(auditSection).findByRole('navigation', {
+      name: /audit log pagination/i,
+    });
+    await user.click(within(paginationNav).getByRole('button', { name: /^older$/i }));
+    const returnFirstPageBtn = await within(auditSection).findByRole('button', {
+      name: /return to first page/i,
+    });
+    returnFirstPageBtn.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(
+        within(auditSection).queryByRole('button', { name: /return to first page/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(actionInput).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('keeps focus on directory Retry while pending, ignores duplicate keyboard activation, and restores focus to Actor on recovery', async () => {
+    const user = userEvent.setup();
+    let allowRetry = false;
+    let retryRequestCount = 0;
+    let resolveRetry: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/users`, async () => {
+        if (!allowRetry) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Directory unavailable' } },
+            { status: 503 },
+          );
+        }
+        retryRequestCount += 1;
+        await new Promise<void>((resolve) => {
+          resolveRetry = resolve;
+        });
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8001-000000000001',
+            username: 'morgan.approver',
+            display_name: 'Morgan Approver',
+            roles: ['approver'],
+            active: true,
+            created_at: '2026-12-06T00:00:00Z',
+            updated_at: '2026-12-06T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const filterBar = await screen.findByRole('search', { name: /filter audit log/i });
+    const dirAlert = await within(filterBar).findByTestId('audit-directory-filter-error');
+    const retryBtn = within(dirAlert).getByRole('button', { name: /^retry$/i });
+
+    allowRetry = true;
+    retryBtn.focus();
+    expect(retryBtn).toHaveFocus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(retryRequestCount).toBe(1);
+    });
+    await waitFor(() => {
+      expect(retryBtn).toHaveAttribute('aria-disabled', 'true');
+    });
+    expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+    expect(retryBtn).not.toBeDisabled();
+    expect(retryBtn).toHaveTextContent('Retrying…');
+    expect(retryBtn).toHaveFocus();
+    expect(retryRequestCount).toBe(1);
+
+    // Repeated Enter and Space activations while aria-disabled must not trigger duplicate refetches.
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(retryRequestCount).toBe(1);
+    expect(retryBtn).toHaveFocus();
+
+    // Resolving recovery unmounts the alert and restores focus to the Actor filter control.
+    act(() => {
+      resolveRetry?.();
+    });
+    await waitFor(() => {
+      expect(
+        within(filterBar).queryByTestId('audit-directory-filter-error'),
+      ).not.toBeInTheDocument();
+    });
+    const actorSelect = within(filterBar).getByLabelText(/^actor$/i);
+    expect(actorSelect.tagName).toBe('SELECT');
+    expect(actorSelect).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('keeps focus inside the PQC rotation modal while pending and after rotation fails', async () => {
+    const user = userEvent.setup();
+    let rotateRequestCount = 0;
+    let resolveRotate: (() => void) | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/crypto/pqc-keys/rotate`, async () => {
+        rotateRequestCount += 1;
+        await new Promise<void>((resolve) => {
+          resolveRotate = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'internal', message: 'HSM signing unit temporarily unavailable' } },
+          { status: 500 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /^pqc key management$/i }));
+
+    const rotateForm = await screen.findByRole('form', { name: /rotate post-quantum keys/i });
+    await user.type(
+      within(rotateForm).getByLabelText(/rotation justification/i),
+      'Emergency HSM rotation test',
+    );
+    await user.click(within(rotateForm).getByRole('button', { name: /rotate pqc keys/i }));
+
+    const confirmDialog = await screen.findByRole('dialog', {
+      name: /confirm global post-quantum key rotation/i,
+    });
+    const cancelBtn = within(confirmDialog).getByRole('button', { name: /^cancel$/i });
+    const confirmBtn = within(confirmDialog).getByRole('button', {
+      name: /confirm pqc rotation/i,
+    });
+
+    confirmBtn.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(confirmBtn).toHaveAttribute('aria-disabled', 'true');
+    });
+    expect(confirmBtn).toHaveAttribute('aria-busy', 'true');
+    expect(confirmBtn).not.toBeDisabled();
+    expect(confirmBtn).toHaveTextContent('Rotating…');
+    expect(confirmBtn).toHaveFocus();
+    expect(cancelBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(cancelBtn).not.toBeDisabled();
+    expect(rotateRequestCount).toBe(1);
+
+    // Repeated Enter and Space activations while pending do not submit duplicate rotations.
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(rotateRequestCount).toBe(1);
+    expect(confirmBtn).toHaveFocus();
+
+    // Failing rotation keeps the dialog open and leaves focus on Confirm PQC Rotation inside the modal.
+    act(() => {
+      resolveRotate?.();
+    });
+    const modalAlert = await within(confirmDialog).findByRole('alert');
+    expect(modalAlert).toHaveTextContent(/hsm signing unit temporarily unavailable/i);
+    expect(confirmBtn).not.toHaveAttribute('aria-disabled');
+    expect(confirmBtn).not.toHaveAttribute('aria-busy');
+    expect(confirmBtn).toHaveFocus();
+    expect(confirmDialog.contains(document.activeElement)).toBe(true);
+    expect(document.activeElement).not.toBe(document.body);
+  });
 });
