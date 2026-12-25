@@ -435,16 +435,14 @@ jobs:
           context: .
           target: unbak-server
           push: false
-          cache-from: type=gha,scope=ci-unbak-server
-          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=ci-unbak-server' || '' }}
+          cache-from: type=gha,scope=ci-containers-builder
+          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=ci-containers-builder' || '' }}
       - name: Build unbak-worker container
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           target: unbak-worker
           push: false
-          cache-from: type=gha,scope=ci-unbak-worker
-          cache-to: ${{ (github.event_name == 'push' && github.ref == 'refs/heads/main') && 'type=gha,mode=max,scope=ci-unbak-worker' || '' }}
 
   dco:
     name: DCO sign-off

@@ -741,19 +741,6 @@ fn compute_dict_max_var_len(
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-fn estimate_arrow_slice_bytes(
-    logical_type: &LogicalType,
-    slice_rows: usize,
-    dictionary: Option<&ColumnstoreDictionary>,
-) -> BakResult<usize> {
-    estimate_arrow_slice_bytes_with_max_var_len(
-        logical_type,
-        slice_rows,
-        compute_dict_max_var_len(logical_type, dictionary),
-    )
-}
-
 fn estimate_arrow_slice_bytes_with_max_var_len(
     logical_type: &LogicalType,
     slice_rows: usize,
@@ -1524,6 +1511,7 @@ impl ColumnstoreRowgroup {
     /// # Errors
     /// Returns [`BakError`] on cancellation, unknown projected column, malformed segment/dictionary,
     /// or [`ByteBudget`] exhaustion.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn decode_projected_slices(
         &self,
         projected_schema: &SchemaRef,
@@ -1584,6 +1572,7 @@ impl RowgroupPartitionSpec {
     /// # Errors
     /// Returns [`BakError::InvalidColumnstore`] if `spec` is not [`PartitionSpec::Columnstore`] or
     /// its range is empty/inverted.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn from_partition_spec(spec: &PartitionSpec) -> BakResult<Self> {
         match *spec {
             PartitionSpec::Columnstore {
@@ -2076,7 +2065,11 @@ mod tests {
         // 4. Arrow i32::MAX offset limit guard prevents StringBuilder/BinaryBuilder panic.
         let huge_dict = ColumnstoreDictionary::Utf8(vec!["A".repeat(4096)]);
         assert!(matches!(
-            estimate_arrow_slice_bytes(&LogicalType::Utf8, 600_000, Some(&huge_dict)),
+            estimate_arrow_slice_bytes_with_max_var_len(
+                &LogicalType::Utf8,
+                600_000,
+                compute_dict_max_var_len(&LogicalType::Utf8, Some(&huge_dict)),
+            ),
             Err(BakError::DecompressionBomb {
                 context: "columnstore_arrow_i32_offset_limit",
                 ..

@@ -68,9 +68,10 @@ export function PrivacyHubSummaryStrip({
   const notSensitivePct = Math.round(summary.not_sensitive_pct);
   const hasRecommendations = summary.total_recommendations > 0;
   const isSyncing = isSyncingCoverage || isLoading || isFetching;
+  const syncingDisabledReason = 'Waiting for coverage to finish updating';
   const exportDisabled = isSyncing || summary.total_columns === 0;
   const exportDisabledReason = isSyncing
-    ? 'Waiting for coverage to finish updating'
+    ? syncingDisabledReason
     : summary.total_columns === 0
       ? 'No catalog columns available to export'
       : undefined;
@@ -220,6 +221,8 @@ export function PrivacyHubSummaryStrip({
           </div>
           <ActionButton
             onClick={onOpenRecommendations}
+            disabled={isSyncing}
+            disabledReason={isSyncing ? syncingDisabledReason : undefined}
             data-testid="privacy-hub-review-apply-btn"
             className="rounded-lg px-3 py-1.5 text-xs font-semibold shrink-0"
           >

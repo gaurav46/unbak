@@ -17,6 +17,7 @@ import { queryRetryDelay, shouldRetryQuery } from '../lib/queryRetry';
 import { recordClassificationReviewEcho } from '../lib/realtime/classificationReviewEchoRegistry';
 import { apiCall, apiDownload } from './client';
 import type {
+  AcceptInvitationRequest,
   AbortRunRequest,
   ApprovalDecisionRequest,
   ApprovalQueueEntry,
@@ -26,16 +27,19 @@ import type {
   ClassificationRecord,
   ClonePipelineRequest,
   ClonePolicyRequest,
+  ConfirmPasswordResetRequest,
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
   CreateNotificationChannelRequest,
   CreatePipelineRequest,
+  CreatePipelineTagRequest,
   CreatePolicyRequest,
   CreateRoleRequest,
   CreateSecretRequest,
   CreateSinkRequest,
   CreateTransformPresetRequest,
+  CreateUserInvitationRequest,
   CreateUserRequest,
   Pipeline,
   PipelineScheduleStatus,
@@ -46,6 +50,8 @@ import type {
   PolicyPrivacySummaryRequest,
   PolicySubsetEstimateRequest,
   PolicyVersionState,
+  PreviewSchemaChangesForDraftResponse,
+  RequestPasswordResetRequest,
   ResetPasswordRequest,
   ApplySchemaChangesToDraftRequest,
   ResolveSchemaChangeRequest,
@@ -61,15 +67,19 @@ import type {
   SchemaChangeSeverity,
   SchemaChangeStatus,
   SourceSnapshot,
+  ClearPipelineRequest,
   StartRunRequest,
   TestConnectionRequest,
+  TestNotificationChannelDraftRequest,
   TestSinkRequest,
+  TestWorkspaceSmtpSettingsRequest,
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
   UpdateNotificationChannelRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
+  UpdatePipelineTagRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
   UpdateSecretRequest,
@@ -617,6 +627,24 @@ export function useBulkResolveSchemaChanges() {
 
       return { succeededIds, failures };
     },
+  });
+}
+
+export function usePreviewSchemaChangesForDraft(
+  policyId: string | null,
+  schemaChangeIds: readonly string[],
+) {
+  return useQuery({
+    queryKey: ['schema-changes', 'preview-draft', policyId, schemaChangeIds] as const,
+    enabled: Boolean(policyId) && schemaChangeIds.length > 0,
+    queryFn: ({ signal }): Promise<PreviewSchemaChangesForDraftResponse> =>
+      apiCall('post', '/schema-changes/preview-draft', {
+        body: {
+          policy_id: policyId!,
+          schema_change_ids: [...schemaChangeIds],
+        },
+        signal,
+      }),
   });
 }
 
@@ -1293,6 +1321,7 @@ export function usePolicyDecision() {
 export interface PipelineListFilters {
   q?: string;
   schedule_status?: PipelineScheduleStatus;
+  tag_ids?: readonly string[];
 }
 
 export interface UsePipelinesOptions extends PipelineListFilters {
@@ -1305,17 +1334,64 @@ export function usePipelines(enabledOrOptions: boolean | UsePipelinesOptions = t
   const enabled = options.enabled ?? true;
   const q = options.q?.trim() || undefined;
   const schedule_status = options.schedule_status || undefined;
-  const hasFilters = Boolean(q || schedule_status);
+  const normalizedTagIds = Array.from(
+    new Set((options.tag_ids ?? []).map((id) => id.trim()).filter(Boolean)),
+  ).sort();
+  const tag_ids = normalizedTagIds.length > 0 ? normalizedTagIds.join(',') : undefined;
+  const hasFilters = Boolean(q || schedule_status || tag_ids);
   return useQuery({
-    queryKey: hasFilters ? ['pipelines', 'list', { q, schedule_status }] : ['pipelines'],
+    queryKey: hasFilters ? ['pipelines', 'list', { q, schedule_status, tag_ids }] : ['pipelines'],
     enabled,
     placeholderData: hasFilters ? keepPreviousData : undefined,
     ...(hasFilters ? { gcTime: SEARCH_QUERY_GC_TIME_MS } : {}),
     queryFn: ({ signal }) =>
       apiCall('get', '/pipelines', {
-        query: hasFilters ? { q, schedule_status } : undefined,
+        query: hasFilters ? { q, schedule_status, tag_ids } : undefined,
         signal,
       }),
+  });
+}
+
+export function usePipelineTags(enabled = true) {
+  return useQuery({
+    queryKey: ['pipeline-tags'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/pipeline-tags', { signal }),
+  });
+}
+
+export function useCreatePipelineTag() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreatePipelineTagRequest) => apiCall('post', '/pipeline-tags', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-tags'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+    },
+  });
+}
+
+export function useUpdatePipelineTag() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ tagId, body }: { tagId: string; body: UpdatePipelineTagRequest }) =>
+      apiCall('patch', '/pipeline-tags/{id}', { path: { id: tagId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-tags'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+    },
+  });
+}
+
+export function useDeletePipelineTag() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (tagId: string) =>
+      apiCall('delete', '/pipeline-tags/{id}', { path: { id: tagId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-tags'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+    },
   });
 }
 
@@ -1436,6 +1512,22 @@ export function useStartRun() {
   return useMutation({
     mutationFn: ({ pipelineId, body }: { pipelineId: string; body: StartRunRequest }) =>
       apiCall('post', '/pipelines/{id}/runs', { path: { id: pipelineId }, body }),
+    onSuccess: (run) => {
+      queryClient.setQueryData(['runs', run.id], run);
+      void invalidateRunsList(queryClient);
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-sync-summary'] });
+    },
+  });
+}
+
+export function useClearPipeline() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ pipelineId, body }: { pipelineId: string; body?: ClearPipelineRequest }) =>
+      apiCall('post', '/pipelines/{id}/clear', {
+        path: { id: pipelineId },
+        body: body ?? {},
+      }),
     onSuccess: (run) => {
       queryClient.setQueryData(['runs', run.id], run);
       void invalidateRunsList(queryClient);
@@ -1780,6 +1872,123 @@ export function useDeleteUser() {
   });
 }
 
+export function useUserInvitations(enabled = true) {
+  return useQuery({
+    queryKey: ['users', 'invitations'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/users/invitations', { signal }),
+  });
+}
+
+export function useCreateUserInvitation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateUserInvitationRequest) =>
+      apiCall('post', '/users/invitations', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['users', 'invitations'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useResendUserInvitation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (invitationId: string) =>
+      apiCall('post', '/users/invitations/{id}/resend', { path: { id: invitationId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['users', 'invitations'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRevokeUserInvitation() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (invitationId: string) =>
+      apiCall('post', '/users/invitations/{id}/revoke', { path: { id: invitationId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['users', 'invitations'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useValidateInvitation(token: string) {
+  return useQuery({
+    queryKey: ['invitations', 'validate', token],
+    enabled: token.length > 0,
+    retry: false,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/invitations/{token}', {
+        path: { token },
+        signal,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useAcceptInvitation() {
+  return useMutation({
+    mutationFn: ({ token, body }: { token: string; body: AcceptInvitationRequest }) =>
+      apiCall('post', '/invitations/{token}/accept', {
+        path: { token },
+        body,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function usePasswordResetStatus(enabled = true) {
+  return useQuery({
+    queryKey: ['auth', 'password-reset', 'status'],
+    enabled,
+    retry: false,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/auth/password-reset/status', {
+        signal,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useRequestPasswordReset() {
+  return useMutation({
+    mutationFn: (body: RequestPasswordResetRequest) =>
+      apiCall('post', '/auth/password-reset/request', {
+        body,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useValidatePasswordReset(token: string) {
+  return useQuery({
+    queryKey: ['auth', 'password-reset', 'validate', token],
+    enabled: token.length > 0,
+    retry: false,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/auth/password-reset/{token}', {
+        path: { token },
+        signal,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useConfirmPasswordReset() {
+  return useMutation({
+    mutationFn: ({ token, body }: { token: string; body: ConfirmPasswordResetRequest }) =>
+      apiCall('post', '/auth/password-reset/{token}/confirm', {
+        path: { token },
+        body,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
 export function useRoles(enabled = true) {
   return useQuery({
     queryKey: ['roles'],
@@ -2056,6 +2265,13 @@ export function useClearWorkspaceSmtpSettings() {
   });
 }
 
+export function useTestWorkspaceSmtpSettings() {
+  return useMutation({
+    mutationFn: (body: TestWorkspaceSmtpSettingsRequest) =>
+      apiCall('post', '/notifications/smtp/test', { body }),
+  });
+}
+
 export function useNotificationChannels(enabled = true) {
   return useQuery({
     queryKey: ['notifications', 'channels'],
@@ -2108,6 +2324,13 @@ export function useTestNotificationChannel() {
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['notifications', 'deliveries'] });
     },
+  });
+}
+
+export function useTestNotificationChannelDraft() {
+  return useMutation({
+    mutationFn: (body: TestNotificationChannelDraftRequest) =>
+      apiCall('post', '/notifications/channels/test', { body }),
   });
 }
 

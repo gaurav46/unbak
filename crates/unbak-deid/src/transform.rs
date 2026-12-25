@@ -12,14 +12,19 @@ use arrow_select::interleave::interleave;
 use arrow_select::zip::zip;
 use unbak_core::{KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
-    BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledTablePlan, EntityType, RowPredicate,
-    TableMode,
+    BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledTablePlan,
+    DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityType, RowPredicate, TableMode,
 };
 use unbak_types::LogicalType;
 use zeroize::Zeroizing;
 
+use crate::categorical::{
+    CategoricalProfile, CategoricalProfiler, WeightedCategoryTable, categorical_array_with_profile,
+    custom_categorical_array_with_table,
+};
 use crate::character_scramble::character_scramble_array;
 use crate::composite_string::CompositeStringExecCtx;
+use crate::constant::constant_array;
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
 use crate::date_shift::{
@@ -30,6 +35,7 @@ use crate::error::{DeidError, Result};
 #[cfg(test)]
 use crate::fake::FakeSeedLookupStats;
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, fake_array_with_cache};
+use crate::noise::noise_array;
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
 use crate::regex_mask::{CompiledRegexMaskPlan, regex_mask_array_compiled};
 use crate::semi_structured::{
@@ -151,6 +157,8 @@ pub struct DeidTransform {
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
     bound_excludes: RwLock<Option<Arc<BoundPredicateCache>>>,
     bound_conditionals: RwLock<Option<Arc<BoundPredicateCache>>>,
+    categorical_profilers: BTreeMap<String, CategoricalProfiler>,
+    categorical_profiles: BTreeMap<String, CategoricalProfile>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
 }
@@ -188,6 +196,7 @@ impl DeidTransform {
             HashMap::with_capacity(plan.output_columns.len());
         let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
         let mut base_regex_mask = Vec::with_capacity(plan.output_columns.len());
+        let mut categorical_profilers = BTreeMap::new();
         for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
             output_col_indices
                 .entry(col_plan.name.as_str())
@@ -202,6 +211,12 @@ impl DeidTransform {
             let compiled_regex =
                 compile_regex_mask_for_rule(&col_plan.name, &col_plan.rule, ent, &keys)?;
             base_regex_mask.push(compiled_regex);
+            if let ColumnRule::Categorical { max_categories, .. } = &col_plan.rule {
+                let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
+                categorical_profilers
+                    .entry(col_plan.name.clone())
+                    .or_insert_with(|| CategoricalProfiler::new(cap));
+            }
         }
 
         let mut conditional_rules_by_column: Vec<Vec<usize>> =
@@ -229,6 +244,12 @@ impl DeidTransform {
             conditional_semi_structured.push(compiled);
             let compiled_regex = compile_regex_mask_for_rule(&cond.column, &cond.rule, ent, &keys)?;
             conditional_regex_mask.push(compiled_regex);
+            if let ColumnRule::Categorical { max_categories, .. } = &cond.rule {
+                let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
+                categorical_profilers
+                    .entry(cond.column.clone())
+                    .or_insert_with(|| CategoricalProfiler::new(cap));
+            }
         }
 
         Ok(Self {
@@ -243,6 +264,8 @@ impl DeidTransform {
             bound_schema: RwLock::new(None),
             bound_excludes: RwLock::new(None),
             bound_conditionals: RwLock::new(None),
+            categorical_profilers,
+            categorical_profiles: BTreeMap::new(),
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
         })
@@ -268,6 +291,83 @@ impl DeidTransform {
     #[must_use]
     pub fn plan(&self) -> &CompiledTablePlan {
         &self.plan
+    }
+
+    /// Returns `true` when at least one column or conditional rule in the compiled plan uses
+    /// two-pass [`ColumnRule::Categorical`] profiling.
+    #[must_use]
+    pub fn needs_categorical_profiling(&self) -> bool {
+        !self.categorical_profilers.is_empty()
+    }
+
+    /// Pass 1 for [`ColumnRule::Categorical`]: observe an input Arrow [`RecordBatch`] (after
+    /// applying row exclusion predicates) to accumulate per-column category frequencies while
+    /// enforcing each column's `max_categories` limit.
+    ///
+    /// Call once per batch in a multi-batch stream, then call
+    /// [`Self::finalize_categorical_profiles`] before streaming batches through
+    /// [`Transform::apply`].
+    ///
+    /// # Errors
+    /// Returns [`DeidError::CategoricalCardinalityExceeded`] if any categorical column exceeds its
+    /// distinct value limit, or [`DeidError::MissingColumn`] / [`DeidError::UnsupportedType`] if
+    /// the batch schema does not match the compiled plan.
+    pub fn profile_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        if self.categorical_profilers.is_empty() {
+            return Ok(());
+        }
+        let schema_index = index_schema_fields(batch.schema_ref().as_ref());
+        self.validate_input_schema_with_index(&schema_index)?;
+        if matches!(
+            self.plan.mode,
+            TableMode::Truncate | TableMode::PreserveDestination
+        ) {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        let mut exclusion_stats = BatchDeidStats::default();
+        let filtered = self.apply_exclusions(
+            batch,
+            #[cfg(test)]
+            &mut exclusion_stats,
+        )?;
+        if filtered.num_rows() == 0 {
+            return Ok(());
+        }
+
+        let filtered_index = index_schema_fields(filtered.schema_ref().as_ref());
+        for (col_name, profiler) in &mut self.categorical_profilers {
+            let col_idx = filtered_index
+                .get(col_name.as_str())
+                .copied()
+                .ok_or_else(|| DeidError::MissingColumn {
+                    column: col_name.clone(),
+                })?;
+            profiler.observe_array(col_name, filtered.column(col_idx).as_ref())?;
+        }
+        Ok(())
+    }
+
+    /// Finalize accumulated Pass 1 frequency profiles into immutable [`CategoricalProfile`]s for
+    /// Pass 2 deterministic resampling inside [`Transform::apply`].
+    pub fn finalize_categorical_profiles(&mut self) {
+        let profilers = std::mem::take(&mut self.categorical_profilers);
+        for (col_name, profiler) in profilers {
+            self.categorical_profiles
+                .insert(col_name, profiler.finish());
+        }
+    }
+
+    /// Attach pre-built [`CategoricalProfile`]s (for example merged across parallel worker
+    /// partitions) for Pass 2 resampling inside [`Transform::apply`].
+    #[must_use]
+    pub fn with_categorical_profiles(
+        mut self,
+        profiles: BTreeMap<String, CategoricalProfile>,
+    ) -> Self {
+        self.categorical_profiles = profiles;
+        self
     }
 
     fn apply_inner(&self, batch: &RecordBatch) -> Result<RecordBatch> {
@@ -854,6 +954,131 @@ impl DeidTransform {
                             exec_ctx,
                         )
                     },
+                )
+            }
+            ColumnRule::Noise {
+                mode,
+                scale,
+                min,
+                max,
+                consistent,
+                key_ref,
+                preserve_nulls,
+            } => {
+                let key = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    Some(self.lookup_key(kr)?)
+                } else {
+                    None
+                };
+                let ent = entity_type.unwrap_or(&EntityType::Patient);
+                noise_array(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    *mode,
+                    *scale,
+                    *min,
+                    *max,
+                    *preserve_nulls,
+                    ent,
+                    key,
+                )
+            }
+            ColumnRule::Constant {
+                value,
+                preserve_nulls,
+            } => constant_array(
+                &col_plan.name,
+                src_arr.as_ref(),
+                &col_plan.source_type,
+                value,
+                *preserve_nulls,
+            ),
+            ColumnRule::Categorical {
+                consistent,
+                key_ref,
+                max_categories,
+            } => {
+                let key = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    Some(self.lookup_key(kr)?)
+                } else {
+                    None
+                };
+                let ent = entity_type.unwrap_or(&EntityType::Patient);
+                let entity_keys = if *consistent && let Some(key_col) = entity_key_column {
+                    let ek = match ctx.entity_keys.entry(key_col) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?)
+                        }
+                    };
+                    Some(&*ek)
+                } else {
+                    None
+                };
+                if let Some(profile) = self.categorical_profiles.get(&col_plan.name) {
+                    categorical_array_with_profile(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        profile,
+                        ent,
+                        entity_keys,
+                        row_indices,
+                        key,
+                    )
+                } else {
+                    let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
+                    let mut profiler = CategoricalProfiler::new(cap);
+                    profiler.observe_array(&col_plan.name, src_arr.as_ref())?;
+                    let profile = profiler.finish();
+                    categorical_array_with_profile(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        &profile,
+                        ent,
+                        entity_keys,
+                        row_indices,
+                        key,
+                    )
+                }
+            }
+            ColumnRule::CustomCategorical {
+                values,
+                consistent,
+                key_ref,
+            } => {
+                let table = WeightedCategoryTable::from_entries(
+                    &self.plan.table.to_string(),
+                    &col_plan.name,
+                    values,
+                )?;
+                let key = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    Some(self.lookup_key(kr)?)
+                } else {
+                    None
+                };
+                let ent = entity_type.unwrap_or(&EntityType::Patient);
+                let entity_keys = if *consistent && let Some(key_col) = entity_key_column {
+                    let ek = match ctx.entity_keys.entry(key_col) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?)
+                        }
+                    };
+                    Some(&*ek)
+                } else {
+                    None
+                };
+                custom_categorical_array_with_table(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    &table,
+                    ent,
+                    entity_keys,
+                    row_indices,
+                    key,
                 )
             }
         }

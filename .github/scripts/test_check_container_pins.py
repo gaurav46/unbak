@@ -298,6 +298,67 @@ class CheckContainerPinsTest(unittest.TestCase):
             )
             self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
 
+    def test_dockerfile_release_enforces_pins_without_requiring_rust_image(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            toolchain = root / "rust-toolchain.toml"
+            toolchain.write_text('[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8")
+            df_release = root / "Dockerfile.release"
+            df_release.write_text(
+                f"# syntax=docker/dockerfile:1.7@sha256:{VALID_DIGEST}\n"
+                f"FROM gcr.io/distroless/cc-debian12:nonroot@sha256:{VALID_DIGEST_B} AS unbak-server\n"
+                "ARG TARGETOS\n"
+                "ARG TARGETARCH\n"
+                "COPY ${TARGETOS}/${TARGETARCH}/unbak-server /usr/local/bin/unbak-server\n",
+                encoding="utf-8",
+            )
+            file_count, ref_count, errors = check_container_pins.check_paths(
+                [df_release], toolchain_file=toolchain
+            )
+            self.assertEqual(errors, [])
+            self.assertEqual(file_count, 1)
+            self.assertEqual(ref_count, 2)
+
+    def test_dockerfile_release_unpinned_from_or_syntax_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            toolchain = root / "rust-toolchain.toml"
+            toolchain.write_text('[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8")
+            df_release = root / "Dockerfile.release"
+            df_release.write_text(
+                "# syntax=docker/dockerfile:1.7\n"
+                "FROM gcr.io/distroless/cc-debian12:nonroot AS unbak-server\n",
+                encoding="utf-8",
+            )
+            _, _, errors = check_container_pins.check_paths(
+                [df_release], toolchain_file=toolchain
+            )
+            self.assertTrue(
+                any("# syntax directive" in e and "missing an '@sha256" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+            self.assertTrue(
+                any("FROM:" in e and "missing an '@sha256" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_dockerfile_missing_rust_image_still_fails_with_toolchain_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            toolchain = root / "rust-toolchain.toml"
+            toolchain.write_text('[toolchain]\nchannel = "1.100.1"\n', encoding="utf-8")
+            df = root / "Dockerfile"
+            df.write_text(
+                f"# syntax=docker/dockerfile:1.7@sha256:{VALID_DIGEST}\n"
+                f"FROM gcr.io/distroless/cc-debian12:nonroot@sha256:{VALID_DIGEST_B} AS runtime\n",
+                encoding="utf-8",
+            )
+            _, _, errors = check_container_pins.check_paths([df], toolchain_file=toolchain)
+            self.assertTrue(
+                any("missing global ARG RUST_IMAGE" in e for e in errors),
+                msg=f"unexpected errors: {errors}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

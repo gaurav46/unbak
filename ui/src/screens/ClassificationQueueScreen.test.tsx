@@ -831,7 +831,7 @@ describe('ClassificationQueueScreen', () => {
       expect(toggleSwitch).toHaveAttribute('aria-checked', 'true');
     });
 
-    // Open Add Rule Pack drawer and trigger server-side 400 regex error while preserving input.
+    // Open Add Rule Pack drawer and trigger client-side regex syntax error while preserving input.
     await user.click(screen.getByRole('button', { name: /add rule pack/i }));
     const drawer = await screen.findByRole('dialog', { name: /add rule pack/i });
 
@@ -840,14 +840,25 @@ describe('ClassificationQueueScreen', () => {
     await user.type(within(drawer).getByLabelText(/regex pattern/i), '[[unclosed');
     await user.click(within(drawer).getByRole('button', { name: /create rule pack/i }));
 
-    expect(await within(drawer).findByRole('alert')).toHaveTextContent(/custom\.bad_regex/i);
+    expect(
+      await within(drawer).findByText(/custom\.bad_regex.*invalid regular expression/i),
+    ).toBeInTheDocument();
     // Form values are preserved so the user can fix the pattern in place.
     expect(within(drawer).getByLabelText(/pack name/i)).toHaveValue('payer-codes');
 
-    // Fix regex and submit successfully.
+    // Fix regex, trigger a server-side 409 conflict on duplicate pack name, and verify editing clears it.
     const patternInput = within(drawer).getByLabelText(/regex pattern/i);
     await user.clear(patternInput);
     await user.type(patternInput, '(?:^|_)payer_acct(?:$|_)');
+    const packNameInput = within(drawer).getByLabelText(/pack name/i);
+    await user.clear(packNameInput);
+    await user.type(packNameInput, 'clinical-custom-ids');
+    await user.click(within(drawer).getByRole('button', { name: /create rule pack/i }));
+    expect(await within(drawer).findByRole('alert')).toHaveTextContent(/already exists/i);
+
+    await user.clear(packNameInput);
+    expect(within(drawer).queryByRole('alert')).not.toBeInTheDocument();
+    await user.type(packNameInput, 'payer-codes');
     await user.click(within(drawer).getByRole('button', { name: /create rule pack/i }));
 
     await waitFor(() => {
@@ -916,6 +927,8 @@ describe('ClassificationQueueScreen', () => {
     expect(within(drawer).getByLabelText(/pack name/i)).toHaveValue('dup-check-pack');
 
     await user.keyboard('{Escape}');
+    const confirmBar = await within(drawer).findByTestId('rule-pack-discard-confirm-bar');
+    await user.click(within(confirmBar).getByRole('button', { name: /discard changes/i }));
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /add rule pack/i })).not.toBeInTheDocument();
     });

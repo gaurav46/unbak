@@ -373,7 +373,7 @@ describe('PolicyEditorScreen performance benchmark (50 tables, 500 columns)', ()
     expect(previewSpy).toHaveBeenCalledTimes(0);
 
     // 4. Changing table membership (excluding SyntheticTable_04) MUST recompute.
-    const includeTable4 = screen.getByRole('checkbox', {
+    const includeTable4 = screen.getByRole('switch', {
       name: 'Include table dbo.SyntheticTable_04',
     });
     fireEvent.click(includeTable4);
@@ -708,7 +708,7 @@ describe('PolicyEditorScreen table sidebar virtualization (1,000 tables)', () =>
     expect(mountedRows.length).toBeLessThanOrEqual(40);
     for (const row of mountedRows) {
       const idx = Number(row.getAttribute('data-index'));
-      expect(row).toHaveAttribute('aria-setsize', '1000');
+      expect(row).toHaveAttribute('aria-setsize', '1001');
       expect(row).toHaveAttribute('aria-posinset', String(idx + 1));
     }
     // Sidebar DOM rows remain untouched during column edits.
@@ -723,9 +723,11 @@ describe('PolicyEditorScreen table sidebar virtualization (1,000 tables)', () =>
       within(tableSidebar).getByRole('button', { name: 'dbo.SyntheticLargeTable_0999' }),
     ).toBeInTheDocument();
     const filteredRows = within(tableSidebar).getAllByRole('listitem');
-    expect(filteredRows).toHaveLength(1);
-    expect(filteredRows[0]).toHaveAttribute('aria-setsize', '1');
+    expect(filteredRows).toHaveLength(2);
+    expect(filteredRows[0]).toHaveAttribute('aria-setsize', '2');
     expect(filteredRows[0]).toHaveAttribute('aria-posinset', '1');
+    expect(filteredRows[1]).toHaveAttribute('aria-setsize', '2');
+    expect(filteredRows[1]).toHaveAttribute('aria-posinset', '2');
   });
 
   it('skips PolicyTableSidebarList re-renders via React.memo when unrelated parent state updates and synchronizes scroll on search and external selection', () => {
@@ -822,7 +824,7 @@ describe('PolicyEditorScreen table sidebar virtualization (1,000 tables)', () =>
     expect(scrolledRows.length).toBeGreaterThan(0);
     for (const row of scrolledRows) {
       const idx = Number(row.getAttribute('data-index'));
-      expect(row).toHaveAttribute('aria-setsize', '1000');
+      expect(row).toHaveAttribute('aria-setsize', '1001');
       expect(row).toHaveAttribute('aria-posinset', String(idx + 1));
     }
 
@@ -830,9 +832,11 @@ describe('PolicyEditorScreen table sidebar virtualization (1,000 tables)', () =>
     fireEvent.click(screen.getByRole('button', { name: 'Search 0000' }));
     expect(scrollRegion.scrollTop).toBe(0);
     const searchedRows = within(scrollRegion).getAllByRole('listitem');
-    expect(searchedRows).toHaveLength(1);
-    expect(searchedRows[0]).toHaveAttribute('aria-setsize', '1');
+    expect(searchedRows).toHaveLength(2);
+    expect(searchedRows[0]).toHaveAttribute('aria-setsize', '2');
     expect(searchedRows[0]).toHaveAttribute('aria-posinset', '1');
+    expect(searchedRows[1]).toHaveAttribute('aria-setsize', '2');
+    expect(searchedRows[1]).toHaveAttribute('aria-posinset', '2');
 
     // Re-scrolling and toggling atRiskOnly also resets scroll offset to 0.
     scrollRegion.scrollTop = 200;

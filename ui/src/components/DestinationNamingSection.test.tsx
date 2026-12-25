@@ -422,4 +422,131 @@ describe('DestinationNamingSection', () => {
     ).toBeInTheDocument();
     expect(screen.queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
   });
+
+  it('renders loading indicators while sink metadata or sibling pipeline list is loading', () => {
+    const { rerender } = render(
+      <DestinationNamingSection
+        idPrefix="test-pipe"
+        sink={null}
+        expectedSinkId="sink-ch-1"
+        isSinkLoading
+        tables={TABLES}
+        draft={{ mode: null, format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByText('sink: loading…')).toBeInTheDocument();
+    expect(screen.queryByText('sink: unassigned')).not.toBeInTheDocument();
+    expect(screen.getByText('Destination target')).toBeInTheDocument();
+    expect(screen.getByText(/Loading sink metadata/i)).toBeInTheDocument();
+    expect(screen.queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+
+    rerender(
+      <DestinationNamingSection
+        idPrefix="test-pipe"
+        sink={CLICKHOUSE_SINK}
+        expectedSinkId="sink-ch-1"
+        isPipelinesLoading
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: '' }}
+        onChange={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText(/Loading sibling pipelines on sink analytics-clickhouse/i),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+  });
+
+  it('renders unavailable sink warning, neutral Destination target header, and Retry recovery when sinkError is set', () => {
+    const onRetry = vi.fn();
+    const { rerender } = render(
+      <DestinationNamingSection
+        idPrefix="test-pipe"
+        sink={null}
+        expectedSinkId="sink-ice-1"
+        sinkError={new Error('sinks unavailable')}
+        tables={TABLES}
+        draft={{ mode: null, format: '', tablePrefix: 'stg_' }}
+        onChange={vi.fn()}
+        onRetry={onRetry}
+      />,
+    );
+
+    expect(screen.getByText('sink: unavailable')).toBeInTheDocument();
+    expect(screen.queryByText('sink: unassigned')).not.toBeInTheDocument();
+    expect(screen.getByText('Destination target')).toBeInTheDocument();
+    expect(screen.queryByText('ClickHouse target')).not.toBeInTheDocument();
+    expect(screen.getByText(/2 tables · Unverified/i)).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(/Sink metadata unavailable/i);
+    expect(screen.queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <DestinationNamingSection
+        idPrefix="test-pipe"
+        sink={{
+          ...CLICKHOUSE_SINK,
+          id: 'sink-ice-1',
+          name: 'lakehouse-iceberg',
+          kind: 'iceberg',
+          config: { namespace: 'lake' },
+        }}
+        expectedSinkId="sink-ice-1"
+        sinkError={null}
+        tables={TABLES}
+        draft={{ mode: 'source_defined', format: '', tablePrefix: 'stg_' }}
+        onChange={vi.fn()}
+        onRetry={onRetry}
+      />,
+    );
+
+    expect(screen.getByText('sink: lakehouse-iceberg')).toBeInTheDocument();
+    expect(screen.getByText('Iceberg target')).toBeInTheDocument();
+    expect(screen.getByText(/No collisions on sink/i)).toBeInTheDocument();
+  });
+
+  it('renders amber unverified warning with Retry when pipelinesError is set and never shows a green badge', () => {
+    const onRetry = vi.fn();
+    const { rerender } = render(
+      <DestinationNamingSection
+        idPrefix="test-pipe"
+        sink={CLICKHOUSE_SINK}
+        expectedSinkId={CLICKHOUSE_SINK.id}
+        pipelinesError={new Error('pipelines unavailable')}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: 'stg_' }}
+        onChange={vi.fn()}
+        onRetry={onRetry}
+      />,
+    );
+
+    expect(screen.getByText(/2 tables · Unverified/i)).toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      /Collision check unavailable on sink analytics-clickhouse\. Unable to load sibling pipelines\./i,
+    );
+    expect(screen.queryByText(/No collisions on sink/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <DestinationNamingSection
+        idPrefix="test-pipe"
+        sink={CLICKHOUSE_SINK}
+        expectedSinkId={CLICKHOUSE_SINK.id}
+        pipelinesError={null}
+        tables={TABLES}
+        draft={{ mode: 'destination_defined', format: '', tablePrefix: 'stg_' }}
+        onChange={vi.fn()}
+        onRetry={onRetry}
+      />,
+    );
+
+    expect(screen.getByText(/No collisions on sink/i)).toBeInTheDocument();
+  });
 });

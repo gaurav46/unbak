@@ -57,6 +57,7 @@ export function filterColumnRows<T extends ColumnRowView>(
   atRiskOnly = false,
   isRowAtRisk?: (row: T) => boolean,
   hidePreservedTables = false,
+  hasCommentOnly = false,
 ): T[] {
   const term = nameQuery.trim().toLowerCase();
   const tableTerm = tableQuery.trim().toLowerCase();
@@ -64,6 +65,7 @@ export function filterColumnRows<T extends ColumnRowView>(
     if (atRiskOnly && isRowAtRisk && !isRowAtRisk(r)) return false;
     if (includedTablesOnly && r.tableIncluded === false) return false;
     if (hidePreservedTables && r.tablePreserved === true) return false;
+    if (hasCommentOnly && !r.rule?.comment?.trim()) return false;
     if (tableTerm && !(r.tableKey ?? '').toLowerCase().includes(tableTerm)) return false;
     if (term && !r.name.toLowerCase().includes(term)) return false;
 
