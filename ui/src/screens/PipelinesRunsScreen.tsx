@@ -6,6 +6,8 @@ import {
   useMemo,
   useRef,
   useState,
+  type Dispatch,
+  type SetStateAction,
   type SubmitEvent,
 } from 'react';
 import { flushSync } from 'react-dom';
@@ -99,6 +101,7 @@ import type {
   RunLogLevel,
   RunPartition,
   RunStatus,
+  SinkRecord,
   StartRunRequest,
   TargetMode,
 } from '../api/types';
@@ -142,6 +145,7 @@ import {
   sinkKindFromRecord,
   validateDestinationNamingDraft,
   type DestinationNamingDraft,
+  type DestinationNamingValidation,
   type SourceTableRef,
 } from '../lib/destinationNaming';
 import { ProgressBar, type ProgressBarTone } from '../components/ProgressBar';
@@ -2789,6 +2793,8 @@ function RunOptionsModal({
         : null,
   );
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const initialRequestedTables = useMemo(
     () => (initialSelectedTables ? Array.from(new Set(initialSelectedTables)) : []),
@@ -2845,9 +2851,14 @@ function RunOptionsModal({
     return policyTableNames.filter((name) => name.toLowerCase().includes(normalizedSearch));
   }, [policyTableNames, normalizedSearch]);
 
+  const partitionValidation = validatePartitionCountInput(partitionCount);
+  const armUnlockFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(pipeline) && policyVersionQuery.isError && isLockedToRequestedTables,
+    returnFocusRef: partitionValidation.valid ? submitButtonRef : cancelButtonRef,
+  });
+
   if (!pipeline) return null;
 
-  const partitionValidation = validatePartitionCountInput(partitionCount);
   const hasSnapshots = snapshots.length > 0;
   const hasMissingInitialSnapshot =
     Boolean(snapshotId) && !snapshots.some((snap) => snap.id === snapshotId);
@@ -3115,6 +3126,7 @@ function RunOptionsModal({
                       type="button"
                       disabled={isSubmitting}
                       onClick={() => {
+                        armUnlockFocusRestore();
                         setUnlockedFullPipeline(true);
                         setSelectedTablesOverride(null);
                         setSubmitError(null);
@@ -3145,27 +3157,30 @@ function RunOptionsModal({
                 </div>
               ))}
 
+            <div role="status" aria-live="polite" aria-atomic="true" className="empty:m-0">
+              {hasLoadedTables && unmatchedPreselectedTables.length > 0 && (
+                <div
+                  data-testid="run-options-missing-tables-warning"
+                  className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
+                >
+                  <AlertTriangle
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    Requested {unmatchedPreselectedTables.length === 1 ? 'table' : 'tables'}{' '}
+                    <span className="font-mono font-semibold">
+                      {unmatchedPreselectedTables.join(', ')}
+                    </span>{' '}
+                    {unmatchedPreselectedTables.length === 1 ? 'is' : 'are'} no longer in the active
+                    policy version.
+                  </span>
+                </div>
+              )}
+            </div>
+
             {hasLoadedTables && (
               <>
-                {unmatchedPreselectedTables.length > 0 && (
-                  <div
-                    data-testid="run-options-missing-tables-warning"
-                    className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
-                  >
-                    <AlertTriangle
-                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-                      aria-hidden="true"
-                    />
-                    <span>
-                      Requested {unmatchedPreselectedTables.length === 1 ? 'table' : 'tables'}{' '}
-                      <span className="font-mono font-semibold">
-                        {unmatchedPreselectedTables.join(', ')}
-                      </span>{' '}
-                      {unmatchedPreselectedTables.length === 1 ? 'is' : 'are'} no longer in the
-                      active policy version.
-                    </span>
-                  </div>
-                )}
                 <div className="relative">
                   <Search
                     className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
@@ -3260,6 +3275,7 @@ function RunOptionsModal({
           </span>
           <div className="flex items-center gap-2">
             <OutlinedButton
+              ref={cancelButtonRef}
               type="button"
               disabled={isSubmitting}
               onClick={onClose}
@@ -3268,6 +3284,7 @@ function RunOptionsModal({
               Cancel
             </OutlinedButton>
             <ActionButton
+              ref={submitButtonRef}
               type="submit"
               disabled={submitDisabled}
               pending={isSubmitting}
@@ -3499,6 +3516,149 @@ function ScheduleEditorFields({
   );
 }
 
+interface UsePipelineNamingPolicyTablesOptions {
+  policyId: string | null;
+  policyVersion: number | null;
+  sinkId: string | null;
+  selectedSink: SinkRecord | null;
+  allPipelines: readonly Pipeline[];
+  namingDraft: DestinationNamingDraft;
+  excludePipelineId?: string;
+}
+
+function usePipelineNamingPolicyTables({
+  policyId,
+  policyVersion,
+  sinkId,
+  selectedSink,
+  allPipelines,
+  namingDraft,
+  excludePipelineId,
+}: UsePipelineNamingPolicyTablesOptions) {
+  const policyVersionQuery = usePolicyVersion(policyId, policyVersion);
+  const siblingPolicyTables = useSiblingPolicyTables(
+    sinkId,
+    allPipelines,
+    excludePipelineId ? { excludePipelineId } : undefined,
+  );
+  const policyTables: SourceTableRef[] = useMemo(
+    () =>
+      (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
+        schema_name: t.schema_name,
+        table_name: t.table_name,
+      })),
+    [policyVersionQuery.data],
+  );
+  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
+  const policyTablesByKey = useMemo(() => {
+    const map = new Map(siblingPolicyTables.policyTablesByKey);
+    if (policyId && policyVersion !== null && activePolicyTablesLoaded) {
+      map.set(`${policyId}:${policyVersion}`, policyTables);
+    }
+    return map;
+  }, [
+    siblingPolicyTables.policyTablesByKey,
+    policyId,
+    policyVersion,
+    activePolicyTablesLoaded,
+    policyTables,
+  ]);
+  const namingValidation = useMemo(
+    () =>
+      validateDestinationNamingDraft(
+        namingDraft,
+        policyTables,
+        sinkDefaultNamespace(selectedSink),
+        sinkKindFromRecord(selectedSink),
+      ),
+    [namingDraft, policyTables, selectedSink],
+  );
+  const onRetry = () => {
+    if (policyVersionQuery.error) void policyVersionQuery.refetch();
+    if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+  };
+  const isRetrying = policyVersionQuery.isFetching || siblingPolicyTables.isFetching;
+
+  return {
+    policyVersionQuery,
+    siblingPolicyTables,
+    policyTables,
+    activePolicyTablesLoaded,
+    policyTablesByKey,
+    namingValidation,
+    onRetry,
+    isRetrying,
+  };
+}
+
+interface PipelineFormPostJobValidationOptions {
+  scripts: readonly PostJobScriptDraft[];
+  idPrefix: string;
+  setValidation: Dispatch<SetStateAction<PostJobScriptsValidationResult | null>>;
+  setFocusRequest: Dispatch<SetStateAction<PostJobScriptFocusRequest | null>>;
+}
+
+interface ValidatePipelineFormSubmissionOptions {
+  name: string;
+  setNameError: Dispatch<SetStateAction<string | null>>;
+  nameFieldId: string;
+  isCronInvalid: boolean;
+  cronFieldId: string;
+  namingValidation: DestinationNamingValidation;
+  namingFormatFieldId: string;
+  namingPrefixFieldId: string;
+  postJob?: PipelineFormPostJobValidationOptions;
+}
+
+function validatePipelineFormSubmission({
+  name,
+  setNameError,
+  nameFieldId,
+  isCronInvalid,
+  cronFieldId,
+  namingValidation,
+  namingFormatFieldId,
+  namingPrefixFieldId,
+  postJob,
+}: ValidatePipelineFormSubmissionOptions): boolean {
+  if (!name.trim()) {
+    setNameError('Pipeline name is required.');
+    focusFieldById(nameFieldId);
+    return false;
+  }
+  setNameError(null);
+  if (isCronInvalid) {
+    focusFieldById(cronFieldId);
+    return false;
+  }
+  if (postJob) {
+    const scriptValidation = validatePostJobScripts(postJob.scripts);
+    if (!scriptValidation.isValid) {
+      postJob.setValidation(scriptValidation);
+      const fieldId =
+        scriptValidation.firstInvalidIndex !== null && scriptValidation.firstInvalidField !== null
+          ? getPostJobScriptFieldId(
+              postJob.idPrefix,
+              scriptValidation.firstInvalidIndex,
+              scriptValidation.firstInvalidField,
+            )
+          : getPostJobListErrorId(postJob.idPrefix);
+      postJob.setFocusRequest((prev) => ({
+        clientKey: scriptValidation.firstInvalidClientKey,
+        fieldId,
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      return false;
+    }
+    postJob.setValidation(null);
+  }
+  if (!namingValidation.isValid) {
+    focusFieldById(namingValidation.formatError ? namingFormatFieldId : namingPrefixFieldId);
+    return false;
+  }
+  return true;
+}
+
 function ClonePipelineModal({
   source,
   workspaceTags,
@@ -3562,40 +3722,22 @@ function ClonePipelineModal({
         (source && policyId === source.policy_id ? source.policy_version : null));
   const effectiveSinkId = selectedPolicy?.sink_id ?? source?.sink_id ?? null;
   const selectedSink = sinks.find((s) => s.id === effectiveSinkId) ?? null;
-  const policyVersionQuery = usePolicyVersion(policyId || null, effectiveVersion);
-  const siblingPolicyTables = useSiblingPolicyTables(effectiveSinkId, allPipelines);
-  const policyTables: SourceTableRef[] = useMemo(
-    () =>
-      (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
-        schema_name: t.schema_name,
-        table_name: t.table_name,
-      })),
-    [policyVersionQuery.data],
-  );
-  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
-  const policyTablesByKey = useMemo(() => {
-    const map = new Map(siblingPolicyTables.policyTablesByKey);
-    if (policyId && effectiveVersion !== null && activePolicyTablesLoaded) {
-      map.set(`${policyId}:${effectiveVersion}`, policyTables);
-    }
-    return map;
-  }, [
-    siblingPolicyTables.policyTablesByKey,
-    policyId,
-    effectiveVersion,
-    activePolicyTablesLoaded,
+  const {
+    policyVersionQuery,
+    siblingPolicyTables,
     policyTables,
-  ]);
-  const namingValidation = useMemo(
-    () =>
-      validateDestinationNamingDraft(
-        namingDraft,
-        policyTables,
-        sinkDefaultNamespace(selectedSink),
-        sinkKindFromRecord(selectedSink),
-      ),
-    [namingDraft, policyTables, selectedSink],
-  );
+    policyTablesByKey,
+    namingValidation,
+    onRetry: onNamingRetry,
+    isRetrying: isNamingRetrying,
+  } = usePipelineNamingPolicyTables({
+    policyId: policyId || null,
+    policyVersion: effectiveVersion,
+    sinkId: effectiveSinkId,
+    selectedSink,
+    allPipelines,
+    namingDraft,
+  });
 
   const { trimmedCron, isCronInvalid } = validateScheduleCron(
     scheduleMode,
@@ -3610,22 +3752,18 @@ function ClonePipelineModal({
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!name.trim()) {
-      setNameError('Pipeline name is required.');
-      focusFieldById('clone-pipeline-name');
-      return;
-    }
-    setNameError(null);
-    if (isCronInvalid) {
-      focusFieldById('clone-pipeline-schedule-cron');
-      return;
-    }
-    if (!namingValidation.isValid) {
-      focusFieldById(
-        namingValidation.formatError
-          ? 'clone-pipeline-namespace-format'
-          : 'clone-pipeline-table-prefix',
-      );
+    if (
+      !validatePipelineFormSubmission({
+        name,
+        setNameError,
+        nameFieldId: 'clone-pipeline-name',
+        isCronInvalid,
+        cronFieldId: 'clone-pipeline-schedule-cron',
+        namingValidation,
+        namingFormatFieldId: 'clone-pipeline-namespace-format',
+        namingPrefixFieldId: 'clone-pipeline-table-prefix',
+      })
+    ) {
       return;
     }
     if (
@@ -3654,7 +3792,7 @@ function ClonePipelineModal({
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
           schedule_enabled: effectiveEnabled,
-          destination_namespace_mode: namingDraft.mode,
+          destination_namespace_mode: namingDraft.mode ?? undefined,
           destination_namespace_format:
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
@@ -3899,6 +4037,9 @@ function ClonePipelineModal({
           <DestinationNamingSection
             idPrefix="clone-pipeline"
             sink={selectedSink}
+            expectedSinkId={effectiveSinkId}
+            isSinkLoading={sinksQuery.isLoading}
+            sinkError={sinksQuery.error}
             tables={policyTables}
             draft={namingDraft}
             onChange={(next) => {
@@ -3906,6 +4047,8 @@ function ClonePipelineModal({
               setError(null);
             }}
             otherPipelines={allPipelines}
+            isPipelinesLoading={pipelinesQuery.isLoading}
+            pipelinesError={pipelinesQuery.error}
             policyTablesByKey={policyTablesByKey}
             isTablesLoading={
               Boolean(policyId) &&
@@ -3916,10 +4059,11 @@ function ClonePipelineModal({
             isSiblingTablesLoading={siblingPolicyTables.isLoading}
             siblingTablesError={siblingPolicyTables.error}
             onRetry={() => {
-              if (policyVersionQuery.error) void policyVersionQuery.refetch();
-              if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+              if (sinksQuery.error) void sinksQuery.refetch();
+              if (pipelinesQuery.error) void pipelinesQuery.refetch();
+              onNamingRetry();
             }}
-            isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
+            isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
             disabled={clonePipeline.isPending}
           />
         </div>
@@ -4010,42 +4154,23 @@ function EditPipelineForm({
   const [error, setError] = useState<string | null>(null);
 
   const selectedSink = sinks.find((s) => s.id === pipeline.sink_id) ?? null;
-  const policyVersionQuery = usePolicyVersion(pipeline.policy_id, policyVersion);
-  const siblingPolicyTables = useSiblingPolicyTables(pipeline.sink_id, allPipelines, {
+  const {
+    policyVersionQuery,
+    siblingPolicyTables,
+    policyTables,
+    policyTablesByKey,
+    namingValidation,
+    onRetry: onNamingRetry,
+    isRetrying: isNamingRetrying,
+  } = usePipelineNamingPolicyTables({
+    policyId: pipeline.policy_id,
+    policyVersion,
+    sinkId: pipeline.sink_id,
+    selectedSink,
+    allPipelines,
+    namingDraft,
     excludePipelineId: pipeline.id,
   });
-  const policyTables: SourceTableRef[] = useMemo(
-    () =>
-      (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
-        schema_name: t.schema_name,
-        table_name: t.table_name,
-      })),
-    [policyVersionQuery.data],
-  );
-  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
-  const policyTablesByKey = useMemo(() => {
-    const map = new Map(siblingPolicyTables.policyTablesByKey);
-    if (activePolicyTablesLoaded) {
-      map.set(`${pipeline.policy_id}:${policyVersion}`, policyTables);
-    }
-    return map;
-  }, [
-    siblingPolicyTables.policyTablesByKey,
-    pipeline.policy_id,
-    policyVersion,
-    activePolicyTablesLoaded,
-    policyTables,
-  ]);
-  const namingValidation = useMemo(
-    () =>
-      validateDestinationNamingDraft(
-        namingDraft,
-        policyTables,
-        sinkDefaultNamespace(selectedSink),
-        sinkKindFromRecord(selectedSink),
-      ),
-    [namingDraft, policyTables, selectedSink],
-  );
 
   const versionOptions = approvedVersions.some((pv) => pv.version === pipeline.policy_version)
     ? approvedVersions
@@ -4065,42 +4190,25 @@ function EditPipelineForm({
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!name.trim()) {
-      setNameError('Pipeline name is required.');
-      focusFieldById(`edit-pipeline-name-${pipeline.id}`);
-      return;
-    }
-    setNameError(null);
-    if (isCronInvalid) {
-      focusFieldById(`edit-pipeline-schedule-cron-${pipeline.id}`);
-      return;
-    }
-    const scriptValidation = validatePostJobScripts(postJobScripts);
-    if (!scriptValidation.isValid) {
-      setPostJobValidation(scriptValidation);
-      const idPrefix = `edit-pipeline-${pipeline.id}`;
-      const fieldId =
-        scriptValidation.firstInvalidIndex !== null && scriptValidation.firstInvalidField !== null
-          ? getPostJobScriptFieldId(
-              idPrefix,
-              scriptValidation.firstInvalidIndex,
-              scriptValidation.firstInvalidField,
-            )
-          : getPostJobListErrorId(idPrefix);
-      setPostJobFocusRequest((prev) => ({
-        clientKey: scriptValidation.firstInvalidClientKey,
-        fieldId,
-        nonce: (prev?.nonce ?? 0) + 1,
-      }));
-      return;
-    }
-    setPostJobValidation(null);
-    if (!namingValidation.isValid) {
-      focusFieldById(
-        namingValidation.formatError
-          ? `edit-pipeline-${pipeline.id}-namespace-format`
-          : `edit-pipeline-${pipeline.id}-table-prefix`,
-      );
+    const idPrefix = `edit-pipeline-${pipeline.id}`;
+    if (
+      !validatePipelineFormSubmission({
+        name,
+        setNameError,
+        nameFieldId: `edit-pipeline-name-${pipeline.id}`,
+        isCronInvalid,
+        cronFieldId: `edit-pipeline-schedule-cron-${pipeline.id}`,
+        namingValidation,
+        namingFormatFieldId: `${idPrefix}-namespace-format`,
+        namingPrefixFieldId: `${idPrefix}-table-prefix`,
+        postJob: {
+          scripts: postJobScripts,
+          idPrefix,
+          setValidation: setPostJobValidation,
+          setFocusRequest: setPostJobFocusRequest,
+        },
+      })
+    ) {
       return;
     }
     if (approvedVersionsQuery.isLoading || approvedVersionsQuery.error) return;
@@ -4116,7 +4224,7 @@ function EditPipelineForm({
           pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
           schedule_cron: trimmedCron || null,
           schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
-          destination_namespace_mode: namingDraft.mode,
+          destination_namespace_mode: namingDraft.mode ?? undefined,
           destination_namespace_format:
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
@@ -4232,6 +4340,9 @@ function EditPipelineForm({
           <DestinationNamingSection
             idPrefix={`edit-pipeline-${pipeline.id}`}
             sink={selectedSink}
+            expectedSinkId={pipeline.sink_id}
+            isSinkLoading={sinksQuery.isLoading}
+            sinkError={sinksQuery.error}
             tables={policyTables}
             draft={namingDraft}
             onChange={(next) => {
@@ -4239,6 +4350,8 @@ function EditPipelineForm({
               setError(null);
             }}
             otherPipelines={allPipelines}
+            isPipelinesLoading={pipelinesQuery.isLoading}
+            pipelinesError={pipelinesQuery.error}
             policyTablesByKey={policyTablesByKey}
             currentPipelineId={pipeline.id}
             isTablesLoading={policyVersionQuery.isLoading}
@@ -4246,10 +4359,11 @@ function EditPipelineForm({
             isSiblingTablesLoading={siblingPolicyTables.isLoading}
             siblingTablesError={siblingPolicyTables.error}
             onRetry={() => {
-              if (policyVersionQuery.error) void policyVersionQuery.refetch();
-              if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+              if (sinksQuery.error) void sinksQuery.refetch();
+              if (pipelinesQuery.error) void pipelinesQuery.refetch();
+              onNamingRetry();
             }}
-            isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
+            isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
             disabled={update.isPending}
           />
         </div>
@@ -4809,7 +4923,8 @@ function CreatePipelineForm({
 
   const missingPolicies = !policiesQuery.isLoading && !policiesQuery.error && policies.length === 0;
   const policy = policies.find((p) => p.id === policyId) ?? policies[0];
-  const selectedSink = sinks.find((s) => s.id === policy?.sink_id) ?? null;
+  const expectedSinkId = policy?.sink_id ?? null;
+  const selectedSink = sinks.find((s) => s.id === expectedSinkId) ?? null;
   const defaultDriftPolicy: DriftPolicy =
     policy?.environment === 'lower-env' ? 'block_breaking' : 'warn';
   const effectiveDriftPolicy: DriftPolicy = driftPolicy || defaultDriftPolicy;
@@ -4821,50 +4936,32 @@ function CreatePipelineForm({
     selectedVersion !== null && approvedVersions.some((v) => v.version === selectedVersion)
       ? selectedVersion
       : (approvedVersions[0]?.version ?? null);
-  const policyVersionQuery = usePolicyVersion(policy?.id ?? null, effectiveVersion);
-  const selectedSinkId = selectedSink?.id ?? null;
-  const siblingPolicyTables = useSiblingPolicyTables(selectedSinkId, allPipelines);
-  const policyTables: SourceTableRef[] = useMemo(
-    () =>
-      (policyVersionQuery.data?.version.definition.tables ?? []).map((t) => ({
-        schema_name: t.schema_name,
-        table_name: t.table_name,
-      })),
-    [policyVersionQuery.data],
-  );
   const activePolicyId = policy?.id ?? null;
-  const activePolicyTablesLoaded = Boolean(policyVersionQuery.data) && !policyVersionQuery.error;
-  const policyTablesByKey = useMemo(() => {
-    const map = new Map(siblingPolicyTables.policyTablesByKey);
-    if (activePolicyId && effectiveVersion !== null && activePolicyTablesLoaded) {
-      map.set(`${activePolicyId}:${effectiveVersion}`, policyTables);
-    }
-    return map;
-  }, [
-    siblingPolicyTables.policyTablesByKey,
-    activePolicyId,
-    effectiveVersion,
-    activePolicyTablesLoaded,
-    policyTables,
-  ]);
+  const effectiveNamingMode = namingModeOverride ?? defaultNamespaceModeForSink(selectedSink);
   const namingDraft: DestinationNamingDraft = useMemo(
     () => ({
-      mode: namingModeOverride ?? defaultNamespaceModeForSink(selectedSink),
+      mode: effectiveNamingMode,
       format: namingFormat,
       tablePrefix,
     }),
-    [namingModeOverride, selectedSink, namingFormat, tablePrefix],
+    [effectiveNamingMode, namingFormat, tablePrefix],
   );
-  const namingValidation = useMemo(
-    () =>
-      validateDestinationNamingDraft(
-        namingDraft,
-        policyTables,
-        sinkDefaultNamespace(selectedSink),
-        sinkKindFromRecord(selectedSink),
-      ),
-    [namingDraft, policyTables, selectedSink],
-  );
+  const {
+    policyVersionQuery,
+    siblingPolicyTables,
+    policyTables,
+    policyTablesByKey,
+    namingValidation,
+    onRetry: onNamingRetry,
+    isRetrying: isNamingRetrying,
+  } = usePipelineNamingPolicyTables({
+    policyId: activePolicyId,
+    policyVersion: effectiveVersion,
+    sinkId: expectedSinkId,
+    selectedSink,
+    allPipelines,
+    namingDraft,
+  });
   const hasNoApprovedVersions =
     Boolean(policy) &&
     !approvedVersionsQuery.isLoading &&
@@ -4875,42 +4972,24 @@ function CreatePipelineForm({
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
-    if (!name.trim()) {
-      setNameError('Pipeline name is required.');
-      focusFieldById('create-pipeline-name');
-      return;
-    }
-    setNameError(null);
-    if (isCronInvalid) {
-      focusFieldById('create-pipeline-schedule-cron');
-      return;
-    }
-    const scriptValidation = validatePostJobScripts(postJobScripts);
-    if (!scriptValidation.isValid) {
-      setPostJobValidation(scriptValidation);
-      const idPrefix = 'create-pipeline';
-      const fieldId =
-        scriptValidation.firstInvalidIndex !== null && scriptValidation.firstInvalidField !== null
-          ? getPostJobScriptFieldId(
-              idPrefix,
-              scriptValidation.firstInvalidIndex,
-              scriptValidation.firstInvalidField,
-            )
-          : getPostJobListErrorId(idPrefix);
-      setPostJobFocusRequest((prev) => ({
-        clientKey: scriptValidation.firstInvalidClientKey,
-        fieldId,
-        nonce: (prev?.nonce ?? 0) + 1,
-      }));
-      return;
-    }
-    setPostJobValidation(null);
-    if (!namingValidation.isValid) {
-      focusFieldById(
-        namingValidation.formatError
-          ? 'create-pipeline-namespace-format'
-          : 'create-pipeline-table-prefix',
-      );
+    if (
+      !validatePipelineFormSubmission({
+        name,
+        setNameError,
+        nameFieldId: 'create-pipeline-name',
+        isCronInvalid,
+        cronFieldId: 'create-pipeline-schedule-cron',
+        namingValidation,
+        namingFormatFieldId: 'create-pipeline-namespace-format',
+        namingPrefixFieldId: 'create-pipeline-table-prefix',
+        postJob: {
+          scripts: postJobScripts,
+          idPrefix: 'create-pipeline',
+          setValidation: setPostJobValidation,
+          setFocusRequest: setPostJobFocusRequest,
+        },
+      })
+    ) {
       return;
     }
     if (
@@ -4938,9 +5017,9 @@ function CreatePipelineForm({
         pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
         schedule_cron: trimmedCron || null,
         schedule_timezone: serializeScheduleTimezone(scheduleMode, scheduleTimezone),
-        destination_namespace_mode: namingDraft.mode,
+        ...(effectiveNamingMode ? { destination_namespace_mode: effectiveNamingMode } : {}),
         destination_namespace_format:
-          namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
+          effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
         destination_table_prefix: namingDraft.tablePrefix.trim() || null,
         post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
         ...(tagIds.length > 0 ? { tag_ids: tagIds } : {}),
@@ -5191,6 +5270,9 @@ function CreatePipelineForm({
         <DestinationNamingSection
           idPrefix="create-pipeline"
           sink={selectedSink}
+          expectedSinkId={expectedSinkId}
+          isSinkLoading={sinksQuery.isLoading}
+          sinkError={sinksQuery.error}
           tables={policyTables}
           draft={namingDraft}
           onChange={(next) => {
@@ -5200,6 +5282,8 @@ function CreatePipelineForm({
             setError(null);
           }}
           otherPipelines={allPipelines}
+          isPipelinesLoading={pipelinesQuery.isLoading}
+          pipelinesError={pipelinesQuery.error}
           policyTablesByKey={policyTablesByKey}
           isTablesLoading={
             Boolean(activePolicyId) &&
@@ -5210,10 +5294,11 @@ function CreatePipelineForm({
           isSiblingTablesLoading={siblingPolicyTables.isLoading}
           siblingTablesError={siblingPolicyTables.error}
           onRetry={() => {
-            if (policyVersionQuery.error) void policyVersionQuery.refetch();
-            if (siblingPolicyTables.hasError) void siblingPolicyTables.refetchFailed();
+            if (sinksQuery.error) void sinksQuery.refetch();
+            if (pipelinesQuery.error) void pipelinesQuery.refetch();
+            onNamingRetry();
           }}
-          isRetrying={policyVersionQuery.isFetching || siblingPolicyTables.isFetching}
+          isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
           disabled={create.isPending}
         />
       </div>
