@@ -66,8 +66,12 @@ import {
   sinkToForm,
   validateAndBuildConnectionPayload,
   validateAndBuildSinkPayload,
+  type ConnectionFormState,
+  type SinkFormState,
 } from '../components/ConnectorFormFields';
 import { ConnectorResourceSection } from '../components/ConnectorResourceSection';
+import { ConnectorSetupGuidePanel } from '../components/ConnectorSetupGuidePanel';
+import { resolveConnectorGuideKind, type GuideSectionId } from '../lib/connectorSetupGuides';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
@@ -1095,6 +1099,7 @@ export function ConnectionsSnapshotsScreen({
         <ConnectorResourceSection
           headingId="connections-heading"
           headingRef={sourcesHeadingRef}
+          className={connCrud.showForm || connCrud.editingId !== null ? 'xl:col-span-2' : undefined}
           title="Source Connections"
           subtitle="Backups and databases unbak reads from"
           headerIcon={Cloud}
@@ -1164,6 +1169,36 @@ export function ConnectionsSnapshotsScreen({
               }
             />
           )}
+          getAutoHighlightSection={(
+            prev: ConnectionFormState,
+            next: ConnectionFormState,
+          ): GuideSectionId | null => {
+            if (prev.sslMode !== next.sslMode) return 'tls';
+            if (prev.sshTunnelMethod !== next.sshTunnelMethod) return 'ssh';
+            if (prev.kind !== next.kind) {
+              return next.kind === 'postgres' &&
+                (next.sslMode === 'verify-full' || next.sslMode === 'verify-ca')
+                ? 'tls'
+                : 'prerequisites';
+            }
+            return null;
+          }}
+          renderSetupGuide={({ id, value, activeSection, onSelectSection }) => (
+            <ConnectorSetupGuidePanel
+              id={id}
+              context={{
+                kind: resolveConnectorGuideKind(value.kind, 'mssql-bak'),
+                host: value.host,
+                database: value.database,
+                sslMode: value.sslMode,
+                sshTunnelMethod: value.sshTunnelMethod,
+                sshTunnelHost: value.sshTunnelHost,
+                sshTunnelPort: value.sshTunnelPort,
+              }}
+              activeSection={activeSection}
+              onSelectSection={onSelectSection}
+            />
+          )}
           onRequestDelete={(conn) => {
             setDeleteError(null);
             setDeleteTarget({ kind: 'connection', id: conn.id, name: conn.name });
@@ -1179,6 +1214,7 @@ export function ConnectionsSnapshotsScreen({
         {/* Target Sinks Card */}
         <ConnectorResourceSection
           headingId="sinks-heading"
+          className={sinkCrud.showForm || sinkCrud.editingId !== null ? 'xl:col-span-2' : undefined}
           title="Target Sinks"
           subtitle="ClickHouse and Apache Iceberg destinations"
           headerIcon={Server}
@@ -1228,6 +1264,31 @@ export function ConnectionsSnapshotsScreen({
               keys={connectorKeys}
               onCreateSecret={onCreateSecret}
               onCreateSshTunnelSecret={onCreateSshTunnelSecret}
+            />
+          )}
+          getAutoHighlightSection={(
+            prev: SinkFormState,
+            next: SinkFormState,
+          ): GuideSectionId | null => {
+            if (prev.sshTunnelMethod !== next.sshTunnelMethod) return 'ssh';
+            if (prev.kind !== next.kind) return 'prerequisites';
+            return null;
+          }}
+          renderSetupGuide={({ id, value, activeSection, onSelectSection }) => (
+            <ConnectorSetupGuidePanel
+              id={id}
+              context={{
+                kind: resolveConnectorGuideKind(value.kind, 'clickhouse'),
+                database: value.database,
+                endpoint: value.endpoint,
+                objectStoreUrl: value.objectStoreUrl,
+                namespace: value.namespace,
+                sshTunnelMethod: value.sshTunnelMethod,
+                sshTunnelHost: value.sshTunnelHost,
+                sshTunnelPort: value.sshTunnelPort,
+              }}
+              activeSection={activeSection}
+              onSelectSection={onSelectSection}
             />
           )}
           renderRowExtra={(sink) =>
