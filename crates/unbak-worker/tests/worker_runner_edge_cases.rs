@@ -567,12 +567,13 @@ impl PartitionLeaseClient for MockLeaseClient {
         Ok(p)
     }
 
-    async fn complete(
+    async fn complete_with_logs(
         &self,
         partition_row_id: Uuid,
         _worker_id: &str,
         _write_manifest: PartitionWriteManifest,
         _lineage_edges: Vec<ReportedLineageEdge>,
+        _log_entries: Vec<unbak_server::models::PushPartitionLogItem>,
     ) -> WorkerResult<RunPartition> {
         self.completions.fetch_add(1, Ordering::SeqCst);
         let mut p = mk_run_partition("done");
@@ -581,13 +582,14 @@ impl PartitionLeaseClient for MockLeaseClient {
         Ok(p)
     }
 
-    async fn fail(
+    async fn fail_with_logs(
         &self,
         partition_row_id: Uuid,
         _worker_id: &str,
         _error_kind: &str,
         _error_detail: &str,
         _retryable: bool,
+        _log_entries: Vec<unbak_server::models::PushPartitionLogItem>,
     ) -> WorkerResult<RunPartition> {
         self.failures.fetch_add(1, Ordering::SeqCst);
         let mut p = mk_run_partition("failed");
@@ -830,12 +832,13 @@ impl PartitionLeaseClient for MockDiscoveryLeaseClient {
         Ok(p)
     }
 
-    async fn complete(
+    async fn complete_with_logs(
         &self,
         partition_row_id: Uuid,
         _worker_id: &str,
         _write_manifest: PartitionWriteManifest,
         _lineage_edges: Vec<ReportedLineageEdge>,
+        _log_entries: Vec<unbak_server::models::PushPartitionLogItem>,
     ) -> WorkerResult<RunPartition> {
         self.complete_attempts.fetch_add(1, Ordering::SeqCst);
         let outcome = self
@@ -851,13 +854,14 @@ impl PartitionLeaseClient for MockDiscoveryLeaseClient {
         Ok(p)
     }
 
-    async fn fail(
+    async fn fail_with_logs(
         &self,
         partition_row_id: Uuid,
         _worker_id: &str,
         _error_kind: &str,
         _error_detail: &str,
         _retryable: bool,
+        _log_entries: Vec<unbak_server::models::PushPartitionLogItem>,
     ) -> WorkerResult<RunPartition> {
         self.failures.fetch_add(1, Ordering::SeqCst);
         let mut p = mk_run_partition("failed");
@@ -1115,32 +1119,36 @@ impl PartitionLeaseClient for RecordingLogLeaseClient {
         Ok(p)
     }
 
-    async fn complete(
+    async fn complete_with_logs(
         &self,
         partition_row_id: Uuid,
         _worker_id: &str,
         _write_manifest: PartitionWriteManifest,
         _lineage_edges: Vec<ReportedLineageEdge>,
+        log_entries: Vec<unbak_server::models::PushPartitionLogItem>,
     ) -> WorkerResult<RunPartition> {
         self.events
             .lock()
             .expect("lock")
             .push("complete".to_owned());
+        self.pushed_logs.lock().expect("lock").extend(log_entries);
         let mut p = mk_run_partition("done");
         p.id = partition_row_id;
         p.status = PartitionStatus::Completed;
         Ok(p)
     }
 
-    async fn fail(
+    async fn fail_with_logs(
         &self,
         partition_row_id: Uuid,
         _worker_id: &str,
         _error_kind: &str,
         _error_detail: &str,
         _retryable: bool,
+        log_entries: Vec<unbak_server::models::PushPartitionLogItem>,
     ) -> WorkerResult<RunPartition> {
         self.events.lock().expect("lock").push("fail".to_owned());
+        self.pushed_logs.lock().expect("lock").extend(log_entries);
         let mut p = mk_run_partition("failed");
         p.id = partition_row_id;
         p.status = PartitionStatus::Failed;
@@ -1182,9 +1190,9 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
     cfg.poll_interval = Duration::from_millis(1);
     let runner = WorkerRunner::new(cfg).expect("runner");
 
-    // Allow inline log fallback pushes to succeed (0 forced failures) so we verify that
-    // buffered startup + completion/failure logs are delivered before complete and fail with
-    // credentials scrubbed.
+    // Verify that buffered startup + completion/failure logs are delivered inline on
+    // complete_with_logs and fail_with_logs without a separate push_partition_logs call, and
+    // with credentials scrubbed.
     let client = RecordingLogLeaseClient::new(
         vec![mk_run_partition("part-ok"), mk_run_partition("part-fail")],
         0,
@@ -1213,27 +1221,9 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
     assert_eq!(completed, 1);
 
     let events = client.events.lock().expect("lock").clone();
-    // For part-ok: buffered startup + completion logs delivered once on complete_with_logs.
-    let complete_idx = events
-        .iter()
-        .position(|e| e == "complete")
-        .expect("complete");
-    assert_eq!(
-        events[..complete_idx]
-            .iter()
-            .filter(|e| *e == "push_logs")
-            .count(),
-        1
-    );
-    // For part-fail: buffered startup + failure logs delivered once on fail_with_logs.
-    let fail_idx = events.iter().position(|e| e == "fail").expect("fail");
-    assert_eq!(
-        events[complete_idx..fail_idx]
-            .iter()
-            .filter(|e| *e == "push_logs")
-            .count(),
-        1
-    );
+    // Both partitions deliver buffered logs inline on complete_with_logs / fail_with_logs
+    // without triggering a separate push_partition_logs call.
+    assert_eq!(events, vec!["complete".to_owned(), "fail".to_owned()]);
 
     let logs = client.pushed_logs.lock().expect("lock").clone();
     // Startup, complete, and fail lifecycle logs present, and credentials scrubbed before shipping.
@@ -1245,18 +1235,39 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
     assert!(!fail_log.message.contains(&secret_pw));
     assert!(fail_log.message.contains("<redacted>"));
 
-    // Fail-open check: transient log shipping failure never aborts partition completion.
-    let fail_open_client =
-        RecordingLogLeaseClient::new(vec![mk_run_partition("part-fail-open")], 1);
+    // Fail-open check: transient push_partition_logs failure during PartitionLogShipper::flush
+    // (triggered on partition cancellation) never aborts the worker loop or prevents subsequent
+    // partitions from completing.
+    let fail_open_client = RecordingLogLeaseClient::new(
+        vec![
+            mk_run_partition("part-cancelled-fail-open"),
+            mk_run_partition("part-fail-open"),
+        ],
+        1,
+    );
     let fail_open_completed = runner
         .run_lease_loop_with_discovery(
             &fail_open_client,
             None,
             &cancel,
             Some(1),
-            |part, _cancel| async move { Ok((mk_manifest(part.partition_id), vec![])) },
+            |part, _cancel| async move {
+                if part.partition_id == "part-cancelled-fail-open" {
+                    Err(WorkerError::Core(Error::Cancelled))
+                } else {
+                    Ok((mk_manifest(part.partition_id), vec![]))
+                }
+            },
         )
         .await
         .expect("lease loop should succeed despite log push failure");
     assert_eq!(fail_open_completed, 1);
+    assert_eq!(
+        *fail_open_client
+            .fail_first_n_log_pushes
+            .lock()
+            .expect("lock"),
+        0,
+        "expected cancellation flush to exercise and absorb the failing push_partition_logs call"
+    );
 }

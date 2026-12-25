@@ -9,10 +9,14 @@ import { diffPolicyDefinitions } from './policyDiff';
 import { formatPolicyExportJson, parsePolicyImportJson } from './policyJson';
 import {
   actionSupportsKeyName,
+  allowedRegexGroupActions,
   applyRuleActionChange,
+  compileRustRegexForJs,
+  defaultRegexCaptureGroup,
   defaultRegexRules,
   formatTransformParamsForDiff,
   inspectRegexPattern,
+  isRegexGroupActionBlockedInLowerEnv,
   sanitizeTransformParamsForAction,
   summarizeColumnParams,
   validateLinkGroupName,
@@ -488,15 +492,53 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(inspectRegexPattern('^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$')).toEqual({
       valid: true,
       captureGroupCount: 2,
+      topLevelCaptureIndices: [1, 2],
     });
     expect(inspectRegexPattern('(?:prefix)-([A-Z]{2})')).toEqual({
       valid: true,
       captureGroupCount: 1,
+      topLevelCaptureIndices: [1],
+    });
+    expect(inspectRegexPattern('(?:prefix-([0-9]{3}))')).toEqual({
+      valid: true,
+      captureGroupCount: 1,
+      topLevelCaptureIndices: [1],
+    });
+    expect(inspectRegexPattern('(?i:prefix-([0-9]{3}))')).toEqual({
+      valid: true,
+      captureGroupCount: 1,
+      topLevelCaptureIndices: [1],
+    });
+    expect(inspectRegexPattern('(?i)(?:tok-)?([0-9]{4}([A-Z]{2}))')).toEqual({
+      valid: true,
+      captureGroupCount: 1,
+      topLevelCaptureIndices: [1],
+    });
+    expect(inspectRegexPattern('((a)(b))(c)')).toEqual({
+      valid: true,
+      captureGroupCount: 2,
+      topLevelCaptureIndices: [1, 4],
+    });
+    expect(inspectRegexPattern('[(]([0-9]+)[]a]')).toEqual({
+      valid: true,
+      captureGroupCount: 1,
+      topLevelCaptureIndices: [1],
     });
     expect(inspectRegexPattern('(?=abc)([0-9]+)')).toMatchObject({ valid: false });
+    expect(inspectRegexPattern('(?<=abc)([0-9]+)')).toMatchObject({ valid: false });
     expect(inspectRegexPattern('([0-9]+)-\\1')).toMatchObject({ valid: false });
     expect(inspectRegexPattern('(?<id>[0-9]+)')).toMatchObject({ valid: false });
+    expect(inspectRegexPattern('(?P<id>[0-9]+)')).toMatchObject({ valid: false });
     expect(inspectRegexPattern('no-capture-groups')).toMatchObject({ valid: false });
+
+    const compiled = compileRustRegexForJs('(?i)(?:tok-)?([0-9]{4}([A-Z]{2}))', 'gd');
+    expect(compiled).not.toBeNull();
+    const match = compiled!.exec('TOK-4821AB-prod');
+    expect(match?.[1]).toBe('4821AB');
+    expect(match?.indices?.[1]).toEqual([4, 10]);
+
+    const scoped = compileRustRegexForJs('(?i:tok-)([0-9]{4})', 'd');
+    expect(scoped?.exec('TOK-4821')?.[1]).toBe('4821');
 
     const sanitized = sanitizeTransformParamsForAction('regex_mask', {
       mask_char: '*',
@@ -711,5 +753,57 @@ describe('policyJson and policyDiff with transform_params', () => {
       ],
     });
     expect(parsePolicyImportJson(badScaleJson).ok).toBe(false);
+  });
+
+  it('enforces lower-env regex capture-group guardrails and compliant defaults by classification', () => {
+    const lowerSecret = { environment: 'lower-env' as const, classification: 'secret' as const };
+    for (const blocked of ['keep', 'cast', 'redact', 'generalize'] as const) {
+      expect(isRegexGroupActionBlockedInLowerEnv(blocked, lowerSecret)).toBe(true);
+      expect(allowedRegexGroupActions(lowerSecret)).not.toContain(blocked);
+    }
+    for (const allowed of [
+      'drop',
+      'null',
+      'tokenize',
+      'fake',
+      'date_shift',
+      'character_scramble',
+    ] as const) {
+      expect(isRegexGroupActionBlockedInLowerEnv(allowed, lowerSecret)).toBe(false);
+      expect(allowedRegexGroupActions(lowerSecret)).toContain(allowed);
+    }
+
+    const secretDefaultGroup = defaultRegexCaptureGroup(lowerSecret);
+    expect(secretDefaultGroup.action).toBe('character_scramble');
+    const secretDefaultRules = defaultRegexRules(lowerSecret);
+    expect(secretDefaultRules[0]?.groups.every((g) => g.action !== 'redact')).toBe(true);
+
+    const secretPatch = applyRuleActionChange(
+      { key_name: null, transform_params: null, classification: 'secret' },
+      'regex_mask',
+      lowerSecret,
+    );
+    expect(
+      secretPatch.transform_params?.regex_rules?.[0]?.groups.every((g) => g.action !== 'redact'),
+    ).toBe(true);
+
+    for (const phiLabel of ['phi.direct', 'free_text_possible_phi'] as const) {
+      const ctx = { environment: 'lower-env' as const, classification: phiLabel };
+      for (const blocked of ['keep', 'cast', 'generalize'] as const) {
+        expect(isRegexGroupActionBlockedInLowerEnv(blocked, ctx)).toBe(true);
+      }
+      expect(isRegexGroupActionBlockedInLowerEnv('redact', ctx)).toBe(false);
+      expect(defaultRegexCaptureGroup(ctx)).toEqual({
+        action: 'redact',
+        transform_params: { mask_char: '*', keep_last: 0 },
+      });
+    }
+
+    const prodSecret = {
+      environment: 'prod-analytics' as const,
+      classification: 'secret' as const,
+    };
+    expect(isRegexGroupActionBlockedInLowerEnv('redact', prodSecret)).toBe(false);
+    expect(isRegexGroupActionBlockedInLowerEnv('keep', prodSecret)).toBe(false);
   });
 });

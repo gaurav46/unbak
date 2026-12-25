@@ -1058,11 +1058,10 @@ ApprovalCard.displayName = 'ApprovalCard';
 
 const FULL_POLICY_TABLE_HEADER_ESTIMATE_PX = 42;
 const FULL_POLICY_MODE_NOTICE_ESTIMATE_PX = 40;
-const FULL_POLICY_COLUMN_HEADER_ESTIMATE_PX = 32;
+const FULL_POLICY_STICKY_HEADER_HEIGHT_PX = 36;
 const FULL_POLICY_EMPTY_COLUMNS_ESTIMATE_PX = 36;
 const FULL_POLICY_COLUMN_ROW_ESTIMATE_PX = 40;
 const FULL_POLICY_ROW_RULES_EMPTY_ESTIMATE_PX = 34;
-const FULL_POLICY_ROW_RULES_HEADER_ESTIMATE_PX = 28;
 const FULL_POLICY_ROW_RULE_ESTIMATE_PX = 26;
 const FULL_POLICY_INITIAL_RECT = { width: 920, height: 520 } as const;
 
@@ -1099,11 +1098,6 @@ type FullPolicyItem =
       mode: 'truncate' | 'preserve_destination';
     }
   | {
-      kind: 'column-header';
-      key: string;
-      tableName: string;
-    }
-  | {
       kind: 'empty-columns';
       key: string;
       tableName: string;
@@ -1115,16 +1109,10 @@ type FullPolicyItem =
       tableName: string;
     }
   | {
-      kind: 'row-rules-header';
+      kind: 'row-rules';
       key: string;
       tableName: string;
-    }
-  | {
-      kind: 'row-rule';
-      key: string;
-      tableName: string;
-      description: string;
-      isLast: boolean;
+      descriptions: readonly string[];
     };
 
 function estimateFullPolicyItemSize(item: FullPolicyItem): number {
@@ -1133,18 +1121,17 @@ function estimateFullPolicyItemSize(item: FullPolicyItem): number {
       return FULL_POLICY_TABLE_HEADER_ESTIMATE_PX;
     case 'table-mode-notice':
       return FULL_POLICY_MODE_NOTICE_ESTIMATE_PX;
-    case 'column-header':
-      return FULL_POLICY_COLUMN_HEADER_ESTIMATE_PX;
     case 'empty-columns':
       return FULL_POLICY_EMPTY_COLUMNS_ESTIMATE_PX;
     case 'column':
       return FULL_POLICY_COLUMN_ROW_ESTIMATE_PX;
     case 'row-rules-empty':
       return FULL_POLICY_ROW_RULES_EMPTY_ESTIMATE_PX;
-    case 'row-rules-header':
-      return FULL_POLICY_ROW_RULES_HEADER_ESTIMATE_PX;
-    case 'row-rule':
-      return FULL_POLICY_ROW_RULE_ESTIMATE_PX;
+    case 'row-rules':
+      return (
+        FULL_POLICY_ROW_RULES_EMPTY_ESTIMATE_PX +
+        item.descriptions.length * FULL_POLICY_ROW_RULE_ESTIMATE_PX
+      );
     default: {
       const _exhaustive: never = item;
       return _exhaustive;
@@ -1181,6 +1168,8 @@ const FullPolicyColumnRow = memo(function FullPolicyColumnRow({
   return (
     <div
       ref={measureRef}
+      role="row"
+      aria-rowindex={rowIndex + 2}
       data-index={rowIndex}
       style={{
         position: 'absolute',
@@ -1191,24 +1180,36 @@ const FullPolicyColumnRow = memo(function FullPolicyColumnRow({
       }}
       className={`grid ${gridCols} items-center border-b border-slate-100 bg-white text-xs`}
     >
-      <div className="px-3.5 py-2 min-w-0 font-mono font-medium text-slate-900 wrap-break-word">
+      <div
+        role="rowheader"
+        aria-colindex={1}
+        className="px-3.5 py-2 min-w-0 font-mono font-medium text-slate-900 wrap-break-word"
+      >
         {columnRule.column}
       </div>
-      <div className="px-3.5 py-2 min-w-0 font-mono text-slate-800 wrap-break-word">
+      <div
+        role="cell"
+        aria-colindex={2}
+        className="px-3.5 py-2 min-w-0 font-mono text-slate-800 wrap-break-word"
+      >
         {formattedAction}
       </div>
-      <div className="px-3.5 py-2 min-w-0">
+      <div role="cell" aria-colindex={3} className="px-3.5 py-2 min-w-0">
         {columnRule.classification ? (
           <ClassificationBadge label={columnRule.classification} />
         ) : (
           <span className="text-slate-500">Unclassified</span>
         )}
       </div>
-      <div className="px-3.5 py-2 min-w-0 font-mono text-slate-700 wrap-break-word">
+      <div
+        role="cell"
+        aria-colindex={4}
+        className="px-3.5 py-2 min-w-0 font-mono text-slate-700 wrap-break-word"
+      >
         {metaSummary}
       </div>
       {canPreview && (
-        <div className="px-3.5 py-2 text-right">
+        <div role="cell" aria-colindex={5} className="px-3.5 py-2 text-right">
           <OutlinedButton
             tone={isSelected ? 'primary' : 'neutral'}
             aria-label={`Preview ${tableName}.${columnRule.column}`}
@@ -1294,11 +1295,6 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
           tableName: name,
         });
       } else {
-        flattened.push({
-          kind: 'column-header',
-          key: `${tableKeyPrefix}:column-header`,
-          tableName: name,
-        });
         t.columns.forEach((col, colIdx) => {
           const metaParts = [
             col.key_name ? `key=${col.key_name}` : null,
@@ -1326,18 +1322,10 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
         });
       } else {
         flattened.push({
-          kind: 'row-rules-header',
-          key: `${tableKeyPrefix}:row-rules-header`,
+          kind: 'row-rules',
+          key: `${tableKeyPrefix}:row-rules`,
           tableName: name,
-        });
-        rowRules.forEach((rule, ruleIdx) => {
-          flattened.push({
-            kind: 'row-rule',
-            key: `${tableKeyPrefix}:row-rule:${ruleIdx}`,
-            tableName: name,
-            description: describeRowRule(rule),
-            isLast: ruleIdx === rowRules.length - 1,
-          });
+          descriptions: rowRules.map((rule) => describeRowRule(rule)),
         });
       }
     });
@@ -1368,19 +1356,54 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
 
   const virtualRows = rowVirtualizer.getVirtualItems();
   const totalHeight = rowVirtualizer.getTotalSize();
+  const colCount = canPreview ? 5 : 4;
   const gridCols = canPreview ? FULL_POLICY_GRID_COLS_WITH_PREVIEW : FULL_POLICY_GRID_COLS;
   const minWidthClass = canPreview ? 'min-w-[740px]' : 'min-w-[640px]';
+  const tableAriaLabel = `${policyName} v${versionNumber} full policy rules`;
 
   return (
     <ScrollableRegion
       ref={scrollContainerRef}
       axis="both"
-      ariaLabel={`${policyName} v${versionNumber} full policy rules`}
+      ariaLabel={tableAriaLabel}
+      scrollPaddingTop={FULL_POLICY_STICKY_HEADER_HEIGHT_PX}
       className="max-h-[520px] rounded-lg border border-slate-200 bg-white"
       data-testid="full-policy-table-list"
     >
-      <div className={`w-full ${minWidthClass} text-left text-xs`}>
-        <div style={{ height: `${totalHeight}px`, position: 'relative' }}>
+      <div
+        role="table"
+        aria-label={tableAriaLabel}
+        aria-rowcount={items.length + 1}
+        aria-colcount={colCount}
+        className={`w-full ${minWidthClass} text-left text-xs`}
+      >
+        <div role="rowgroup" className="sticky top-0 z-10">
+          <div
+            role="row"
+            aria-rowindex={1}
+            className={`grid ${gridCols} items-center border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-600`}
+          >
+            <div role="columnheader" aria-colindex={1} className="px-3.5 py-2">
+              Column
+            </div>
+            <div role="columnheader" aria-colindex={2} className="px-3.5 py-2">
+              Action
+            </div>
+            <div role="columnheader" aria-colindex={3} className="px-3.5 py-2">
+              Classification
+            </div>
+            <div role="columnheader" aria-colindex={4} className="px-3.5 py-2">
+              Parameters / Key / Entity
+            </div>
+            {canPreview && (
+              <div role="columnheader" aria-colindex={5} className="px-3.5 py-2 text-right">
+                Preview
+              </div>
+            )}
+          </div>
+        </div>
+
+        <div role="rowgroup" style={{ height: `${totalHeight}px`, position: 'relative' }}>
           {virtualRows.map((virtualRow) => {
             const item = items[virtualRow.index];
             if (!item) return null;
@@ -1391,6 +1414,8 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
                   <div
                     key={item.key}
                     ref={rowVirtualizer.measureElement}
+                    role="row"
+                    aria-rowindex={virtualRow.index + 2}
                     data-index={virtualRow.index}
                     style={{
                       position: 'absolute',
@@ -1399,33 +1424,44 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
                       width: '100%',
                       transform: `translateY(${virtualRow.start}px)`,
                     }}
-                    className={`flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs ${
+                    className={`border-b border-slate-200 bg-slate-50 text-xs ${
                       item.isFirst ? '' : 'border-t'
                     }`}
                   >
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono font-semibold text-slate-900">
-                        {item.tableName}
-                      </span>
-                      <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                        {item.columnCount} {item.columnCount === 1 ? 'column' : 'columns'}
-                      </span>
-                      <span
-                        className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${tableModeBadgeClass(item.mode)}`}
-                      >
-                        {formatTableMode(item.mode)}
+                    <div
+                      role="cell"
+                      aria-colindex={1}
+                      aria-colspan={colCount}
+                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
+                    >
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span
+                          role="heading"
+                          aria-level={3}
+                          className="font-mono font-semibold text-slate-900"
+                        >
+                          {item.tableName}
+                        </span>
+                        <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                          {item.columnCount} {item.columnCount === 1 ? 'column' : 'columns'}
+                        </span>
+                        <span
+                          className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${tableModeBadgeClass(item.mode)}`}
+                        >
+                          {formatTableMode(item.mode)}
+                        </span>
+                      </div>
+                      <span className="text-[11px] text-slate-600">
+                        {item.binding ? (
+                          <>
+                            Entity binding:{' '}
+                            <span className="font-mono text-slate-800">{item.binding}</span>
+                          </>
+                        ) : (
+                          'No entity binding'
+                        )}
                       </span>
                     </div>
-                    <span className="text-[11px] text-slate-600">
-                      {item.binding ? (
-                        <>
-                          Entity binding:{' '}
-                          <span className="font-mono text-slate-800">{item.binding}</span>
-                        </>
-                      ) : (
-                        'No entity binding'
-                      )}
-                    </span>
                   </div>
                 );
 
@@ -1434,6 +1470,8 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
                   <div
                     key={item.key}
                     ref={rowVirtualizer.measureElement}
+                    role="row"
+                    aria-rowindex={virtualRow.index + 2}
                     data-index={virtualRow.index}
                     style={{
                       position: 'absolute',
@@ -1442,15 +1480,22 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
                       width: '100%',
                       transform: `translateY(${virtualRow.start}px)`,
                     }}
-                    className={`border-b px-3.5 py-2 text-xs ${
+                    className={`border-b text-xs ${
                       item.mode === 'truncate'
                         ? 'border-amber-200 bg-amber-50 text-amber-900'
                         : 'border-sky-200 bg-sky-50 text-sky-950'
                     }`}
                   >
-                    {item.mode === 'truncate'
-                      ? 'Truncate mode skips source row scanning and emits an empty output table matching the allow-listed output schema.'
-                      : 'Preserve destination skips source reads and leaves existing destination rows untouched. Saved column and row rules are kept read-only until switched back to De-identify.'}
+                    <div
+                      role="cell"
+                      aria-colindex={1}
+                      aria-colspan={colCount}
+                      className="px-3.5 py-2"
+                    >
+                      {item.mode === 'truncate'
+                        ? 'Truncate mode skips source row scanning and emits an empty output table matching the allow-listed output schema.'
+                        : 'Preserve destination skips source reads and leaves existing destination rows untouched. Saved column and row rules are kept read-only until switched back to De-identify.'}
+                    </div>
                   </div>
                 );
 
@@ -1459,6 +1504,8 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
                   <div
                     key={item.key}
                     ref={rowVirtualizer.measureElement}
+                    role="row"
+                    aria-rowindex={virtualRow.index + 2}
                     data-index={virtualRow.index}
                     style={{
                       position: 'absolute',
@@ -1467,32 +1514,16 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
                       width: '100%',
                       transform: `translateY(${virtualRow.start}px)`,
                     }}
-                    className="border-b border-slate-100 bg-white px-3.5 py-2.5 text-xs text-slate-600"
+                    className="border-b border-slate-100 bg-white text-xs text-slate-600"
                   >
-                    No columns allowed in this table.
-                  </div>
-                );
-
-              case 'column-header':
-                return (
-                  <div
-                    key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className={`grid ${gridCols} items-center border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold uppercase tracking-wider text-slate-500`}
-                  >
-                    <div className="px-3.5 py-2">Column</div>
-                    <div className="px-3.5 py-2">Action</div>
-                    <div className="px-3.5 py-2">Classification</div>
-                    <div className="px-3.5 py-2">Parameters / Key / Entity</div>
-                    {canPreview && <div className="px-3.5 py-2 text-right">Preview</div>}
+                    <div
+                      role="cell"
+                      aria-colindex={1}
+                      aria-colspan={colCount}
+                      className="px-3.5 py-2.5"
+                    >
+                      No columns allowed in this table.
+                    </div>
                   </div>
                 );
 
@@ -1521,6 +1552,8 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
                   <div
                     key={item.key}
                     ref={rowVirtualizer.measureElement}
+                    role="row"
+                    aria-rowindex={virtualRow.index + 2}
                     data-index={virtualRow.index}
                     style={{
                       position: 'absolute',
@@ -1529,18 +1562,27 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
                       width: '100%',
                       transform: `translateY(${virtualRow.start}px)`,
                     }}
-                    className="bg-slate-50/50 px-3.5 py-2 text-xs"
+                    className="bg-slate-50/50 text-xs"
                   >
-                    <span className="font-semibold text-slate-700">Row rules: </span>
-                    <span className="text-slate-600">None (all rows included)</span>
+                    <div
+                      role="cell"
+                      aria-colindex={1}
+                      aria-colspan={colCount}
+                      className="px-3.5 py-2"
+                    >
+                      <span className="font-semibold text-slate-700">Row rules: </span>
+                      <span className="text-slate-600">None (all rows included)</span>
+                    </div>
                   </div>
                 );
 
-              case 'row-rules-header':
+              case 'row-rules':
                 return (
                   <div
                     key={item.key}
                     ref={rowVirtualizer.measureElement}
+                    role="row"
+                    aria-rowindex={virtualRow.index + 2}
                     data-index={virtualRow.index}
                     style={{
                       position: 'absolute',
@@ -1549,30 +1591,26 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
                       width: '100%',
                       transform: `translateY(${virtualRow.start}px)`,
                     }}
-                    className="bg-slate-50/50 px-3.5 pt-2 pb-1 text-xs"
+                    className="bg-slate-50/50 text-xs"
                   >
-                    <span className="font-semibold text-slate-700">Row rules:</span>
-                  </div>
-                );
-
-              case 'row-rule':
-                return (
-                  <div
-                    key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className={`bg-slate-50/50 px-3.5 font-mono text-[11px] text-slate-800 wrap-break-word ${
-                      item.isLast ? 'pt-0.5 pb-2' : 'py-0.5'
-                    }`}
-                  >
-                    {item.description}
+                    <div
+                      role="cell"
+                      aria-colindex={1}
+                      aria-colspan={colCount}
+                      className="px-3.5 py-2"
+                    >
+                      <div className="font-semibold text-slate-700">Row rules:</div>
+                      <ul
+                        aria-label={`Row rules for ${item.tableName}`}
+                        className="mt-1 list-disc space-y-1 pl-4 font-mono text-[11px] text-slate-800"
+                      >
+                        {item.descriptions.map((description, ruleIdx) => (
+                          <li key={`${item.key}:${ruleIdx}`} className="wrap-break-word">
+                            {description}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
                   </div>
                 );
 

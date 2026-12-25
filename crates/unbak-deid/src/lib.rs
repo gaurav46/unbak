@@ -14,6 +14,7 @@
 use arrow_array::Array;
 
 pub mod character_scramble;
+mod composite_string;
 pub mod constant;
 pub mod date_shift;
 pub mod entity;

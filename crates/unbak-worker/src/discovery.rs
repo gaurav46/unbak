@@ -587,14 +587,12 @@ fn capture_masked_table_rows(
         for row_idx in 0..take_rows {
             let mut tuple = Vec::with_capacity(col_names.len());
             for (ci, col_name) in col_names.iter().enumerate() {
+                let effective_label = best_label_by_col
+                    .get(col_name)
+                    .map_or(ClassificationLabel::Confidential, |(_, label)| *label);
                 let cell = col_indices[ci]
                     .and_then(|arr_idx| format_batch_cell(batch.column(arr_idx).as_ref(), row_idx))
-                    .map(|raw| match best_label_by_col.get(col_name) {
-                        Some((_, label)) if *label != ClassificationLabel::Public => {
-                            masker.mask_value(&Sensitive::new(raw.as_str()), *label)
-                        }
-                        _ => raw,
-                    });
+                    .map(|raw| masker.mask_value(&Sensitive::new(raw.as_str()), effective_label));
                 tuple.push(cell);
             }
             masked_rows.push(tuple);
@@ -1493,5 +1491,67 @@ mod tests {
             err,
             WorkerError::Core(unbak_core::Error::Cancelled)
         ));
+    }
+
+    #[test]
+    fn capture_masked_table_rows_masks_unflagged_and_public_suggested_columns_fail_closed() {
+        use arrow_array::{Int64Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("custom_note", DataType::Utf8, true),
+            Field::new("unflagged_note", DataType::Utf8, true),
+            Field::new("ssn", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![Some(1001), None])),
+                Arc::new(StringArray::from(vec![Some("SYNTH-PHI-001"), None])),
+                Arc::new(StringArray::from(vec![
+                    Some("SYNTH-UNCLASSIFIED-002"),
+                    Some("SYNTH-EXTRA-003"),
+                ])),
+                Arc::new(StringArray::from(vec![Some("900-12-3456"), None])),
+            ],
+        )
+        .expect("batch");
+
+        let col_names = vec![
+            "id".to_owned(),
+            "custom_note".to_owned(),
+            "unflagged_note".to_owned(),
+            "ssn".to_owned(),
+        ];
+        let mut best_label_by_col = BTreeMap::new();
+        best_label_by_col.insert(
+            "custom_note".to_owned(),
+            (0.95_f32, ClassificationLabel::Public),
+        );
+        best_label_by_col.insert("ssn".to_owned(), (0.99_f32, ClassificationLabel::PhiDirect));
+
+        let masker = SampleMasker::new();
+        let captured = capture_masked_table_rows(
+            "dbo.patients",
+            &col_names,
+            &[batch],
+            &best_label_by_col,
+            &masker,
+        )
+        .expect("captured rows");
+
+        assert_eq!(captured.masked_rows.len(), 2);
+        let row0 = &captured.masked_rows[0];
+        assert_eq!(row0[0].as_deref(), Some("<redacted:4 chars>"));
+        assert_eq!(row0[1].as_deref(), Some("<redacted:13 chars>"));
+        assert_eq!(row0[2].as_deref(), Some("<redacted:22 chars>"));
+        assert_eq!(row0[3].as_deref(), Some("***-**-3456"));
+
+        let row1 = &captured.masked_rows[1];
+        assert_eq!(row1[0], None);
+        assert_eq!(row1[1], None);
+        assert_eq!(row1[2].as_deref(), Some("<redacted:15 chars>"));
+        assert_eq!(row1[3], None);
     }
 }

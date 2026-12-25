@@ -1,4 +1,4 @@
-import { CheckCircle2, Download, Lightbulb, ShieldAlert } from 'lucide-react';
+import { CheckCircle2, Download, Lightbulb, Loader2, ShieldAlert } from 'lucide-react';
 import type { PolicyPrivacySummaryResponse } from '../api/types';
 import { ActionButton, OutlinedButton } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
@@ -8,6 +8,7 @@ export interface PrivacyHubSummaryStripProps {
   summary: PolicyPrivacySummaryResponse | undefined;
   isLoading: boolean;
   isFetching: boolean;
+  isSyncingCoverage: boolean;
   error: unknown;
   onRetry: () => void;
   atRiskOnly: boolean;
@@ -22,6 +23,7 @@ export function PrivacyHubSummaryStrip({
   summary,
   isLoading,
   isFetching,
+  isSyncingCoverage,
   error,
   onRetry,
   atRiskOnly,
@@ -48,6 +50,7 @@ export function PrivacyHubSummaryStrip({
     return (
       <section
         aria-label="Protection Coverage"
+        aria-busy={true}
         data-testid="privacy-hub-strip"
         className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs"
       >
@@ -64,18 +67,48 @@ export function PrivacyHubSummaryStrip({
   const protectedPct = Math.round(summary.protected_pct);
   const notSensitivePct = Math.round(summary.not_sensitive_pct);
   const hasRecommendations = summary.total_recommendations > 0;
-  const exportDisabled = isLoading || summary.total_columns === 0;
+  const isSyncing = isSyncingCoverage || isLoading || isFetching;
+  const exportDisabled = isSyncing || summary.total_columns === 0;
+  const exportDisabledReason = isSyncing
+    ? 'Waiting for coverage to finish updating'
+    : summary.total_columns === 0
+      ? 'No catalog columns available to export'
+      : undefined;
 
   return (
     <section
       aria-label="Protection Coverage"
+      aria-busy={isSyncing}
       data-testid="privacy-hub-strip"
       className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-3"
     >
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
-          <h3 className="text-sm font-semibold text-slate-900">Protection Coverage</h3>
-          <div className="flex flex-wrap items-center gap-4 text-xs font-medium tabular-nums">
+          <div className="flex items-center gap-2.5">
+            <h3 className="text-sm font-semibold text-slate-900">Protection Coverage</h3>
+            <span
+              aria-live="polite"
+              aria-atomic="true"
+              data-testid="privacy-hub-sync-status"
+              className={
+                isSyncing
+                  ? 'inline-flex items-center gap-1.5 rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs font-medium text-indigo-800'
+                  : 'sr-only'
+              }
+            >
+              {isSyncing && (
+                <>
+                  <Loader2 className="h-3 w-3 animate-spin shrink-0" aria-hidden="true" />
+                  <span>Updating coverage…</span>
+                </>
+              )}
+            </span>
+          </div>
+          <div
+            className={`flex flex-wrap items-center gap-4 text-xs font-medium tabular-nums transition-opacity ${
+              isSyncing ? 'opacity-60' : ''
+            }`}
+          >
             <button
               type="button"
               onClick={onToggleAtRiskOnly}
@@ -130,6 +163,7 @@ export function PrivacyHubSummaryStrip({
           <OutlinedButton
             onClick={onExportCsv}
             disabled={exportDisabled}
+            disabledReason={exportDisabledReason}
             aria-label="Export CSV privacy report"
             data-testid="privacy-hub-export-csv"
             className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
@@ -140,6 +174,7 @@ export function PrivacyHubSummaryStrip({
           <OutlinedButton
             onClick={onExportJson}
             disabled={exportDisabled}
+            disabledReason={exportDisabledReason}
             aria-label="Export JSON privacy report"
             data-testid="privacy-hub-export-json"
             className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
@@ -154,7 +189,9 @@ export function PrivacyHubSummaryStrip({
       <div
         role="img"
         aria-label={`Protection coverage: ${atRiskPct}% at-risk, ${protectedPct}% protected, ${notSensitivePct}% not sensitive`}
-        className="flex h-2 w-full gap-0.5 overflow-hidden rounded-full bg-slate-100"
+        className={`flex h-2 w-full gap-0.5 overflow-hidden rounded-full bg-slate-100 transition-opacity ${
+          isSyncing ? 'opacity-55' : ''
+        }`}
       >
         {summary.at_risk_columns > 0 && (
           <div className="h-full bg-rose-600" style={{ width: `${summary.at_risk_pct}%` }} />

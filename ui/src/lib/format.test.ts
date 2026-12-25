@@ -4,6 +4,7 @@ import {
   formatDuration,
   formatNumber,
   formatPercent,
+  formatQualifiedTableName,
   formatShortHash,
 } from './format';
 
@@ -87,6 +88,14 @@ describe('format utilities', () => {
       expect(
         formatShortHash('e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855'),
       ).toBe('e3b0c44298fc…b855');
+    });
+  });
+
+  describe('formatQualifiedTableName', () => {
+    it('joins non-empty schemas with a dot and omits empty schemas', () => {
+      expect(formatQualifiedTableName('dbo', 'Patients')).toBe('dbo.Patients');
+      expect(formatQualifiedTableName('public', 'orders')).toBe('public.orders');
+      expect(formatQualifiedTableName('', 'users')).toBe('users');
     });
   });
 });

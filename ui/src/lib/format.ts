@@ -36,3 +36,7 @@ export function formatTimestamp(iso: string): string {
   if (Number.isNaN(date.getTime())) return iso;
   return date.toISOString().replace('T', ' ').slice(0, 19) + ' UTC';
 }
+
+export function formatQualifiedTableName(schemaName: string, tableName: string): string {
+  return schemaName ? `${schemaName}.${tableName}` : tableName;
+}
