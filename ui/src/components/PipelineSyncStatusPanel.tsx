@@ -1,4 +1,15 @@
-import { useId, type KeyboardEvent } from 'react';
+import {
+  createContext,
+  memo,
+  Profiler,
+  useContext,
+  useId,
+  useMemo,
+  useState,
+  type KeyboardEvent,
+  type ProfilerOnRenderCallback,
+  type ReactElement,
+} from 'react';
 import { Activity, RefreshCw } from 'lucide-react';
 import { isRunActive, usePipelineSyncSummary } from '../api/hooks';
 import type { PipelineSyncRunPoint, PipelineTableFreshness, TableSyncStatus } from '../api/types';
@@ -240,6 +251,641 @@ function handleBarKeyDown(
   }
 }
 
+const FAST_CLOCK_INTERVAL_MS = 1_000;
+const SLOW_CLOCK_INTERVAL_MS = 60_000;
+
+// SVG geometry constants shared across sync charts
+const SVG_WIDTH = 440;
+const SVG_HEIGHT = 148;
+const PLOT_TOP = 14;
+const PLOT_BOTTOM = 114;
+const PLOT_HEIGHT = PLOT_BOTTOM - PLOT_TOP;
+
+type SyncPanelSectionId =
+  'updated-ago-badge' | 'streams-status-chart' | 'rows-loaded-chart' | 'table-freshness-section';
+
+const SyncPanelProfilerContext = createContext<ProfilerOnRenderCallback | null>(null);
+
+/** @testOnly */
+export const PipelineSyncStatusPanelProfilerProvider = SyncPanelProfilerContext.Provider;
+
+function wrapWithSectionProfiler(
+  id: SyncPanelSectionId,
+  onRender: ProfilerOnRenderCallback | null,
+  element: ReactElement,
+): ReactElement {
+  if (!onRender) {
+    return element;
+  }
+  return (
+    <Profiler id={id} onRender={onRender}>
+      {element}
+    </Profiler>
+  );
+}
+
+const UpdatedAgoBadge = memo(function UpdatedAgoBadge({ updatedAtMs }: { updatedAtMs: number }) {
+  const onSectionRender = useContext(SyncPanelProfilerContext);
+  const [slowForUpdatedAt, setSlowForUpdatedAt] = useState<number | null>(null);
+  const isSlowCadence = slowForUpdatedAt === updatedAtMs;
+  const intervalMs = isSlowCadence ? SLOW_CLOCK_INTERVAL_MS : FAST_CLOCK_INTERVAL_MS;
+  const liveNowMs = useLiveClock(updatedAtMs > 0, intervalMs);
+  const effectiveNowMs = Math.max(liveNowMs ?? 0, updatedAtMs);
+  const elapsedMs = effectiveNowMs - updatedAtMs;
+
+  if (updatedAtMs > 0 && !isSlowCadence && elapsedMs >= SLOW_CLOCK_INTERVAL_MS) {
+    setSlowForUpdatedAt(updatedAtMs);
+  }
+
+  if (updatedAtMs <= 0) {
+    return null;
+  }
+
+  const updatedAgoLabel = formatUpdatedAgo(updatedAtMs, effectiveNowMs);
+
+  return wrapWithSectionProfiler(
+    'updated-ago-badge',
+    onSectionRender,
+    <>
+      <span aria-hidden="true" className="text-slate-400">
+        ·
+      </span>
+      <span>
+        Updated <span className="tabular-nums font-medium text-slate-800">{updatedAgoLabel}</span>
+      </span>
+    </>,
+  );
+});
+
+interface StreamsStatusChartProps {
+  pipelineId: string;
+  pipelineName: string;
+  limit: number;
+  runs: PipelineSyncRunPoint[];
+  selectedRunId: string | null;
+  onSelectRun: (runId: string) => void;
+}
+
+const StreamsStatusChart = memo(function StreamsStatusChart({
+  pipelineId,
+  pipelineName,
+  limit,
+  runs,
+  selectedRunId,
+  onSelectRun,
+}: StreamsStatusChartProps) {
+  const onSectionRender = useContext(SyncPanelProfilerContext);
+  const tooltip = useHoverFocusTooltip({ itemCount: runs.length });
+  const tooltipId = useId();
+  const activeIndex = tooltip.activeIndex;
+
+  const slotWidth = SVG_WIDTH / Math.max(runs.length, 1);
+  const barWidth = Math.min(30, Math.max(14, slotWidth * 0.52));
+
+  const activeRun = activeIndex !== null && activeIndex < runs.length ? runs[activeIndex] : null;
+  const tooltipAnchorPct =
+    activeIndex !== null ? tooltipAnchorPercent(activeIndex, runs.length) : 50;
+
+  return wrapWithSectionProfiler(
+    'streams-status-chart',
+    onSectionRender,
+    <div className="rounded-lg border border-outline bg-slate-50/50 p-4 relative">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h4 className="text-sm font-semibold text-slate-900">
+          Streams status (last {limit} syncs)
+        </h4>
+        <div className="flex items-center gap-3 text-[11px] font-medium text-slate-600">
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-xs bg-indigo-700" aria-hidden="true" />
+            Synced
+          </span>
+          <span className="inline-flex items-center gap-1.5">
+            <span className="h-2.5 w-2.5 rounded-xs bg-rose-700" aria-hidden="true" />
+            Failed
+          </span>
+        </div>
+      </div>
+
+      <div className="relative pt-9">
+        {activeRun && (
+          <div
+            id={tooltipId}
+            role="tooltip"
+            data-testid={`streams-chart-tooltip-${pipelineId}`}
+            onMouseEnter={tooltip.onTooltipMouseEnter}
+            onMouseLeave={tooltip.onTooltipMouseLeave}
+            style={{
+              left: `${tooltipAnchorPct}%`,
+              transform: `translateX(-${tooltipAnchorPct}%)`,
+            }}
+            className="absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
+          >
+            <span>{formatShortRunId(activeRun.run_id)}</span>
+            <span aria-hidden="true">·</span>
+            <span>
+              {activeRun.tables_synced}/{activeRun.tables_total} synced
+            </span>
+            {activeRun.tables_failed > 0 && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-rose-300">{activeRun.tables_failed} failed</span>
+              </>
+            )}
+            <span aria-hidden="true">·</span>
+            <span>{formatDurationCompact(activeRun.duration_secs)}</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-primary-container">Click to open</span>
+          </div>
+        )}
+
+        <svg
+          viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
+          className="w-full h-36 overflow-visible"
+          role="group"
+          aria-label={`Streams status across last ${runs.length} syncs for ${pipelineName}`}
+        >
+          <line
+            x1={8}
+            y1={PLOT_BOTTOM}
+            x2={SVG_WIDTH - 8}
+            y2={PLOT_BOTTOM}
+            className="stroke-slate-300"
+            strokeWidth={1}
+          />
+          {runs.map((run, idx) => {
+            const cx = slotWidth * idx + slotWidth / 2;
+            const x = cx - barWidth / 2;
+            const total = run.tables_total;
+            const isSelected = selectedRunId === run.run_id;
+            const isHovered = activeIndex === idx;
+            const hasTooltip = activeRun !== null && isHovered;
+
+            const barTotalHeight = PLOT_HEIGHT;
+            const syncedHeight = total > 0 ? (run.tables_synced / total) * barTotalHeight : 0;
+            const failedHeight = total > 0 ? (run.tables_failed / total) * barTotalHeight : 0;
+            const otherHeight = Math.max(0, barTotalHeight - syncedHeight - failedHeight);
+
+            const syncedY = PLOT_BOTTOM - syncedHeight;
+            const failedY = syncedY - failedHeight;
+            const otherY = PLOT_TOP;
+
+            const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.tables_synced} of ${total} tables synced, ${run.tables_failed} failed, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`;
+
+            return (
+              <g
+                key={run.run_id}
+                role="button"
+                tabIndex={0}
+                aria-pressed={isSelected}
+                aria-label={ariaLabel}
+                aria-describedby={hasTooltip ? tooltipId : undefined}
+                data-testid={`streams-bar-${run.run_id}`}
+                className="cursor-pointer focus-ring-visible"
+                onClick={() => onSelectRun(run.run_id)}
+                onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
+                onMouseEnter={() => tooltip.onTriggerMouseEnter(idx)}
+                onMouseLeave={() => tooltip.onTriggerMouseLeave(idx)}
+                onFocus={() => tooltip.onTriggerFocus(idx)}
+                onBlur={() => tooltip.onTriggerBlur(idx)}
+              >
+                {(isHovered || isSelected) && (
+                  <rect
+                    x={x - 3}
+                    y={PLOT_TOP - 3}
+                    width={barWidth + 6}
+                    height={barTotalHeight + 6}
+                    rx={5}
+                    fill="none"
+                    className={isSelected ? 'stroke-indigo-700' : 'stroke-indigo-500'}
+                    strokeWidth={2}
+                  />
+                )}
+                {total === 0 ? (
+                  <rect
+                    x={x}
+                    y={PLOT_BOTTOM - 16}
+                    width={barWidth}
+                    height={16}
+                    rx={3}
+                    className={run.status === 'failed' ? 'fill-rose-700' : 'fill-slate-400'}
+                  />
+                ) : (
+                  <>
+                    {otherHeight > 0 && (
+                      <rect
+                        x={x}
+                        y={otherY}
+                        width={barWidth}
+                        height={otherHeight}
+                        rx={3}
+                        className="fill-outline"
+                      />
+                    )}
+                    {failedHeight > 0 && (
+                      <rect
+                        x={x}
+                        y={failedY}
+                        width={barWidth}
+                        height={failedHeight}
+                        rx={otherHeight === 0 ? 3 : 0}
+                        className="fill-rose-700"
+                      />
+                    )}
+                    {syncedHeight > 0 && (
+                      <rect
+                        x={x}
+                        y={syncedY}
+                        width={barWidth}
+                        height={syncedHeight}
+                        rx={failedHeight === 0 && otherHeight === 0 ? 3 : 0}
+                        className="fill-indigo-700"
+                      />
+                    )}
+                  </>
+                )}
+                <text
+                  x={cx}
+                  y={PLOT_BOTTOM + 18}
+                  textAnchor="middle"
+                  className={`fill-slate-600 font-mono text-[10px] ${
+                    isSelected || isHovered ? 'font-semibold fill-slate-900' : ''
+                  }`}
+                >
+                  {formatShortUtcDate(run.started_at)}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+    </div>,
+  );
+});
+
+interface RowsLoadedChartProps {
+  pipelineId: string;
+  pipelineName: string;
+  limit: number;
+  runs: PipelineSyncRunPoint[];
+  selectedRunId: string | null;
+  onSelectRun: (runId: string) => void;
+}
+
+const RowsLoadedChart = memo(function RowsLoadedChart({
+  pipelineId,
+  pipelineName,
+  limit,
+  runs,
+  selectedRunId,
+  onSelectRun,
+}: RowsLoadedChartProps) {
+  const onSectionRender = useContext(SyncPanelProfilerContext);
+  const tooltip = useHoverFocusTooltip({ itemCount: runs.length });
+  const tooltipId = useId();
+  const activeIndex = tooltip.activeIndex;
+  const patternBaseId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
+  const failedHatchPatternId = `rows-failed-hatch-${patternBaseId}`;
+
+  const maxRows = useMemo(() => {
+    let max = 0;
+    for (const run of runs) {
+      if (run.rows_out > max) {
+        max = run.rows_out;
+      }
+    }
+    return max;
+  }, [runs]);
+  const rowsRangeLabel = useMemo(() => formatRowsRange(runs), [runs]);
+
+  const slotWidth = SVG_WIDTH / Math.max(runs.length, 1);
+  const barWidth = Math.min(30, Math.max(14, slotWidth * 0.52));
+
+  const activeRun = activeIndex !== null && activeIndex < runs.length ? runs[activeIndex] : null;
+  const tooltipAnchorPct =
+    activeIndex !== null ? tooltipAnchorPercent(activeIndex, runs.length) : 50;
+
+  return wrapWithSectionProfiler(
+    'rows-loaded-chart',
+    onSectionRender,
+    <div className="rounded-lg border border-outline bg-slate-50/50 p-4 relative">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h4 className="text-sm font-semibold text-slate-900">Rows loaded (last {limit} syncs)</h4>
+        <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-600">
+          <div data-testid={`rows-chart-legend-${pipelineId}`} className="flex items-center gap-3">
+            <span className="inline-flex items-center gap-1.5">
+              <span className="h-2.5 w-2.5 rounded-xs bg-indigo-600" aria-hidden="true" />
+              Synced
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <svg
+                viewBox="0 0 10 10"
+                className="h-2.5 w-2.5 rounded-xs shrink-0"
+                aria-hidden="true"
+              >
+                <rect width="10" height="10" className="fill-rose-800" />
+                <path
+                  d="M-2 8 L8 -2 M0 12 L12 0 M6 12 L12 6"
+                  className="stroke-white/80"
+                  strokeWidth={1.6}
+                />
+              </svg>
+              Failed
+            </span>
+          </div>
+          <span className="font-mono text-[11px] text-slate-600 tabular-nums">
+            {rowsRangeLabel}
+          </span>
+        </div>
+      </div>
+
+      <div className="relative pt-9">
+        {activeRun && (
+          <div
+            id={tooltipId}
+            role="tooltip"
+            data-testid={`rows-chart-tooltip-${pipelineId}`}
+            onMouseEnter={tooltip.onTooltipMouseEnter}
+            onMouseLeave={tooltip.onTooltipMouseLeave}
+            style={{
+              left: `${tooltipAnchorPct}%`,
+              transform: `translateX(-${tooltipAnchorPct}%)`,
+            }}
+            className="absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
+          >
+            <span>{formatShortRunId(activeRun.run_id)}</span>
+            <span aria-hidden="true">·</span>
+            <span className="tabular-nums">{activeRun.rows_out.toLocaleString()} rows</span>
+            {activeRun.status === 'failed' && (
+              <>
+                <span aria-hidden="true">·</span>
+                <span className="text-rose-300">Failed</span>
+              </>
+            )}
+            <span aria-hidden="true">·</span>
+            <span>{formatDurationCompact(activeRun.duration_secs)}</span>
+            <span aria-hidden="true">·</span>
+            <span className="text-primary-container">Click to open</span>
+          </div>
+        )}
+
+        <svg
+          viewBox={`0 0 ${SVG_WIDTH} ${SVG_HEIGHT}`}
+          className="w-full h-36 overflow-visible"
+          role="group"
+          aria-label={`Rows loaded across last ${runs.length} syncs for ${pipelineName}`}
+        >
+          <defs>
+            <pattern
+              id={failedHatchPatternId}
+              width={5}
+              height={5}
+              patternUnits="userSpaceOnUse"
+              patternTransform="rotate(45)"
+            >
+              <line x1={0} y1={0} x2={0} y2={5} className="stroke-white/75" strokeWidth={1.75} />
+            </pattern>
+          </defs>
+          <line
+            x1={8}
+            y1={PLOT_BOTTOM}
+            x2={SVG_WIDTH - 8}
+            y2={PLOT_BOTTOM}
+            className="stroke-slate-300"
+            strokeWidth={1}
+          />
+          {runs.map((run, idx) => {
+            const cx = slotWidth * idx + slotWidth / 2;
+            const x = cx - barWidth / 2;
+            const isSelected = selectedRunId === run.run_id;
+            const isHovered = activeIndex === idx;
+            const hasTooltip = activeRun !== null && isHovered;
+            const isFailed = run.status === 'failed';
+            const ratio = maxRows > 0 ? run.rows_out / maxRows : 0;
+            const barHeight = Math.max(6, Math.round(ratio * PLOT_HEIGHT));
+            const y = PLOT_BOTTOM - barHeight;
+
+            const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.rows_out.toLocaleString()} rows loaded, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`;
+
+            return (
+              <g
+                key={run.run_id}
+                role="button"
+                tabIndex={0}
+                aria-pressed={isSelected}
+                aria-label={ariaLabel}
+                aria-describedby={hasTooltip ? tooltipId : undefined}
+                data-testid={`rows-bar-${run.run_id}`}
+                className="cursor-pointer focus-ring-visible"
+                onClick={() => onSelectRun(run.run_id)}
+                onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
+                onMouseEnter={() => tooltip.onTriggerMouseEnter(idx)}
+                onMouseLeave={() => tooltip.onTriggerMouseLeave(idx)}
+                onFocus={() => tooltip.onTriggerFocus(idx)}
+                onBlur={() => tooltip.onTriggerBlur(idx)}
+              >
+                {(isHovered || isSelected) && (
+                  <rect
+                    x={x - 3}
+                    y={y - 3}
+                    width={barWidth + 6}
+                    height={barHeight + 6}
+                    rx={5}
+                    fill="none"
+                    className={isSelected ? 'stroke-indigo-700' : 'stroke-indigo-500'}
+                    strokeWidth={2}
+                  />
+                )}
+                <rect
+                  x={x}
+                  y={y}
+                  width={barWidth}
+                  height={barHeight}
+                  rx={3}
+                  className={
+                    isFailed
+                      ? isHovered || isSelected
+                        ? 'fill-rose-900'
+                        : 'fill-rose-800'
+                      : isHovered || isSelected
+                        ? 'fill-indigo-700'
+                        : 'fill-indigo-600'
+                  }
+                />
+                {isFailed && (
+                  <rect
+                    x={x}
+                    y={y}
+                    width={barWidth}
+                    height={barHeight}
+                    rx={3}
+                    fill={`url(#${failedHatchPatternId})`}
+                    pointerEvents="none"
+                    aria-hidden="true"
+                  />
+                )}
+                {isFailed && barHeight <= 12 && (
+                  <text
+                    x={cx}
+                    y={y - 5}
+                    textAnchor="middle"
+                    aria-hidden="true"
+                    className="fill-rose-800 font-mono text-[9px] font-bold"
+                  >
+                    !
+                  </text>
+                )}
+                <text
+                  x={cx}
+                  y={PLOT_BOTTOM + 18}
+                  textAnchor="middle"
+                  className={`fill-slate-600 font-mono text-[10px] ${
+                    isSelected || isHovered ? 'font-semibold fill-slate-900' : ''
+                  }`}
+                >
+                  {formatShortUtcDate(run.started_at)}
+                </text>
+              </g>
+            );
+          })}
+        </svg>
+      </div>
+    </div>,
+  );
+});
+
+interface TableFreshnessSectionProps {
+  pipelineName: string;
+  tables: PipelineTableFreshness[];
+  onSelectRun: (runId: string) => void;
+  canClear: boolean;
+  clearDisabledReason: string;
+  onClearTable?: (qualifiedTableName: string) => void;
+}
+
+const TableFreshnessSection = memo(function TableFreshnessSection({
+  pipelineName,
+  tables,
+  onSelectRun,
+  canClear,
+  clearDisabledReason,
+  onClearTable,
+}: TableFreshnessSectionProps) {
+  const onSectionRender = useContext(SyncPanelProfilerContext);
+
+  return wrapWithSectionProfiler(
+    'table-freshness-section',
+    onSectionRender,
+    <div className="space-y-2.5">
+      <h4 className="text-sm font-semibold text-slate-900">Table freshness</h4>
+      {tables.length === 0 ? (
+        <p className="text-xs text-slate-600">
+          No table partitions were recorded in the recent runs for this pipeline.
+        </p>
+      ) : (
+        <div className="rounded-lg border border-outline bg-white overflow-hidden">
+          <ScrollableRegion ariaLabel={`Table freshness for ${pipelineName}`}>
+            <table
+              className="min-w-full text-left text-xs border-collapse"
+              aria-label={`Table freshness for ${pipelineName}`}
+            >
+              <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                <tr>
+                  <th scope="col" className="px-4 py-2.5">
+                    Table
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    Latest status
+                  </th>
+                  <th scope="col" className="px-4 py-2.5">
+                    Last synced
+                  </th>
+                  <th scope="col" className="px-4 py-2.5 text-right">
+                    Rows (last run)
+                  </th>
+                  <th scope="col" className="px-4 py-2.5 text-right">
+                    Run
+                  </th>
+                  {onClearTable && (
+                    <th scope="col" className="px-4 py-2.5 text-right">
+                      Action
+                    </th>
+                  )}
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200/80">
+                {tables.map((table) => {
+                  const badge = statusBadgeStyle(table.latest_status);
+                  const fullTableName = formatTableName(table.table_schema, table.table_name);
+                  const errorLabel = formatErrorKind(table.error_kind);
+                  return (
+                    <tr
+                      key={`${table.table_schema}\0${table.table_name}`}
+                      className="hover:bg-indigo-50/40 transition-colors"
+                    >
+                      <td className="px-4 py-2.5 font-mono text-xs text-slate-900 whitespace-nowrap">
+                        {fullTableName}
+                      </td>
+                      <td className="px-4 py-2.5 whitespace-nowrap">
+                        <div className="inline-flex items-center gap-2">
+                          <span
+                            className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${badge.className}`}
+                          >
+                            {badge.label}
+                          </span>
+                          {errorLabel && (
+                            <span
+                              title={table.error_kind ?? undefined}
+                              className="text-xs text-slate-600"
+                            >
+                              {errorLabel}
+                            </span>
+                          )}
+                        </div>
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-600 whitespace-nowrap">
+                        {formatLastSynced(table.last_committed_at)}
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-xs text-slate-900 text-right tabular-nums whitespace-nowrap">
+                        {table.rows_out.toLocaleString()}
+                      </td>
+                      <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                        <button
+                          type="button"
+                          onClick={() => onSelectRun(table.latest_run_id)}
+                          title={table.latest_run_id}
+                          aria-label={`Open run ${formatShortRunId(table.latest_run_id)} for ${fullTableName}`}
+                          className="font-mono text-xs font-semibold text-indigo-800 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
+                        >
+                          {formatShortRunId(table.latest_run_id)}
+                        </button>
+                      </td>
+                      {onClearTable && (
+                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
+                          <OutlinedButton
+                            tone="danger"
+                            disabled={!canClear}
+                            disabledReason={clearDisabledReason}
+                            onClick={() => onClearTable(fullTableName)}
+                            aria-label={`Clear ${fullTableName}`}
+                            data-testid={`clear-table-btn-${fullTableName}`}
+                            className="inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-medium"
+                          >
+                            Clear
+                          </OutlinedButton>
+                        </td>
+                      )}
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </ScrollableRegion>
+        </div>
+      )}
+    </div>,
+  );
+});
+
 export function PipelineSyncStatusPanel({
   pipelineId,
   pipelineName,
@@ -251,17 +897,10 @@ export function PipelineSyncStatusPanel({
 }: PipelineSyncStatusPanelProps) {
   const summaryQuery = usePipelineSyncSummary(pipelineId, { enabled: true, limit: 8 });
   const connectionState = useRealtimeConnectionState();
-  const liveNowMs = useLiveClock(summaryQuery.dataUpdatedAt > 0, 1_000);
-  const runsCount = summaryQuery.data?.runs.length ?? 0;
-  const streamsTooltip = useHoverFocusTooltip({ itemCount: runsCount });
-  const rowsTooltip = useHoverFocusTooltip({ itemCount: runsCount });
-  const patternBaseId = useId().replace(/[^a-zA-Z0-9_-]/g, '');
-  const failedHatchPatternId = `rows-failed-hatch-${patternBaseId}`;
-  const streamsTooltipId = useId();
-  const rowsTooltipId = useId();
 
   const handleManualRefresh = () => {
-    refreshLiveClock(1_000);
+    refreshLiveClock(FAST_CLOCK_INTERVAL_MS);
+    refreshLiveClock(SLOW_CLOCK_INTERVAL_MS);
     void summaryQuery.refetch();
   };
 
@@ -294,11 +933,6 @@ export function PipelineSyncStatusPanel({
   const summary = summaryQuery.data;
   const hasActiveRun = summary ? summary.runs.some(isRunActive) : false;
   const liveMode = getLiveModeMeta(connectionState, hasActiveRun);
-  const effectiveNowMs = Math.max(liveNowMs ?? 0, summaryQuery.dataUpdatedAt);
-  const updatedAgoLabel =
-    summaryQuery.dataUpdatedAt > 0
-      ? formatUpdatedAgo(summaryQuery.dataUpdatedAt, effectiveNowMs)
-      : null;
 
   const statusStrip = (
     <div
@@ -315,16 +949,8 @@ export function PipelineSyncStatusPanel({
           <span className={`relative inline-flex rounded-full h-2 w-2 ${liveMode.dotClass}`} />
         </span>
         <span className="font-medium text-slate-700">{liveMode.label}</span>
-        {updatedAgoLabel && (
-          <>
-            <span aria-hidden="true" className="text-slate-400">
-              ·
-            </span>
-            <span>
-              Updated{' '}
-              <span className="tabular-nums font-medium text-slate-800">{updatedAgoLabel}</span>
-            </span>
-          </>
+        {summaryQuery.dataUpdatedAt > 0 && (
+          <UpdatedAgoBadge updatedAtMs={summaryQuery.dataUpdatedAt} />
         )}
       </div>
       <button
@@ -384,32 +1010,6 @@ export function PipelineSyncStatusPanel({
     );
   }
 
-  const runs = summary.runs;
-  const tables: PipelineTableFreshness[] = summary.tables;
-  const maxRows = Math.max(...runs.map((r) => r.rows_out), 0);
-
-  // SVG geometry constants
-  const svgWidth = 440;
-  const svgHeight = 148;
-  const plotTop = 14;
-  const plotBottom = 114;
-  const plotHeight = plotBottom - plotTop;
-  const slotWidth = svgWidth / Math.max(runs.length, 1);
-  const barWidth = Math.min(30, Math.max(14, slotWidth * 0.52));
-
-  const activeStreamsIndex = streamsTooltip.activeIndex;
-  const activeRowsIndex = rowsTooltip.activeIndex;
-  const activeStreamsRun =
-    activeStreamsIndex !== null && activeStreamsIndex < runs.length
-      ? runs[activeStreamsIndex]
-      : null;
-  const activeRowsRun =
-    activeRowsIndex !== null && activeRowsIndex < runs.length ? runs[activeRowsIndex] : null;
-  const streamsTooltipAnchorPct =
-    activeStreamsIndex !== null ? tooltipAnchorPercent(activeStreamsIndex, runs.length) : 50;
-  const rowsTooltipAnchorPct =
-    activeRowsIndex !== null ? tooltipAnchorPercent(activeRowsIndex, runs.length) : 50;
-
   return (
     <div
       data-testid={`pipeline-sync-summary-panel-${pipelineId}`}
@@ -420,485 +1020,33 @@ export function PipelineSyncStatusPanel({
 
       {/* Side-by-side inline SVG bar charts */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        {/* Left Chart: Streams status (last N syncs) */}
-        <div className="rounded-lg border border-outline bg-slate-50/50 p-4 relative">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <h4 className="text-sm font-semibold text-slate-900">
-              Streams status (last {summary.limit} syncs)
-            </h4>
-            <div className="flex items-center gap-3 text-[11px] font-medium text-slate-600">
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-xs bg-indigo-700" aria-hidden="true" />
-                Synced
-              </span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="h-2.5 w-2.5 rounded-xs bg-rose-700" aria-hidden="true" />
-                Failed
-              </span>
-            </div>
-          </div>
-
-          <div className="relative pt-9">
-            {activeStreamsRun && (
-              <div
-                id={streamsTooltipId}
-                role="tooltip"
-                data-testid={`streams-chart-tooltip-${pipelineId}`}
-                onMouseEnter={streamsTooltip.onTooltipMouseEnter}
-                onMouseLeave={streamsTooltip.onTooltipMouseLeave}
-                style={{
-                  left: `${streamsTooltipAnchorPct}%`,
-                  transform: `translateX(-${streamsTooltipAnchorPct}%)`,
-                }}
-                className="absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
-              >
-                <span>{formatShortRunId(activeStreamsRun.run_id)}</span>
-                <span aria-hidden="true">·</span>
-                <span>
-                  {activeStreamsRun.tables_synced}/{activeStreamsRun.tables_total} synced
-                </span>
-                {activeStreamsRun.tables_failed > 0 && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-rose-300">{activeStreamsRun.tables_failed} failed</span>
-                  </>
-                )}
-                <span aria-hidden="true">·</span>
-                <span>{formatDurationCompact(activeStreamsRun.duration_secs)}</span>
-                <span aria-hidden="true">·</span>
-                <span className="text-primary-container">Click to open</span>
-              </div>
-            )}
-
-            <svg
-              viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-              className="w-full h-36 overflow-visible"
-              role="group"
-              aria-label={`Streams status across last ${runs.length} syncs for ${pipelineName}`}
-            >
-              <line
-                x1={8}
-                y1={plotBottom}
-                x2={svgWidth - 8}
-                y2={plotBottom}
-                className="stroke-slate-300"
-                strokeWidth={1}
-              />
-              {runs.map((run, idx) => {
-                const cx = slotWidth * idx + slotWidth / 2;
-                const x = cx - barWidth / 2;
-                const total = run.tables_total;
-                const isSelected = selectedRunId === run.run_id;
-                const isHovered = activeStreamsIndex === idx;
-                const hasStreamsTooltip = activeStreamsRun !== null && isHovered;
-
-                const barTotalHeight = plotHeight;
-                const syncedHeight = total > 0 ? (run.tables_synced / total) * barTotalHeight : 0;
-                const failedHeight = total > 0 ? (run.tables_failed / total) * barTotalHeight : 0;
-                const otherHeight = Math.max(0, barTotalHeight - syncedHeight - failedHeight);
-
-                const syncedY = plotBottom - syncedHeight;
-                const failedY = syncedY - failedHeight;
-                const otherY = plotTop;
-
-                const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.tables_synced} of ${total} tables synced, ${run.tables_failed} failed, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`;
-
-                return (
-                  <g
-                    key={run.run_id}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={isSelected}
-                    aria-label={ariaLabel}
-                    aria-describedby={hasStreamsTooltip ? streamsTooltipId : undefined}
-                    data-testid={`streams-bar-${run.run_id}`}
-                    className="cursor-pointer focus-ring-visible"
-                    onClick={() => onSelectRun(run.run_id)}
-                    onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
-                    onMouseEnter={() => streamsTooltip.onTriggerMouseEnter(idx)}
-                    onMouseLeave={() => streamsTooltip.onTriggerMouseLeave(idx)}
-                    onFocus={() => streamsTooltip.onTriggerFocus(idx)}
-                    onBlur={() => streamsTooltip.onTriggerBlur(idx)}
-                  >
-                    {(isHovered || isSelected) && (
-                      <rect
-                        x={x - 3}
-                        y={plotTop - 3}
-                        width={barWidth + 6}
-                        height={barTotalHeight + 6}
-                        rx={5}
-                        fill="none"
-                        className={isSelected ? 'stroke-indigo-700' : 'stroke-indigo-500'}
-                        strokeWidth={2}
-                      />
-                    )}
-                    {total === 0 ? (
-                      <rect
-                        x={x}
-                        y={plotBottom - 16}
-                        width={barWidth}
-                        height={16}
-                        rx={3}
-                        className={run.status === 'failed' ? 'fill-rose-700' : 'fill-slate-400'}
-                      />
-                    ) : (
-                      <>
-                        {otherHeight > 0 && (
-                          <rect
-                            x={x}
-                            y={otherY}
-                            width={barWidth}
-                            height={otherHeight}
-                            rx={3}
-                            className="fill-outline"
-                          />
-                        )}
-                        {failedHeight > 0 && (
-                          <rect
-                            x={x}
-                            y={failedY}
-                            width={barWidth}
-                            height={failedHeight}
-                            rx={otherHeight === 0 ? 3 : 0}
-                            className="fill-rose-700"
-                          />
-                        )}
-                        {syncedHeight > 0 && (
-                          <rect
-                            x={x}
-                            y={syncedY}
-                            width={barWidth}
-                            height={syncedHeight}
-                            rx={failedHeight === 0 && otherHeight === 0 ? 3 : 0}
-                            className="fill-indigo-700"
-                          />
-                        )}
-                      </>
-                    )}
-                    <text
-                      x={cx}
-                      y={plotBottom + 18}
-                      textAnchor="middle"
-                      className={`fill-slate-600 font-mono text-[10px] ${
-                        isSelected || isHovered ? 'font-semibold fill-slate-900' : ''
-                      }`}
-                    >
-                      {formatShortUtcDate(run.started_at)}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-          </div>
-        </div>
-
-        {/* Right Chart: Rows loaded (last N syncs) */}
-        <div className="rounded-lg border border-outline bg-slate-50/50 p-4 relative">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
-            <h4 className="text-sm font-semibold text-slate-900">
-              Rows loaded (last {summary.limit} syncs)
-            </h4>
-            <div className="flex flex-wrap items-center gap-3 text-[11px] font-medium text-slate-600">
-              <div
-                data-testid={`rows-chart-legend-${pipelineId}`}
-                className="flex items-center gap-3"
-              >
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="h-2.5 w-2.5 rounded-xs bg-indigo-600" aria-hidden="true" />
-                  Synced
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <svg
-                    viewBox="0 0 10 10"
-                    className="h-2.5 w-2.5 rounded-xs shrink-0"
-                    aria-hidden="true"
-                  >
-                    <rect width="10" height="10" className="fill-rose-800" />
-                    <path
-                      d="M-2 8 L8 -2 M0 12 L12 0 M6 12 L12 6"
-                      className="stroke-white/80"
-                      strokeWidth={1.6}
-                    />
-                  </svg>
-                  Failed
-                </span>
-              </div>
-              <span className="font-mono text-[11px] text-slate-600 tabular-nums">
-                {formatRowsRange(runs)}
-              </span>
-            </div>
-          </div>
-
-          <div className="relative pt-9">
-            {activeRowsRun && (
-              <div
-                id={rowsTooltipId}
-                role="tooltip"
-                data-testid={`rows-chart-tooltip-${pipelineId}`}
-                onMouseEnter={rowsTooltip.onTooltipMouseEnter}
-                onMouseLeave={rowsTooltip.onTooltipMouseLeave}
-                style={{
-                  left: `${rowsTooltipAnchorPct}%`,
-                  transform: `translateX(-${rowsTooltipAnchorPct}%)`,
-                }}
-                className="absolute top-0 z-20 w-max max-w-full rounded-md bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-50 shadow-md flex flex-wrap items-center gap-x-1.5 gap-y-0.5"
-              >
-                <span>{formatShortRunId(activeRowsRun.run_id)}</span>
-                <span aria-hidden="true">·</span>
-                <span className="tabular-nums">{activeRowsRun.rows_out.toLocaleString()} rows</span>
-                {activeRowsRun.status === 'failed' && (
-                  <>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-rose-300">Failed</span>
-                  </>
-                )}
-                <span aria-hidden="true">·</span>
-                <span>{formatDurationCompact(activeRowsRun.duration_secs)}</span>
-                <span aria-hidden="true">·</span>
-                <span className="text-primary-container">Click to open</span>
-              </div>
-            )}
-
-            <svg
-              viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-              className="w-full h-36 overflow-visible"
-              role="group"
-              aria-label={`Rows loaded across last ${runs.length} syncs for ${pipelineName}`}
-            >
-              <defs>
-                <pattern
-                  id={failedHatchPatternId}
-                  width={5}
-                  height={5}
-                  patternUnits="userSpaceOnUse"
-                  patternTransform="rotate(45)"
-                >
-                  <line
-                    x1={0}
-                    y1={0}
-                    x2={0}
-                    y2={5}
-                    className="stroke-white/75"
-                    strokeWidth={1.75}
-                  />
-                </pattern>
-              </defs>
-              <line
-                x1={8}
-                y1={plotBottom}
-                x2={svgWidth - 8}
-                y2={plotBottom}
-                className="stroke-slate-300"
-                strokeWidth={1}
-              />
-              {runs.map((run, idx) => {
-                const cx = slotWidth * idx + slotWidth / 2;
-                const x = cx - barWidth / 2;
-                const isSelected = selectedRunId === run.run_id;
-                const isHovered = activeRowsIndex === idx;
-                const hasRowsTooltip = activeRowsRun !== null && isHovered;
-                const isFailed = run.status === 'failed';
-                const ratio = maxRows > 0 ? run.rows_out / maxRows : 0;
-                const barHeight = Math.max(6, Math.round(ratio * plotHeight));
-                const y = plotBottom - barHeight;
-
-                const ariaLabel = `Run ${formatShortRunId(run.run_id)}, ${formatShortUtcDate(run.started_at)}, ${run.rows_out.toLocaleString()} rows loaded, ${formatDurationCompact(run.duration_secs)}, status ${run.status}. Click to open run details.`;
-
-                return (
-                  <g
-                    key={run.run_id}
-                    role="button"
-                    tabIndex={0}
-                    aria-pressed={isSelected}
-                    aria-label={ariaLabel}
-                    aria-describedby={hasRowsTooltip ? rowsTooltipId : undefined}
-                    data-testid={`rows-bar-${run.run_id}`}
-                    className="cursor-pointer focus-ring-visible"
-                    onClick={() => onSelectRun(run.run_id)}
-                    onKeyDown={(e) => handleBarKeyDown(e, run.run_id, onSelectRun)}
-                    onMouseEnter={() => rowsTooltip.onTriggerMouseEnter(idx)}
-                    onMouseLeave={() => rowsTooltip.onTriggerMouseLeave(idx)}
-                    onFocus={() => rowsTooltip.onTriggerFocus(idx)}
-                    onBlur={() => rowsTooltip.onTriggerBlur(idx)}
-                  >
-                    {(isHovered || isSelected) && (
-                      <rect
-                        x={x - 3}
-                        y={y - 3}
-                        width={barWidth + 6}
-                        height={barHeight + 6}
-                        rx={5}
-                        fill="none"
-                        className={isSelected ? 'stroke-indigo-700' : 'stroke-indigo-500'}
-                        strokeWidth={2}
-                      />
-                    )}
-                    <rect
-                      x={x}
-                      y={y}
-                      width={barWidth}
-                      height={barHeight}
-                      rx={3}
-                      className={
-                        isFailed
-                          ? isHovered || isSelected
-                            ? 'fill-rose-900'
-                            : 'fill-rose-800'
-                          : isHovered || isSelected
-                            ? 'fill-indigo-700'
-                            : 'fill-indigo-600'
-                      }
-                    />
-                    {isFailed && (
-                      <rect
-                        x={x}
-                        y={y}
-                        width={barWidth}
-                        height={barHeight}
-                        rx={3}
-                        fill={`url(#${failedHatchPatternId})`}
-                        pointerEvents="none"
-                        aria-hidden="true"
-                      />
-                    )}
-                    {isFailed && barHeight <= 12 && (
-                      <text
-                        x={cx}
-                        y={y - 5}
-                        textAnchor="middle"
-                        aria-hidden="true"
-                        className="fill-rose-800 font-mono text-[9px] font-bold"
-                      >
-                        !
-                      </text>
-                    )}
-                    <text
-                      x={cx}
-                      y={plotBottom + 18}
-                      textAnchor="middle"
-                      className={`fill-slate-600 font-mono text-[10px] ${
-                        isSelected || isHovered ? 'font-semibold fill-slate-900' : ''
-                      }`}
-                    >
-                      {formatShortUtcDate(run.started_at)}
-                    </text>
-                  </g>
-                );
-              })}
-            </svg>
-          </div>
-        </div>
+        <StreamsStatusChart
+          pipelineId={pipelineId}
+          pipelineName={pipelineName}
+          limit={summary.limit}
+          runs={summary.runs}
+          selectedRunId={selectedRunId}
+          onSelectRun={onSelectRun}
+        />
+        <RowsLoadedChart
+          pipelineId={pipelineId}
+          pipelineName={pipelineName}
+          limit={summary.limit}
+          runs={summary.runs}
+          selectedRunId={selectedRunId}
+          onSelectRun={onSelectRun}
+        />
       </div>
 
       {/* Per-table freshness table */}
-      <div className="space-y-2.5">
-        <h4 className="text-sm font-semibold text-slate-900">Table freshness</h4>
-        {tables.length === 0 ? (
-          <p className="text-xs text-slate-600">
-            No table partitions were recorded in the recent runs for this pipeline.
-          </p>
-        ) : (
-          <div className="rounded-lg border border-outline bg-white overflow-hidden">
-            <ScrollableRegion ariaLabel={`Table freshness for ${pipelineName}`}>
-              <table
-                className="min-w-full text-left text-xs border-collapse"
-                aria-label={`Table freshness for ${pipelineName}`}
-              >
-                <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-                  <tr>
-                    <th scope="col" className="px-4 py-2.5">
-                      Table
-                    </th>
-                    <th scope="col" className="px-4 py-2.5">
-                      Latest status
-                    </th>
-                    <th scope="col" className="px-4 py-2.5">
-                      Last synced
-                    </th>
-                    <th scope="col" className="px-4 py-2.5 text-right">
-                      Rows (last run)
-                    </th>
-                    <th scope="col" className="px-4 py-2.5 text-right">
-                      Run
-                    </th>
-                    {onClearTable && (
-                      <th scope="col" className="px-4 py-2.5 text-right">
-                        Action
-                      </th>
-                    )}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-200/80">
-                  {tables.map((table) => {
-                    const badge = statusBadgeStyle(table.latest_status);
-                    const fullTableName = formatTableName(table.table_schema, table.table_name);
-                    const errorLabel = formatErrorKind(table.error_kind);
-                    return (
-                      <tr
-                        key={`${table.table_schema}\0${table.table_name}`}
-                        className="hover:bg-indigo-50/40 transition-colors"
-                      >
-                        <td className="px-4 py-2.5 font-mono text-xs text-slate-900 whitespace-nowrap">
-                          {fullTableName}
-                        </td>
-                        <td className="px-4 py-2.5 whitespace-nowrap">
-                          <div className="inline-flex items-center gap-2">
-                            <span
-                              className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${badge.className}`}
-                            >
-                              {badge.label}
-                            </span>
-                            {errorLabel && (
-                              <span
-                                title={table.error_kind ?? undefined}
-                                className="text-xs text-slate-600"
-                              >
-                                {errorLabel}
-                              </span>
-                            )}
-                          </div>
-                        </td>
-                        <td className="px-4 py-2.5 text-xs text-slate-600 whitespace-nowrap">
-                          {formatLastSynced(table.last_committed_at)}
-                        </td>
-                        <td className="px-4 py-2.5 font-mono text-xs text-slate-900 text-right tabular-nums whitespace-nowrap">
-                          {table.rows_out.toLocaleString()}
-                        </td>
-                        <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                          <button
-                            type="button"
-                            onClick={() => onSelectRun(table.latest_run_id)}
-                            title={table.latest_run_id}
-                            aria-label={`Open run ${formatShortRunId(table.latest_run_id)} for ${fullTableName}`}
-                            className="font-mono text-xs font-semibold text-indigo-800 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 rounded"
-                          >
-                            {formatShortRunId(table.latest_run_id)}
-                          </button>
-                        </td>
-                        {onClearTable && (
-                          <td className="px-4 py-2.5 text-right whitespace-nowrap">
-                            <OutlinedButton
-                              tone="danger"
-                              disabled={!canClear}
-                              disabledReason={clearDisabledReason}
-                              onClick={() => onClearTable(fullTableName)}
-                              aria-label={`Clear ${fullTableName}`}
-                              data-testid={`clear-table-btn-${fullTableName}`}
-                              className="inline-flex items-center rounded-full px-2.5 py-0.5 text-[11px] font-medium"
-                            >
-                              Clear
-                            </OutlinedButton>
-                          </td>
-                        )}
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
-            </ScrollableRegion>
-          </div>
-        )}
-      </div>
+      <TableFreshnessSection
+        pipelineName={pipelineName}
+        tables={summary.tables}
+        onSelectRun={onSelectRun}
+        canClear={canClear}
+        clearDisabledReason={clearDisabledReason}
+        onClearTable={onClearTable}
+      />
     </div>
   );
 }

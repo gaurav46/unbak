@@ -1,12 +1,16 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
+import type { ProfilerOnRenderCallback } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { getRunPollIntervalMs, setRunPollIntervalMs } from '../api/hooks';
 import type { PipelineSyncSummaryResponse } from '../api/types';
 import { server } from '../mocks/server';
-import { PipelineSyncStatusPanel } from './PipelineSyncStatusPanel';
+import {
+  PipelineSyncStatusPanel,
+  PipelineSyncStatusPanelProfilerProvider,
+} from './PipelineSyncStatusPanel';
 
 const PIPELINE_ID = '00000000-0000-4000-8030-000000000001';
 const RUN_ID = '00000000-0000-4000-8040-000000000001';
@@ -65,6 +69,7 @@ describe('PipelineSyncStatusPanel', () => {
   const originalPollIntervalMs = getRunPollIntervalMs();
 
   afterEach(() => {
+    vi.useRealTimers();
     setRunPollIntervalMs(originalPollIntervalMs);
   });
 
@@ -577,5 +582,200 @@ describe('PipelineSyncStatusPanel', () => {
     });
     expect(screen.getByText('No sync history yet')).toBeInTheDocument();
     expect(fetchCount).toBe(3);
+  });
+
+  it('isolates 1-second clock ticks to UpdatedAgoBadge, steps down to 60s cadence after 1 minute, and resumes 1s ticks on manual refresh', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    vi.setSystemTime(new Date('2026-12-20T10:01:00.000Z'));
+
+    const idleSummary: PipelineSyncSummaryResponse = {
+      ...PARTIAL_SYNC_SUMMARY,
+      runs: [{ ...PARTIAL_SYNC_SUMMARY.runs[0]!, status: 'committed' }],
+    };
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(idleSummary),
+      ),
+    );
+
+    const renderCounts = {
+      badge: 0,
+      streams: 0,
+      rows: 0,
+      tables: 0,
+    };
+    const onSectionRender: ProfilerOnRenderCallback = (id) => {
+      if (id === 'updated-ago-badge') renderCounts.badge += 1;
+      else if (id === 'streams-status-chart') renderCounts.streams += 1;
+      else if (id === 'rows-loaded-chart') renderCounts.rows += 1;
+      else if (id === 'table-freshness-section') renderCounts.tables += 1;
+    };
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PipelineSyncStatusPanelProfilerProvider value={onSectionRender}>
+          <PipelineSyncStatusPanel
+            pipelineId={PIPELINE_ID}
+            pipelineName="clinical-warehouse-sync"
+            selectedRunId={null}
+            onSelectRun={vi.fn()}
+          />
+        </PipelineSyncStatusPanelProfilerProvider>
+      </QueryClientProvider>,
+    );
+
+    const statusStrip = await screen.findByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
+    expect(within(statusStrip).getByText('0s ago')).toBeInTheDocument();
+
+    const baselineCounts = { ...renderCounts };
+    expect(baselineCounts.badge).toBeGreaterThanOrEqual(1);
+    expect(baselineCounts.streams).toBeGreaterThanOrEqual(1);
+    expect(baselineCounts.rows).toBeGreaterThanOrEqual(1);
+    expect(baselineCounts.tables).toBeGreaterThanOrEqual(1);
+
+    // 5 one-second ticks advance Updated 0s ago -> 5s ago without re-rendering charts or table rows.
+    for (let tick = 1; tick <= 5; tick += 1) {
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      expect(within(statusStrip).getByText(`${tick}s ago`)).toBeInTheDocument();
+    }
+
+    expect(renderCounts.badge).toBe(baselineCounts.badge + 5);
+    expect(renderCounts.streams).toBe(baselineCounts.streams);
+    expect(renderCounts.rows).toBe(baselineCounts.rows);
+    expect(renderCounts.tables).toBe(baselineCounts.tables);
+
+    // Advance past 60 seconds -> displays 1m ago and switches to 60-second cadence.
+    act(() => {
+      vi.advanceTimersByTime(55_000);
+    });
+
+    expect(within(statusStrip).getByText('1m ago')).toBeInTheDocument();
+    expect(renderCounts.streams).toBe(baselineCounts.streams);
+    expect(renderCounts.rows).toBe(baselineCounts.rows);
+    expect(renderCounts.tables).toBe(baselineCounts.tables);
+
+    const atOneMinuteBadgeRenders = renderCounts.badge;
+
+    // Advancing 30 seconds after crossing 1 minute produces 0 re-renders (1-second ticks stopped).
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(renderCounts.badge).toBe(atOneMinuteBadgeRenders);
+    expect(within(statusStrip).getByText('1m ago')).toBeInTheDocument();
+
+    // Advancing another 30 seconds hits the 60-second tick and updates to 2m ago.
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(renderCounts.badge).toBe(atOneMinuteBadgeRenders + 1);
+    expect(within(statusStrip).getByText('2m ago')).toBeInTheDocument();
+
+    // Manual refresh refetches at a new timestamp and switches back to 1-second cadence.
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    const refreshBtn = screen.getByTestId(`pipeline-sync-summary-refresh-${PIPELINE_ID}`);
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(within(statusStrip).getByText('0s ago')).toBeInTheDocument();
+    });
+
+    const postRefreshBadgeRenders = renderCounts.badge;
+    for (let tick = 1; tick <= 2; tick += 1) {
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      expect(within(statusStrip).getByText(`${tick}s ago`)).toBeInTheDocument();
+    }
+    expect(renderCounts.badge).toBe(postRefreshBadgeRenders + 2);
+  });
+
+  it('isolates chart hover, focus, and bar selection so sibling charts and table freshness do not re-render', async () => {
+    const idleSummary: PipelineSyncSummaryResponse = {
+      ...PARTIAL_SYNC_SUMMARY,
+      runs: [{ ...PARTIAL_SYNC_SUMMARY.runs[0]!, status: 'committed' }],
+    };
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(idleSummary),
+      ),
+    );
+
+    const renderCounts = {
+      badge: 0,
+      streams: 0,
+      rows: 0,
+      tables: 0,
+    };
+    const onSectionRender: ProfilerOnRenderCallback = (id) => {
+      if (id === 'updated-ago-badge') renderCounts.badge += 1;
+      else if (id === 'streams-status-chart') renderCounts.streams += 1;
+      else if (id === 'rows-loaded-chart') renderCounts.rows += 1;
+      else if (id === 'table-freshness-section') renderCounts.tables += 1;
+    };
+
+    const onSelectRun = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <PipelineSyncStatusPanelProfilerProvider value={onSectionRender}>
+          <PipelineSyncStatusPanel
+            pipelineId={PIPELINE_ID}
+            pipelineName="clinical-warehouse-sync"
+            selectedRunId={null}
+            onSelectRun={onSelectRun}
+          />
+        </PipelineSyncStatusPanelProfilerProvider>
+      </QueryClientProvider>,
+    );
+
+    const streamsBar = await screen.findByTestId(`streams-bar-${RUN_ID}`);
+    const rowsBar = screen.getByTestId(`rows-bar-${RUN_ID}`);
+
+    const afterMount = { ...renderCounts };
+
+    // Hovering a streams bar updates only StreamsStatusChart.
+    fireEvent.mouseEnter(streamsBar);
+    expect(screen.getByTestId(`streams-chart-tooltip-${PIPELINE_ID}`)).toBeInTheDocument();
+    expect(renderCounts.streams).toBe(afterMount.streams + 1);
+    expect(renderCounts.rows).toBe(afterMount.rows);
+    expect(renderCounts.tables).toBe(afterMount.tables);
+    expect(renderCounts.badge).toBe(afterMount.badge);
+
+    // Focusing a rows bar updates only RowsLoadedChart.
+    fireEvent.focus(rowsBar);
+    expect(screen.getByTestId(`rows-chart-tooltip-${PIPELINE_ID}`)).toBeInTheDocument();
+    expect(renderCounts.rows).toBe(afterMount.rows + 1);
+    expect(renderCounts.streams).toBe(afterMount.streams + 1);
+    expect(renderCounts.tables).toBe(afterMount.tables);
+    expect(renderCounts.badge).toBe(afterMount.badge);
+
+    // Updating selectedRunId re-renders the charts without reconciling TableFreshnessSection or UpdatedAgoBadge.
+    const beforeSelect = { ...renderCounts };
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <PipelineSyncStatusPanelProfilerProvider value={onSectionRender}>
+          <PipelineSyncStatusPanel
+            pipelineId={PIPELINE_ID}
+            pipelineName="clinical-warehouse-sync"
+            selectedRunId={RUN_ID}
+            onSelectRun={onSelectRun}
+          />
+        </PipelineSyncStatusPanelProfilerProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(renderCounts.streams).toBe(beforeSelect.streams + 1);
+    expect(renderCounts.rows).toBe(beforeSelect.rows + 1);
+    expect(renderCounts.tables).toBe(beforeSelect.tables);
+    expect(renderCounts.badge).toBe(beforeSelect.badge);
   });
 });
