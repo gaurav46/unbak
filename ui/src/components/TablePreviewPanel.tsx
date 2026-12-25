@@ -123,6 +123,7 @@ export function TablePreviewPanel({
   const { hasPermission } = useSession();
   const canUnmask = hasPermission('samples:unmask');
   const filterInputId = useId();
+  const filterErrorId = `${filterInputId}-error`;
 
   const [displayMode, setDisplayMode] = useState<PreviewDisplayMode>('preview');
   const [showDiff, setShowDiff] = useState(false);
@@ -373,6 +374,7 @@ export function TablePreviewPanel({
                 data-testid="table-preview-row-filter"
                 aria-label="Filter cached rows with RowPredicate expression"
                 aria-invalid={Boolean(filterError)}
+                aria-describedby={filterError ? filterErrorId : undefined}
                 value={rowFilter}
                 onChange={(e) => setRowFilter(e.target.value)}
                 onClear={() => setRowFilter('')}
@@ -408,6 +410,7 @@ export function TablePreviewPanel({
 
           {Boolean(filterError) && (
             <p
+              id={filterErrorId}
               data-testid="table-preview-filter-error"
               role="alert"
               className="flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-800"
