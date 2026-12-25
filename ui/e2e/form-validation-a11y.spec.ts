@@ -150,7 +150,7 @@ test.describe('Form validation accessibility (WCAG 2.2)', () => {
     await expect(page).toHaveTitle('Users & Access - unbak');
 
     // Create User: uncheck default viewer role, fill valid username/name/password, submit.
-    await page.getByRole('button', { name: /new user/i }).click();
+    await page.getByRole('button', { name: /create manually/i }).click();
     const userForm = page.getByRole('form', { name: /create user/i });
     await userForm.getByLabel(/^username$/i).fill('qa.user');
     await userForm.getByLabel(/display name/i).fill('QA User');

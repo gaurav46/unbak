@@ -1458,8 +1458,8 @@ describe('Schema drift ledger UI', () => {
   it('shows LoadingStatus and disables Stage Draft while drawer prerequisite queries load', async () => {
     const deferredExport: { finish: (() => void) | null } = { finish: null };
     server.use(
-      http.get(
-        `${API_BASE}/policies/:id/export`,
+      http.post(
+        `${API_BASE}/schema-changes/preview-draft`,
         () =>
           new Promise<Response | undefined>((resolve) => {
             deferredExport.finish = () => resolve(undefined);
@@ -1476,7 +1476,7 @@ describe('Schema drift ledger UI', () => {
     await user.click(within(zipRow!).getByRole('button', { name: /^apply to draft$/i }));
 
     const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
-    expect(within(dialog).getByTestId('apply-drift-prerequisites-loading')).toHaveAttribute(
+    expect(within(dialog).getByTestId('apply-drift-preview-loading')).toHaveAttribute(
       'role',
       'status',
     );
@@ -1488,7 +1488,7 @@ describe('Schema drift ledger UI', () => {
     const stageBtn = within(dialog).getByRole('button', { name: /^stage draft v4$/i });
     expect(stageBtn).toBeDisabled();
 
-    // Resolving the base policy version unlocks the preview and enables Stage Draft.
+    // Resolving the authoritative preview unlocks the list and enables Stage Draft.
     deferredExport.finish?.();
     await waitFor(() => {
       expect(within(dialog).getByTestId('apply-drift-preview-list')).toBeInTheDocument();
@@ -1499,33 +1499,16 @@ describe('Schema drift ledger UI', () => {
     ).toBeInTheDocument();
   });
 
-  it('lists failed drawer prerequisite sources, locks preview, disables Stage Draft, and retries only failed queries', async () => {
-    let catalogRequests = 0;
-    let classificationsRequests = 0;
-    let exportRequests = 0;
-    let failClassifications = true;
-    let failExport = true;
+  it('surfaces preview errors, disables Stage Draft, and retries preview-draft', async () => {
+    let previewRequests = 0;
+    let failPreview = true;
 
     server.use(
-      http.get(`${API_BASE}/snapshots/:id/catalog`, () => {
-        catalogRequests += 1;
-        return undefined;
-      }),
-      http.get(`${API_BASE}/snapshots/:id/classifications`, () => {
-        classificationsRequests += 1;
-        if (failClassifications) {
+      http.post(`${API_BASE}/schema-changes/preview-draft`, () => {
+        previewRequests += 1;
+        if (failPreview) {
           return HttpResponse.json(
-            { error: { code: 'timeout', message: 'Classifications timed out' } },
-            { status: 504 },
-          );
-        }
-        return undefined;
-      }),
-      http.get(`${API_BASE}/policies/:id/export`, () => {
-        exportRequests += 1;
-        if (failExport) {
-          return HttpResponse.json(
-            { error: { code: 'service_unavailable', message: 'Base policy export down' } },
+            { error: { code: 'service_unavailable', message: 'Preview service down' } },
             { status: 503 },
           );
         }
@@ -1545,42 +1528,26 @@ describe('Schema drift ledger UI', () => {
     const policySelect = within(dialog).getByLabelText(/target policy/i);
     await user.selectOptions(policySelect, POLICY_CLINICAL);
 
-    const errorAlert = await within(dialog).findByTestId('apply-drift-prerequisites-error');
+    const errorAlert = await within(dialog).findByTestId('apply-drift-preview-error');
     expect(errorAlert).toHaveAttribute('role', 'alert');
-    expect(errorAlert).toHaveTextContent(/unable to load draft prerequisites/i);
-    await waitFor(() => {
-      expect(errorAlert).toHaveTextContent(/classifications: classifications timed out/i);
-      expect(errorAlert).toHaveTextContent(/base policy v2: base policy export down/i);
-    });
-    expect(errorAlert).not.toHaveTextContent(/catalog:/i);
-
-    expect(within(dialog).getByTestId('apply-drift-locked-preview')).toHaveTextContent(
-      /dbo\.patients\.preferred_pronouns/i,
-    );
+    expect(errorAlert).toHaveTextContent(/failed to load authoritative drift preview/i);
+    expect(errorAlert).toHaveTextContent(/preview service down/i);
     expect(within(dialog).queryByTestId('apply-drift-preview-list')).not.toBeInTheDocument();
 
     const stageBtn = within(dialog).getByRole('button', { name: /^stage draft v4$/i });
     expect(stageBtn).toBeDisabled();
 
-    // Retry only failed queries (classifications + export), not catalog.
-    const catalogCountBeforeRetry = catalogRequests;
-    const classificationsCountBeforeRetry = classificationsRequests;
-    const exportCountBeforeRetry = exportRequests;
-    failClassifications = false;
-    failExport = false;
+    const countBeforeRetry = previewRequests;
+    failPreview = false;
 
-    await user.click(within(errorAlert).getByRole('button', { name: /retry failed checks/i }));
+    await user.click(within(errorAlert).getByRole('button', { name: /retry preview/i }));
 
     await waitFor(() => {
-      expect(
-        within(dialog).queryByTestId('apply-drift-prerequisites-error'),
-      ).not.toBeInTheDocument();
+      expect(within(dialog).queryByTestId('apply-drift-preview-error')).not.toBeInTheDocument();
       expect(within(dialog).getByTestId('apply-drift-preview-list')).toBeInTheDocument();
       expect(stageBtn).toBeEnabled();
     });
-    expect(catalogRequests).toBe(catalogCountBeforeRetry);
-    expect(classificationsRequests).toBeGreaterThan(classificationsCountBeforeRetry);
-    expect(exportRequests).toBeGreaterThan(exportCountBeforeRetry);
+    expect(previewRequests).toBeGreaterThan(countBeforeRetry);
   });
 
   it('always includes explicit drop selection in column_overrides even when defaultAction is drop', async () => {
@@ -1615,7 +1582,7 @@ describe('Schema drift ledger UI', () => {
     await user.selectOptions(policySelect, POLICY_CLINICAL);
 
     const pronounsSelect = await within(dialog).findByLabelText(
-      /transform for dbo\.patients\.preferred_pronouns/i,
+      /^default transform for dbo\.patients\.preferred_pronouns$/i,
     );
     expect(pronounsSelect).toHaveValue('drop');
 

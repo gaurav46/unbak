@@ -30,7 +30,7 @@ import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { TablePreviewGrid, type PreviewDisplayMode } from './TablePreviewGrid';
 import { TransformPresetDrawer } from './TransformPresetDrawer';
-import { useTablePreview } from './useTablePreview';
+import { MAX_PREVIEW_COLUMNS, useTablePreview } from './useTablePreview';
 
 export interface TablePreviewPanelProps {
   policyId: string;
@@ -129,6 +129,7 @@ export function TablePreviewPanel({
   const [displayMode, setDisplayMode] = useState<PreviewDisplayMode>('preview');
   const [showDiff, setShowDiff] = useState(false);
   const [rowFilter, setRowFilter] = useState('');
+  const [windowIndex, setWindowIndex] = useState(0);
   const [selectedColumn, setSelectedColumn] = useState<string | null>(null);
   const [highlightedGroup, setHighlightedGroup] = useState<string | null>(null);
 
@@ -157,11 +158,22 @@ export function TablePreviewPanel({
     returnFocusRef: unmaskButtonRef,
   });
 
-  const { preview, error, filterError, isLoading, retry } = useTablePreview({
+  const {
+    preview,
+    visibleColumns,
+    columnWindow,
+    error,
+    filterError,
+    isLoading,
+    isStale,
+    status,
+    retry,
+  } = useTablePreview({
     policyId,
     snapshotId,
     tableRule,
     rowFilter,
+    windowIndex,
     enabled: canPreview,
     useUnmasked: canUnmask && effectiveUnmaskedReason !== null,
     reason: effectiveUnmaskedReason,
@@ -186,6 +198,50 @@ export function TablePreviewPanel({
     }
     return Array.from(groups.entries()).map(([name, columns]) => ({ name, columns }));
   }, [tableRule.columns]);
+
+  const columnWindowByName = useMemo(() => {
+    const map = new Map<string, number>();
+    tableRule.columns.forEach((col, idx) => {
+      map.set(col.column, Math.floor(idx / MAX_PREVIEW_COLUMNS));
+    });
+    return map;
+  }, [tableRule.columns]);
+
+  const visibleColumnNameSet = useMemo(
+    () => new Set(visibleColumns.map((col) => col.column)),
+    [visibleColumns],
+  );
+
+  // Identify link_groups that have at least one column in the current window and peers on another window.
+  const splitLinkedGroups = useMemo(() => {
+    if (columnWindow.windowCount <= 1) return [];
+    const results: {
+      name: string;
+      outsidePeers: { column: string; windowLabel: string }[];
+    }[] = [];
+    for (const group of linkedGroups) {
+      const hasVisible = group.columns.some((c) => visibleColumnNameSet.has(c));
+      const outside = group.columns.filter((c) => !visibleColumnNameSet.has(c));
+      if (hasVisible && outside.length > 0) {
+        results.push({
+          name: group.name,
+          outsidePeers: outside.map((colName) => {
+            const wIdx = columnWindowByName.get(colName) ?? 0;
+            const start = wIdx * MAX_PREVIEW_COLUMNS + 1;
+            const end = Math.min((wIdx + 1) * MAX_PREVIEW_COLUMNS, columnWindow.totalColumns);
+            return { column: colName, windowLabel: `columns ${start}-${end}` };
+          }),
+        });
+      }
+    }
+    return results;
+  }, [
+    columnWindow.windowCount,
+    columnWindow.totalColumns,
+    linkedGroups,
+    visibleColumnNameSet,
+    columnWindowByName,
+  ]);
 
   const highlightedColumnSet = useMemo(() => {
     if (!highlightedGroup) return new Set<string>();
@@ -233,9 +289,17 @@ export function TablePreviewPanel({
   const handleSelectColumn = useCallback(
     (columnName: string, triggerElement: HTMLButtonElement) => {
       drawerReturnFocusRef.current = triggerElement;
-      setSelectedColumn((prev) => (prev === columnName ? null : columnName));
+      if (selectedColumn === columnName) {
+        setSelectedColumn(null);
+        return;
+      }
+      const targetWindow = columnWindowByName.get(columnName);
+      if (targetWindow !== undefined) {
+        setWindowIndex(targetWindow);
+      }
+      setSelectedColumn(columnName);
     },
-    [],
+    [selectedColumn, columnWindowByName],
   );
 
   const activeColumnName = activeColumnRule?.column ?? null;
@@ -495,9 +559,24 @@ export function TablePreviewPanel({
                   type="button"
                   data-testid={`table-preview-link-group-${group.name}`}
                   aria-pressed={active}
-                  onClick={() =>
-                    setHighlightedGroup((prev) => (prev === group.name ? null : group.name))
-                  }
+                  onClick={() => {
+                    setHighlightedGroup((prev) => {
+                      const next = prev === group.name ? null : group.name;
+                      if (
+                        next !== null &&
+                        !group.columns.some((c) => visibleColumnNameSet.has(c))
+                      ) {
+                        const firstCol = group.columns[0];
+                        const targetWindow = firstCol
+                          ? columnWindowByName.get(firstCol)
+                          : undefined;
+                        if (targetWindow !== undefined) {
+                          setWindowIndex(targetWindow);
+                        }
+                      }
+                      return next;
+                    });
+                  }}
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
                     active
                       ? 'border-indigo-400 bg-indigo-100 font-semibold text-indigo-900'
@@ -512,8 +591,38 @@ export function TablePreviewPanel({
           </div>
         )}
 
-        {/* General error banner (when no preview available) */}
-        {Boolean(error) && <QueryErrorBanner error={error} onRetry={retry} />}
+        {/* Split link_group notice when a linked peer sits in another 64-column window */}
+        {splitLinkedGroups.length > 0 && (
+          <div
+            data-testid="table-preview-split-link-group-notice"
+            className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950"
+          >
+            <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+            <span>
+              <strong>Linked peers on other windows:</strong>{' '}
+              {splitLinkedGroups
+                .map(
+                  (g) =>
+                    `${g.name} (${g.outsidePeers
+                      .map((p) => `${p.column} in ${p.windowLabel}`)
+                      .join(', ')})`,
+                )
+                .join('; ')}
+              .
+            </span>
+          </div>
+        )}
+
+        {/* Non-filter error banner (shown with Retry even when rowFilter is active or preview is retained) */}
+        {Boolean(error) && (
+          <QueryErrorBanner
+            error={error}
+            onRetry={retry}
+            isRetrying={isLoading}
+            compact
+            testId="table-preview-error-banner"
+          />
+        )}
 
         {/* Policy warnings summary */}
         <div
@@ -550,11 +659,66 @@ export function TablePreviewPanel({
           )}
         </div>
 
+        {/* Compact Column-Window & Stale-Preview Toolbar */}
+        {preview && (columnWindow.totalColumns > MAX_PREVIEW_COLUMNS || isStale) && (
+          <div
+            data-testid="table-preview-window-toolbar"
+            className="flex flex-wrap items-center justify-between gap-2 pt-0.5"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              {columnWindow.totalColumns > MAX_PREVIEW_COLUMNS && (
+                <span
+                  data-testid="table-preview-column-window-label"
+                  className="text-xs font-medium text-slate-700"
+                >
+                  Columns {columnWindow.startIndex + 1}-{columnWindow.endIndex} of{' '}
+                  {columnWindow.totalColumns}
+                </span>
+              )}
+              {isStale && (
+                <span
+                  data-testid="table-preview-stale-notice"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-amber-600" aria-hidden="true" />
+                  Stale preview
+                </span>
+              )}
+            </div>
+            {columnWindow.totalColumns > MAX_PREVIEW_COLUMNS && (
+              <div className="flex items-center gap-1.5">
+                <OutlinedButton
+                  type="button"
+                  data-testid="table-preview-window-prev"
+                  disabled={!columnWindow.hasPrevious}
+                  onClick={() => setWindowIndex(Math.max(0, columnWindow.windowIndex - 1))}
+                  className="rounded-md px-2.5 py-1 text-xs font-medium"
+                >
+                  Previous
+                </OutlinedButton>
+                <OutlinedButton
+                  type="button"
+                  data-testid="table-preview-window-next"
+                  disabled={!columnWindow.hasNext}
+                  onClick={() =>
+                    setWindowIndex(
+                      Math.min(columnWindow.windowCount - 1, columnWindow.windowIndex + 1),
+                    )
+                  }
+                  className="rounded-md px-2.5 py-1 text-xs font-medium"
+                >
+                  Next
+                </OutlinedButton>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Row-aligned multi-column grid */}
         {preview && (
           <TablePreviewGrid
             tableRef={tableRef}
-            columns={tableRule.columns}
+            columns={visibleColumns}
             rows={preview.rows}
             columnResultByName={columnResultByName}
             displayMode={displayMode}
@@ -565,7 +729,7 @@ export function TablePreviewPanel({
           />
         )}
 
-        <p className="text-[11px] text-slate-500">
+        <p className="text-[11px] text-slate-600">
           Click any column header to open its rule panel alongside this grid. Edits refresh the
           table preview live without leaving this view.
         </p>
@@ -576,6 +740,7 @@ export function TablePreviewPanel({
         <TransformPresetDrawer
           key={`${policyId}:${tableRef}:${activeColumnRule.column}`}
           docked
+          previewStatus={status}
           policyId={policyId}
           snapshotId={snapshotId}
           environment={environment}
