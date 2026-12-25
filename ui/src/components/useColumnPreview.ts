@@ -110,8 +110,8 @@ export function useColumnPreview({
   ]);
 
   const requestKey = useMemo(
-    () => JSON.stringify({ policyId, requestPayload, retryToken }),
-    [policyId, requestPayload, retryToken],
+    () => (enabled ? JSON.stringify({ policyId, requestPayload, retryToken }) : ''),
+    [enabled, policyId, requestPayload, retryToken],
   );
 
   useEffect(() => {

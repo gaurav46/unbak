@@ -8,14 +8,22 @@ import {
 } from 'react';
 import type {
   ColumnAction,
+  CustomCategoryValue,
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
+  NoiseMode,
   SecretRef,
   TransformParams,
 } from '../api/types';
-import { FAKE_KINDS, formatFakeKind, SIMPLE_CAST_TYPES } from '../lib/transformParams';
+import {
+  defaultCustomCategories,
+  FAKE_KINDS,
+  formatFakeKind,
+  SIMPLE_CAST_TYPES,
+} from '../lib/transformParams';
 import { Checkbox, FormField, Select, TextInput } from './FormControls';
+import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
 type GeneralizeModeKey = '' | 'zip3_safe_harbor' | 'year_only' | 'bucket';
 
@@ -31,6 +39,13 @@ function parseIntegerDraft(raw: string): number | null {
   if (!/^-?\d+$/.test(trimmed)) return null;
   const parsed = Number.parseInt(trimmed, 10);
   return Number.isNaN(parsed) ? null : parsed;
+}
+
+function parseFiniteNumberDraft(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 function generalizeModeKey(mode: GeneralizeMode | null | undefined): GeneralizeModeKey {
@@ -56,6 +71,7 @@ export interface KeyReferenceFieldProps {
   value: string | null | undefined;
   tokenizationKeys: readonly SecretRef[];
   canReadKeys: boolean;
+  keysQueryStatus?: PickerQueryStatus;
   editable: boolean;
   compact?: boolean;
   showUnregisteredBadge?: boolean;
@@ -70,6 +86,7 @@ export function KeyReferenceField({
   value,
   tokenizationKeys,
   canReadKeys,
+  keysQueryStatus,
   editable,
   compact = false,
   showUnregisteredBadge = false,
@@ -102,8 +119,28 @@ export function KeyReferenceField({
         )}
       </div>
       {useSelect ? (
-        <Select
+        <QueryBackedSelect
           id={controlId}
+          isLoading={keysQueryStatus?.isLoading}
+          error={keysQueryStatus?.error}
+          isFetching={keysQueryStatus?.isFetching}
+          onRetry={keysQueryStatus?.onRetry}
+          loadingLabel="Loading tokenization keys…"
+          errorTitle="Could not load tokenization keys"
+          fallbackContent={
+            <TextInput
+              id={controlId}
+              disabled={!editable}
+              value={value ?? ''}
+              onChange={(e) => onChange(e.target.value || null)}
+              placeholder={placeholder}
+              className={
+                compact
+                  ? 'w-full rounded-md bg-white px-2 py-1.5 font-mono text-xs'
+                  : 'w-full rounded-md px-2.5 py-1.5 font-mono text-xs'
+              }
+            />
+          }
           disabled={!editable}
           value={value ?? ''}
           onChange={(e) => onChange(e.target.value || null)}
@@ -120,7 +157,7 @@ export function KeyReferenceField({
               {compact ? k.name : `${k.name} (v${k.version})`}
             </option>
           ))}
-        </Select>
+        </QueryBackedSelect>
       ) : (
         <TextInput
           id={controlId}
@@ -174,6 +211,9 @@ export function LeafTransformParamsEditor({
   const [precisionDraft, setPrecisionDraft] = useState<NumericDraft | null>(null);
   const [scaleDraft, setScaleDraft] = useState<NumericDraft | null>(null);
   const [fixedLenDraft, setFixedLenDraft] = useState<NumericDraft | null>(null);
+  const [noiseScaleDraft, setNoiseScaleDraft] = useState<NumericDraft | null>(null);
+  const [noiseMinDraft, setNoiseMinDraft] = useState<NumericDraft | null>(null);
+  const [noiseMaxDraft, setNoiseMaxDraft] = useState<NumericDraft | null>(null);
 
   const gModeKey = generalizeModeKey(params?.mode);
   const cTypeKey = castTypeKey(params?.target_type);
@@ -222,6 +262,24 @@ export function LeafTransformParamsEditor({
     fixedLenDraft && fixedLenDraft.source === fullDraftSourceKey
       ? fixedLenDraft.value
       : String(currentFixedLen);
+  const displayedNoiseScale =
+    noiseScaleDraft && noiseScaleDraft.source === fullDraftSourceKey
+      ? noiseScaleDraft.value
+      : params?.scale !== undefined && params?.scale !== null
+        ? String(params.scale)
+        : '';
+  const displayedNoiseMin =
+    noiseMinDraft && noiseMinDraft.source === fullDraftSourceKey
+      ? noiseMinDraft.value
+      : params?.min !== undefined && params?.min !== null
+        ? String(params.min)
+        : '';
+  const displayedNoiseMax =
+    noiseMaxDraft && noiseMaxDraft.source === fullDraftSourceKey
+      ? noiseMaxDraft.value
+      : params?.max !== undefined && params?.max !== null
+        ? String(params.max)
+        : '';
 
   useEffect(() => {
     if (!flushRef) return;
@@ -323,12 +381,46 @@ export function LeafTransformParamsEditor({
         }
       }
 
+      if (action === 'noise') {
+        if (noiseScaleDraft && noiseScaleDraft.source === fullDraftSourceKey) {
+          const parsed = parseFiniteNumberDraft(noiseScaleDraft.value);
+          if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
+            nextParams = { ...nextParams, scale: parsed };
+          }
+        }
+        if (noiseMinDraft && noiseMinDraft.source === fullDraftSourceKey) {
+          const trimmed = noiseMinDraft.value.trim();
+          if (!trimmed) {
+            nextParams = { ...nextParams, min: undefined };
+          } else {
+            const parsed = parseFiniteNumberDraft(trimmed);
+            if (parsed !== null && parsed !== params?.min) {
+              nextParams = { ...nextParams, min: parsed };
+            }
+          }
+        }
+        if (noiseMaxDraft && noiseMaxDraft.source === fullDraftSourceKey) {
+          const trimmed = noiseMaxDraft.value.trim();
+          if (!trimmed) {
+            nextParams = { ...nextParams, max: undefined };
+          } else {
+            const parsed = parseFiniteNumberDraft(trimmed);
+            if (parsed !== null && parsed !== params?.max) {
+              nextParams = { ...nextParams, max: parsed };
+            }
+          }
+        }
+      }
+
       setKeepLastDraft(null);
       setMaxDaysDraft(null);
       setBucketWidthDraft(null);
       setPrecisionDraft(null);
       setScaleDraft(null);
       setFixedLenDraft(null);
+      setNoiseScaleDraft(null);
+      setNoiseMinDraft(null);
+      setNoiseMaxDraft(null);
 
       return nextParams;
     };
@@ -353,6 +445,9 @@ export function LeafTransformParamsEditor({
     precisionDraft,
     scaleDraft,
     fixedLenDraft,
+    noiseScaleDraft,
+    noiseMinDraft,
+    noiseMaxDraft,
   ]);
 
   const inputClass = compact
@@ -903,6 +998,494 @@ export function LeafTransformParamsEditor({
             {compact ? 'Consistent' : 'Consistent (deterministic keyed scramble)'}
           </span>
         </label>
+      </div>
+    );
+  }
+
+  if (action === 'noise') {
+    const noiseMode: NoiseMode = params?.noise_mode ?? 'additive';
+    const consistent = Boolean(params?.consistent);
+    const preserveNulls = params?.preserve_nulls !== false;
+    const boundsError =
+      params?.min !== undefined &&
+      params?.min !== null &&
+      params?.max !== undefined &&
+      params?.max !== null &&
+      params.min > params.max
+        ? 'Min bound cannot exceed max bound.'
+        : null;
+    const scaleHint =
+      noiseMode === 'multiplicative'
+        ? 'Maximum relative perturbation (e.g. 0.05 for ±5%)'
+        : 'Maximum absolute perturbation';
+
+    const scaleInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        type="number"
+        step="any"
+        min={0}
+        placeholder={noiseMode === 'multiplicative' ? '0.05' : '10'}
+        value={displayedNoiseScale}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setNoiseScaleDraft({ source: fullDraftSourceKey, value: raw });
+          const parsed = parseFiniteNumberDraft(raw);
+          if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
+            onChange({
+              ...params,
+              noise_mode: noiseMode,
+              scale: parsed,
+            });
+          }
+        }}
+        onBlur={() => {
+          const parsed = parseFiniteNumberDraft(displayedNoiseScale);
+          setNoiseScaleDraft(null);
+          if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
+            onChange({
+              ...params,
+              noise_mode: noiseMode,
+              scale: parsed,
+            });
+          }
+        }}
+        className={inputClass}
+      />
+    );
+
+    const minInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        type="number"
+        step="any"
+        placeholder="None"
+        value={displayedNoiseMin}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setNoiseMinDraft({ source: fullDraftSourceKey, value: raw });
+          const trimmed = raw.trim();
+          if (!trimmed) {
+            if (params?.min !== undefined && params?.min !== null) {
+              onChange({ ...params, min: undefined });
+            }
+            return;
+          }
+          const parsed = parseFiniteNumberDraft(trimmed);
+          if (parsed !== null && parsed !== params?.min) {
+            onChange({ ...params, min: parsed });
+          }
+        }}
+        onBlur={() => {
+          const trimmed = displayedNoiseMin.trim();
+          setNoiseMinDraft(null);
+          if (!trimmed) {
+            if (params?.min !== undefined && params?.min !== null) {
+              onChange({ ...params, min: undefined });
+            }
+            return;
+          }
+          const parsed = parseFiniteNumberDraft(trimmed);
+          if (parsed !== null && parsed !== params?.min) {
+            onChange({ ...params, min: parsed });
+          }
+        }}
+        className={inputClass}
+      />
+    );
+
+    const maxInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        type="number"
+        step="any"
+        placeholder="None"
+        value={displayedNoiseMax}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setNoiseMaxDraft({ source: fullDraftSourceKey, value: raw });
+          const trimmed = raw.trim();
+          if (!trimmed) {
+            if (params?.max !== undefined && params?.max !== null) {
+              onChange({ ...params, max: undefined });
+            }
+            return;
+          }
+          const parsed = parseFiniteNumberDraft(trimmed);
+          if (parsed !== null && parsed !== params?.max) {
+            onChange({ ...params, max: parsed });
+          }
+        }}
+        onBlur={() => {
+          const trimmed = displayedNoiseMax.trim();
+          setNoiseMaxDraft(null);
+          if (!trimmed) {
+            if (params?.max !== undefined && params?.max !== null) {
+              onChange({ ...params, max: undefined });
+            }
+            return;
+          }
+          const parsed = parseFiniteNumberDraft(trimmed);
+          if (parsed !== null && parsed !== params?.max) {
+            onChange({ ...params, max: parsed });
+          }
+        }}
+        className={inputClass}
+      />
+    );
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        <div className="space-y-1.5">
+          <span className={labelClass}>Noise Mode</span>
+          <div
+            role="radiogroup"
+            aria-label="Noise Mode"
+            className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1"
+          >
+            {(['additive', 'multiplicative'] as const).map((modeOption) => {
+              const active = noiseMode === modeOption;
+              return (
+                <button
+                  key={modeOption}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={!editable}
+                  onClick={() =>
+                    onChange({
+                      ...params,
+                      noise_mode: modeOption,
+                    })
+                  }
+                  className={
+                    active
+                      ? 'rounded-md bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 shadow-xs transition-colors'
+                      : 'rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:text-slate-900 disabled:opacity-50'
+                  }
+                >
+                  {modeOption === 'additive' ? 'Additive' : 'Multiplicative'}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {compact ? (
+          <label className={labelClass}>
+            Scale
+            {scaleInput()}
+          </label>
+        ) : (
+          <FormField label="Scale" hint={scaleHint} className="space-y-1">
+            {(controlProps) => scaleInput(controlProps)}
+          </FormField>
+        )}
+
+        <div className="space-y-1">
+          <div className="grid grid-cols-2 gap-2">
+            <label className={labelClass}>
+              Min bound
+              {minInput()}
+            </label>
+            <label className={labelClass}>
+              Max bound
+              {maxInput()}
+            </label>
+          </div>
+          {boundsError && (
+            <p role="alert" className="text-[11px] text-rose-600">
+              {boundsError}
+            </p>
+          )}
+        </div>
+
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={consistent}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                consistent: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">
+            {compact ? 'Consistent (keyed)' : 'Consistent output (keyed)'}
+          </span>
+        </label>
+
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={preserveNulls}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                preserve_nulls: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">Preserve NULL values</span>
+        </label>
+      </div>
+    );
+  }
+
+  if (action === 'constant') {
+    const preserveNulls = params?.preserve_nulls !== false;
+    const valueInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        value={params?.value ?? ''}
+        onChange={(e) =>
+          onChange({
+            ...params,
+            value: e.target.value,
+          })
+        }
+        placeholder="e.g. ACTIVE, 0, true, 2024-01-01"
+        className={`${inputClass} font-mono`}
+      />
+    );
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {compact ? (
+          <label className={labelClass}>
+            Constant value
+            {valueInput()}
+          </label>
+        ) : (
+          <FormField
+            label="Constant value"
+            hint="Parsed as the column's logical type (e.g. ACTIVE, 0, true, 2024-01-01)"
+            className="space-y-1"
+          >
+            {(controlProps) => valueInput(controlProps)}
+          </FormField>
+        )}
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={preserveNulls}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                preserve_nulls: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">Preserve NULL values</span>
+        </label>
+      </div>
+    );
+  }
+
+  if (action === 'categorical') {
+    const consistent = Boolean(params?.consistent);
+    const maxCategories = params?.max_categories ?? '';
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={consistent}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                consistent: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">
+            {compact ? 'Consistent per entity' : 'Consistent per entity (keyed deterministic)'}
+          </span>
+        </label>
+        <label className={labelClass}>
+          Max distinct categories
+          <TextInput
+            disabled={!editable}
+            type="number"
+            min={1}
+            max={100000}
+            placeholder="10000"
+            value={maxCategories === '' ? '' : String(maxCategories)}
+            onChange={(e) => {
+              const raw = e.target.value.trim();
+              if (!raw) {
+                const next: TransformParams = { ...params };
+                delete next.max_categories;
+                onChange(Object.keys(next).length > 0 ? next : null);
+                return;
+              }
+              const parsed = Number.parseInt(raw, 10);
+              if (!Number.isNaN(parsed) && parsed >= 1 && parsed <= 100000) {
+                onChange({
+                  ...params,
+                  max_categories: parsed,
+                });
+              }
+            }}
+            className={inputClass}
+          />
+        </label>
+        <p className="text-[11px] text-slate-500 leading-snug">
+          Preserves observed column frequencies and NULL rates via two-pass profiling.
+        </p>
+      </div>
+    );
+  }
+
+  if (action === 'custom_categorical') {
+    const entries: CustomCategoryValue[] =
+      params?.values && params.values.length > 0 ? params.values : defaultCustomCategories();
+    const consistent = Boolean(params?.consistent);
+
+    const updateEntries = (nextValues: CustomCategoryValue[]) => {
+      onChange({
+        ...params,
+        values: nextValues,
+      });
+    };
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        <div className="space-y-1.5">
+          <div className="flex items-center justify-between gap-2">
+            <span className={labelClass}>Values &amp; weights</span>
+            {editable && entries.length < 1024 && (
+              <button
+                type="button"
+                onClick={() => updateEntries([...entries, { value: '', weight: 1 }])}
+                className="text-[11px] font-medium text-indigo-600 hover:text-indigo-700 cursor-pointer"
+              >
+                + Add value
+              </button>
+            )}
+          </div>
+          <div className="space-y-1.5">
+            {entries.map((entry, idx) => (
+              <div key={idx} className="flex items-center gap-1.5">
+                <TextInput
+                  aria-label={`Category value ${idx + 1}`}
+                  disabled={!editable}
+                  placeholder="Value (e.g. Gold)"
+                  value={entry.value}
+                  onChange={(e) => {
+                    const next = entries.map((item, i) =>
+                      i === idx ? { ...item, value: e.target.value } : item,
+                    );
+                    updateEntries(next);
+                  }}
+                  className={
+                    compact
+                      ? 'flex-1 rounded-md bg-white px-2 py-1 text-xs'
+                      : 'flex-1 rounded-md px-2.5 py-1.5 text-xs'
+                  }
+                />
+                <TextInput
+                  aria-label={`Category weight ${idx + 1}`}
+                  disabled={!editable}
+                  type="number"
+                  min={1}
+                  placeholder="1"
+                  value={
+                    entry.weight !== undefined && entry.weight !== null ? String(entry.weight) : ''
+                  }
+                  onChange={(e) => {
+                    const raw = e.target.value.trim();
+                    const parsed = raw ? Number.parseInt(raw, 10) : undefined;
+                    const next = entries.map((item, i) => {
+                      if (i !== idx) return item;
+                      if (!raw) {
+                        const copy: CustomCategoryValue = { value: item.value };
+                        return copy;
+                      }
+                      if (parsed !== undefined && !Number.isNaN(parsed) && parsed >= 1) {
+                        return { ...item, weight: parsed };
+                      }
+                      return item;
+                    });
+                    updateEntries(next);
+                  }}
+                  className={
+                    compact
+                      ? 'w-16 rounded-md bg-white px-2 py-1 text-xs text-right font-mono'
+                      : 'w-20 rounded-md px-2 py-1.5 text-xs text-right font-mono'
+                  }
+                />
+                {editable && entries.length > 1 && (
+                  <button
+                    type="button"
+                    aria-label={`Remove category ${idx + 1}`}
+                    onClick={() => updateEntries(entries.filter((_, i) => i !== idx))}
+                    className="rounded px-1.5 py-1 text-xs text-slate-400 hover:bg-slate-100 hover:text-slate-600 cursor-pointer"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={consistent}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                values: entries,
+                consistent: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">Consistent per entity</span>
+        </label>
+        <p className="text-[11px] text-slate-500 leading-snug">
+          Use action &apos;categorical&apos; to preserve observed column frequencies.
+        </p>
       </div>
     );
   }

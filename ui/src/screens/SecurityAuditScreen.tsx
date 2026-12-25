@@ -1218,7 +1218,7 @@ export function SecurityAuditScreen({
                       >
                         Actor
                       </label>
-                      {canReadUsers ? (
+                      {canReadUsers && !usersDirectoryError ? (
                         <Select
                           ref={(el) => {
                             actorFilterRef.current = el;
@@ -1251,7 +1251,12 @@ export function SecurityAuditScreen({
                             onChange={(e) => updateFilter(setActorIdFilter)(e.target.value)}
                             invalid={actorIdInvalid}
                             aria-describedby={
-                              actorIdInvalid ? 'audit-filter-actor-error' : undefined
+                              [
+                                actorIdInvalid ? 'audit-filter-actor-error' : undefined,
+                                usersDirectoryError ? 'audit-directory-filter-error' : undefined,
+                              ]
+                                .filter(Boolean)
+                                .join(' ') || undefined
                             }
                             className="h-9 w-full rounded-lg px-2.5 py-1 text-xs font-mono"
                           />
@@ -1334,6 +1339,7 @@ export function SecurityAuditScreen({
 
                   {directoryFilterErrorMessage && (
                     <div
+                      id="audit-directory-filter-error"
                       role="alert"
                       data-testid="audit-directory-filter-error"
                       className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2"

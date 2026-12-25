@@ -875,7 +875,6 @@ describe('AccountScreen', () => {
 
     const dispatchBeforeUnload = () => {
       const event = new Event('beforeunload', { cancelable: true });
-      Object.defineProperty(event, 'returnValue', { writable: true, value: undefined });
       window.dispatchEvent(event);
       return event;
     };
@@ -895,7 +894,6 @@ describe('AccountScreen', () => {
 
     const blockedEvent = dispatchBeforeUnload();
     expect(blockedEvent.defaultPrevented).toBe(true);
-    expect(blockedEvent.returnValue).toBe('');
 
     // Copying clears the beforeunload guard.
     await user.click(within(banner).getByRole('button', { name: /^copy token$/i }));

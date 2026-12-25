@@ -121,6 +121,7 @@ async fn setup_large_masked_pipeline(
             key_name: None,
             transform_params: None,
             preset_id: None,
+            comment: None,
         });
         for c in 0..KEYED_COLS_PER_TABLE {
             let key_idx = (t * KEYED_COLS_PER_TABLE + c) % DISTINCT_KEYS;
@@ -132,6 +133,7 @@ async fn setup_large_masked_pipeline(
                 key_name: Some(format!("mask-key-{key_idx:02}")),
                 transform_params: None,
                 preset_id: None,
+                comment: None,
             });
         }
         tables.push(PolicyTableRule {
@@ -196,6 +198,7 @@ async fn setup_large_masked_pipeline(
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                tag_ids: Vec::new(),
             },
         )
         .await

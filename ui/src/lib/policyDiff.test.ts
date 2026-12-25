@@ -523,4 +523,66 @@ describe('diffPolicyDefinitions', () => {
       },
     ]);
   });
+
+  it('surfaces column comment additions, edits, and removals while ignoring whitespace-only notes', () => {
+    const base: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          columns: [
+            {
+              column: 'mrn',
+              action: 'tokenize',
+              classification: 'phi.direct',
+              key_name: 'patient-key',
+            },
+            {
+              column: 'patient_id',
+              action: 'keep',
+              classification: 'public',
+            },
+          ],
+        },
+      ],
+    };
+
+    const withComment: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          columns: [
+            {
+              column: 'mrn',
+              action: 'tokenize',
+              classification: 'phi.direct',
+              key_name: 'patient-key',
+              comment: 'Tokenized with shared patient key',
+            },
+            {
+              column: 'patient_id',
+              action: 'keep',
+              classification: 'public',
+              comment: '   ',
+            },
+          ],
+        },
+      ],
+    };
+
+    const addedDiff = diffPolicyDefinitions(base, withComment);
+    expect(addedDiff).toHaveLength(1);
+    expect(addedDiff[0]).toMatchObject({
+      changeType: 'changed',
+      table: 'dbo.Patients',
+      target: 'column mrn',
+    });
+    expect(addedDiff[0]?.after).toContain('comment="Tokenized with shared patient key"');
+
+    const clearedDiff = diffPolicyDefinitions(withComment, base);
+    expect(clearedDiff).toHaveLength(1);
+    expect(clearedDiff[0]?.before).toContain('comment="Tokenized with shared patient key"');
+    expect(clearedDiff[0]?.after).not.toContain('comment=');
+  });
 });

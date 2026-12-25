@@ -90,5 +90,9 @@ name = "notification_routing_contention"
 harness = false
 
 [[bench]]
+name = "apply_schema_changes_latency"
+harness = false
+
+[[bench]]
 name = "run_planning_secret_lookup"
 harness = false
