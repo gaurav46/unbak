@@ -289,11 +289,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const addRegexRuleButtonRef = useRef<HTMLButtonElement | null>(null);
   const predicateInputId = useId();
   const presetSelectId = useId();
+  const presetNameInputId = useId();
   const actionSelectId = useId();
   const keyInputId = useId();
   const linkGroupInputId = useId();
   const linkGroupDatalistId = useId();
   const pathRuleIdPrefix = useId();
+  const regexRuleIdPrefix = useId();
 
   const [draftPredicate, setDraftPredicate] = useState(conditionalOverride?.predicate ?? '');
   const [draftOverride, setDraftOverride] = useState<RowColumnOverrideSpec>(
@@ -360,6 +362,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const [presetFormMode, setPresetFormMode] = useState<'create' | 'edit' | null>(null);
   const [presetName, setPresetName] = useState('');
   const [presetDescription, setPresetDescription] = useState('');
+  const [presetNameError, setPresetNameError] = useState<string | null>(null);
   const [presetError, setPresetError] = useState<string | null>(null);
   const [isConfirmingDelete, setIsConfirmingDelete] = useState(false);
   const [isConfirmingDiscard, setIsConfirmingDiscard] = useState(false);
@@ -392,6 +395,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           ? (editPresetButtonRef.current ?? closeButtonRef.current)
           : (savePresetButtonRef.current ?? closeButtonRef.current);
       setPresetFormMode(null);
+      setPresetNameError(null);
       setPresetError(null);
       target?.focus();
     };
@@ -761,6 +765,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     setIsConfirmingDelete(false);
     setPresetName('');
     setPresetDescription('');
+    setPresetNameError(null);
     setPresetError(null);
     setPresetFormMode('create');
   };
@@ -770,6 +775,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     setIsConfirmingDelete(false);
     setPresetName(activePreset.name);
     setPresetDescription(activePreset.description);
+    setPresetNameError(null);
     setPresetError(null);
     setPresetFormMode('edit');
   };
@@ -777,6 +783,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const handlePresetFormSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (hasActiveLinkGroupError) {
+      setPresetNameError(null);
       setPresetError(INVALID_LINK_GROUP_PRESET_ERROR);
       return;
     }
@@ -788,9 +795,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     }
     const trimmedName = presetName.trim();
     if (!trimmedName) {
-      setPresetError('Enter a preset name.');
+      setPresetNameError('Enter a preset name.');
+      setPresetError(null);
+      focusFieldById(presetNameInputId);
       return;
     }
+    setPresetNameError(null);
     setPresetError(null);
     const keyName = actionSupportsKeyName(effectiveRule.action, cleanedParams)
       ? effectiveRule.key_name?.trim() || null
@@ -839,6 +849,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       await deletePreset.mutateAsync(activePreset.id);
       applyRulePatch({ preset_id: null });
       setPresetFormMode(null);
+      setPresetNameError(null);
       setIsConfirmingDelete(false);
     } catch (err: unknown) {
       setPresetError(errorMessage(err));
@@ -1856,17 +1867,26 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             <p className="text-xs font-semibold text-indigo-950">
               {presetFormMode === 'edit' ? 'Update custom preset' : 'Save as workspace preset'}
             </p>
-            <div className="space-y-1">
-              <label className="block text-[11px] font-medium text-slate-700">
-                Preset name
+            <FormField
+              id={presetNameInputId}
+              label="Preset name"
+              labelClassName="text-[11px]"
+              error={presetNameError}
+              className="space-y-1"
+            >
+              {(controlProps) => (
                 <TextInput
+                  {...controlProps}
                   value={presetName}
-                  onChange={(e) => setPresetName(e.target.value)}
+                  onChange={(e) => {
+                    setPresetName(e.target.value);
+                    if (presetNameError) setPresetNameError(null);
+                  }}
                   placeholder="e.g., Clinical DOB ±60d"
-                  className="mt-0.5 w-full rounded-md px-2 py-1 text-xs"
+                  className="w-full rounded-md px-2 py-1 text-xs"
                 />
-              </label>
-            </div>
+              )}
+            </FormField>
             <div className="space-y-1">
               <label className="block text-[11px] font-medium text-slate-700">
                 Description (optional)
@@ -1892,6 +1912,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       ? (editPresetButtonRef.current ?? closeButtonRef.current)
                       : (savePresetButtonRef.current ?? closeButtonRef.current);
                   setPresetFormMode(null);
+                  setPresetNameError(null);
                   setPresetError(null);
                   target?.focus();
                 }}
@@ -2355,6 +2376,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 inspection.valid && inspection.captureGroupCount !== rule.groups.length
                   ? `Pattern has ${inspection.captureGroupCount} capture group(s) but ${rule.groups.length} group rule(s) are configured.`
                   : null;
+              const patternError = !inspection.valid ? inspection.error : arityError;
 
               return (
                 <div
@@ -2402,27 +2424,26 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
                   {/* Pattern Input */}
                   <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-slate-700">
-                      Pattern
-                      <TextInput
-                        data-testid={`regex-pattern-input-${idx}`}
-                        disabled={!editable}
-                        value={rule.pattern}
-                        placeholder="^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$"
-                        onChange={(e) => handleUpdateRegexPattern(idx, e.target.value)}
-                        className="mt-1 w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
-                      />
-                    </label>
-                    {!inspection.valid && (
-                      <p role="alert" className="text-[11px] text-rose-700">
-                        {inspection.error}
-                      </p>
-                    )}
-                    {arityError && (
-                      <p role="alert" className="text-[11px] text-rose-700">
-                        {arityError}
-                      </p>
-                    )}
+                    <FormField
+                      id={`${regexRuleIdPrefix}-${idx}`}
+                      label="Pattern"
+                      labelClassName="text-[11px]"
+                      error={patternError}
+                      errorLive="polite"
+                      className="space-y-1"
+                    >
+                      {(controlProps) => (
+                        <TextInput
+                          {...controlProps}
+                          data-testid={`regex-pattern-input-${idx}`}
+                          disabled={!editable}
+                          value={rule.pattern}
+                          placeholder="^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$"
+                          onChange={(e) => handleUpdateRegexPattern(idx, e.target.value)}
+                          className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+                        />
+                      )}
+                    </FormField>
                     {inspection.valid && !arityError && (
                       <p
                         data-testid={`regex-pattern-capture-summary-${idx}`}

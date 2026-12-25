@@ -2555,9 +2555,15 @@ describe('TransformPresetDrawer', () => {
     fireEvent.change(patternInput, { target: { value: '^([A-Z]+)-([0-9]+)-([0-9]+)$' } });
     expect(within(dialog).getByTestId('regex-rule-0-group-2')).toBeInTheDocument();
 
-    // Entering an invalid lookahead pattern shows inline alert error.
+    // Entering an invalid lookahead pattern wires aria-invalid and aria-describedby to the polite live error.
     fireEvent.change(patternInput, { target: { value: '(?=foo)([0-9]+)' } });
-    expect(within(dialog).getByRole('alert')).toHaveTextContent(/lookahead/i);
+    expect(patternInput).toHaveAttribute('aria-invalid', 'true');
+    const lookaheadErrorId = patternInput.getAttribute('aria-describedby');
+    expect(lookaheadErrorId).toBeTruthy();
+    const lookaheadErrorEl = document.getElementById(lookaheadErrorId ?? '');
+    expect(lookaheadErrorEl).not.toBeNull();
+    expect(lookaheadErrorEl).toHaveAttribute('aria-live', 'polite');
+    expect(lookaheadErrorEl).toHaveTextContent(/lookahead/i);
   });
 
   it.each([
@@ -4048,9 +4054,15 @@ describe('TransformPresetDrawer', () => {
     fireEvent.change(patternInput, { target: { value: '^([A-Z]+)-([0-9]+)-([0-9]+)$' } });
     expect(within(dialog).getByTestId('regex-rule-0-group-2')).toBeInTheDocument();
 
-    // Entering an invalid lookahead pattern shows inline alert error.
+    // Entering an invalid lookahead pattern wires aria-invalid and aria-describedby to the polite live error.
     fireEvent.change(patternInput, { target: { value: '(?=foo)([0-9]+)' } });
-    expect(within(dialog).getByRole('alert')).toHaveTextContent(/lookahead/i);
+    expect(patternInput).toHaveAttribute('aria-invalid', 'true');
+    const lookaheadErrorId = patternInput.getAttribute('aria-describedby');
+    expect(lookaheadErrorId).toBeTruthy();
+    const lookaheadErrorEl = document.getElementById(lookaheadErrorId ?? '');
+    expect(lookaheadErrorEl).not.toBeNull();
+    expect(lookaheadErrorEl).toHaveAttribute('aria-live', 'polite');
+    expect(lookaheadErrorEl).toHaveTextContent(/lookahead/i);
   });
 
   it.each([
@@ -4409,5 +4421,121 @@ describe('TransformPresetDrawer', () => {
     expect(screen.getByTestId('drawer-preview-status')).toHaveTextContent(
       'Preview paused on error',
     );
+  });
+
+  it('wires aria-invalid and aria-describedby on regex_mask pattern inputs for syntax and capture-group arity errors and clears them when valid', async () => {
+    const user = userEvent.setup();
+    renderHarness({
+      canPreview: false,
+      initialColumnRule: {
+        column: 'mrn',
+        action: 'regex_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          regex_rules: [
+            {
+              pattern: '^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$',
+              groups: [{ action: 'redact', transform_params: { mask_char: '*', keep_last: 0 } }],
+            },
+          ],
+          on_no_match: 'redact',
+        },
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+    const dialog = screen.getByRole('dialog');
+    const patternInput = within(dialog).getByTestId('regex-pattern-input-0');
+
+    // Initial capture-group arity mismatch sets aria-invalid and links aria-describedby to polite error.
+    expect(patternInput).toHaveAttribute('aria-invalid', 'true');
+    const arityDescribedBy = patternInput.getAttribute('aria-describedby');
+    expect(arityDescribedBy).toBeTruthy();
+    const errorEl = document.getElementById(arityDescribedBy ?? '');
+    expect(errorEl).not.toBeNull();
+    expect(errorEl).toHaveAttribute('aria-live', 'polite');
+    expect(errorEl).toHaveTextContent(
+      /Pattern has 2 capture group\(s\) but 1 group rule\(s\) are configured\./i,
+    );
+    expect(within(dialog).queryByTestId('regex-pattern-capture-summary-0')).not.toBeInTheDocument();
+
+    // Entering a syntax error keeps aria-invalid="true" and updates the same polite error node.
+    fireEvent.change(patternInput, { target: { value: '^([0-9]+$' } });
+    expect(patternInput).toHaveAttribute('aria-invalid', 'true');
+    expect(patternInput.getAttribute('aria-describedby')).toBe(arityDescribedBy);
+    expect(errorEl).toHaveTextContent(/invalid|unterminated|parenthes/i);
+    expect(within(dialog).queryByTestId('regex-pattern-capture-summary-0')).not.toBeInTheDocument();
+
+    // Restoring a valid pattern clears aria-invalid, omits aria-describedby, and restores capture summary.
+    fireEvent.change(patternInput, { target: { value: '^ProductId:([0-9]{3})$' } });
+    expect(patternInput).not.toHaveAttribute('aria-invalid');
+    expect(patternInput).not.toHaveAttribute('aria-describedby');
+    expect(within(dialog).getByTestId('regex-pattern-capture-summary-0')).toHaveTextContent(
+      /1 top-level capture group detected/i,
+    );
+  });
+
+  it('wires FormField error linkage and focuses Preset name on empty submission while leaving Preset name valid for unrelated errors', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.post(`${API_BASE}/transform-presets`, () =>
+        HttpResponse.json(
+          { error: { code: 'INTERNAL_ERROR', message: 'Preset storage unavailable' } },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'first_name',
+        action: 'fake',
+        classification: 'phi.direct',
+        key_name: 'patient-token-key',
+        transform_params: { kind: 'first_name', link_group: 'patient_identity' },
+      },
+    });
+
+    const dialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const saveForm = within(dialog).getByTestId('preset-save-form');
+    const nameInput = within(saveForm).getByRole('textbox', { name: 'Preset name' });
+
+    // Valid initial state omits aria-invalid and aria-describedby.
+    expect(nameInput).not.toHaveAttribute('aria-invalid');
+    expect(nameInput).not.toHaveAttribute('aria-describedby');
+
+    // Submitting with an empty name marks Preset name invalid, links role="alert" error, and focuses input.
+    await user.click(within(saveForm).getByRole('button', { name: /create preset/i }));
+    expect(nameInput).toHaveAttribute('aria-invalid', 'true');
+    expect(nameInput).toHaveFocus();
+    const errorId = nameInput.getAttribute('aria-describedby');
+    expect(errorId).toBeTruthy();
+    const nameErrorEl = document.getElementById(errorId ?? '');
+    expect(nameErrorEl).not.toBeNull();
+    expect(nameErrorEl).toHaveAttribute('role', 'alert');
+    expect(nameErrorEl).toHaveTextContent('Enter a preset name.');
+
+    // Editing Preset name clears the inline error and ARIA error attributes.
+    await user.type(nameInput, 'Clinical Name Preset');
+    expect(nameInput).not.toHaveAttribute('aria-invalid');
+    expect(nameInput).not.toHaveAttribute('aria-describedby');
+
+    // A server mutation error renders the form-level alert without marking Preset name invalid.
+    await user.click(within(saveForm).getByRole('button', { name: /create preset/i }));
+    await waitFor(() => {
+      expect(within(saveForm).getByRole('alert')).toHaveTextContent('Preset storage unavailable');
+    });
+    expect(nameInput).not.toHaveAttribute('aria-invalid');
+    expect(nameInput).not.toHaveAttribute('aria-describedby');
+
+    // An invalid link group renders the form-level alert without marking Preset name invalid.
+    const linkGroupInput = within(dialog).getByLabelText('Link group');
+    fireEvent.change(linkGroupInput, { target: { value: 'patient identity!' } });
+    expect(within(saveForm).getByRole('alert')).toHaveTextContent(
+      'Fix the invalid link group before saving this preset.',
+    );
+    expect(nameInput).not.toHaveAttribute('aria-invalid');
+    expect(nameInput).not.toHaveAttribute('aria-describedby');
   });
 });
