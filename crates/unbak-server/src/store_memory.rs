@@ -56,55 +56,61 @@ use crate::models::{
     AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleError, BulkPipelineScheduleRequest,
     BulkPipelineScheduleResponse, BulkPipelineScheduleSkipped, CatalogResponse, CatalogTableDto,
     ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
-    CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
+    ClassificationSuggestion, ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest,
+    ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
     CompletePartitionRequest, CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
-    Connection, ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
+    ConfirmPasswordResetResponse, Connection, ConnectionOverview, CreateApiTokenRequest,
+    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
+    CreateNotificationChannelRequest, CreatePipelineRequest, CreatePipelineTagRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
+    CreateSinkRequest, CreateTransformPresetRequest, CreateUserInvitationRequest,
     DEFAULT_FAILURE_AUTO_DISABLE_COUNT, DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
     DEFAULT_FAILURE_WARNING_COUNT, DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
-    DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS, DEFAULT_RETRY_BACKOFF_MULTIPLIER,
-    DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_RETRY_MAX_DELAY_SECS,
-    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    DEFAULT_INVITATION_EXPIRY_HOURS, DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
+    DEFAULT_RETRY_BACKOFF_MULTIPLIER, DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS,
+    DEFAULT_RETRY_MAX_DELAY_SECS, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
+    DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
-    DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType,
-    FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
-    GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse, LogoutResponse,
-    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
-    MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
-    MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
-    MAX_RETRY_MAX_DELAY_SECS, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
-    MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
-    NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
-    PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
-    PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PlannedReadMode,
-    Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
-    PolicyExport, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DriftPreviewRow, DryRunResponse,
+    EntityType, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
+    FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    InvitationDeliveryStatus, InvitationStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest,
+    LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
+    LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse,
+    MAX_INVITATION_EXPIRY_HOURS, MAX_PIPELINE_TAG_NAME_LEN, MAX_POST_JOB_SCRIPT_SQL_BYTES,
+    MAX_POST_JOB_SCRIPT_TIMEOUT_SECS, MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+    MAX_PRE_RUN_FRESHNESS_LIMIT_SECS, MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS,
+    MAX_RETRY_MAX_ATTEMPTS, MAX_RETRY_MAX_DELAY_SECS, MAX_TAGS_PER_PIPELINE,
+    MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS,
+    MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery,
+    PASSWORD_RESET_EXPIRY_SECS, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
+    Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PipelineSyncRunPoint,
+    PipelineSyncSummaryResponse, PipelineTableFreshness, PipelineTag, PlannedReadMode, Policy,
+    PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyRowRule, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
     PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
     PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, ProbeStepStatus, PushPartitionLogItem, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition,
-    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
-    TableSyncStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
+    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogItem,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, ReportedLineageEdge, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
+    RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SecretUsageRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
+    StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus, TargetMode,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
-    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
-    WorkspaceSmtpSettings,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
+    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
@@ -116,11 +122,12 @@ use crate::sample_dataset::{
 };
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
-    AuditSortOrder, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT,
-    DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT, DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
-    DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
-    MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    AuditSortOrder, CreatedPasswordReset, CreatedUserInvitation, DEFAULT_AUDIT_PAGE_LIMIT,
+    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT,
+    DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
+    MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT,
+    MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS, MAX_NOTIFICATION_CHANNELS,
+    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
     MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES,
     MAX_RUN_LOG_BYTES_PER_RUN, MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
@@ -131,8 +138,8 @@ use crate::store::{
     WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
     allowed_credential_secret_purposes_for_target, builtin_classification_rule_packs,
     builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
-    extract_secret_target_binding, extract_tls_client_secret_id, format_schema_drift_warning,
-    has_full_admin_permissions, hash_policy_definition,
+    extract_secret_target_binding, extract_tls_client_secret_id, forbidden_actions_for_column,
+    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
     is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
     is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
     is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
@@ -1425,11 +1432,130 @@ struct StoredUser {
     id: Uuid,
     username: String,
     display_name: String,
+    email: Option<String>,
     roles: Vec<String>,
     permission_overrides: Vec<PermissionOverride>,
     active: bool,
     created_at: Timestamp,
     password_hash: ZeroizingSecret,
+}
+
+const INVITE_TOKEN_PREFIX: &str = "unbak_inv_";
+const INVITE_HASH_DOMAIN: &[u8] = b"unbak-invite-v1:";
+const RESET_TOKEN_PREFIX: &str = "unbak_rst_";
+const RESET_HASH_DOMAIN: &[u8] = b"unbak-reset-v1:";
+
+fn hash_salted_token(domain: &[u8], salt: &[u8; 16], raw_token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(salt);
+    hasher.update(b":");
+    hasher.update(raw_token.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn generate_salted_token(
+    id: Uuid,
+    prefix: &str,
+    domain: &[u8],
+) -> Result<(ZeroizingSecret, [u8; 16], [u8; 32])> {
+    let mut secret_bytes = Zeroizing::new([0u8; 32]);
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut *secret_bytes)
+        .map_err(|e| ServerError::Internal(format!("OS CSPRNG failed for token: {e}")))?;
+    getrandom::fill(&mut salt)
+        .map_err(|e| ServerError::Internal(format!("OS CSPRNG failed for token salt: {e}")))?;
+    let encoded_secret = Zeroizing::new(URL_SAFE_NO_PAD.encode(*secret_bytes));
+    let raw = format!("{prefix}{}.{}", id.simple(), encoded_secret.as_str());
+    let hash = hash_salted_token(domain, &salt, &raw);
+    Ok((secret_string(raw), salt, hash))
+}
+
+fn parse_salted_token_id(raw_token: &str, prefix: &str) -> Option<Uuid> {
+    let body = raw_token.trim().strip_prefix(prefix)?;
+    let (id_part, secret_part) = body.split_once('.')?;
+    if secret_part.is_empty() || secret_part.len() > 128 {
+        return None;
+    }
+    Uuid::parse_str(id_part).ok()
+}
+
+fn verify_salted_token(
+    domain: &[u8],
+    salt: &[u8; 16],
+    expected_hash: &[u8; 32],
+    raw_token: &str,
+) -> bool {
+    let actual = hash_salted_token(domain, salt, raw_token.trim());
+    bool::from(actual.ct_eq(expected_hash))
+}
+
+struct StoredUserInvitation {
+    id: Uuid,
+    email: String,
+    username: String,
+    display_name: String,
+    roles: Vec<String>,
+    permission_overrides: Vec<PermissionOverride>,
+    token_salt: [u8; 16],
+    token_hash: [u8; 32],
+    delivery_status: InvitationDeliveryStatus,
+    delivery_error: Option<String>,
+    invited_by_user_id: Uuid,
+    invited_by_username: String,
+    created_at: Timestamp,
+    expires_at: Timestamp,
+    last_sent_at: Option<Timestamp>,
+    redeemed_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
+}
+
+impl StoredUserInvitation {
+    fn effective_status(&self, now: Timestamp) -> InvitationStatus {
+        if self.redeemed_at.is_some() {
+            InvitationStatus::Redeemed
+        } else if self.revoked_at.is_some() {
+            InvitationStatus::Revoked
+        } else if self.expires_at <= now {
+            InvitationStatus::Expired
+        } else {
+            InvitationStatus::Pending
+        }
+    }
+
+    fn to_public(&self, now: Timestamp) -> UserInvitation {
+        UserInvitation {
+            id: self.id,
+            email: self.email.clone(),
+            username: self.username.clone(),
+            display_name: self.display_name.clone(),
+            roles: self.roles.clone(),
+            permission_overrides: self.permission_overrides.clone(),
+            status: self.effective_status(now),
+            delivery_status: self.delivery_status,
+            delivery_error: self.delivery_error.clone(),
+            invited_by_user_id: self.invited_by_user_id,
+            invited_by_username: self.invited_by_username.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            last_sent_at: self.last_sent_at,
+            redeemed_at: self.redeemed_at,
+            revoked_at: self.revoked_at,
+        }
+    }
+}
+
+struct StoredPasswordReset {
+    id: Uuid,
+    user_id: Uuid,
+    token_salt: [u8; 16],
+    token_hash: [u8; 32],
+    expires_at: Timestamp,
+    redeemed_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
 }
 
 struct StoredRole {
@@ -2455,23 +2581,84 @@ impl CatalogHydrationSnapshot {
     }
 }
 
-struct StoredTableSampleRows {
-    columns: Vec<String>,
-    rows: Sensitive<Zeroizing<Vec<Vec<Option<String>>>>>,
+fn validate_pipeline_tag_name(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "pipeline tag name must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_PIPELINE_TAG_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "pipeline tag name must be at most {MAX_PIPELINE_TAG_NAME_LEN} characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
 }
 
-impl std::fmt::Debug for StoredTableSampleRows {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StoredTableSampleRows")
-            .field("columns", &self.columns)
-            .field("row_count", &self.rows.expose_secret().len())
-            .finish()
+fn validate_and_resolve_pipeline_tags(
+    guard: &StoreInner,
+    tag_ids: &[Uuid],
+) -> Result<(BTreeSet<Uuid>, Vec<PipelineTag>)> {
+    let unique_ids: BTreeSet<Uuid> = tag_ids.iter().copied().collect();
+    if unique_ids.len() > MAX_TAGS_PER_PIPELINE {
+        return Err(ServerError::Validation(format!(
+            "a pipeline may have at most {MAX_TAGS_PER_PIPELINE} assigned tags"
+        )));
+    }
+    let mut resolved = Vec::with_capacity(unique_ids.len());
+    for tag_id in &unique_ids {
+        let tag =
+            guard
+                .pipeline_tags
+                .get(tag_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "pipeline_tag",
+                    id: tag_id.to_string(),
+                })?;
+        resolved.push(tag);
+    }
+    resolved.sort_by(|a, b| {
+        a.name
+            .to_lowercase()
+            .cmp(&b.name.to_lowercase())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok((unique_ids, resolved))
+}
+
+fn sync_pipelines_for_tag(guard: &mut StoreInner, tag_id: Uuid) {
+    let affected_pipeline_ids: Vec<Uuid> = guard
+        .pipeline_tag_assignments
+        .iter()
+        .filter_map(|(pipeline_id, assigned)| assigned.contains(&tag_id).then_some(*pipeline_id))
+        .collect();
+    for pipeline_id in affected_pipeline_ids {
+        let mut resolved: Vec<PipelineTag> = guard
+            .pipeline_tag_assignments
+            .get(&pipeline_id)
+            .into_iter()
+            .flat_map(|set| set.iter())
+            .filter_map(|tid| guard.pipeline_tags.get(tid).cloned())
+            .collect();
+        resolved.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        if let Some(pipeline) = guard.pipelines.get_mut(&pipeline_id) {
+            pipeline.tags = resolved;
+        }
     }
 }
 
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
+    user_invitations: BTreeMap<Uuid, StoredUserInvitation>,
+    password_resets: BTreeMap<Uuid, StoredPasswordReset>,
     tokens_by_hash: HashMap<TokenHashKey, StoredToken>,
     user_tokens: HashMap<Uuid, HashSet<TokenHashKey>>,
     token_expiries: BTreeSet<(Timestamp, [u8; 32])>,
@@ -2507,8 +2694,8 @@ struct StoreInner {
     suggestions_by_snapshot: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>>,
     classification_sample_secret_ids: BTreeMap<Uuid, Uuid>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
-    table_masked_samples: BTreeMap<(Uuid, String), StoredTableSampleRows>,
-    table_unmasked_samples: BTreeMap<(Uuid, String), StoredTableSampleRows>,
+    table_masked_samples: BTreeMap<(Uuid, String), Arc<crate::preview::StoredTableSampleRows>>,
+    table_unmasked_samples: BTreeMap<(Uuid, String), Arc<crate::preview::StoredTableSampleRows>>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
     custom_transform_presets: BTreeMap<Uuid, TransformPresetRecord>,
@@ -2520,6 +2707,8 @@ struct StoreInner {
     policies_by_key_name: HashMap<String, BTreeMap<Uuid, usize>>,
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
     pipelines: BTreeMap<Uuid, Pipeline>,
+    pipeline_tags: BTreeMap<Uuid, PipelineTag>,
+    pipeline_tag_assignments: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pipelines_by_policy: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pipelines_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
     scheduled_pipelines_by_next_run: BTreeSet<(Timestamp, Uuid)>,
@@ -2785,6 +2974,8 @@ impl StoreInner {
         Self {
             roles,
             users: BTreeMap::new(),
+            user_invitations: BTreeMap::new(),
+            password_resets: BTreeMap::new(),
             tokens_by_hash: HashMap::new(),
             user_tokens: HashMap::new(),
             token_expiries: BTreeSet::new(),
@@ -2833,6 +3024,8 @@ impl StoreInner {
             policies_by_key_name: HashMap::new(),
             approvals: BTreeMap::new(),
             pipelines: BTreeMap::new(),
+            pipeline_tags: BTreeMap::new(),
+            pipeline_tag_assignments: BTreeMap::new(),
             pipelines_by_policy: BTreeMap::new(),
             pipelines_by_connection: BTreeMap::new(),
             scheduled_pipelines_by_next_run: BTreeSet::new(),
@@ -3008,6 +3201,7 @@ impl StoreInner {
             id: user.id,
             username: user.username.clone(),
             display_name: user.display_name.clone(),
+            email: user.email.clone(),
             roles: user.roles.clone(),
             permissions: self.effective_permissions_for(
                 &user.roles,
@@ -4279,6 +4473,80 @@ impl StoreInner {
         })
     }
 
+    fn plan_and_index_clear_partitions(
+        &mut self,
+        run_id: Uuid,
+        source_kind: &str,
+        pv: &PolicyVersion,
+        max_attempts: u32,
+        selected_tables: Option<&HashSet<String>>,
+    ) -> Result<PlannedRunPartitions> {
+        let mut created_partitions = Vec::new();
+        for table in &pv.definition.tables {
+            if !table_matches_selection(&table.schema_name, &table.table_name, selected_tables) {
+                continue;
+            }
+            let mut col_names: Vec<String> = table
+                .columns
+                .iter()
+                .filter(|c| c.action != ColumnAction::Drop)
+                .map(|c| c.column.clone())
+                .collect();
+            if col_names.is_empty() {
+                col_names.push("*".to_owned());
+            }
+            let table_id = TableId::new(table.schema_name.clone(), table.table_name.clone());
+            let projection = Projection::for_table(&table_id, col_names)
+                .map_err(|e| ServerError::Validation(e.to_string()))?;
+            let selection = Selection::new(table_id, projection);
+            let spec = PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 0,
+            };
+            let pid = PartitionId::compute(source_kind, &selection, &spec).to_hex();
+            let part = RunPartition {
+                id: Uuid::new_v4(),
+                run_id,
+                partition_id: pid,
+                table_schema: table.schema_name.clone(),
+                table_name: table.table_name.clone(),
+                spec: json!({
+                    "kind": "clear",
+                    "ordinal": 0,
+                }),
+                status: PartitionStatus::Pending,
+                lease_owner: None,
+                lease_expires_at: None,
+                next_attempt_at: None,
+                attempts: 0,
+                max_attempts: max_attempts.max(1),
+                checkpoint: None,
+                write_manifest: None,
+                error_kind: None,
+                error_detail: None,
+                started_at: None,
+                finished_at: None,
+            };
+            self.partitions.insert(part.id, part.clone());
+            self.partitions_by_run
+                .entry(run_id)
+                .or_default()
+                .insert((part.partition_id.clone(), part.id));
+            self.record_partition_status_transition(run_id, None, PartitionStatus::Pending);
+            if part.attempts < part.max_attempts {
+                self.index_pending_partition(run_id, part.partition_id.clone(), part.id);
+            }
+            created_partitions.push(part);
+        }
+
+        Ok(PlannedRunPartitions {
+            read_mode: PlannedReadMode::Selective,
+            key_versions: BTreeMap::new(),
+            partitions: created_partitions,
+        })
+    }
+
     fn skip_scheduled_pipeline(
         &mut self,
         pipeline_id: Uuid,
@@ -4456,6 +4724,7 @@ impl StoreInner {
             destination_targets,
             selected_tables: None,
             policy_tables_total: Some(policy_tables_total),
+            clear_only: false,
             partitions: planned.partitions,
         };
         self.insert_run(run.clone());
@@ -6163,6 +6432,38 @@ impl InMemoryStore {
         Ok(())
     }
 
+    /// Deterministically backdate an invitation's expiry timestamp for offline tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn expire_invitation_for_test(&self, invitation_id: Uuid) -> Result<()> {
+        let mut guard = self.write()?;
+        if let Some(inv) = guard.user_invitations.get_mut(&invitation_id) {
+            inv.expires_at = Timestamp::now()
+                .checked_sub(SignedDuration::from_secs(60))
+                .unwrap_or(Timestamp::UNIX_EPOCH);
+        }
+        Ok(())
+    }
+
+    /// Deterministically backdate a password reset's expiry timestamp for offline tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn expire_password_reset_for_test(&self, reset_id: Uuid) -> Result<()> {
+        let mut guard = self.write()?;
+        if let Some(reset) = guard.password_resets.get_mut(&reset_id) {
+            reset.expires_at = Timestamp::now()
+                .checked_sub(SignedDuration::from_secs(60))
+                .unwrap_or(Timestamp::UNIX_EPOCH);
+        }
+        Ok(())
+    }
+
     /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`.
     ///
     /// Falls back to an ephemeral in-memory KEK provider only when `UNBAK_KEK_FILE` is unset or
@@ -6582,10 +6883,10 @@ impl InMemoryStore {
         if !capped_masked.is_empty() {
             guard.table_masked_samples.insert(
                 (snapshot_id, table_ref.clone()),
-                StoredTableSampleRows {
+                Arc::new(crate::preview::StoredTableSampleRows {
                     columns: columns.clone(),
                     rows: Sensitive::new(Zeroizing::new(capped_masked)),
-                },
+                }),
             );
         }
         if let Some(unmasked) = unmasked_rows {
@@ -6598,10 +6899,10 @@ impl InMemoryStore {
             if !capped_unmasked.is_empty() {
                 guard.table_unmasked_samples.insert(
                     (snapshot_id, table_ref),
-                    StoredTableSampleRows {
+                    Arc::new(crate::preview::StoredTableSampleRows {
                         columns,
                         rows: Sensitive::new(Zeroizing::new(capped_unmasked)),
-                    },
+                    }),
                 );
             }
         }
@@ -6719,6 +7020,7 @@ impl InMemoryStore {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: vec![],
             }],
@@ -6822,6 +7124,7 @@ impl InMemoryStore {
                 destination_namespace_mode: DestinationNamespaceMode::DestinationDefined,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                tags: Vec::new(),
                 created_by: actor_id,
                 created_at: now,
             };
@@ -6874,6 +7177,7 @@ impl InMemoryStore {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
             partitions: Vec::new(),
         });
 
@@ -7545,15 +7849,26 @@ impl InMemoryStore {
                 suggestions_registered = suggestions_registered.saturating_add(1);
             }
 
-            for reported_rows in req.table_samples {
+            let per_table_bounded: Vec<crate::models::ReportedTableSampleRows> = req
+                .table_samples
+                .into_iter()
+                .filter_map(|reported_rows| {
+                    crate::models::bound_reported_table_sample_rows(
+                        reported_rows,
+                        crate::models::MAX_PREVIEW_ROWS,
+                        crate::models::MAX_SAMPLE_CELL_BYTES,
+                        crate::models::MAX_TABLE_SAMPLE_BYTES,
+                    )
+                })
+                .collect();
+            let bounded_samples = crate::models::bound_discovery_table_samples(
+                per_table_bounded,
+                crate::models::MAX_DISCOVERY_TABLE_SAMPLES_BYTES,
+            );
+            for mut reported_rows in bounded_samples {
                 if reported_rows.columns.is_empty() || reported_rows.masked_rows.is_empty() {
                     continue;
                 }
-                let mut capped: Vec<Vec<Option<String>>> = reported_rows
-                    .masked_rows
-                    .into_iter()
-                    .take(crate::models::MAX_PREVIEW_ROWS)
-                    .collect();
                 let mut col_classifications: BTreeMap<String, ClassificationLabel> =
                     BTreeMap::new();
                 for col_name in &reported_rows.columns {
@@ -7572,15 +7887,15 @@ impl InMemoryStore {
                 }
                 crate::preview::mask_table_rows_for_classifications(
                     &reported_rows.columns,
-                    &mut capped,
+                    &mut reported_rows.masked_rows,
                     &col_classifications,
                 );
                 guard.table_masked_samples.insert(
                     (snapshot.id, reported_rows.table_ref),
-                    StoredTableSampleRows {
+                    Arc::new(crate::preview::StoredTableSampleRows {
                         columns: reported_rows.columns,
-                        rows: Sensitive::new(Zeroizing::new(capped)),
-                    },
+                        rows: Sensitive::new(Zeroizing::new(reported_rows.masked_rows)),
+                    }),
                 );
             }
 
@@ -7787,6 +8102,7 @@ impl MetadataStore for InMemoryStore {
             id: Uuid::new_v4(),
             username: user.username,
             display_name: user.display_name,
+            email: None,
             roles: role_names,
             permission_overrides: Vec::new(),
             active: true,
@@ -8566,17 +8882,17 @@ impl MetadataStore for InMemoryStore {
                 for (table_ref, cols, masked_rows, unmasked_rows) in sample_table_rows {
                     guard.table_masked_samples.insert(
                         (snapshot.id, table_ref.clone()),
-                        StoredTableSampleRows {
+                        Arc::new(crate::preview::StoredTableSampleRows {
                             columns: cols.clone(),
                             rows: Sensitive::new(Zeroizing::new(masked_rows)),
-                        },
+                        }),
                     );
                     guard.table_unmasked_samples.insert(
                         (snapshot.id, table_ref),
-                        StoredTableSampleRows {
+                        Arc::new(crate::preview::StoredTableSampleRows {
                             columns: cols,
                             rows: unmasked_rows,
-                        },
+                        }),
                     );
                 }
                 created = true;
@@ -10181,6 +10497,362 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
+    async fn preview_schema_changes_for_draft(
+        &self,
+        req: PreviewSchemaChangesForDraftRequest,
+    ) -> Result<PreviewSchemaChangesForDraftResponse> {
+        if req.schema_change_ids.is_empty() {
+            return Err(ServerError::Validation(
+                "schema_change_ids must contain at least one schema change ID".to_owned(),
+            ));
+        }
+
+        let mut deduped_ids = Vec::with_capacity(req.schema_change_ids.len());
+        let mut seen_ids = BTreeSet::new();
+        for change_id in req.schema_change_ids {
+            if seen_ids.insert(change_id) {
+                deduped_ids.push(change_id);
+            }
+        }
+
+        let guard = self.read()?;
+        let policy = guard
+            .policies
+            .get(&req.policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: req.policy_id.to_string(),
+            })?;
+        if policy.archived_at.is_some() {
+            return Err(ServerError::Conflict(format!(
+                "archived policy `{}` cannot be modified",
+                policy.name
+            )));
+        }
+
+        let policy_name = policy.name.clone();
+        let policy_connection_id = policy.connection_id;
+        let environment = policy.environment;
+        let base_version = policy
+            .latest_approved_version
+            .or_else(|| (policy.latest_version > 0).then_some(policy.latest_version));
+        let base_definition = base_version
+            .and_then(|v| guard.policy_versions.get(&(req.policy_id, v)))
+            .map(|pv| &pv.definition);
+
+        let mut changes: Vec<SchemaChange> = Vec::with_capacity(deduped_ids.len());
+        let mut first_connection_id: Option<Uuid> = None;
+        for &change_id in &deduped_ids {
+            let change =
+                guard
+                    .schema_changes
+                    .get(&change_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "schema_change",
+                        id: change_id.to_string(),
+                    })?;
+            if change.status == SchemaChangeStatus::Resolved {
+                return Err(ServerError::Validation(format!(
+                    "schema change `{change_id}` is already resolved"
+                )));
+            }
+            if let Some(prev_conn) = first_connection_id {
+                if change.connection_id != prev_conn {
+                    return Err(ServerError::Validation(
+                        "schema_change_ids cannot mix schema changes from different source connections"
+                            .to_owned(),
+                    ));
+                }
+            } else {
+                first_connection_id = Some(change.connection_id);
+            }
+            if change.connection_id != policy_connection_id {
+                return Err(ServerError::Validation(format!(
+                    "schema change `{change_id}` belongs to a different source connection than target policy `{policy_name}`"
+                )));
+            }
+            changes.push(change);
+        }
+
+        let existing_rule_for =
+            |schema_name: &str, table_name: &str, col_name: &str| -> Option<PolicyColumnRule> {
+                base_definition?
+                    .tables
+                    .iter()
+                    .find(|t| t.schema_name == schema_name && t.table_name == table_name)?
+                    .columns
+                    .iter()
+                    .find(|c| c.column == col_name)
+                    .cloned()
+            };
+
+        let suggest_label_for_column =
+            |snapshot_id: Uuid, table_ref: &str, col_name: &str| -> Option<ClassificationLabel> {
+                let entries = guard.suggestions_by_snapshot.get(&snapshot_id)?;
+                let start = (table_ref.to_owned(), col_name.to_owned(), Uuid::nil());
+                let end = (table_ref.to_owned(), col_name.to_owned(), Uuid::max());
+                entries
+                    .range(start..=end)
+                    .filter_map(|(_, _, sug_id)| guard.suggestions.get(sug_id))
+                    .max_by(|a, b| a.score.total_cmp(&b.score))
+                    .map(|sug| sug.suggested_label)
+            };
+
+        let resolve_column_label = |snapshot_id: Uuid,
+                                    schema_name: &str,
+                                    table_name: &str,
+                                    col_name: &str|
+         -> Option<ClassificationLabel> {
+            let catalog_label = guard.latest_classification_for_column_name(
+                policy_connection_id,
+                schema_name,
+                table_name,
+                col_name,
+            );
+            catalog_label.or_else(|| {
+                let table_ref = format!("{schema_name}.{table_name}");
+                suggest_label_for_column(snapshot_id, &table_ref, col_name)
+            })
+        };
+
+        let resolve_added_default = |label: Option<ClassificationLabel>,
+                                     logical_type: &str,
+                                     col_name: &str|
+         -> ColumnAction {
+            match label {
+                Some(label) if is_sensitive_label(label) => {
+                    resolve_recommended_action(label, logical_type, col_name, environment)
+                }
+                Some(_) => ColumnAction::Keep,
+                None => ColumnAction::Drop,
+            }
+        };
+
+        let mut rows = Vec::new();
+        for change in &changes {
+            match change.change_kind {
+                SchemaChangeKind::ColumnAdded => {
+                    let Some(col_name) = change.column_name.as_deref() else {
+                        return Err(ServerError::Validation(format!(
+                            "column_added schema change `{}` is missing column_name",
+                            change.id
+                        )));
+                    };
+                    let logical_type = change
+                        .new_logical_type
+                        .as_deref()
+                        .or(change.new_native_type.as_deref())
+                        .unwrap_or("utf8");
+                    let classification = resolve_column_label(
+                        change.snapshot_id,
+                        &change.schema_name,
+                        &change.table_name,
+                        col_name,
+                    );
+                    let default_action =
+                        resolve_added_default(classification, logical_type, col_name);
+                    let existing_rule =
+                        existing_rule_for(&change.schema_name, &change.table_name, col_name);
+                    rows.push(DriftPreviewRow {
+                        schema_change_id: change.id,
+                        schema_name: change.schema_name.clone(),
+                        table_name: change.table_name.clone(),
+                        column_name: Some(col_name.to_owned()),
+                        type_hint: change
+                            .new_native_type
+                            .clone()
+                            .or_else(|| change.new_logical_type.clone()),
+                        change_kind: change.change_kind,
+                        classification,
+                        default_action: Some(default_action),
+                        forbidden_actions: forbidden_actions_for_column(
+                            environment,
+                            classification,
+                        ),
+                        existing_rule,
+                        editable: true,
+                    });
+                }
+                SchemaChangeKind::TableAdded => {
+                    let catalog_table =
+                        guard
+                            .catalog_tables
+                            .get(&change.snapshot_id)
+                            .and_then(|tables| {
+                                tables.iter().find(|t| {
+                                    t.schema_name == change.schema_name
+                                        && t.table_name == change.table_name
+                                })
+                            });
+                    if let Some(cat_tbl) = catalog_table
+                        && !cat_tbl.columns.is_empty()
+                    {
+                        for col in &cat_tbl.columns {
+                            let existing_rule = existing_rule_for(
+                                &change.schema_name,
+                                &change.table_name,
+                                &col.name,
+                            );
+                            let detected_label = resolve_column_label(
+                                change.snapshot_id,
+                                &change.schema_name,
+                                &change.table_name,
+                                &col.name,
+                            );
+                            let (classification, default_action) =
+                                if let Some(ref existing) = existing_rule {
+                                    (existing.classification.or(detected_label), existing.action)
+                                } else {
+                                    (
+                                        detected_label,
+                                        resolve_added_default(
+                                            detected_label,
+                                            &col.logical_type,
+                                            &col.name,
+                                        ),
+                                    )
+                                };
+                            let type_hint = if col.native_type.is_empty() {
+                                Some(col.logical_type.clone())
+                            } else {
+                                Some(col.native_type.clone())
+                            };
+                            rows.push(DriftPreviewRow {
+                                schema_change_id: change.id,
+                                schema_name: change.schema_name.clone(),
+                                table_name: change.table_name.clone(),
+                                column_name: Some(col.name.clone()),
+                                type_hint,
+                                change_kind: change.change_kind,
+                                classification,
+                                default_action: Some(default_action),
+                                forbidden_actions: forbidden_actions_for_column(
+                                    environment,
+                                    classification,
+                                ),
+                                existing_rule,
+                                editable: true,
+                            });
+                        }
+                    } else {
+                        rows.push(DriftPreviewRow {
+                            schema_change_id: change.id,
+                            schema_name: change.schema_name.clone(),
+                            table_name: change.table_name.clone(),
+                            column_name: None,
+                            type_hint: None,
+                            change_kind: change.change_kind,
+                            classification: None,
+                            default_action: None,
+                            forbidden_actions: Vec::new(),
+                            existing_rule: None,
+                            editable: false,
+                        });
+                    }
+                }
+                SchemaChangeKind::ColumnRemoved => {
+                    if let Some(col_name) = change.column_name.as_deref() {
+                        let existing_rule =
+                            existing_rule_for(&change.schema_name, &change.table_name, col_name);
+                        let classification = existing_rule
+                            .as_ref()
+                            .and_then(|r| r.classification)
+                            .or_else(|| {
+                                resolve_column_label(
+                                    change.snapshot_id,
+                                    &change.schema_name,
+                                    &change.table_name,
+                                    col_name,
+                                )
+                            });
+                        rows.push(DriftPreviewRow {
+                            schema_change_id: change.id,
+                            schema_name: change.schema_name.clone(),
+                            table_name: change.table_name.clone(),
+                            column_name: Some(col_name.to_owned()),
+                            type_hint: change
+                                .previous_native_type
+                                .clone()
+                                .or_else(|| change.previous_logical_type.clone()),
+                            change_kind: change.change_kind,
+                            classification,
+                            default_action: None,
+                            forbidden_actions: Vec::new(),
+                            existing_rule,
+                            editable: false,
+                        });
+                    }
+                }
+                SchemaChangeKind::TableRemoved => {
+                    rows.push(DriftPreviewRow {
+                        schema_change_id: change.id,
+                        schema_name: change.schema_name.clone(),
+                        table_name: change.table_name.clone(),
+                        column_name: None,
+                        type_hint: None,
+                        change_kind: change.change_kind,
+                        classification: None,
+                        default_action: None,
+                        forbidden_actions: Vec::new(),
+                        existing_rule: None,
+                        editable: false,
+                    });
+                }
+                SchemaChangeKind::TypeChanged
+                | SchemaChangeKind::NullabilityChanged
+                | SchemaChangeKind::PrimaryKeyChanged => {
+                    if let Some(col_name) = change.column_name.as_deref() {
+                        let existing_rule =
+                            existing_rule_for(&change.schema_name, &change.table_name, col_name);
+                        let classification = existing_rule
+                            .as_ref()
+                            .and_then(|r| r.classification)
+                            .or_else(|| {
+                                resolve_column_label(
+                                    change.snapshot_id,
+                                    &change.schema_name,
+                                    &change.table_name,
+                                    col_name,
+                                )
+                            });
+                        let default_action = existing_rule.as_ref().map(|r| r.action);
+                        let editable = existing_rule.is_some();
+                        rows.push(DriftPreviewRow {
+                            schema_change_id: change.id,
+                            schema_name: change.schema_name.clone(),
+                            table_name: change.table_name.clone(),
+                            column_name: Some(col_name.to_owned()),
+                            type_hint: change
+                                .new_native_type
+                                .clone()
+                                .or_else(|| change.previous_native_type.clone())
+                                .or_else(|| change.new_logical_type.clone())
+                                .or_else(|| change.previous_logical_type.clone()),
+                            change_kind: change.change_kind,
+                            classification,
+                            default_action,
+                            forbidden_actions: forbidden_actions_for_column(
+                                environment,
+                                classification,
+                            ),
+                            existing_rule,
+                            editable,
+                        });
+                    }
+                }
+            }
+        }
+
+        Ok(PreviewSchemaChangesForDraftResponse {
+            policy_id: req.policy_id,
+            policy_name,
+            environment,
+            base_version,
+            rows,
+        })
+    }
+
     async fn apply_schema_changes_to_draft(
         &self,
         actor: &AuthUser,
@@ -10350,6 +11022,7 @@ impl MetadataStore for InMemoryStore {
                             key_name: override_spec.key_name.clone(),
                             transform_params: override_spec.transform_params.clone(),
                             preset_id: None,
+                            comment: None,
                         }
                     } else if let Some(label) = catalog_label.or(suggested_label) {
                         let action = if is_sensitive_label(label) {
@@ -10365,6 +11038,7 @@ impl MetadataStore for InMemoryStore {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         }
                     } else {
                         // Deny-by-default: unclassified added columns default to explicit exclusion
@@ -10378,9 +11052,145 @@ impl MetadataStore for InMemoryStore {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         }
                     }
                 };
+
+            enum DraftTableColumns {
+                Plain(Vec<PolicyColumnRule>),
+                Indexed {
+                    columns: Vec<Option<PolicyColumnRule>>,
+                    column_index: HashMap<String, usize>,
+                    live_columns: usize,
+                },
+            }
+
+            impl DraftTableColumns {
+                fn ensure_indexed(
+                    &mut self,
+                ) -> (
+                    &mut Vec<Option<PolicyColumnRule>>,
+                    &mut HashMap<String, usize>,
+                    &mut usize,
+                ) {
+                    if let Self::Plain(cols) = self {
+                        let owned = std::mem::take(cols);
+                        let mut columns = Vec::with_capacity(owned.len());
+                        let mut column_index = HashMap::with_capacity(owned.len());
+                        for col in owned {
+                            let idx = columns.len();
+                            column_index.entry(col.column.clone()).or_insert(idx);
+                            columns.push(Some(col));
+                        }
+                        let live_columns = columns.len();
+                        *self = Self::Indexed {
+                            columns,
+                            column_index,
+                            live_columns,
+                        };
+                    }
+                    match self {
+                        Self::Indexed {
+                            columns,
+                            column_index,
+                            live_columns,
+                        } => (columns, column_index, live_columns),
+                        Self::Plain(_) => unreachable!(),
+                    }
+                }
+
+                fn into_vec(self) -> Vec<PolicyColumnRule> {
+                    match self {
+                        Self::Plain(cols) => cols,
+                        Self::Indexed { columns, .. } => columns.into_iter().flatten().collect(),
+                    }
+                }
+            }
+
+            struct IndexedDraftTable {
+                schema_name: String,
+                table_name: String,
+                mode: TableMode,
+                entity_type: Option<String>,
+                entity_key_column: Option<String>,
+                columns: DraftTableColumns,
+                rows: Vec<PolicyRowRule>,
+            }
+
+            impl IndexedDraftTable {
+                fn from_table_rule(table: PolicyTableRule) -> Self {
+                    Self {
+                        schema_name: table.schema_name,
+                        table_name: table.table_name,
+                        mode: table.mode,
+                        entity_type: table.entity_type,
+                        entity_key_column: table.entity_key_column,
+                        columns: DraftTableColumns::Plain(table.columns),
+                        rows: table.rows,
+                    }
+                }
+
+                fn upsert_column(&mut self, col_rule: PolicyColumnRule) {
+                    let (columns, column_index, live_columns) = self.columns.ensure_indexed();
+                    if let Some(&col_idx) = column_index.get(&col_rule.column) {
+                        columns[col_idx] = Some(col_rule);
+                    } else {
+                        let col_idx = columns.len();
+                        column_index.insert(col_rule.column.clone(), col_idx);
+                        columns.push(Some(col_rule));
+                        *live_columns += 1;
+                    }
+                }
+
+                fn remove_column(&mut self, col_name: &str) -> usize {
+                    let (columns, column_index, live_columns) = self.columns.ensure_indexed();
+                    if let Some(col_idx) = column_index.remove(col_name)
+                        && columns[col_idx].take().is_some()
+                    {
+                        *live_columns -= 1;
+                    }
+                    for row in &mut self.rows {
+                        row.column_overrides.remove(col_name);
+                    }
+                    *live_columns
+                }
+
+                fn get_column_mut(&mut self, col_name: &str) -> Option<&mut PolicyColumnRule> {
+                    let (columns, column_index, _) = self.columns.ensure_indexed();
+                    let &col_idx = column_index.get(col_name)?;
+                    columns[col_idx].as_mut()
+                }
+
+                fn into_table_rule(self) -> PolicyTableRule {
+                    PolicyTableRule {
+                        schema_name: self.schema_name,
+                        table_name: self.table_name,
+                        mode: self.mode,
+                        entity_type: self.entity_type,
+                        entity_key_column: self.entity_key_column,
+                        columns: self.columns.into_vec(),
+                        rows: self.rows,
+                    }
+                }
+            }
+
+            let mut indexed_tables: Vec<Option<IndexedDraftTable>> =
+                Vec::with_capacity(definition.tables.len());
+            let mut table_index: HashMap<(String, String), usize> =
+                HashMap::with_capacity(definition.tables.len());
+            for table in std::mem::take(&mut definition.tables) {
+                let idx = indexed_tables.len();
+                table_index
+                    .entry((table.schema_name.clone(), table.table_name.clone()))
+                    .or_insert(idx);
+                indexed_tables.push(Some(IndexedDraftTable::from_table_rule(table)));
+            }
+
+            let mut catalog_tables_by_snapshot: HashMap<
+                Uuid,
+                HashMap<(&str, &str), &CatalogTableDto>,
+            > = HashMap::new();
 
             for change in &changes {
                 match change.change_kind {
@@ -10403,116 +11213,130 @@ impl MetadataStore for InMemoryStore {
                             col_name,
                             logical_type,
                         );
-                        if let Some(table_rule) = definition.tables.iter_mut().find(|t| {
-                            t.schema_name == change.schema_name && t.table_name == change.table_name
-                        }) {
-                            if let Some(existing) =
-                                table_rule.columns.iter_mut().find(|c| c.column == col_name)
-                            {
-                                *existing = new_rule;
-                            } else {
-                                table_rule.columns.push(new_rule);
-                            }
+                        let table_key = (change.schema_name.clone(), change.table_name.clone());
+                        if let Some(&table_idx) = table_index.get(&table_key)
+                            && let Some(table_rule) = indexed_tables[table_idx].as_mut()
+                        {
+                            table_rule.upsert_column(new_rule);
                         } else {
-                            definition.tables.push(PolicyTableRule {
-                                schema_name: change.schema_name.clone(),
-                                table_name: change.table_name.clone(),
-                                mode: TableMode::DeIdentify,
-                                entity_type: None,
-                                entity_key_column: None,
-                                columns: vec![new_rule],
-                                rows: Vec::new(),
-                            });
+                            let idx = indexed_tables.len();
+                            table_index.insert(table_key, idx);
+                            indexed_tables.push(Some(IndexedDraftTable::from_table_rule(
+                                PolicyTableRule {
+                                    schema_name: change.schema_name.clone(),
+                                    table_name: change.table_name.clone(),
+                                    mode: TableMode::DeIdentify,
+                                    entity_type: None,
+                                    entity_key_column: None,
+                                    columns: vec![new_rule],
+                                    rows: Vec::new(),
+                                },
+                            )));
                         }
                     }
                     SchemaChangeKind::TableAdded => {
-                        let catalog_cols: Vec<(String, String)> = guard
-                            .catalog_tables
-                            .get(&change.snapshot_id)
-                            .and_then(|tables| {
-                                tables.iter().find(|t| {
-                                    t.schema_name == change.schema_name
-                                        && t.table_name == change.table_name
-                                })
-                            })
-                            .map(|t| {
-                                t.columns
-                                    .iter()
-                                    .map(|c| (c.name.clone(), c.logical_type.clone()))
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        if catalog_cols.is_empty() {
+                        let snapshot_tables = catalog_tables_by_snapshot
+                            .entry(change.snapshot_id)
+                            .or_insert_with(|| {
+                                guard
+                                    .catalog_tables
+                                    .get(&change.snapshot_id)
+                                    .map(|tables| {
+                                        let mut by_name = HashMap::with_capacity(tables.len());
+                                        for table in tables.iter() {
+                                            by_name
+                                                .entry((
+                                                    table.schema_name.as_str(),
+                                                    table.table_name.as_str(),
+                                                ))
+                                                .or_insert(table);
+                                        }
+                                        by_name
+                                    })
+                                    .unwrap_or_default()
+                            });
+                        let Some(catalog_table) = snapshot_tables
+                            .get(&(change.schema_name.as_str(), change.table_name.as_str()))
+                            .copied()
+                            .filter(|t| !t.columns.is_empty())
+                        else {
                             return Err(ServerError::Validation(format!(
                                 "table `{}.{}` from schema change `{}` has no catalog columns in snapshot `{}`",
                                 change.schema_name, change.table_name, change.id, change.snapshot_id
                             )));
-                        }
-                        let mut new_cols = Vec::with_capacity(catalog_cols.len());
-                        for (col_name, logical_type) in catalog_cols {
+                        };
+                        let mut new_cols = Vec::with_capacity(catalog_table.columns.len());
+                        for col in &catalog_table.columns {
                             new_cols.push(build_added_column_rule(
                                 change.snapshot_id,
                                 &change.schema_name,
                                 &change.table_name,
-                                &col_name,
-                                &logical_type,
+                                &col.name,
+                                &col.logical_type,
                             ));
                         }
-                        if let Some(table_rule) = definition.tables.iter_mut().find(|t| {
-                            t.schema_name == change.schema_name && t.table_name == change.table_name
-                        }) {
+                        let table_key = (change.schema_name.clone(), change.table_name.clone());
+                        if let Some(&table_idx) = table_index.get(&table_key)
+                            && let Some(table_rule) = indexed_tables[table_idx].as_mut()
+                        {
+                            let (columns, column_index, live_columns) =
+                                table_rule.columns.ensure_indexed();
                             for col_rule in new_cols {
-                                if let Some(existing) = table_rule
-                                    .columns
-                                    .iter_mut()
-                                    .find(|c| c.column == col_rule.column)
-                                {
+                                if let Some(&col_idx) = column_index.get(&col_rule.column) {
                                     let override_key = (
                                         change.schema_name.clone(),
                                         change.table_name.clone(),
                                         col_rule.column.clone(),
                                     );
                                     if overrides_by_col.contains_key(&override_key) {
-                                        *existing = col_rule;
+                                        columns[col_idx] = Some(col_rule);
                                     }
                                 } else {
-                                    table_rule.columns.push(col_rule);
+                                    let col_idx = columns.len();
+                                    column_index.insert(col_rule.column.clone(), col_idx);
+                                    columns.push(Some(col_rule));
+                                    *live_columns += 1;
                                 }
                             }
                         } else {
-                            definition.tables.push(PolicyTableRule {
-                                schema_name: change.schema_name.clone(),
-                                table_name: change.table_name.clone(),
-                                mode: TableMode::DeIdentify,
-                                entity_type: None,
-                                entity_key_column: None,
-                                columns: new_cols,
-                                rows: Vec::new(),
-                            });
+                            let idx = indexed_tables.len();
+                            table_index.insert(table_key, idx);
+                            indexed_tables.push(Some(IndexedDraftTable::from_table_rule(
+                                PolicyTableRule {
+                                    schema_name: change.schema_name.clone(),
+                                    table_name: change.table_name.clone(),
+                                    mode: TableMode::DeIdentify,
+                                    entity_type: None,
+                                    entity_key_column: None,
+                                    columns: new_cols,
+                                    rows: Vec::new(),
+                                },
+                            )));
                         }
                     }
                     SchemaChangeKind::ColumnRemoved => {
-                        if let Some(col_name) = change.column_name.as_deref()
-                            && let Some(table_idx) = definition.tables.iter().position(|t| {
-                                t.schema_name == change.schema_name
-                                    && t.table_name == change.table_name
-                            })
-                        {
-                            let table_rule = &mut definition.tables[table_idx];
-                            table_rule.columns.retain(|c| c.column != col_name);
-                            for row in &mut table_rule.rows {
-                                row.column_overrides.remove(col_name);
-                            }
-                            if table_rule.columns.is_empty() {
-                                definition.tables.remove(table_idx);
+                        if let Some(col_name) = change.column_name.as_deref() {
+                            let table_key = (change.schema_name.clone(), change.table_name.clone());
+                            if let Some(&table_idx) = table_index.get(&table_key) {
+                                let remove_table = if let Some(table_rule) =
+                                    indexed_tables[table_idx].as_mut()
+                                {
+                                    table_rule.remove_column(col_name) == 0
+                                } else {
+                                    false
+                                };
+                                if remove_table {
+                                    indexed_tables[table_idx] = None;
+                                    table_index.remove(&table_key);
+                                }
                             }
                         }
                     }
                     SchemaChangeKind::TableRemoved => {
-                        definition.tables.retain(|t| {
-                            !(t.schema_name == change.schema_name
-                                && t.table_name == change.table_name)
-                        });
+                        let table_key = (change.schema_name.clone(), change.table_name.clone());
+                        if let Some(table_idx) = table_index.remove(&table_key) {
+                            indexed_tables[table_idx] = None;
+                        }
                     }
                     SchemaChangeKind::TypeChanged
                     | SchemaChangeKind::NullabilityChanged
@@ -10523,30 +11347,37 @@ impl MetadataStore for InMemoryStore {
                                 change.table_name.clone(),
                                 col_name.to_owned(),
                             );
-                            if let Some(override_spec) = overrides_by_col.get(&key)
-                                && let Some(table_rule) = definition.tables.iter_mut().find(|t| {
-                                    t.schema_name == change.schema_name
-                                        && t.table_name == change.table_name
-                                })
-                                && let Some(existing) =
-                                    table_rule.columns.iter_mut().find(|c| c.column == col_name)
-                            {
-                                existing.action = override_spec.action;
-                                if let Some(cls) = override_spec.classification {
-                                    existing.classification = Some(cls);
-                                }
-                                if override_spec.key_name.is_some() {
-                                    existing.key_name = override_spec.key_name.clone();
-                                }
-                                if override_spec.transform_params.is_some() {
-                                    existing.transform_params =
-                                        override_spec.transform_params.clone();
+                            if let Some(override_spec) = overrides_by_col.get(&key) {
+                                let table_key =
+                                    (change.schema_name.clone(), change.table_name.clone());
+                                if let Some(&table_idx) = table_index.get(&table_key)
+                                    && let Some(table_rule) = indexed_tables[table_idx].as_mut()
+                                    && let Some(existing) = table_rule.get_column_mut(col_name)
+                                {
+                                    existing.action = override_spec.action;
+                                    if let Some(cls) = override_spec.classification {
+                                        existing.classification = Some(cls);
+                                    }
+                                    if override_spec.key_name.is_some() {
+                                        existing.key_name = override_spec.key_name.clone();
+                                    }
+                                    if override_spec.transform_params.is_some() {
+                                        existing.transform_params =
+                                            override_spec.transform_params.clone();
+                                    }
                                 }
                             }
                         }
                     }
                 }
             }
+
+            drop(catalog_tables_by_snapshot);
+            definition.tables = indexed_tables
+                .into_iter()
+                .flatten()
+                .map(IndexedDraftTable::into_table_rule)
+                .collect();
 
             match environment {
                 PolicyEnvironment::ProdAnalytics => {
@@ -10813,17 +11644,31 @@ impl MetadataStore for InMemoryStore {
                     .filter_map(|(ci, col)| (col == &column_name).then_some(ci))
                     .collect();
                 if !target_indices.is_empty() {
-                    let rows = stored.rows.expose_secret_mut();
-                    for row in rows.iter_mut().take(crate::models::MAX_PREVIEW_ROWS) {
+                    let mut updated_rows = stored.rows.expose_secret().clone();
+                    let mut changed = false;
+                    for row in updated_rows
+                        .iter_mut()
+                        .take(crate::models::MAX_PREVIEW_ROWS)
+                    {
                         for &ci in &target_indices {
                             if let Some(Some(cell)) = row.get_mut(ci) {
-                                *cell = crate::preview::mask_cached_cell_if_needed(
+                                let masked = crate::preview::mask_cached_cell_if_needed(
                                     &masker,
                                     cell,
                                     resolved_label,
                                 );
+                                if masked != *cell {
+                                    *cell = masked;
+                                    changed = true;
+                                }
                             }
                         }
+                    }
+                    if changed {
+                        *stored = Arc::new(crate::preview::StoredTableSampleRows {
+                            columns: stored.columns.clone(),
+                            rows: Sensitive::new(updated_rows),
+                        });
                     }
                 }
             }
@@ -12563,32 +13408,21 @@ impl MetadataStore for InMemoryStore {
                         for col_name in &projected_columns {
                             unmasked_access_records.push((col_name.clone(), row_count));
                         }
-                        table_rows = Some(TableCachedRows {
-                            source: PreviewSampleSource::CatalogUnmasked,
-                            columns: projected_columns,
-                            rows: Sensitive::new(Zeroizing::new(projected_rows)),
-                        });
+                        table_rows = Some(TableCachedRows::from_shared(
+                            PreviewSampleSource::CatalogUnmasked,
+                            Arc::new(crate::preview::StoredTableSampleRows {
+                                columns: projected_columns,
+                                rows: Sensitive::new(Zeroizing::new(projected_rows)),
+                            }),
+                        ));
                     }
                 } else if let Some(masked_tbl) = guard.table_masked_samples.get(&table_key)
                     && !masked_tbl.rows.expose_secret().is_empty()
                 {
-                    let mut capped: Vec<Vec<Option<String>>> = masked_tbl
-                        .rows
-                        .expose_secret()
-                        .iter()
-                        .take(MAX_PREVIEW_ROWS)
-                        .cloned()
-                        .collect();
-                    crate::preview::mask_table_rows_for_classifications(
-                        &masked_tbl.columns,
-                        &mut capped,
-                        &catalog_classifications,
-                    );
-                    table_rows = Some(TableCachedRows {
-                        source: PreviewSampleSource::CatalogMasked,
-                        columns: masked_tbl.columns.clone(),
-                        rows: Sensitive::new(Zeroizing::new(capped)),
-                    });
+                    table_rows = Some(TableCachedRows::from_shared(
+                        PreviewSampleSource::CatalogMasked,
+                        Arc::clone(masked_tbl),
+                    ));
                 }
             }
 
@@ -12848,6 +13682,167 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
+    async fn list_pipeline_tags(&self) -> Result<Vec<PipelineTag>> {
+        let guard = self.read()?;
+        let mut tags: Vec<PipelineTag> = guard.pipeline_tags.values().cloned().collect();
+        tags.sort_by(|a, b| {
+            a.name
+                .to_lowercase()
+                .cmp(&b.name.to_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(tags)
+    }
+
+    async fn create_pipeline_tag(
+        &self,
+        actor: &AuthUser,
+        req: CreatePipelineTagRequest,
+    ) -> Result<PipelineTag> {
+        let trimmed_name = validate_pipeline_tag_name(&req.name)?;
+        let normalized_lower = trimmed_name.to_lowercase();
+        let now = Timestamp::now();
+        self.audited_write(|guard| {
+            if guard
+                .pipeline_tags
+                .values()
+                .any(|existing| existing.name.to_lowercase() == normalized_lower)
+            {
+                return Err(ServerError::Conflict(format!(
+                    "pipeline tag `{trimmed_name}` already exists"
+                )));
+            }
+            let tag = PipelineTag {
+                id: Uuid::new_v4(),
+                name: trimmed_name.clone(),
+                color: req.color,
+                created_by: actor.id(),
+                created_at: now,
+            };
+            guard.pipeline_tags.insert(tag.id, tag.clone());
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline_tag.create".to_owned(),
+                resource_kind: "pipeline_tag".to_owned(),
+                resource_id: tag.id.to_string(),
+                metadata: json!({
+                    "name": tag.name,
+                    "color": tag.color.as_str(),
+                }),
+            };
+            Ok((tag, audit_event))
+        })
+        .await
+    }
+
+    async fn update_pipeline_tag(
+        &self,
+        actor: &AuthUser,
+        tag_id: Uuid,
+        req: UpdatePipelineTagRequest,
+    ) -> Result<PipelineTag> {
+        let validated_name = match req.name {
+            Some(ref name) => Some(validate_pipeline_tag_name(name)?),
+            None => None,
+        };
+        self.audited_write(|guard| {
+            let existing =
+                guard
+                    .pipeline_tags
+                    .get(&tag_id)
+                    .cloned()
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "pipeline_tag",
+                        id: tag_id.to_string(),
+                    })?;
+            let next_name = match validated_name {
+                Some(ref name) => {
+                    let normalized_lower = name.to_lowercase();
+                    if guard.pipeline_tags.values().any(|other| {
+                        other.id != tag_id && other.name.to_lowercase() == normalized_lower
+                    }) {
+                        return Err(ServerError::Conflict(format!(
+                            "pipeline tag `{name}` already exists"
+                        )));
+                    }
+                    name.clone()
+                }
+                None => existing.name.clone(),
+            };
+            let next_color = req.color.unwrap_or(existing.color);
+            let updated = PipelineTag {
+                id: existing.id,
+                name: next_name,
+                color: next_color,
+                created_by: existing.created_by,
+                created_at: existing.created_at,
+            };
+            guard.pipeline_tags.insert(tag_id, updated.clone());
+            sync_pipelines_for_tag(guard, tag_id);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline_tag.update".to_owned(),
+                resource_kind: "pipeline_tag".to_owned(),
+                resource_id: tag_id.to_string(),
+                metadata: json!({
+                    "name": updated.name,
+                    "color": updated.color.as_str(),
+                }),
+            };
+            Ok((updated, audit_event))
+        })
+        .await
+    }
+
+    async fn delete_pipeline_tag(
+        &self,
+        actor: &AuthUser,
+        tag_id: Uuid,
+    ) -> Result<DeletePipelineTagResponse> {
+        self.audited_write(|guard| {
+            let existing =
+                guard
+                    .pipeline_tags
+                    .remove(&tag_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "pipeline_tag",
+                        id: tag_id.to_string(),
+                    })?;
+            let mut affected_pipeline_ids = Vec::new();
+            for (pipeline_id, assigned) in &mut guard.pipeline_tag_assignments {
+                if assigned.remove(&tag_id) {
+                    affected_pipeline_ids.push(*pipeline_id);
+                }
+            }
+            for pipeline_id in affected_pipeline_ids {
+                if let Some(pipeline) = guard.pipelines.get_mut(&pipeline_id) {
+                    pipeline.tags.retain(|t| t.id != tag_id);
+                }
+            }
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline_tag.delete".to_owned(),
+                resource_kind: "pipeline_tag".to_owned(),
+                resource_id: tag_id.to_string(),
+                metadata: json!({
+                    "name": existing.name,
+                    "color": existing.color.as_str(),
+                }),
+            };
+            Ok((
+                DeletePipelineTagResponse {
+                    tag_id,
+                    deleted: true,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
     async fn list_pipelines(&self) -> Result<Vec<Pipeline>> {
         self.list_pipelines_filtered(PipelineListParams::default())
             .await
@@ -12860,6 +13855,7 @@ impl MetadataStore for InMemoryStore {
             .map(str::trim)
             .filter(|q| !q.is_empty())
             .map(str::to_lowercase);
+        let required_tag_ids: BTreeSet<Uuid> = params.tag_ids.into_iter().collect();
         let guard = self.read()?;
         Ok(guard
             .pipelines
@@ -12869,6 +13865,14 @@ impl MetadataStore for InMemoryStore {
                     && !p.name.to_lowercase().contains(needle)
                 {
                     return false;
+                }
+                if !required_tag_ids.is_empty() {
+                    let Some(assigned) = guard.pipeline_tag_assignments.get(&p.id) else {
+                        return false;
+                    };
+                    if !required_tag_ids.iter().all(|tid| assigned.contains(tid)) {
+                        return false;
+                    }
                 }
                 match params.schedule_status {
                     None => true,
@@ -12973,6 +13977,8 @@ impl MetadataStore for InMemoryStore {
                     req.destination_namespace_format,
                     req.destination_table_prefix,
                 )?;
+                let (assigned_tag_ids, resolved_tags) =
+                    validate_and_resolve_pipeline_tags(guard, &req.tag_ids)?;
 
                 let pipeline = Pipeline {
                     id: Uuid::new_v4(),
@@ -13010,10 +14016,16 @@ impl MetadataStore for InMemoryStore {
                     destination_namespace_format: naming.namespace_format,
                     destination_table_prefix: naming.table_prefix,
                     post_job_scripts: post_job_scripts.clone(),
+                    tags: resolved_tags,
                     created_by: actor.id(),
                     created_at: now,
                 };
                 guard.index_pipeline(&pipeline);
+                if !assigned_tag_ids.is_empty() {
+                    guard
+                        .pipeline_tag_assignments
+                        .insert(pipeline.id, assigned_tag_ids);
+                }
                 guard.pipelines.insert(pipeline.id, pipeline.clone());
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
@@ -13164,6 +14176,12 @@ impl MetadataStore for InMemoryStore {
                 true,
                 now,
             )?;
+            let next_tag_ids: Vec<Uuid> = match req.tag_ids {
+                Some(ref ids) => ids.clone(),
+                None => source.tags.iter().map(|t| t.id).collect(),
+            };
+            let (assigned_tag_ids, resolved_tags) =
+                validate_and_resolve_pipeline_tags(guard, &next_tag_ids)?;
 
             let pipeline = Pipeline {
                 id: Uuid::new_v4(),
@@ -13201,10 +14219,16 @@ impl MetadataStore for InMemoryStore {
                 destination_namespace_mode: naming.namespace_mode,
                 destination_namespace_format: naming.namespace_format,
                 destination_table_prefix: naming.table_prefix,
+                tags: resolved_tags,
                 created_by: actor.id(),
                 created_at: now,
             };
             guard.index_pipeline(&pipeline);
+            if !assigned_tag_ids.is_empty() {
+                guard
+                    .pipeline_tag_assignments
+                    .insert(pipeline.id, assigned_tag_ids);
+            }
             guard.pipelines.insert(pipeline.id, pipeline.clone());
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -13390,6 +14414,14 @@ impl MetadataStore for InMemoryStore {
                     Vec::new()
                 };
 
+                let (next_assigned_tag_ids, next_tags) = match req.tag_ids {
+                    Some(ref ids) => {
+                        let (set, tags) = validate_and_resolve_pipeline_tags(guard, ids)?;
+                        (Some(set), tags)
+                    }
+                    None => (None, existing.tags.clone()),
+                };
+
                 let cleared_to_manual = resolved_schedule.cron.is_none();
                 let clear_pending_freshness = cleared_to_manual
                     || !resolved_schedule.enabled
@@ -13450,9 +14482,17 @@ impl MetadataStore for InMemoryStore {
                     destination_namespace_format: naming.namespace_format,
                     destination_table_prefix: naming.table_prefix,
                     post_job_scripts: next_post_job_scripts,
+                    tags: next_tags,
                     created_by: existing.created_by,
                     created_at: existing.created_at,
                 };
+                if let Some(tag_set) = next_assigned_tag_ids {
+                    if tag_set.is_empty() {
+                        guard.pipeline_tag_assignments.remove(&updated.id);
+                    } else {
+                        guard.pipeline_tag_assignments.insert(updated.id, tag_set);
+                    }
+                }
                 guard.replace_pipeline(updated.clone());
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
@@ -13512,6 +14552,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             guard.pipelines.remove(&pipeline_id);
+            guard.pipeline_tag_assignments.remove(&pipeline_id);
             guard.unindex_pipeline(&existing);
             // Mirror SQL `ON DELETE SET NULL`: clear `pipeline_id` on historical runs and
             // drop the pipeline's secondary-index bucket while preserving the snapshotted
@@ -14600,6 +15641,7 @@ impl MetadataStore for InMemoryStore {
                     destination_targets: destination_targets.clone(),
                     selected_tables: selected_tables.clone(),
                     policy_tables_total: Some(policy_tables_total),
+                    clear_only: false,
                     partitions: Vec::new(),
                 };
                 guard.insert_run(run.clone());
@@ -14624,6 +15666,105 @@ impl MetadataStore for InMemoryStore {
                 };
                 Ok((run, audit_event))
 }).await
+    }
+
+    async fn clear_pipeline(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        req: ClearPipelineRequest,
+    ) -> Result<Run> {
+        self.audited_write(|guard| {
+            let (pipeline, conn_kind, pv) = {
+                let ctx = guard.resolve_pipeline_execution_context(pipeline_id)?;
+                (
+                    ctx.pipeline.clone(),
+                    ctx.connection.kind.clone(),
+                    ctx.policy_version.clone(),
+                )
+            };
+
+            if pv.state != PolicyVersionState::Approved {
+                return Err(ServerError::Validation(
+                    "cannot clear destination with an unapproved policy version".to_owned(),
+                ));
+            }
+
+            let validated_selection = validate_selected_tables(req.selected_tables, &pv)?;
+            let (selected_tables, selected_table_set) = match validated_selection {
+                Some((list, set)) => (Some(list), Some(set)),
+                None => (None, None),
+            };
+
+            let run_id = Uuid::new_v4();
+            let stage_id = format!("clear_{}", run_id.simple());
+            let planned = guard.plan_and_index_clear_partitions(
+                run_id,
+                &conn_kind,
+                &pv,
+                pipeline.retry_max_attempts,
+                selected_table_set.as_ref(),
+            )?;
+
+            let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+            let policy_tables_total = u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
+            let sink = guard.sinks.get(&pipeline.sink_id);
+            let destination_targets =
+                resolve_run_destination_targets(sink, &pipeline, &pv, selected_table_set.as_ref())?;
+            let mut run = Run {
+                id: run_id,
+                pipeline_id: Some(pipeline_id),
+                pipeline_name: Some(pipeline.name.clone()),
+                snapshot_id: None,
+                policy_version_id: pv.id,
+                status: RunStatus::Planned,
+                read_mode: planned.read_mode,
+                stage_id: Some(stage_id),
+                commit_id: None,
+                key_versions: planned.key_versions,
+                rows_in: 0,
+                rows_out: 0,
+                bytes_written: 0,
+                triggered_by: actor.id(),
+                started_at: Timestamp::now(),
+                finished_at: None,
+                partitions_total,
+                partitions_completed: 0,
+                data_committed: false,
+                post_job_results: Vec::new(),
+                destination_namespace_mode: Some(pipeline.destination_namespace_mode),
+                destination_namespace_format: pipeline.destination_namespace_format.clone(),
+                destination_table_prefix: pipeline.destination_table_prefix.clone(),
+                destination_targets: destination_targets.clone(),
+                selected_tables: selected_tables.clone(),
+                policy_tables_total: Some(policy_tables_total),
+                clear_only: true,
+                partitions: Vec::new(),
+            };
+            guard.insert_run(run.clone());
+            run.partitions = planned.partitions;
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline.clear".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: run_id.to_string(),
+                metadata: json!({
+                    "pipeline_id": pipeline_id,
+                    "policy_version_id": pv.id,
+                    "partition_count": run.partitions.len(),
+                    "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
+                    "destination_namespace_format": pipeline.destination_namespace_format,
+                    "destination_table_prefix": pipeline.destination_table_prefix,
+                    "destination_targets": destination_targets,
+                    "selected_tables": selected_tables,
+                    "policy_tables_total": policy_tables_total,
+                    "clear_only": true,
+                }),
+            };
+            Ok((run, audit_event))
+        })
+        .await
     }
 
     async fn list_runs(&self, params: RunListParams) -> Result<RunListResponse> {
@@ -15184,6 +16325,11 @@ impl MetadataStore for InMemoryStore {
                     resource: "run",
                     id: run_id.to_string(),
                 })?;
+                if run.clear_only {
+                    return Err(ServerError::Conflict(
+                        "clear-only runs skip post-job scripts".to_owned(),
+                    ));
+                }
                 if matches!(
                     run.status,
                     RunStatus::Committed | RunStatus::Aborted | RunStatus::Failed
@@ -17045,6 +18191,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         username: String,
         display_name: String,
+        email: Option<String>,
         password_hash: String,
         roles: Vec<String>,
         permission_overrides: Vec<PermissionOverride>,
@@ -17058,6 +18205,10 @@ impl MetadataStore for InMemoryStore {
                 "display_name must be non-empty".to_owned(),
             ));
         }
+        let normalized_email = match email.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => Some(validate_email_address(raw, "email")?),
+            _ => None,
+        };
         validate_unique_overrides(&permission_overrides)?;
 
         self.audited_write(|guard| {
@@ -17065,6 +18216,17 @@ impl MetadataStore for InMemoryStore {
             if guard.users.values().any(|u| u.username == trimmed_user) {
                 return Err(ServerError::Conflict(format!(
                     "username `{trimmed_user}` already exists"
+                )));
+            }
+            if let Some(ref email_addr) = normalized_email
+                && guard.users.values().any(|u| {
+                    u.email
+                        .as_deref()
+                        .is_some_and(|existing| existing.eq_ignore_ascii_case(email_addr))
+                })
+            {
+                return Err(ServerError::Conflict(format!(
+                    "email `{email_addr}` is already assigned to another user"
                 )));
             }
             let validated_roles = guard.validate_roles_exist(&roles)?;
@@ -17081,6 +18243,7 @@ impl MetadataStore for InMemoryStore {
                 id: Uuid::new_v4(),
                 username: trimmed_user.to_owned(),
                 display_name: trimmed_display.to_owned(),
+                email: normalized_email,
                 roles: validated_roles,
                 permission_overrides,
                 active: true,
@@ -17105,6 +18268,747 @@ impl MetadataStore for InMemoryStore {
                 }),
             };
             Ok((profile, audit_event))
+        })
+        .await
+    }
+
+    async fn list_user_invitations(&self) -> Result<Vec<UserInvitation>> {
+        let now = Timestamp::now();
+        let guard = self.read()?;
+        let mut out: Vec<UserInvitation> = guard
+            .user_invitations
+            .values()
+            .map(|inv| inv.to_public(now))
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(out)
+    }
+
+    async fn create_user_invitation(
+        &self,
+        actor: &AuthUser,
+        req: CreateUserInvitationRequest,
+    ) -> Result<CreatedUserInvitation> {
+        let normalized_email = validate_email_address(&req.email, "email")?;
+        let trimmed_user = req.username.trim();
+        validate_username(trimmed_user)?;
+        let trimmed_display = req.display_name.trim();
+        if trimmed_display.is_empty() {
+            return Err(ServerError::Validation(
+                "display_name must be non-empty".to_owned(),
+            ));
+        }
+        let expiry_hours = req
+            .expires_in_hours
+            .unwrap_or(DEFAULT_INVITATION_EXPIRY_HOURS);
+        if expiry_hours == 0 || expiry_hours > MAX_INVITATION_EXPIRY_HOURS {
+            return Err(ServerError::Validation(format!(
+                "expires_in_hours must be between 1 and {MAX_INVITATION_EXPIRY_HOURS}"
+            )));
+        }
+        validate_unique_overrides(&req.permission_overrides)?;
+
+        let invitation_id = Uuid::new_v4();
+        let (raw_token, token_salt, token_hash) =
+            generate_salted_token(invitation_id, INVITE_TOKEN_PREFIX, INVITE_HASH_DOMAIN)?;
+        let now = Timestamp::now();
+        let expires_at = now
+            .checked_add(SignedDuration::from_hours(i64::from(expiry_hours)))
+            .map_err(|_| {
+                ServerError::Internal("invitation expiry timestamp overflow".to_owned())
+            })?;
+
+        let invitation = self
+            .audited_write(|guard| {
+                let (_, actor_perms) =
+                    guard.actor_effective_state(actor, Permission::UsersManage)?;
+                if guard.users.values().any(|u| u.username == trimmed_user) {
+                    return Err(ServerError::Conflict(format!(
+                        "username `{trimmed_user}` already exists"
+                    )));
+                }
+                if guard.users.values().any(|u| {
+                    u.email
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(&normalized_email))
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "email `{normalized_email}` is already assigned to an existing user"
+                    )));
+                }
+                if guard.user_invitations.values().any(|inv| {
+                    inv.effective_status(now) == InvitationStatus::Pending
+                        && (inv.username == trimmed_user
+                            || inv.email.eq_ignore_ascii_case(&normalized_email))
+                }) {
+                    return Err(ServerError::Conflict(
+                        "a pending invitation already exists for this username or email".to_owned(),
+                    ));
+                }
+
+                let validated_roles = guard.validate_roles_exist(&req.roles)?;
+                let granted_perms = guard.effective_permissions_for(
+                    &validated_roles,
+                    &req.permission_overrides,
+                    None,
+                );
+                let delegable_perms = delegable_permissions_for(&actor_perms);
+                require_permission_subset(
+                    &delegable_perms,
+                    &granted_perms,
+                    "privilege escalation blocked: cannot invite with permissions you do not hold",
+                )?;
+
+                let high_risk = granted_perms.iter().any(|p| p.is_high_risk());
+                let stored = StoredUserInvitation {
+                    id: invitation_id,
+                    email: normalized_email.clone(),
+                    username: trimmed_user.to_owned(),
+                    display_name: trimmed_display.to_owned(),
+                    roles: validated_roles,
+                    permission_overrides: req.permission_overrides.clone(),
+                    token_salt,
+                    token_hash,
+                    delivery_status: InvitationDeliveryStatus::ManualLink,
+                    delivery_error: None,
+                    invited_by_user_id: actor.id(),
+                    invited_by_username: actor.profile.username.clone(),
+                    created_at: now,
+                    expires_at,
+                    last_sent_at: None,
+                    redeemed_at: None,
+                    revoked_at: None,
+                };
+                let public_inv = stored.to_public(now);
+                guard.user_invitations.insert(invitation_id, stored);
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "user.invitation.create".to_owned(),
+                    resource_kind: "user_invitation".to_owned(),
+                    resource_id: invitation_id.to_string(),
+                    metadata: json!({
+                        "username": public_inv.username,
+                        "roles": public_inv.roles,
+                        "override_count": public_inv.permission_overrides.len(),
+                        "expires_in_hours": expiry_hours,
+                        "high_risk": high_risk,
+                    }),
+                };
+                Ok((public_inv, audit_event))
+            })
+            .await?;
+
+        Ok(CreatedUserInvitation {
+            invitation,
+            raw_token,
+        })
+    }
+
+    async fn record_user_invitation_delivery(
+        &self,
+        invitation_id: Uuid,
+        delivery_status: InvitationDeliveryStatus,
+        delivery_error: Option<String>,
+        sent_at: Option<Timestamp>,
+    ) -> Result<UserInvitation> {
+        let now = Timestamp::now();
+        let mut guard = self.write()?;
+        let stored =
+            guard
+                .user_invitations
+                .get_mut(&invitation_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "user_invitation",
+                    id: invitation_id.to_string(),
+                })?;
+        stored.delivery_status = delivery_status;
+        stored.delivery_error = delivery_error.map(|e| sanitize_error_detail(&e));
+        if let Some(ts) = sent_at {
+            stored.last_sent_at = Some(ts);
+        }
+        Ok(stored.to_public(now))
+    }
+
+    async fn resend_user_invitation(
+        &self,
+        actor: &AuthUser,
+        invitation_id: Uuid,
+    ) -> Result<CreatedUserInvitation> {
+        let (raw_token, token_salt, token_hash) =
+            generate_salted_token(invitation_id, INVITE_TOKEN_PREFIX, INVITE_HASH_DOMAIN)?;
+        let now = Timestamp::now();
+        let expires_at = now
+            .checked_add(SignedDuration::from_hours(i64::from(
+                DEFAULT_INVITATION_EXPIRY_HOURS,
+            )))
+            .map_err(|_| {
+                ServerError::Internal("invitation expiry timestamp overflow".to_owned())
+            })?;
+
+        let invitation = self
+            .audited_write(|guard| {
+                let (_, actor_perms) = guard.actor_effective_state(actor, Permission::UsersManage)?;
+                let existing = guard
+                    .user_invitations
+                    .get(&invitation_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "user_invitation",
+                        id: invitation_id.to_string(),
+                    })?;
+                if existing.redeemed_at.is_some() {
+                    return Err(ServerError::Conflict(
+                        "invitation has already been redeemed".to_owned(),
+                    ));
+                }
+                if existing.revoked_at.is_some() {
+                    return Err(ServerError::Conflict(
+                        "revoked invitations cannot be resent; create a new invitation".to_owned(),
+                    ));
+                }
+                let roles = existing.roles.clone();
+                let overrides = existing.permission_overrides.clone();
+                let username = existing.username.clone();
+                let granted_perms = guard.effective_permissions_for(&roles, &overrides, None);
+                let delegable_perms = delegable_permissions_for(&actor_perms);
+                require_permission_subset(
+                    &delegable_perms,
+                    &granted_perms,
+                    "privilege escalation blocked: cannot resend invitation with permissions you do not hold",
+                )?;
+
+                if guard.users.values().any(|u| u.username == username) {
+                    return Err(ServerError::Conflict(format!(
+                        "username `{username}` already exists"
+                    )));
+                }
+
+                let inv_mut = guard
+                    .user_invitations
+                    .get_mut(&invitation_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "user_invitation",
+                        id: invitation_id.to_string(),
+                    })?;
+                inv_mut.token_salt = token_salt;
+                inv_mut.token_hash = token_hash;
+                inv_mut.expires_at = expires_at;
+                inv_mut.delivery_status = InvitationDeliveryStatus::ManualLink;
+                inv_mut.delivery_error = None;
+                let public_inv = inv_mut.to_public(now);
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "user.invitation.resend".to_owned(),
+                    resource_kind: "user_invitation".to_owned(),
+                    resource_id: invitation_id.to_string(),
+                    metadata: json!({
+                        "username": public_inv.username,
+                        "roles": public_inv.roles,
+                    }),
+                };
+                Ok((public_inv, audit_event))
+            })
+            .await?;
+
+        Ok(CreatedUserInvitation {
+            invitation,
+            raw_token,
+        })
+    }
+
+    async fn revoke_user_invitation(
+        &self,
+        actor: &AuthUser,
+        invitation_id: Uuid,
+    ) -> Result<UserInvitation> {
+        let now = Timestamp::now();
+        self.audited_write(|guard| {
+            let (_, _actor_perms) = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let inv =
+                guard
+                    .user_invitations
+                    .get_mut(&invitation_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "user_invitation",
+                        id: invitation_id.to_string(),
+                    })?;
+            if inv.redeemed_at.is_some() {
+                return Err(ServerError::Conflict(
+                    "invitation has already been redeemed and cannot be revoked".to_owned(),
+                ));
+            }
+            if inv.revoked_at.is_none() {
+                inv.revoked_at = Some(now);
+            }
+            let public_inv = inv.to_public(now);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "user.invitation.revoke".to_owned(),
+                resource_kind: "user_invitation".to_owned(),
+                resource_id: invitation_id.to_string(),
+                metadata: json!({
+                    "username": public_inv.username,
+                }),
+            };
+            Ok((public_inv, audit_event))
+        })
+        .await
+    }
+
+    async fn validate_user_invitation(
+        &self,
+        raw_token: &str,
+    ) -> Result<ValidateInvitationResponse> {
+        let now = Timestamp::now();
+        let Some(invitation_id) = parse_salted_token_id(raw_token, INVITE_TOKEN_PREFIX) else {
+            return Err(ServerError::NotFound {
+                resource: "user_invitation",
+                id: "invalid".to_owned(),
+            });
+        };
+        let guard = self.read()?;
+        let Some(inv) = guard.user_invitations.get(&invitation_id) else {
+            return Err(ServerError::NotFound {
+                resource: "user_invitation",
+                id: "invalid".to_owned(),
+            });
+        };
+        if !verify_salted_token(
+            INVITE_HASH_DOMAIN,
+            &inv.token_salt,
+            &inv.token_hash,
+            raw_token,
+        ) {
+            return Err(ServerError::NotFound {
+                resource: "user_invitation",
+                id: "invalid".to_owned(),
+            });
+        }
+        match inv.effective_status(now) {
+            InvitationStatus::Pending => Ok(ValidateInvitationResponse {
+                valid: true,
+                invitation_id: inv.id,
+                email: inv.email.clone(),
+                username: inv.username.clone(),
+                display_name: inv.display_name.clone(),
+                roles: inv.roles.clone(),
+                expires_at: inv.expires_at,
+                invited_by_username: inv.invited_by_username.clone(),
+            }),
+            InvitationStatus::Redeemed => Err(ServerError::Conflict(
+                "this invitation link has already been used; sign in with your password instead"
+                    .to_owned(),
+            )),
+            InvitationStatus::Revoked => Err(ServerError::Conflict(
+                "this invitation was revoked by an administrator; request a new invitation"
+                    .to_owned(),
+            )),
+            InvitationStatus::Expired => Err(ServerError::Conflict(
+                "this invitation link has expired; ask an administrator to resend it".to_owned(),
+            )),
+        }
+    }
+
+    async fn accept_user_invitation(
+        &self,
+        raw_token: &str,
+        password_hash: String,
+        pqc_transport: &str,
+        device: &str,
+    ) -> Result<LoginResponse> {
+        let now = Timestamp::now();
+        let Some(invitation_id) = parse_salted_token_id(raw_token, INVITE_TOKEN_PREFIX) else {
+            return Err(ServerError::NotFound {
+                resource: "user_invitation",
+                id: "invalid".to_owned(),
+            });
+        };
+
+        let profile = self
+            .audited_write(|guard| {
+                let (username, display_name, email, roles, overrides) = {
+                    let Some(inv) = guard.user_invitations.get(&invitation_id) else {
+                        return Err(ServerError::NotFound {
+                            resource: "user_invitation",
+                            id: "invalid".to_owned(),
+                        });
+                    };
+                    if !verify_salted_token(
+                        INVITE_HASH_DOMAIN,
+                        &inv.token_salt,
+                        &inv.token_hash,
+                        raw_token,
+                    ) {
+                        return Err(ServerError::NotFound {
+                            resource: "user_invitation",
+                            id: "invalid".to_owned(),
+                        });
+                    }
+                    match inv.effective_status(now) {
+                        InvitationStatus::Pending => {}
+                        InvitationStatus::Redeemed => {
+                            return Err(ServerError::Conflict(
+                                "this invitation link has already been used".to_owned(),
+                            ));
+                        }
+                        InvitationStatus::Revoked => {
+                            return Err(ServerError::Conflict(
+                                "this invitation was revoked by an administrator".to_owned(),
+                            ));
+                        }
+                        InvitationStatus::Expired => {
+                            return Err(ServerError::Conflict(
+                                "this invitation link has expired".to_owned(),
+                            ));
+                        }
+                    }
+                    (
+                        inv.username.clone(),
+                        inv.display_name.clone(),
+                        inv.email.clone(),
+                        inv.roles.clone(),
+                        inv.permission_overrides.clone(),
+                    )
+                };
+
+                if guard.users.values().any(|u| u.username == username) {
+                    return Err(ServerError::Conflict(format!(
+                        "username `{username}` already exists"
+                    )));
+                }
+                if guard.users.values().any(|u| {
+                    u.email
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(&email))
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "email `{email}` is already assigned to an existing user"
+                    )));
+                }
+                let validated_roles = guard.validate_roles_exist(&roles)?;
+                let user_id = Uuid::new_v4();
+                let stored = StoredUser {
+                    id: user_id,
+                    username: username.clone(),
+                    display_name,
+                    email: Some(email),
+                    roles: validated_roles,
+                    permission_overrides: overrides,
+                    active: true,
+                    created_at: now,
+                    password_hash: secret_string(password_hash),
+                };
+                let profile = guard.user_profile(&stored);
+                let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
+                guard.users.insert(user_id, stored);
+
+                if let Some(inv_mut) = guard.user_invitations.get_mut(&invitation_id) {
+                    inv_mut.redeemed_at = Some(now);
+                }
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(user_id),
+                    actor_role: profile
+                        .roles
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "viewer".to_owned()),
+                    action: "user.invitation.redeem".to_owned(),
+                    resource_kind: "user_invitation".to_owned(),
+                    resource_id: invitation_id.to_string(),
+                    metadata: json!({
+                        "user_id": user_id,
+                        "username": profile.username,
+                        "roles": profile.roles,
+                        "transport_crypto": pqc_transport,
+                        "high_risk": high_risk,
+                    }),
+                };
+                Ok((profile, audit_event))
+            })
+            .await?;
+
+        let expires_at = now
+            .checked_add(SignedDuration::from_hours(8))
+            .map_err(|_| ServerError::Internal("session expiry timestamp overflow".to_owned()))?;
+        let token = self
+            .mint_pqc_session_token_with_metadata(
+                profile.id,
+                "invite-activation",
+                expires_at,
+                SessionClientMetadata {
+                    user_agent: Some(device.to_owned()),
+                    client_ip: None,
+                },
+            )
+            .await?;
+
+        Ok(LoginResponse {
+            access_token: token.expose_secret().as_str().to_owned(),
+            token_type: "Bearer".to_owned(),
+            expires_at,
+            pqc_transport: pqc_transport.to_owned(),
+            token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
+            user: profile,
+        })
+    }
+
+    async fn create_password_reset_for_identifier(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<CreatedPasswordReset>> {
+        let trimmed = identifier.trim();
+        if trimmed.is_empty() {
+            return Err(ServerError::Validation(
+                "email or username must be non-empty".to_owned(),
+            ));
+        }
+        let reset_id = Uuid::new_v4();
+        let (raw_token, token_salt, token_hash) =
+            generate_salted_token(reset_id, RESET_TOKEN_PREFIX, RESET_HASH_DOMAIN)?;
+        let now = Timestamp::now();
+        let expires_at = now
+            .checked_add(SignedDuration::from_secs(PASSWORD_RESET_EXPIRY_SECS))
+            .map_err(|_| ServerError::Internal("reset expiry timestamp overflow".to_owned()))?;
+
+        let matched = self
+            .audited_write_optional(|guard| {
+                let candidate = guard.users.values().find(|u| {
+                    u.active
+                        && (u.username == trimmed
+                            || u.email
+                                .as_deref()
+                                .is_some_and(|e| e.eq_ignore_ascii_case(trimmed)))
+                });
+                let Some(user) = candidate else {
+                    return Ok((None, None));
+                };
+                let Some(email) = user.email.clone() else {
+                    return Ok((None, None));
+                };
+                let user_id = user.id;
+                let username = user.username.clone();
+                let display_name = user.display_name.clone();
+                let actor_role = user
+                    .roles
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "viewer".to_owned());
+
+                for existing in guard.password_resets.values_mut() {
+                    if existing.user_id == user_id
+                        && existing.redeemed_at.is_none()
+                        && existing.revoked_at.is_none()
+                    {
+                        existing.revoked_at = Some(now);
+                    }
+                }
+
+                guard.password_resets.insert(
+                    reset_id,
+                    StoredPasswordReset {
+                        id: reset_id,
+                        user_id,
+                        token_salt,
+                        token_hash,
+                        expires_at,
+                        redeemed_at: None,
+                        revoked_at: None,
+                    },
+                );
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(user_id),
+                    actor_role,
+                    action: "auth.password_reset.request".to_owned(),
+                    resource_kind: "user".to_owned(),
+                    resource_id: user_id.to_string(),
+                    metadata: json!({
+                        "reset_id": reset_id,
+                        "username": username,
+                    }),
+                };
+                Ok((Some((email, username, display_name)), Some(audit_event)))
+            })
+            .await?;
+
+        Ok(
+            matched.map(|(email, username, display_name)| CreatedPasswordReset {
+                reset_id,
+                email,
+                username,
+                display_name,
+                raw_token,
+            }),
+        )
+    }
+
+    async fn validate_password_reset(
+        &self,
+        raw_token: &str,
+    ) -> Result<ValidatePasswordResetResponse> {
+        let now = Timestamp::now();
+        let Some(reset_id) = parse_salted_token_id(raw_token, RESET_TOKEN_PREFIX) else {
+            return Err(ServerError::NotFound {
+                resource: "password_reset",
+                id: "invalid".to_owned(),
+            });
+        };
+        let guard = self.read()?;
+        let Some(reset) = guard.password_resets.get(&reset_id) else {
+            return Err(ServerError::NotFound {
+                resource: "password_reset",
+                id: "invalid".to_owned(),
+            });
+        };
+        if !verify_salted_token(
+            RESET_HASH_DOMAIN,
+            &reset.token_salt,
+            &reset.token_hash,
+            raw_token,
+        ) {
+            return Err(ServerError::NotFound {
+                resource: "password_reset",
+                id: "invalid".to_owned(),
+            });
+        }
+        if reset.redeemed_at.is_some() {
+            return Err(ServerError::Conflict(
+                "this password reset link has already been used".to_owned(),
+            ));
+        }
+        if reset.revoked_at.is_some() {
+            return Err(ServerError::Conflict(
+                "this password reset link is no longer valid; request a new reset email".to_owned(),
+            ));
+        }
+        if reset.expires_at <= now {
+            return Err(ServerError::Conflict(
+                "this password reset link has expired; request a new reset email".to_owned(),
+            ));
+        }
+        let Some(user) = guard.users.get(&reset.user_id) else {
+            return Err(ServerError::NotFound {
+                resource: "user",
+                id: reset.user_id.to_string(),
+            });
+        };
+        if !user.active {
+            return Err(ServerError::Conflict(
+                "this account is deactivated; contact an administrator".to_owned(),
+            ));
+        }
+        Ok(ValidatePasswordResetResponse {
+            valid: true,
+            reset_id: reset.id,
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            expires_at: reset.expires_at,
+        })
+    }
+
+    async fn confirm_password_reset(
+        &self,
+        raw_token: &str,
+        password_hash: String,
+        pqc_transport: &str,
+    ) -> Result<ConfirmPasswordResetResponse> {
+        let now = Timestamp::now();
+        let Some(reset_id) = parse_salted_token_id(raw_token, RESET_TOKEN_PREFIX) else {
+            return Err(ServerError::NotFound {
+                resource: "password_reset",
+                id: "invalid".to_owned(),
+            });
+        };
+
+        self.audited_write(|guard| {
+            let user_id = {
+                let Some(reset) = guard.password_resets.get(&reset_id) else {
+                    return Err(ServerError::NotFound {
+                        resource: "password_reset",
+                        id: "invalid".to_owned(),
+                    });
+                };
+                if !verify_salted_token(
+                    RESET_HASH_DOMAIN,
+                    &reset.token_salt,
+                    &reset.token_hash,
+                    raw_token,
+                ) {
+                    return Err(ServerError::NotFound {
+                        resource: "password_reset",
+                        id: "invalid".to_owned(),
+                    });
+                }
+                if reset.redeemed_at.is_some() {
+                    return Err(ServerError::Conflict(
+                        "this password reset link has already been used".to_owned(),
+                    ));
+                }
+                if reset.revoked_at.is_some() {
+                    return Err(ServerError::Conflict(
+                        "this password reset link is no longer valid".to_owned(),
+                    ));
+                }
+                if reset.expires_at <= now {
+                    return Err(ServerError::Conflict(
+                        "this password reset link has expired".to_owned(),
+                    ));
+                }
+                reset.user_id
+            };
+
+            let (username, actor_role) = {
+                let user = guard.users.get_mut(&user_id).ok_or(ServerError::NotFound {
+                    resource: "user",
+                    id: user_id.to_string(),
+                })?;
+                if !user.active {
+                    return Err(ServerError::Conflict(
+                        "this account is deactivated; contact an administrator".to_owned(),
+                    ));
+                }
+                user.password_hash = secret_string(password_hash);
+                (
+                    user.username.clone(),
+                    user.roles
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "viewer".to_owned()),
+                )
+            };
+
+            if let Some(reset_mut) = guard.password_resets.get_mut(&reset_id) {
+                reset_mut.redeemed_at = Some(now);
+            }
+            let revoked = guard.revoke_user_tokens_locked(user_id, true);
+            let revoked_sessions = revoked
+                .revoked_sessions
+                .saturating_add(revoked.revoked_api_tokens);
+
+            let response = ConfirmPasswordResetResponse {
+                reset: true,
+                username: username.clone(),
+                revoked_sessions,
+            };
+            let audit_event = AuditEvent {
+                actor_id: Some(user_id),
+                actor_role,
+                action: "auth.password_reset.confirm".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "reset_id": reset_id,
+                    "username": username,
+                    "revoked_sessions": revoked_sessions,
+                    "transport_crypto": pqc_transport,
+                }),
+            };
+            Ok((response, audit_event))
         })
         .await
     }
@@ -17229,9 +19133,31 @@ impl MetadataStore for InMemoryStore {
                     || touches_approver_permissions(&prev_perms)
                     || touches_approver_permissions(&next_perms);
 
+                let normalized_email = match req.email.as_deref().map(str::trim) {
+                    Some("") => Some(None),
+                    Some(raw) => {
+                        let valid = validate_email_address(raw, "email")?;
+                        if guard.users.values().any(|u| {
+                            u.id != user_id
+                                && u.email
+                                    .as_deref()
+                                    .is_some_and(|existing| existing.eq_ignore_ascii_case(&valid))
+                        }) {
+                            return Err(ServerError::Conflict(format!(
+                                "email `{valid}` is already assigned to another user"
+                            )));
+                        }
+                        Some(Some(valid))
+                    }
+                    None => None,
+                };
+
                 if let Some(u) = guard.users.get_mut(&user_id) {
                     if let Some(dn) = req.display_name {
                         u.display_name = dn.trim().to_owned();
+                    }
+                    if let Some(next_email) = normalized_email {
+                        u.email = next_email;
                     }
                     u.active = next_active;
                     u.roles = next_roles;
@@ -18334,6 +20260,53 @@ impl MetadataStore for InMemoryStore {
         })
         .await
     }
+
+    async fn validate_smtp_secret_binding(
+        &self,
+        actor: &AuthUser,
+        host: &str,
+        port: u16,
+        secret_id: Option<Uuid>,
+    ) -> Result<()> {
+        let guard = self.read()?;
+        let existing_secret_id = if guard.smtp_settings.configured {
+            guard.smtp_settings.secret_id
+        } else {
+            None
+        };
+        let endpoint_changed = !guard.smtp_settings.configured
+            || guard.smtp_settings.host.as_deref() != Some(host)
+            || guard.smtp_settings.port != Some(port);
+        validate_smtp_secret_reference(
+            &guard,
+            actor,
+            secret_id,
+            existing_secret_id,
+            endpoint_changed,
+        )
+    }
+
+    async fn validate_notification_channel_secret_binding(
+        &self,
+        actor: &AuthUser,
+        channel_id: Option<Uuid>,
+        kind: NotificationChannelKind,
+        url: &str,
+        secret_id: Option<Uuid>,
+    ) -> Result<()> {
+        let guard = self.read()?;
+        let existing = channel_id.and_then(|id| guard.notification_channels.get(&id));
+        let existing_secret_id = existing.and_then(|c| c.secret_id);
+        let url_changed = existing.is_none_or(|c| c.url != url);
+        validate_notification_secret_reference(
+            &guard,
+            actor,
+            kind,
+            secret_id,
+            existing_secret_id,
+            url_changed,
+        )
+    }
 }
 
 /// Scoped approver permissions that an active full administrator holding both `users:manage`
@@ -19102,6 +21075,7 @@ mod tests {
                                     key_name: Some("tok-key".to_owned()),
                                     transform_params: None,
                                     preset_id: None,
+                                    comment: None,
                                 },
                                 PolicyColumnRule {
                                     column: "status".to_owned(),
@@ -19111,6 +21085,7 @@ mod tests {
                                     key_name: None,
                                     transform_params: None,
                                     preset_id: None,
+                                    comment: None,
                                 },
                             ],
                             rows: vec![],
@@ -19160,6 +21135,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -20732,6 +22708,7 @@ mod tests {
                 stale_admin.id(),
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: None,
                     roles: Some(vec![Role::Viewer.as_str().to_owned()]),
                     permission_overrides: None,
@@ -20890,6 +22867,7 @@ mod tests {
                                 key_name: None,
                                 transform_params: None,
                                 preset_id: None,
+                                comment: None,
                             }],
                             rows: vec![],
                         }],
@@ -20937,6 +22915,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -21014,6 +22993,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -21078,6 +23058,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: vec![],
                 })
@@ -21597,6 +23578,7 @@ mod tests {
                     &admin,
                     format!("bench-user-{i}"),
                     format!("Bench User {i}"),
+                    None,
                     "$argon2id$synthetic-placeholder".to_owned(),
                     vec![custom_role.name.clone()],
                     vec![],
@@ -22164,6 +24146,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -22183,6 +24166,7 @@ mod tests {
                 key_name: None,
                 transform_params: None,
                 preset_id: None,
+                comment: None,
             })
             .collect();
         let (op, pipeline) = setup_lineage_test_pipeline(
@@ -22374,6 +24358,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         },
                         PolicyColumnRule {
                             column: "raw_notes".to_owned(),
@@ -22383,6 +24368,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         },
                         PolicyColumnRule {
                             column: "id".to_owned(),
@@ -22392,6 +24378,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         },
                     ],
                     rows: vec![],
@@ -22410,6 +24397,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: vec![],
                 },
@@ -22594,6 +24582,7 @@ mod tests {
                 key_name: None,
                 transform_params: None,
                 preset_id: None,
+                comment: None,
             }],
             rows: vec![],
         }]
@@ -23331,6 +25320,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
             }
             assert!(guard.partitions.len() >= 10_244);
@@ -23744,6 +25734,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             }],
@@ -24303,6 +26294,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
         };
 
         store
@@ -24675,6 +26667,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
             }
             assert!(
@@ -24870,6 +26863,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
                 expected_newest_first.push(hist_run_id);
             }
@@ -24962,6 +26956,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
                 expected_all_newest_first.push(run_id);
                 if pipe_id == pipeline.id {
@@ -25106,6 +27101,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
             }
         }
@@ -26539,6 +28535,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -26986,6 +28983,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -27179,6 +29177,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -28895,6 +30894,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -28904,6 +30904,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: Vec::new(),
@@ -29925,6 +31926,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -30319,6 +32321,7 @@ mod tests {
                         key_name: Some("sample-mask-key".to_owned()),
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: vec![],
                 }],
@@ -30410,6 +32413,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: vec![],
             }],
@@ -30743,6 +32747,7 @@ mod tests {
                         key_name: key_opt.map(str::to_owned),
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
@@ -30752,6 +32757,7 @@ mod tests {
                         key_name: key_opt.map(str::to_owned),
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: Vec::new(),
@@ -31044,6 +33050,7 @@ mod tests {
                                         key_name: Some(secret_names[key_idx].clone()),
                                         transform_params: None,
                                         preset_id: None,
+                                        comment: None,
                                     }
                                 })
                                 .collect();
@@ -31219,6 +33226,7 @@ mod tests {
                             key_name: Some((*kn).to_owned()),
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         })
                         .collect(),
                     rows: Vec::new(),
@@ -31560,6 +33568,7 @@ mod tests {
                                         key_name: Some(referenced_keys[key_idx].name.clone()),
                                         transform_params: None,
                                         preset_id: None,
+                                        comment: None,
                                     }
                                 })
                                 .collect();
@@ -31763,6 +33772,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: vec![],
             }],
@@ -31939,6 +33949,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: vec![],
             }],
@@ -33799,6 +35810,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
         };
 
         // Insert active Planned run on (pipe_a, pv_a, t1).
@@ -34291,6 +36303,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
         };
 
         // Seed terminal runs with even smaller UUIDs to confirm they are ignored.
@@ -34413,6 +36426,7 @@ mod tests {
                 approver.id,
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: None,
                     roles: None,
                     permission_overrides: Some(vec![PermissionOverride {
@@ -34434,6 +36448,7 @@ mod tests {
                 approver.id,
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: None,
                     roles: None,
                     permission_overrides: Some(Vec::new()),
@@ -34455,6 +36470,7 @@ mod tests {
                 approver.id,
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: Some(false),
                     roles: None,
                     permission_overrides: None,
@@ -34481,6 +36497,7 @@ mod tests {
                 viewer.id,
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: None,
                     roles: None,
                     permission_overrides: Some(vec![PermissionOverride {
@@ -34841,6 +36858,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -34880,6 +36898,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: None,
                 },
             )
             .await
@@ -34969,6 +36988,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: None,
                 },
             )
             .await;
@@ -35182,6 +37202,7 @@ mod tests {
                             timeout_secs: 60,
                             on_failure: PostJobFailurePolicy::FailRun,
                         }],
+                        tag_ids: Vec::new(),
                     },
                 )
                 .await
@@ -35220,6 +37241,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     post_job_scripts: Vec::new(),
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -35657,6 +37679,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     })
                     .collect(),
                 rows: Vec::new(),
@@ -35753,6 +37776,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: Vec::new(),
                 },
@@ -35771,6 +37795,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: Vec::new(),
                 },
@@ -36132,6 +38157,7 @@ mod tests {
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,
+                        tag_ids: Vec::new(),
                     },
                 )
                 .await
@@ -36255,6 +38281,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -36517,6 +38544,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -36544,6 +38572,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -36883,6 +38912,7 @@ mod tests {
                                     key_name: None,
                                     transform_params: None,
                                     preset_id: None,
+                                    comment: None,
                                 })
                                 .collect(),
                             rows: Vec::new(),
@@ -37048,6 +39078,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
                 })
@@ -37121,6 +39152,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
                 })
@@ -37293,6 +39325,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             }],
@@ -37704,6 +39737,7 @@ mod tests {
                                 key_name: None,
                                 transform_params: None,
                                 preset_id: None,
+                                comment: None,
                             },
                             PolicyColumnRule {
                                 column: "raw_note".to_owned(),
@@ -37713,6 +39747,7 @@ mod tests {
                                 key_name: None,
                                 transform_params: None,
                                 preset_id: None,
+                                comment: None,
                             },
                         ],
                         rows: Vec::new(),
@@ -37771,6 +39806,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
             key_versions: BTreeMap::new(),
             read_mode: PlannedReadMode::Streaming,
         };
@@ -38024,6 +40060,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
             partitions: Vec::new(),
         };
 
@@ -38307,6 +40344,7 @@ mod tests {
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
+                clear_only: false,
                 partitions: Vec::new(),
             });
             guard.partitions.insert(
@@ -38443,6 +40481,7 @@ mod tests {
                         timeout_secs: 30,
                         on_failure: PostJobFailurePolicy::FailRun,
                     }],
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -38781,6 +40820,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     post_job_scripts: Vec::new(),
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -38974,6 +41014,7 @@ mod tests {
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
+                clear_only: false,
                 partitions: Vec::new(),
             });
             guard.partitions.insert(
@@ -39041,6 +41082,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                     partitions: Vec::new(),
                 });
             }
@@ -39633,6 +41675,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
         }
     }
 
@@ -40167,6 +42210,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: Vec::new(),
                 },
             )
             .await
@@ -40227,6 +42271,7 @@ mod tests {
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
+                    tag_ids: None,
                 },
             )
             .await
@@ -40831,6 +42876,7 @@ mod tests {
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
+            clear_only: false,
         };
 
         {
@@ -41252,6 +43298,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
             }
         }
@@ -41409,6 +43456,7 @@ mod tests {
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
+                    clear_only: false,
                 });
             }
 
@@ -41615,13 +43663,13 @@ mod tests {
             let mut guard = store.write().expect("write store");
             guard.table_masked_samples.insert(
                 (snap.id, "dbo.patients".to_owned()),
-                StoredTableSampleRows {
+                Arc::new(crate::preview::StoredTableSampleRows {
                     columns: vec!["id".to_owned(), "custom_note".to_owned()],
                     rows: Sensitive::new(Zeroizing::new(vec![vec![
                         Some("1001".to_owned()),
                         Some("SYNTH-PHI-001".to_owned()),
                     ]])),
-                },
+                }),
             );
         }
 
@@ -41646,6 +43694,368 @@ mod tests {
         let row0 = &stored.rows.expose_secret()[0];
         assert_eq!(row0[0].as_deref(), Some("1001"));
         assert_eq!(row0[1].as_deref(), Some("<redacted:13 chars>"));
+    }
+
+    #[tokio::test]
+    async fn complete_discovery_job_bounds_oversized_cells_and_table_samples() {
+        use crate::models::{CatalogColumnDto, ReportedTableSampleRows};
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "bounds_admin", vec![Role::Admin]).await;
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "conn-bounds".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "bounds.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+
+        let job = store
+            .enqueue_discovery_job(&admin, conn.id)
+            .await
+            .expect("enqueue discovery job");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "worker-bounds".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease discovery job")
+            .expect("leased job");
+        assert_eq!(leased.job.id, job.id);
+
+        let cols: Vec<String> = (0..32).map(|c| format!("col_{c:02}")).collect();
+        let huge_cell = format!(
+            "prefix-{}",
+            "🧪".repeat(crate::models::MAX_SAMPLE_CELL_BYTES * 2)
+        );
+        let oversized_rows: Vec<Vec<Option<String>>> = (0..(crate::models::MAX_PREVIEW_ROWS + 5))
+            .map(|_| vec![Some(huge_cell.clone()); 32])
+            .collect();
+
+        let completed = store
+            .complete_discovery_job(
+                &admin,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "worker-bounds".to_owned(),
+                    snapshot_key: "snap-bounds".to_owned(),
+                    database_name: Some("bounds_db".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![CatalogTableDto {
+                        id: Uuid::new_v4(),
+                        schema_name: "dbo".to_owned(),
+                        table_name: "WideTable".to_owned(),
+                        columns: cols
+                            .iter()
+                            .enumerate()
+                            .map(|(i, name)| CatalogColumnDto {
+                                id: Uuid::new_v4(),
+                                name: name.clone(),
+                                ordinal: i as u32,
+                                logical_type: "utf8".to_owned(),
+                                nullable: true,
+                                native_type: "nvarchar(max)".to_owned(),
+                                is_primary_key: i == 0,
+                                unsupported_reason: None,
+                                classification_label: None,
+                                description: None,
+                            })
+                            .collect(),
+                        primary_key: vec!["col_00".to_owned()],
+                        foreign_keys: Vec::new(),
+                        estimated_rows: Some(30),
+                        estimated_bytes: None,
+                        description: None,
+                    }],
+                    suggestions: Vec::new(),
+                    table_samples: vec![ReportedTableSampleRows {
+                        table_ref: "dbo.WideTable".to_owned(),
+                        columns: cols.clone(),
+                        masked_rows: oversized_rows,
+                    }],
+                },
+            )
+            .await
+            .expect("complete discovery job");
+
+        let snap_id = completed.snapshot.id;
+        let stored = {
+            let guard = store.read().expect("read lock");
+            Arc::clone(
+                guard
+                    .table_masked_samples
+                    .get(&(snap_id, "dbo.WideTable".to_owned()))
+                    .expect("stored table samples"),
+            )
+        };
+        let stored_rows = stored.rows.expose_secret();
+        assert!(!stored_rows.is_empty());
+        assert!(stored_rows.len() < crate::models::MAX_PREVIEW_ROWS);
+        for row in stored_rows.iter() {
+            for cell in row.iter().flatten() {
+                assert!(cell.len() <= crate::models::MAX_SAMPLE_CELL_BYTES);
+            }
+        }
+        let serialized_len = serde_json::to_vec(&ReportedTableSampleRows {
+            table_ref: "dbo.WideTable".to_owned(),
+            columns: stored.columns.clone(),
+            masked_rows: stored_rows.to_vec(),
+        })
+        .expect("serialize stored")
+        .len();
+        assert!(serialized_len <= crate::models::MAX_TABLE_SAMPLE_BYTES);
+    }
+
+    #[tokio::test]
+    async fn load_policy_preview_context_shares_stored_table_sample_arc_and_audits_unmask() {
+        use crate::models::{CatalogColumnDto, PolicyPreviewRequest, PreviewSampleSource};
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "arc_admin", vec![Role::Admin, Role::DataSteward]).await;
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "conn-arc-preview".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "arc.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "sink-arc-preview".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({"warehouse_root": "/tmp/warehouse"}),
+                    object_store_url: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "policy-arc-preview".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                    description: String::new(),
+                },
+            )
+            .await
+            .expect("create policy");
+
+        let cols = vec![
+            "patient_id".to_owned(),
+            "ssn".to_owned(),
+            "state".to_owned(),
+        ];
+        let snap = store
+            .register_snapshot(
+                conn.id,
+                "snap-arc".to_owned(),
+                Some("arc_db".to_owned()),
+                None,
+                vec![CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "dbo".to_owned(),
+                    table_name: "Patients".to_owned(),
+                    columns: cols
+                        .iter()
+                        .enumerate()
+                        .map(|(i, name)| CatalogColumnDto {
+                            id: Uuid::new_v4(),
+                            name: name.clone(),
+                            ordinal: i as u32,
+                            logical_type: "utf8".to_owned(),
+                            nullable: true,
+                            native_type: "nvarchar(64)".to_owned(),
+                            is_primary_key: i == 0,
+                            unsupported_reason: None,
+                            classification_label: None,
+                            description: None,
+                        })
+                        .collect(),
+                    primary_key: vec!["patient_id".to_owned()],
+                    foreign_keys: Vec::new(),
+                    estimated_rows: Some(3),
+                    estimated_bytes: None,
+                    description: None,
+                }],
+            )
+            .await
+            .expect("register snapshot");
+
+        let masked_rows = vec![
+            vec![
+                Some("1001".to_owned()),
+                Some("***-**-1111".to_owned()),
+                Some("CA".to_owned()),
+            ],
+            vec![
+                Some("1002".to_owned()),
+                Some("***-**-2222".to_owned()),
+                Some("NY".to_owned()),
+            ],
+        ];
+        let unmasked_rows = vec![
+            vec![
+                Some("1001".to_owned()),
+                Some("900-01-1111".to_owned()),
+                Some("CA".to_owned()),
+            ],
+            vec![
+                Some("1002".to_owned()),
+                Some("900-02-2222".to_owned()),
+                Some("NY".to_owned()),
+            ],
+        ];
+        store
+            .register_table_samples(
+                snap.id,
+                "dbo.Patients".to_owned(),
+                cols.clone(),
+                masked_rows,
+                Some(Sensitive::new(Zeroizing::new(unmasked_rows))),
+            )
+            .await
+            .expect("register table samples");
+
+        let (stored_masked, stored_unmasked) = {
+            let guard = store.read().expect("read lock");
+            (
+                Arc::clone(
+                    guard
+                        .table_masked_samples
+                        .get(&(snap.id, "dbo.Patients".to_owned()))
+                        .expect("masked stored"),
+                ),
+                Arc::clone(
+                    guard
+                        .table_unmasked_samples
+                        .get(&(snap.id, "dbo.Patients".to_owned()))
+                        .expect("unmasked stored"),
+                ),
+            )
+        };
+
+        let masked_req = PolicyPreviewRequest {
+            snapshot_id: Some(snap.id),
+            table_rule: PolicyTableRule {
+                mode: TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                    },
+                    PolicyColumnRule {
+                        column: "ssn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Redact,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: Some("state = 'CA'".to_owned()),
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let masked_ctx = store
+            .load_policy_preview_context(&admin, policy.id, &masked_req)
+            .await
+            .expect("load masked preview context");
+        let masked_cached = masked_ctx.table_rows.as_ref().expect("masked table_rows");
+        assert_eq!(masked_cached.source, PreviewSampleSource::CatalogMasked);
+        assert!(
+            Arc::ptr_eq(&masked_cached.data, &stored_masked),
+            "load_policy_preview_context must share stored masked Arc without cloning rows"
+        );
+        assert!(masked_ctx.audit_entry_id.is_none());
+
+        let mut unmasked_req = masked_req;
+        unmasked_req.use_unmasked = true;
+        unmasked_req.reason =
+            Some("Verify redaction preview on synthetic patient fixture".to_owned());
+
+        let mut unmask_profile = admin.profile.clone();
+        unmask_profile.permissions.push(Permission::SamplesUnmask);
+        let unmask_actor = AuthUser::interactive(unmask_profile);
+
+        let unmasked_ctx = store
+            .load_policy_preview_context(&unmask_actor, policy.id, &unmasked_req)
+            .await
+            .expect("load unmasked preview context");
+        let unmasked_cached = unmasked_ctx
+            .table_rows
+            .as_ref()
+            .expect("unmasked table_rows");
+        assert_eq!(unmasked_cached.source, PreviewSampleSource::CatalogUnmasked);
+        assert_eq!(
+            unmasked_cached.columns(),
+            &[
+                "patient_id".to_owned(),
+                "ssn".to_owned(),
+                "state".to_owned()
+            ],
+            "unmasked preview must project strictly to all accessed columns (including row_filter)"
+        );
+        let _ = stored_unmasked;
+        let audit_id = unmasked_ctx
+            .audit_entry_id
+            .expect("unmasked preview must record audit entry");
+
+        let audit_page = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit");
+        let audit_entry = audit_page
+            .entries
+            .iter()
+            .find(|e| e.id == audit_id)
+            .expect("unmask audit entry present");
+        assert_eq!(audit_entry.action, "sample.preview_unmasked");
+        assert_eq!(
+            audit_entry.metadata["columns"],
+            json!(["patient_id", "ssn", "state"])
+        );
+        assert_eq!(audit_entry.metadata["sample_count"], json!(6));
     }
 
     #[tokio::test]

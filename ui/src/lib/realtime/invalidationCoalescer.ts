@@ -185,6 +185,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'pipeline_auto_disabled':
       return [
         opTarget(['pipelines']),
+        ...(event.resource_kind === 'pipeline_tag' ? [opTarget(['pipeline-tags'])] : []),
         opTarget(['connections'], { exact: true }),
         opTarget(['sinks']),
         auditTarget(),
