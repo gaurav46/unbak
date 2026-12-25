@@ -95,6 +95,7 @@ export type RegexCaptureGroupParam = Schemas['RegexCaptureGroupParam'];
 export type RegexRuleParam = Schemas['RegexRuleParam'];
 export type FakeKind = Schemas['FakeKind'];
 export type GeneralizeMode = Schemas['GeneralizeMode'];
+export type NoiseMode = Schemas['NoiseMode'];
 export type LogicalTypeParam = Schemas['LogicalTypeParam'];
 export type TransformParams = Schemas['TransformParams'];
 export type TransformPresetRecord = Schemas['TransformPresetRecord'];

@@ -13,7 +13,9 @@ use uuid::Uuid;
 pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
-pub use unbak_policy::{FakeKind, GeneralizeMode, NoMatchFallback, ParseErrorFallback};
+pub use unbak_policy::{
+    FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode, ParseErrorFallback,
+};
 use unbak_types::LogicalType;
 
 /// Granular control-plane permissions evaluated deny-by-default (ADR 0006 & ADR 0012).
@@ -2297,6 +2299,10 @@ pub enum ColumnAction {
     CharacterScramble,
     /// Ordered regular expression masking with per-capture-group leaf sub-generators.
     RegexMask,
+    /// Numeric perturbation (`additive` or `multiplicative`) with optional bounds and keyed consistency.
+    Noise,
+    /// Fixed typed constant literal replacement with optional null preservation.
+    Constant,
 }
 
 impl ColumnAction {
@@ -2316,6 +2322,8 @@ impl ColumnAction {
             Self::XmlMask => "xml_mask",
             Self::CharacterScramble => "character_scramble",
             Self::RegexMask => "regex_mask",
+            Self::Noise => "noise",
+            Self::Constant => "constant",
         }
     }
 }
@@ -2462,6 +2470,8 @@ pub struct RegexRuleParam {
 /// - `json_mask` / `xml_mask`: `path_rules`, `on_parse_error`
 /// - `character_scramble`: `preserve_case`, `consistent`
 /// - `regex_mask`: `regex_rules`, `replace_all`, `on_no_match`
+/// - `noise`: `noise_mode`, `scale`, `min`, `max`, `consistent`, `preserve_nulls`
+/// - `constant`: `value`, `preserve_nulls`
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct TransformParams {
@@ -2514,6 +2524,24 @@ pub struct TransformParams {
     /// Fallback behavior when no ordered rule in `regex_rules` matches a non-null cell (default: `null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_no_match: Option<NoMatchFallback>,
+    /// Perturbation mode for `noise` (`additive` or `multiplicative`, default: `additive`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_mode: Option<NoiseMode>,
+    /// Strictly positive perturbation magnitude (`> 0.0`) for `noise`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<FiniteF64>,
+    /// Optional lower clamp bound for `noise`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min: Option<FiniteF64>,
+    /// Optional upper clamp bound for `noise`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<FiniteF64>,
+    /// Fixed typed literal value for `constant`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    /// Preserve existing `NULL` values (`true`, default) or overwrite/perturb them (`false`) for `noise` and `constant`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_nulls: Option<bool>,
 }
 
 impl TransformParams {
@@ -2536,6 +2564,12 @@ impl TransformParams {
             && self.regex_rules.is_none()
             && self.replace_all.is_none()
             && self.on_no_match.is_none()
+            && self.noise_mode.is_none()
+            && self.scale.is_none()
+            && self.min.is_none()
+            && self.max.is_none()
+            && self.value.is_none()
+            && self.preserve_nulls.is_none()
     }
 }
 

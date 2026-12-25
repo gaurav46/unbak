@@ -5,6 +5,7 @@
 #![warn(clippy::pedantic)]
 
 pub mod compiler;
+pub mod constant_literal;
 pub mod error;
 pub mod model;
 pub mod path;
@@ -17,12 +18,14 @@ pub use compiler::{
     CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
     MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, PolicyCompiler,
 };
+pub use constant_literal::{ParsedConstant, parse_constant_literal};
 pub use error::{PolicyError, Result};
 pub use model::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CycleBreakEdge, EntityBinding, EntityType,
-    EnvironmentTag, FakeKind, GeneralizeMode, LookupTableMode, MAX_LINK_GROUP_LEN, NoMatchFallback,
-    ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule,
-    SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey, validate_link_group,
+    EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, LookupTableMode, MAX_LINK_GROUP_LEN,
+    NoMatchFallback, NoiseMode, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState,
+    RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
+    VirtualForeignKey, validate_link_group,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,

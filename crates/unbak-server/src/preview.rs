@@ -8,23 +8,25 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Float32Array, Float64Array, Int8Array, Int16Array,
-    Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray, UInt8Array,
+    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
+    Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch, StringArray,
+    TimestampMicrosecondArray, UInt8Array,
 };
 use arrow_schema::{DataType, Field, Schema};
 use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
     DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY, SemiStructuredFormat, cast_array,
-    character_scramble_array, civil_from_days, date_shift_array, days_from_civil,
-    fake_array_with_link_group, generalize_array, mask_semi_structured_array, null_array,
-    redact_array, regex_mask_array, tokenize_array,
+    character_scramble_array, civil_from_days, constant_array, date_shift_array, days_from_civil,
+    fake_array_with_link_group, generalize_array, mask_semi_structured_array, noise_array,
+    null_array, redact_array, regex_mask_array, tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
-    ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag, FakeKind, GeneralizeMode,
-    NoMatchFallback, ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState,
-    RegexMaskRule, RowPredicate, RowRule, TablePolicy,
+    ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag, FakeKind, FiniteF64,
+    GeneralizeMode, NoMatchFallback, NoiseMode, ParseErrorFallback, ParsedConstant, PathMaskRule,
+    PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
+    parse_constant_literal,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
@@ -1355,7 +1357,9 @@ fn effective_key_name_for_parts(
 ) -> (Option<String>, bool) {
     let keyed = match action {
         ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => true,
-        ColumnAction::CharacterScramble => params.and_then(|p| p.consistent).unwrap_or(false),
+        ColumnAction::CharacterScramble | ColumnAction::Noise => {
+            params.and_then(|p| p.consistent).unwrap_or(false)
+        }
         _ => false,
     };
     if keyed {
@@ -1522,6 +1526,30 @@ fn to_policy_scalar_rule(
                 key_ref: consistent.then_some(key_ref),
             }
         }
+        ColumnAction::Noise => {
+            let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            let mode = params.and_then(|p| p.noise_mode).unwrap_or_default();
+            let default_scale = match mode {
+                NoiseMode::Additive => FiniteF64::new(1.0).unwrap_or_else(|| unreachable!()),
+                NoiseMode::Multiplicative => FiniteF64::new(0.05).unwrap_or_else(|| unreachable!()),
+            };
+            ColumnRule::Noise {
+                mode,
+                scale: params.and_then(|p| p.scale).unwrap_or(default_scale),
+                min: params.and_then(|p| p.min),
+                max: params.and_then(|p| p.max),
+                consistent,
+                key_ref: consistent.then_some(key_ref),
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+            }
+        }
+        ColumnAction::Constant => ColumnRule::Constant {
+            value: params
+                .and_then(|p| p.value.as_deref())
+                .unwrap_or("")
+                .to_owned(),
+            preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+        },
         ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask => {
             ColumnRule::Null
         }
@@ -2272,6 +2300,10 @@ fn apply_preview_transform_with_entity_keys(
                     ColumnRule::CharacterScramble {
                         key_ref: Some(key_ref),
                         ..
+                    }
+                    | ColumnRule::Noise {
+                        key_ref: Some(key_ref),
+                        ..
                     } => Some(key_ref.as_str()),
                     _ => None,
                 };
@@ -2372,6 +2404,10 @@ fn apply_preview_transform_with_entity_keys(
                         ColumnRule::CharacterScramble {
                             key_ref: Some(key_ref),
                             ..
+                        }
+                        | ColumnRule::Noise {
+                            key_ref: Some(key_ref),
+                            ..
                         } => Some(key_ref.as_str()),
                         _ => None,
                     };
@@ -2423,7 +2459,79 @@ fn apply_preview_transform_with_entity_keys(
                 }
             }
         }
+        ColumnRule::Noise {
+            mode,
+            scale,
+            min,
+            max,
+            consistent: _,
+            key_ref,
+            preserve_nulls,
+        } => {
+            let key = match key_ref.as_deref() {
+                Some(kr) => Some(derive_ephemeral_preview_key(
+                    policy_id, table_ref, column, kr,
+                )?),
+                None => None,
+            };
+            let arr = build_typed_array_best_effort(inputs, logical_type);
+            match noise_array(
+                column,
+                arr.as_ref(),
+                *mode,
+                *scale,
+                *min,
+                *max,
+                *preserve_nulls,
+                entity_type,
+                key.as_ref(),
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview noise failed: {err}"));
+                    Ok(inputs
+                        .iter()
+                        .map(|input| PreviewSamplePair {
+                            input: input.clone(),
+                            output: None,
+                        })
+                        .collect())
+                }
+            }
+        }
+        ColumnRule::Constant {
+            value,
+            preserve_nulls,
+        } => {
+            let arr = build_typed_array_best_effort(inputs, logical_type);
+            match constant_array(column, arr.as_ref(), logical_type, value, *preserve_nulls) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview constant failed: {err}"));
+                    Ok(inputs
+                        .iter()
+                        .map(|input| PreviewSamplePair {
+                            input: input.clone(),
+                            output: None,
+                        })
+                        .collect())
+                }
+            }
+        }
     }
+}
+
+fn format_decimal128(unscaled: i128, scale: i8) -> String {
+    if scale <= 0 {
+        return unscaled.to_string();
+    }
+    let scale_u = usize::try_from(scale).unwrap_or(0);
+    let sign = if unscaled < 0 { "-" } else { "" };
+    let abs = unscaled.unsigned_abs();
+    let divisor = 10_u128.pow(u32::try_from(scale_u).unwrap_or(0));
+    let int_part = abs / divisor;
+    let frac_part = abs % divisor;
+    format!("{sign}{int_part}.{frac_part:0>scale_u$}")
 }
 
 fn preview_entity_keys(inputs: &[String]) -> Vec<Option<Sensitive<String>>> {
@@ -2524,6 +2632,23 @@ fn build_typed_array_best_effort(inputs: &[String], logical_type: &LogicalType) 
                 .filter_map(|s| s.parse::<f32>().ok())
                 .collect();
             Arc::new(Float32Array::from(vals))
+        }
+        LogicalType::Decimal { precision, scale } => {
+            let parsed: Option<Vec<i128>> = inputs
+                .iter()
+                .map(|s| match parse_constant_literal(logical_type, s) {
+                    Ok(ParsedConstant::Decimal128 { value, .. }) => Some(value),
+                    _ => None,
+                })
+                .collect();
+            if let Some(vals) = parsed
+                && let Ok(arr) =
+                    Decimal128Array::from(vals).with_precision_and_scale(*precision, *scale)
+            {
+                Arc::new(arr)
+            } else {
+                Arc::new(StringArray::from(inputs.to_vec()))
+            }
         }
         LogicalType::Date32
         | LogicalType::TimestampMicrosecond
@@ -2673,6 +2798,10 @@ fn format_array_value(array: &dyn Array, index: usize) -> Option<String> {
             .as_any()
             .downcast_ref::<Float64Array>()
             .map(|a| format!("{:.2}", a.value(index))),
+        DataType::Decimal128(_, scale) => array
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .map(|a| format_decimal128(a.value(index), *scale)),
         DataType::Date32 => array.as_any().downcast_ref::<Date32Array>().map(|a| {
             let (y, m, d) = civil_from_days(a.value(index));
             format!("{y:04}-{m:02}-{d:02}")
@@ -5347,6 +5476,154 @@ mod tests {
                     col.samples
                 );
             }
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn preview_executes_noise_and_constant_rules_including_decimal() {
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        ctx.catalog_columns.insert(
+            "billing_amount".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 10,
+                name: "billing_amount".to_owned(),
+                native_type: "decimal(10,2)".to_owned(),
+                logical_type: "decimal(10,2)".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+        );
+        ctx.catalog_columns.insert(
+            "status_code".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 11,
+                name: "status_code".to_owned(),
+                native_type: "nvarchar(32)".to_owned(),
+                logical_type: "utf8".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("public".to_owned()),
+                description: None,
+            },
+        );
+        ctx.column_samples.insert(
+            "billing_amount".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::CatalogMasked,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "1240.50".to_owned(),
+                    "89.00".to_owned(),
+                    "5000.00".to_owned(),
+                ])),
+            },
+        );
+        ctx.column_samples.insert(
+            "status_code".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::CatalogMasked,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "PENDING".to_owned(),
+                    "CLOSED".to_owned(),
+                    "HOLD".to_owned(),
+                ])),
+            },
+        );
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "billing_amount".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Noise,
+                        entity_type: None,
+                        key_name: Some("patient-mrn-key".to_owned()),
+                        transform_params: Some(crate::models::TransformParams {
+                            noise_mode: Some(unbak_policy::NoiseMode::Multiplicative),
+                            scale: Some(unbak_policy::FiniteF64::new(0.05).unwrap()),
+                            min: Some(unbak_policy::FiniteF64::new(0.0).unwrap()),
+                            max: Some(unbak_policy::FiniteF64::new(50_000.0).unwrap()),
+                            consistent: Some(true),
+                            preserve_nulls: Some(true),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                    },
+                    PolicyColumnRule {
+                        column: "status_code".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Constant,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: Some(crate::models::TransformParams {
+                            value: Some("ACTIVE".to_owned()),
+                            preserve_nulls: Some(true),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("noise + constant preview succeeds");
+        assert_eq!(resp.columns.len(), 2);
+
+        let amount_col = &resp.columns[0];
+        assert!(
+            amount_col.warnings.is_empty(),
+            "amount column warnings: {:?}",
+            amount_col.warnings
+        );
+        assert_eq!(amount_col.samples.len(), 3);
+        for pair in &amount_col.samples {
+            let input_val: f64 = pair.input.parse().expect("numeric input");
+            let out_str = pair.output.as_deref().expect("non-null noise output");
+            let out_val: f64 = out_str.parse().expect("numeric decimal output");
+            assert!(
+                (0.0..=50_000.0).contains(&out_val),
+                "out of bounds: {out_val}"
+            );
+            assert!(
+                (out_val - input_val).abs() <= input_val * 0.05 + 0.02,
+                "perturbation too large: input={input_val} output={out_val}"
+            );
+        }
+
+        // Deterministic keyed noise produces identical output on repeated preview.
+        let resp2 = execute_policy_preview(&req, &ctx).expect("second preview succeeds");
+        assert_eq!(resp.columns[0].samples, resp2.columns[0].samples);
+
+        let status_col = &resp.columns[1];
+        assert!(
+            status_col.warnings.is_empty(),
+            "status column warnings: {:?}",
+            status_col.warnings
+        );
+        assert_eq!(status_col.samples.len(), 3);
+        for pair in &status_col.samples {
+            assert_eq!(pair.output.as_deref(), Some("ACTIVE"));
         }
     }
 }

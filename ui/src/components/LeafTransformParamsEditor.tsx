@@ -11,6 +11,7 @@ import type {
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
+  NoiseMode,
   SecretRef,
   TransformParams,
 } from '../api/types';
@@ -31,6 +32,13 @@ function parseIntegerDraft(raw: string): number | null {
   if (!/^-?\d+$/.test(trimmed)) return null;
   const parsed = Number.parseInt(trimmed, 10);
   return Number.isNaN(parsed) ? null : parsed;
+}
+
+function parseFiniteNumberDraft(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 function generalizeModeKey(mode: GeneralizeMode | null | undefined): GeneralizeModeKey {
@@ -174,6 +182,9 @@ export function LeafTransformParamsEditor({
   const [precisionDraft, setPrecisionDraft] = useState<NumericDraft | null>(null);
   const [scaleDraft, setScaleDraft] = useState<NumericDraft | null>(null);
   const [fixedLenDraft, setFixedLenDraft] = useState<NumericDraft | null>(null);
+  const [noiseScaleDraft, setNoiseScaleDraft] = useState<NumericDraft | null>(null);
+  const [noiseMinDraft, setNoiseMinDraft] = useState<NumericDraft | null>(null);
+  const [noiseMaxDraft, setNoiseMaxDraft] = useState<NumericDraft | null>(null);
 
   const gModeKey = generalizeModeKey(params?.mode);
   const cTypeKey = castTypeKey(params?.target_type);
@@ -222,6 +233,24 @@ export function LeafTransformParamsEditor({
     fixedLenDraft && fixedLenDraft.source === fullDraftSourceKey
       ? fixedLenDraft.value
       : String(currentFixedLen);
+  const displayedNoiseScale =
+    noiseScaleDraft && noiseScaleDraft.source === fullDraftSourceKey
+      ? noiseScaleDraft.value
+      : params?.scale !== undefined && params?.scale !== null
+        ? String(params.scale)
+        : '';
+  const displayedNoiseMin =
+    noiseMinDraft && noiseMinDraft.source === fullDraftSourceKey
+      ? noiseMinDraft.value
+      : params?.min !== undefined && params?.min !== null
+        ? String(params.min)
+        : '';
+  const displayedNoiseMax =
+    noiseMaxDraft && noiseMaxDraft.source === fullDraftSourceKey
+      ? noiseMaxDraft.value
+      : params?.max !== undefined && params?.max !== null
+        ? String(params.max)
+        : '';
 
   useEffect(() => {
     if (!flushRef) return;
@@ -323,12 +352,46 @@ export function LeafTransformParamsEditor({
         }
       }
 
+      if (action === 'noise') {
+        if (noiseScaleDraft && noiseScaleDraft.source === fullDraftSourceKey) {
+          const parsed = parseFiniteNumberDraft(noiseScaleDraft.value);
+          if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
+            nextParams = { ...nextParams, scale: parsed };
+          }
+        }
+        if (noiseMinDraft && noiseMinDraft.source === fullDraftSourceKey) {
+          const trimmed = noiseMinDraft.value.trim();
+          if (!trimmed) {
+            nextParams = { ...nextParams, min: undefined };
+          } else {
+            const parsed = parseFiniteNumberDraft(trimmed);
+            if (parsed !== null && parsed !== params?.min) {
+              nextParams = { ...nextParams, min: parsed };
+            }
+          }
+        }
+        if (noiseMaxDraft && noiseMaxDraft.source === fullDraftSourceKey) {
+          const trimmed = noiseMaxDraft.value.trim();
+          if (!trimmed) {
+            nextParams = { ...nextParams, max: undefined };
+          } else {
+            const parsed = parseFiniteNumberDraft(trimmed);
+            if (parsed !== null && parsed !== params?.max) {
+              nextParams = { ...nextParams, max: parsed };
+            }
+          }
+        }
+      }
+
       setKeepLastDraft(null);
       setMaxDaysDraft(null);
       setBucketWidthDraft(null);
       setPrecisionDraft(null);
       setScaleDraft(null);
       setFixedLenDraft(null);
+      setNoiseScaleDraft(null);
+      setNoiseMinDraft(null);
+      setNoiseMaxDraft(null);
 
       return nextParams;
     };
@@ -353,6 +416,9 @@ export function LeafTransformParamsEditor({
     precisionDraft,
     scaleDraft,
     fixedLenDraft,
+    noiseScaleDraft,
+    noiseMinDraft,
+    noiseMaxDraft,
   ]);
 
   const inputClass = compact
@@ -902,6 +968,312 @@ export function LeafTransformParamsEditor({
           <span className="text-xs text-slate-700 leading-snug">
             {compact ? 'Consistent' : 'Consistent (deterministic keyed scramble)'}
           </span>
+        </label>
+      </div>
+    );
+  }
+
+  if (action === 'noise') {
+    const noiseMode: NoiseMode = params?.noise_mode ?? 'additive';
+    const consistent = Boolean(params?.consistent);
+    const preserveNulls = params?.preserve_nulls !== false;
+    const boundsError =
+      params?.min !== undefined &&
+      params?.min !== null &&
+      params?.max !== undefined &&
+      params?.max !== null &&
+      params.min > params.max
+        ? 'Min bound cannot exceed max bound.'
+        : null;
+    const scaleHint =
+      noiseMode === 'multiplicative'
+        ? 'Maximum relative perturbation (e.g. 0.05 for ±5%)'
+        : 'Maximum absolute perturbation';
+
+    const scaleInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        type="number"
+        step="any"
+        min={0}
+        placeholder={noiseMode === 'multiplicative' ? '0.05' : '10'}
+        value={displayedNoiseScale}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setNoiseScaleDraft({ source: fullDraftSourceKey, value: raw });
+          const parsed = parseFiniteNumberDraft(raw);
+          if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
+            onChange({
+              ...params,
+              noise_mode: noiseMode,
+              scale: parsed,
+            });
+          }
+        }}
+        onBlur={() => {
+          const parsed = parseFiniteNumberDraft(displayedNoiseScale);
+          setNoiseScaleDraft(null);
+          if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
+            onChange({
+              ...params,
+              noise_mode: noiseMode,
+              scale: parsed,
+            });
+          }
+        }}
+        className={inputClass}
+      />
+    );
+
+    const minInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        type="number"
+        step="any"
+        placeholder="None"
+        value={displayedNoiseMin}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setNoiseMinDraft({ source: fullDraftSourceKey, value: raw });
+          const trimmed = raw.trim();
+          if (!trimmed) {
+            if (params?.min !== undefined && params?.min !== null) {
+              onChange({ ...params, min: undefined });
+            }
+            return;
+          }
+          const parsed = parseFiniteNumberDraft(trimmed);
+          if (parsed !== null && parsed !== params?.min) {
+            onChange({ ...params, min: parsed });
+          }
+        }}
+        onBlur={() => {
+          const trimmed = displayedNoiseMin.trim();
+          setNoiseMinDraft(null);
+          if (!trimmed) {
+            if (params?.min !== undefined && params?.min !== null) {
+              onChange({ ...params, min: undefined });
+            }
+            return;
+          }
+          const parsed = parseFiniteNumberDraft(trimmed);
+          if (parsed !== null && parsed !== params?.min) {
+            onChange({ ...params, min: parsed });
+          }
+        }}
+        className={inputClass}
+      />
+    );
+
+    const maxInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        type="number"
+        step="any"
+        placeholder="None"
+        value={displayedNoiseMax}
+        onChange={(e) => {
+          const raw = e.target.value;
+          setNoiseMaxDraft({ source: fullDraftSourceKey, value: raw });
+          const trimmed = raw.trim();
+          if (!trimmed) {
+            if (params?.max !== undefined && params?.max !== null) {
+              onChange({ ...params, max: undefined });
+            }
+            return;
+          }
+          const parsed = parseFiniteNumberDraft(trimmed);
+          if (parsed !== null && parsed !== params?.max) {
+            onChange({ ...params, max: parsed });
+          }
+        }}
+        onBlur={() => {
+          const trimmed = displayedNoiseMax.trim();
+          setNoiseMaxDraft(null);
+          if (!trimmed) {
+            if (params?.max !== undefined && params?.max !== null) {
+              onChange({ ...params, max: undefined });
+            }
+            return;
+          }
+          const parsed = parseFiniteNumberDraft(trimmed);
+          if (parsed !== null && parsed !== params?.max) {
+            onChange({ ...params, max: parsed });
+          }
+        }}
+        className={inputClass}
+      />
+    );
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        <div className="space-y-1.5">
+          <span className={labelClass}>Noise Mode</span>
+          <div
+            role="radiogroup"
+            aria-label="Noise Mode"
+            className="grid grid-cols-2 gap-1 rounded-lg bg-slate-100 p-1"
+          >
+            {(['additive', 'multiplicative'] as const).map((modeOption) => {
+              const active = noiseMode === modeOption;
+              return (
+                <button
+                  key={modeOption}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  disabled={!editable}
+                  onClick={() =>
+                    onChange({
+                      ...params,
+                      noise_mode: modeOption,
+                    })
+                  }
+                  className={
+                    active
+                      ? 'rounded-md bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 shadow-xs transition-colors'
+                      : 'rounded-md px-2.5 py-1.5 text-xs font-medium text-slate-600 transition-colors hover:text-slate-900 disabled:opacity-50'
+                  }
+                >
+                  {modeOption === 'additive' ? 'Additive' : 'Multiplicative'}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {compact ? (
+          <label className={labelClass}>
+            Scale
+            {scaleInput()}
+          </label>
+        ) : (
+          <FormField label="Scale" hint={scaleHint} className="space-y-1">
+            {(controlProps) => scaleInput(controlProps)}
+          </FormField>
+        )}
+
+        <div className="space-y-1">
+          <div className="grid grid-cols-2 gap-2">
+            <label className={labelClass}>
+              Min bound
+              {minInput()}
+            </label>
+            <label className={labelClass}>
+              Max bound
+              {maxInput()}
+            </label>
+          </div>
+          {boundsError && (
+            <p role="alert" className="text-[11px] text-rose-600">
+              {boundsError}
+            </p>
+          )}
+        </div>
+
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={consistent}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                consistent: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">
+            {compact ? 'Consistent (keyed)' : 'Consistent output (keyed)'}
+          </span>
+        </label>
+
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={preserveNulls}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                preserve_nulls: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">Preserve NULL values</span>
+        </label>
+      </div>
+    );
+  }
+
+  if (action === 'constant') {
+    const preserveNulls = params?.preserve_nulls !== false;
+    const valueInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
+      <TextInput
+        {...extraProps}
+        disabled={!editable}
+        value={params?.value ?? ''}
+        onChange={(e) =>
+          onChange({
+            ...params,
+            value: e.target.value,
+          })
+        }
+        placeholder="e.g. ACTIVE, 0, true, 2024-01-01"
+        className={`${inputClass} font-mono`}
+      />
+    );
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {compact ? (
+          <label className={labelClass}>
+            Constant value
+            {valueInput()}
+          </label>
+        ) : (
+          <FormField
+            label="Constant value"
+            hint="Parsed as the column's logical type (e.g. ACTIVE, 0, true, 2024-01-01)"
+            className="space-y-1"
+          >
+            {(controlProps) => valueInput(controlProps)}
+          </FormField>
+        )}
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={preserveNulls}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                preserve_nulls: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">Preserve NULL values</span>
         </label>
       </div>
     );

@@ -4,6 +4,7 @@ import type {
   FakeKind,
   GeneralizeMode,
   LogicalTypeParam,
+  NoiseMode,
   NoMatchFallback,
   ParseErrorFallback,
   PathRuleParam,
@@ -22,6 +23,7 @@ import {
   FAKE_KINDS,
   LEAF_COLUMN_ACTIONS,
   NO_MATCH_FALLBACKS,
+  NOISE_MODES,
   PARSE_ERROR_FALLBACKS,
   SIMPLE_CAST_TYPES,
   validateLinkGroupName,
@@ -41,6 +43,8 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'xml_mask',
   'character_scramble',
   'regex_mask',
+  'noise',
+  'constant',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
@@ -73,6 +77,7 @@ const SIMPLE_CAST_TYPE_SET: ReadonlySet<string> = new Set(SIMPLE_CAST_TYPES);
 const LEAF_ACTION_SET: ReadonlySet<string> = new Set(LEAF_COLUMN_ACTIONS);
 const PARSE_ERROR_FALLBACK_SET: ReadonlySet<string> = new Set(PARSE_ERROR_FALLBACKS);
 const NO_MATCH_FALLBACK_SET: ReadonlySet<string> = new Set(NO_MATCH_FALLBACKS);
+const NOISE_MODE_SET: ReadonlySet<string> = new Set(NOISE_MODES);
 const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'mask_char',
   'keep_last',
@@ -90,6 +95,12 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'regex_rules',
   'replace_all',
   'on_no_match',
+  'noise_mode',
+  'scale',
+  'min',
+  'max',
+  'value',
+  'preserve_nulls',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -460,6 +471,72 @@ function validateTransformParams(
       };
     }
     params.on_no_match = raw.on_no_match as NoMatchFallback;
+  }
+  if (raw.noise_mode !== undefined && raw.noise_mode !== null) {
+    if (typeof raw.noise_mode !== 'string' || !NOISE_MODE_SET.has(raw.noise_mode)) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.noise_mode "${describeValue(raw.noise_mode)}" for ${context}: expected "additive" or "multiplicative".`,
+      };
+    }
+    params.noise_mode = raw.noise_mode as NoiseMode;
+  }
+  if (raw.scale !== undefined && raw.scale !== null) {
+    if (typeof raw.scale !== 'number' || !Number.isFinite(raw.scale) || raw.scale <= 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.scale for ${context}: expected a finite number greater than 0.`,
+      };
+    }
+    params.scale = raw.scale;
+  }
+  if (raw.min !== undefined && raw.min !== null) {
+    if (typeof raw.min !== 'number' || !Number.isFinite(raw.min)) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.min for ${context}: expected a finite number.`,
+      };
+    }
+    params.min = raw.min;
+  }
+  if (raw.max !== undefined && raw.max !== null) {
+    if (typeof raw.max !== 'number' || !Number.isFinite(raw.max)) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.max for ${context}: expected a finite number.`,
+      };
+    }
+    params.max = raw.max;
+  }
+  if (
+    params.min !== undefined &&
+    params.max !== undefined &&
+    params.min !== null &&
+    params.max !== null &&
+    params.min > params.max
+  ) {
+    return {
+      ok: false,
+      error: `Invalid transform_params bounds for ${context}: min (${params.min}) cannot be greater than max (${params.max}).`,
+    };
+  }
+  if (raw.value !== undefined && raw.value !== null) {
+    if (typeof raw.value !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.value for ${context}: expected a string.`,
+      };
+    }
+    params.value = raw.value;
+  }
+  if (raw.preserve_nulls !== undefined && raw.preserve_nulls !== null) {
+    if (typeof raw.preserve_nulls !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.preserve_nulls for ${context}: expected a boolean.`,
+      };
+    }
+    params.preserve_nulls = raw.preserve_nulls;
   }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }

@@ -208,6 +208,101 @@ pub enum GeneralizeMode {
     Bucket(i64),
 }
 
+/// Perturbation mode for [`ColumnRule::Noise`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoiseMode {
+    /// Add a uniform offset in `[-scale, +scale]` to each numeric value.
+    #[default]
+    Additive,
+    /// Multiply each numeric value by `1.0 + u` where `u` is uniform in `[-scale, +scale]`.
+    Multiplicative,
+}
+
+impl NoiseMode {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Additive => "additive",
+            Self::Multiplicative => "multiplicative",
+        }
+    }
+}
+
+/// Finite, canonicalized IEEE 754 `f64` supporting deterministic `Eq`, `Ord`, `Hash`, and JSON
+/// number serialization (`-0.0` is normalized to `+0.0`; `NaN` and infinities are rejected).
+#[derive(Debug, Clone, Copy)]
+pub struct FiniteF64(f64);
+
+impl FiniteF64 {
+    /// Construct a [`FiniteF64`] if `value` is finite (`-0.0` is canonicalized to `+0.0`).
+    #[must_use]
+    pub const fn new(value: f64) -> Option<Self> {
+        if !value.is_finite() {
+            return None;
+        }
+        Some(Self(if value == 0.0 { 0.0 } else { value }))
+    }
+
+    /// Return the underlying finite `f64` value.
+    #[must_use]
+    pub const fn get(self) -> f64 {
+        self.0
+    }
+}
+
+impl PartialEq for FiniteF64 {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.to_bits() == other.0.to_bits()
+    }
+}
+
+impl Eq for FiniteF64 {}
+
+impl std::hash::Hash for FiniteF64 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.0.to_bits().hash(state);
+    }
+}
+
+impl PartialOrd for FiniteF64 {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for FiniteF64 {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.total_cmp(&other.0)
+    }
+}
+
+impl fmt::Display for FiniteF64 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Serialize for FiniteF64 {
+    fn serialize<S: serde::Serializer>(
+        &self,
+        serializer: S,
+    ) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_f64(self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for FiniteF64 {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        let v = f64::deserialize(deserializer)?;
+        Self::new(v)
+            .ok_or_else(|| serde::de::Error::custom("expected finite floating-point number"))
+    }
+}
+
 /// Fallback behavior when a row's JSON or XML payload fails to parse during
 /// [`ColumnRule::JsonMask`] or [`ColumnRule::XmlMask`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -394,6 +489,39 @@ pub enum ColumnRule {
         /// Fallback applied when no regex pattern matches a non-null cell.
         #[serde(default)]
         on_no_match: NoMatchFallback,
+    },
+    /// Numeric perturbation (`additive` or `multiplicative`) preserving realistic distributions
+    /// on integer, floating-point, and `Decimal` columns.
+    Noise {
+        /// Perturbation strategy (`additive` or `multiplicative`).
+        #[serde(default)]
+        mode: NoiseMode,
+        /// Strictly positive perturbation magnitude (`> 0.0`).
+        scale: FiniteF64,
+        /// Optional lower clamp bound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<FiniteF64>,
+        /// Optional upper clamp bound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<FiniteF64>,
+        /// Derive deterministic offsets via HMAC-SHA256 using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Preserve existing `NULL` values when `true` (default: `true`); perturb `0` when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+    },
+    /// Replace column values with a fixed typed constant literal.
+    Constant {
+        /// Typed literal parsed and validated against the column's [`LogicalType`].
+        value: String,
+        /// Preserve existing `NULL` values when `true` (default: `true`); overwrite all rows when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
     },
 }
 
