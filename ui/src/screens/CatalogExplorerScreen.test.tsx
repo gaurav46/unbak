@@ -93,7 +93,14 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       ),
     );
     const { unmount } = renderAppAs('alex.steward', 'catalog');
-    expect(await screen.findByRole('alert')).toHaveTextContent(/catalog index unreachable/i);
+    const sidebar = screen.getByRole('complementary', { name: /schema and table tree/i });
+    expect(await within(sidebar).findByRole('alert')).toHaveTextContent(
+      /catalog index unreachable/i,
+    );
+    const grid = screen.getByTestId('virtualized-column-grid');
+    expect(within(grid).getByRole('alert')).toHaveTextContent(
+      /unable to display columns because the catalog failed to load\./i,
+    );
     unmount();
 
     server.use(http.get(`${API_BASE}/connections/:id/snapshots`, () => HttpResponse.json([])));
@@ -363,15 +370,19 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     );
 
     renderAppAs('alex.steward', 'catalog');
-    const alert = await screen.findByRole('alert');
-    expect(alert).toHaveTextContent(/unable to load catalog\./i);
-    expect(alert).toHaveTextContent(/catalog index offline/i);
+    const sidebar = screen.getByRole('complementary', { name: /schema and table tree/i });
+    const sidebarAlert = await within(sidebar).findByRole('alert');
+    expect(sidebarAlert).toHaveTextContent(/unable to load catalog\./i);
+    expect(sidebarAlert).toHaveTextContent(/catalog index offline/i);
+    const grid = screen.getByTestId('virtualized-column-grid');
+    expect(within(grid).getByRole('alert')).toHaveTextContent(
+      /unable to display columns because the catalog failed to load\./i,
+    );
     expect(screen.queryByText(/no columns match your filter/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/no tables in this snapshot/i)).not.toBeInTheDocument();
 
     fail = false;
     server.resetHandlers();
-    const sidebar = screen.getByRole('complementary', { name: /schema and table tree/i });
     await user.click(within(sidebar).getByRole('button', { name: 'Retry' }));
     expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
   });
@@ -897,10 +908,14 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     expect(await screen.findByRole('heading', { name: 'Catalog unavailable' })).toBeInTheDocument();
     expect(screen.queryByText(/tables discovered/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/showing 0 of 0 columns/i)).not.toBeInTheDocument();
-    expect(screen.getAllByRole('alert')).toHaveLength(1);
+    const sidebar = screen.getByRole('complementary', { name: /schema and table tree/i });
+    expect(within(sidebar).getByRole('alert')).toHaveTextContent(/catalog service unavailable/i);
 
     // Inline Retry button in column grid triggers refetch while keeping counts hidden.
     const grid = screen.getByTestId('virtualized-column-grid');
+    expect(within(grid).getByRole('alert')).toHaveTextContent(
+      /unable to display columns because the catalog failed to load\./i,
+    );
     const columnRetryButton = within(grid).getByRole('button', { name: /^retry$/i });
     await user.click(columnRetryButton);
 
@@ -919,28 +934,70 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     expect(screen.getByText('Showing 9 of 9 columns')).toBeInTheDocument();
   });
 
-  it('disables the inline Retry button in CatalogColumnPanel while isRetrying is true', () => {
+  it('keeps inline Retry focusable with aria-disabled/aria-busy while retrying and restores focus on recovery', async () => {
+    const user = userEvent.setup();
     const onRetry = vi.fn();
-    render(
+    const baseProps = {
+      selection: { connectionId: 'conn-1', snapshotId: 'snap-1' },
+      tables: [],
+      activeTable: undefined,
+      allTablesMode: false,
+      isLoading: false,
+      onRetry,
+      announceDebounceMs: FILTER_ANNOUNCE_DEBOUNCE_MS,
+      onSelectTable: vi.fn(),
+    };
+
+    const { rerender } = render(
       <LiveAnnouncerProvider>
         <CatalogColumnPanel
-          selection={{ connectionId: 'conn-1', snapshotId: 'snap-1' }}
-          tables={[]}
-          activeTable={undefined}
-          allTablesMode={false}
-          isLoading={false}
+          {...baseProps}
           error={new Error('Catalog service unavailable')}
-          isRetrying={true}
-          onRetry={onRetry}
-          announceDebounceMs={FILTER_ANNOUNCE_DEBOUNCE_MS}
-          onSelectTable={vi.fn()}
+          isRetrying={false}
         />
       </LiveAnnouncerProvider>,
     );
 
-    const retryingButton = screen.getByRole('button', { name: /retrying…/i });
-    expect(retryingButton).toBeDisabled();
+    const grid = screen.getByTestId('virtualized-column-grid');
+    expect(within(grid).getByRole('alert')).toHaveTextContent(
+      /unable to display columns because the catalog failed to load\./i,
+    );
+    const retryButton = within(grid).getByRole('button', { name: /^retry$/i });
+    await user.click(retryButton);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    expect(retryButton).toHaveFocus();
+
+    // Transition to in-flight retry: button stays mounted and focused with aria-disabled/aria-busy.
+    rerender(
+      <LiveAnnouncerProvider>
+        <CatalogColumnPanel
+          {...baseProps}
+          error={new Error('Catalog service unavailable')}
+          isRetrying={true}
+        />
+      </LiveAnnouncerProvider>,
+    );
+
+    const retryingButton = within(grid).getByRole('button', { name: /retrying…/i });
+    expect(retryingButton).toHaveFocus();
+    expect(retryingButton).not.toBeDisabled();
+    expect(retryingButton).toHaveAttribute('aria-disabled', 'true');
+    expect(retryingButton).toHaveAttribute('aria-busy', 'true');
     expect(screen.queryByText(/showing 0 of 0 columns/i)).not.toBeInTheDocument();
+
+    // Duplicate click while in flight is ignored.
+    await user.click(retryingButton);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+
+    // Recovery unmounts the inline error banner and restores focus to the column search input.
+    rerender(
+      <LiveAnnouncerProvider>
+        <CatalogColumnPanel {...baseProps} error={null} isRetrying={false} />
+      </LiveAnnouncerProvider>,
+    );
+
+    expect(within(grid).queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveFocus();
   });
 
   it('shows unavailable states without select-snapshot prompts when connections fail to load', async () => {
@@ -1025,6 +1082,7 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
 
     await user.click(within(treeAside).getByRole('button', { name: /clear filter/i }));
     expect(tableSearch).toHaveValue('');
+    expect(tableSearch).toHaveFocus();
     expect(within(treeAside).getByRole('button', { name: /Patients/i })).toBeInTheDocument();
 
     // Filtered-empty state in CatalogColumnPanel (both text filter and unsupportedOnly).
@@ -1038,6 +1096,7 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
 
     await user.click(within(grid).getByRole('button', { name: /clear filter/i }));
     expect(columnSearch).toHaveValue('');
+    expect(columnSearch).toHaveFocus();
     expect(unsupportedCheckbox).not.toBeChecked();
     expect(screen.getByText('Showing 9 of 9 columns')).toBeInTheDocument();
   });

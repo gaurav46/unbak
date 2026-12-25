@@ -9,6 +9,7 @@ import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatBytes, formatNumber } from '../lib/format';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 const DEFAULT_TABLE_FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
@@ -74,6 +75,18 @@ export function CatalogSchemaSidebar({
   const announce = useLiveAnnounce();
   const hasFilteredRef = useRef(false);
   const prevTableFilterRef = useRef(tableFilter);
+  const tableFilterInputRef = useRef<HTMLInputElement | null>(null);
+  const isEmptyFilterVisible =
+    Boolean(snapshotId) && !isLoading && !error && tables.length > 0 && filteredTables.length === 0;
+  const armClearFilterFocusRestore = useDismissFocusRestore({
+    isVisible: isEmptyFilterVisible,
+    returnFocusRef: tableFilterInputRef,
+  });
+
+  const handleClearTableFilter = () => {
+    armClearFilterFocusRestore();
+    onChangeTableFilter('');
+  };
 
   useEffect(() => {
     if (prevTableFilterRef.current !== tableFilter) {
@@ -123,6 +136,7 @@ export function CatalogSchemaSidebar({
                 aria-hidden="true"
               />
               <TextInput
+                ref={tableFilterInputRef}
                 type="search"
                 aria-label="Filter schemas and tables"
                 value={tableFilter}
@@ -218,7 +232,7 @@ export function CatalogSchemaSidebar({
                 <span>No tables match &ldquo;{tableFilter.trim()}&rdquo;.</span>
                 <OutlinedButton
                   tone="neutral"
-                  onClick={() => onChangeTableFilter('')}
+                  onClick={handleClearTableFilter}
                   className="rounded-md px-2.5 py-1 text-xs font-medium"
                 >
                   Clear filter
