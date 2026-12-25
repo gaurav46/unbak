@@ -19,9 +19,11 @@ use arrow_array::{Array, ArrayRef};
 use serde_json::Value;
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{
-    ColumnRule, EntityType, FakeKind, GeneralizeMode, JsonPath, JsonPathSegment, NoiseMode,
-    ParseErrorFallback, PathMaskRule, XPath, XPathAxis, XPathNodeTest, XPathPredicate, XPathStep,
+    ColumnRule, EntityType, FakeKind, GeneralizeMode, JsonPath, NoiseMode, ParseErrorFallback,
+    PathMaskRule, XPath, XPathPredicate,
 };
+#[cfg(test)]
+use unbak_policy::{JsonPathSegment, XPathAxis, XPathNodeTest, XPathStep};
 use unbak_types::LogicalType;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -47,6 +49,7 @@ use crate::entity::{
 use crate::error::{DeidError, Result};
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, format_fake_into};
 use crate::noise::noise_scalar_f64;
+use crate::path_automaton::{CompiledJsonPlan, CompiledXmlPlan, apply_json_plan, apply_xml_plan};
 use crate::redact::{generalize_zip3_bytes, redact_str, redact_str_into};
 use crate::tokenize::{fpe_tokenize_str_into, tokenize_str_into};
 
@@ -57,7 +60,7 @@ const MAX_XML_NESTING_DEPTH: usize = 128;
 /// configured path rules before aborting with [`DeidError::TraversalBudgetExceeded`].
 pub const MAX_PATH_TRAVERSAL_STEPS: usize = 100_000;
 
-struct TraversalBudget {
+pub(crate) struct TraversalBudget {
     remaining: usize,
     max_steps: usize,
     format: SemiStructuredFormat,
@@ -74,8 +77,13 @@ impl TraversalBudget {
         }
     }
 
-    fn consume_step(&mut self, column: &str) -> Result<()> {
-        if self.remaining == 0 {
+    pub(crate) fn consume_step(&mut self, column: &str) -> Result<()> {
+        self.consume_steps(1, column)
+    }
+
+    pub(crate) fn consume_steps(&mut self, steps: usize, column: &str) -> Result<()> {
+        if steps > self.remaining {
+            self.remaining = 0;
             return Err(DeidError::TraversalBudgetExceeded {
                 column: column.to_owned(),
                 format: self.format.as_str(),
@@ -83,7 +91,7 @@ impl TraversalBudget {
                 max_steps: self.max_steps,
             });
         }
-        self.remaining -= 1;
+        self.remaining -= steps;
         Ok(())
     }
 }
@@ -130,15 +138,15 @@ pub(crate) struct CompiledSemiStructuredPlan {
 }
 
 enum CompiledPathRules {
-    Json(Vec<(JsonPath, CompiledLeafRule)>),
-    Xml(Vec<(XPath, CompiledLeafRule)>),
+    Json(CompiledJsonPlan),
+    Xml(CompiledXmlPlan),
 }
 
 impl fmt::Debug for CompiledSemiStructuredPlan {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let (format, rule_count) = match &self.rules {
-            CompiledPathRules::Json(rules) => (SemiStructuredFormat::Json, rules.len()),
-            CompiledPathRules::Xml(rules) => (SemiStructuredFormat::Xml, rules.len()),
+            CompiledPathRules::Json(plan) => (SemiStructuredFormat::Json, plan.rule_count()),
+            CompiledPathRules::Xml(plan) => (SemiStructuredFormat::Xml, plan.rule_count()),
         };
         f.debug_struct("CompiledSemiStructuredPlan")
             .field("format", &format)
@@ -415,7 +423,7 @@ impl CompiledSemiStructuredPlan {
                     compiled.push((parsed, leaf));
                 }
                 Ok(Self {
-                    rules: CompiledPathRules::Json(compiled),
+                    rules: CompiledPathRules::Json(CompiledJsonPlan::compile(compiled)),
                 })
             }
             SemiStructuredFormat::Xml => {
@@ -433,7 +441,7 @@ impl CompiledSemiStructuredPlan {
                     compiled.push((parsed, leaf));
                 }
                 Ok(Self {
-                    rules: CompiledPathRules::Xml(compiled),
+                    rules: CompiledPathRules::Xml(CompiledXmlPlan::compile(compiled)),
                 })
             }
         }
@@ -507,12 +515,10 @@ pub(crate) fn mask_semi_structured_array_compiled<'a>(
         |row_idx, raw, row_ctx, sink| {
             let mut budget = TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, format, row_idx);
             let masked = match &compiled.rules {
-                CompiledPathRules::Json(rules) => {
-                    mask_json_document(raw, rules, row_ctx, &mut budget)
+                CompiledPathRules::Json(plan) => {
+                    mask_json_document(raw, plan, row_ctx, &mut budget)
                 }
-                CompiledPathRules::Xml(rules) => {
-                    mask_xml_document(raw, rules, row_ctx, &mut budget)
-                }
+                CompiledPathRules::Xml(plan) => mask_xml_document(raw, plan, row_ctx, &mut budget),
             };
 
             match masked {
@@ -971,7 +977,7 @@ fn cast_leaf_into<'a>(raw: &str, target: &LogicalType, out: &mut String) -> Leaf
 /// `Ok(DocumentMaskOutcome::ParseError)` indicates malformed JSON triggering `on_parse_error`.
 fn mask_json_document<'a>(
     raw: &str,
-    compiled_rules: &'a [(JsonPath, CompiledLeafRule)],
+    plan: &'a CompiledJsonPlan,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
 ) -> Result<DocumentMaskOutcome> {
@@ -979,9 +985,7 @@ fn mask_json_document<'a>(
         return Ok(DocumentMaskOutcome::ParseError);
     };
 
-    for (path, rule) in compiled_rules {
-        apply_json_segments(&mut doc, path.segments(), rule, ctx, budget)?;
-    }
+    apply_json_plan(&mut doc, plan, ctx, budget)?;
 
     let mut bytes = std::mem::take(&mut ctx.scratch.serialize_buf).into_bytes();
     bytes.clear();
@@ -1011,6 +1015,7 @@ fn mask_json_document<'a>(
     }
 }
 
+#[cfg(test)]
 fn apply_json_segments<'a>(
     node: &mut Value,
     segments: &[JsonPathSegment],
@@ -1091,6 +1096,7 @@ fn apply_json_segments<'a>(
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_json_terminal<'a>(
     node: &mut Value,
     segment: &JsonPathSegment,
@@ -1184,6 +1190,7 @@ fn apply_json_terminal<'a>(
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_json_recursive_wildcard_array<'a>(
     arr: &mut Vec<Value>,
     segment: &JsonPathSegment,
@@ -1223,7 +1230,7 @@ fn apply_json_recursive_wildcard_array<'a>(
 
 /// Mutate a JSON leaf value in place. Returns `true` if the entry should be removed (`Drop`).
 #[allow(clippy::too_many_lines)]
-fn mutate_json_leaf<'a>(
+pub(crate) fn mutate_json_leaf<'a>(
     val: &mut Value,
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
@@ -1381,15 +1388,15 @@ enum XmlPrologItem<'a> {
 }
 
 #[derive(Debug, Clone)]
-struct XmlElement<'a> {
-    name: &'a str,
-    attrs: Vec<(&'a str, Cow<'a, str>)>,
-    children: Vec<XmlNode<'a>>,
-    self_closing: bool,
+pub(crate) struct XmlElement<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) attrs: Vec<(&'a str, Cow<'a, str>)>,
+    pub(crate) children: Vec<XmlNode<'a>>,
+    pub(crate) self_closing: bool,
 }
 
 #[derive(Debug, Clone)]
-enum XmlNode<'a> {
+pub(crate) enum XmlNode<'a> {
     Element(XmlElement<'a>),
     Text(Cow<'a, str>),
     CData(&'a str),
@@ -1398,7 +1405,7 @@ enum XmlNode<'a> {
 
 fn mask_xml_document<'a>(
     raw: &str,
-    compiled_rules: &'a [(XPath, CompiledLeafRule)],
+    plan: &'a CompiledXmlPlan,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
 ) -> Result<DocumentMaskOutcome> {
@@ -1406,10 +1413,8 @@ fn mask_xml_document<'a>(
         return Ok(DocumentMaskOutcome::ParseError);
     };
 
-    for (xpath, rule) in compiled_rules {
-        if apply_xpath_to_root(&mut doc.root, xpath.steps(), rule, ctx, budget)? {
-            return Ok(DocumentMaskOutcome::Dropped);
-        }
+    if apply_xml_plan(&mut doc.root, plan, ctx, budget)? {
+        return Ok(DocumentMaskOutcome::Dropped);
     }
 
     serialize_xml_document_into(&doc, &mut ctx.scratch.serialize_buf, raw.len());
@@ -1718,6 +1723,7 @@ fn serialize_xml_element(elem: &XmlElement<'_>, out: &mut String) {
     out.push('>');
 }
 
+#[cfg(test)]
 fn element_matches_test(elem: &XmlElement<'_>, test: &XPathNodeTest) -> bool {
     match test {
         XPathNodeTest::Element(name) => elem.name == name.as_str(),
@@ -1726,7 +1732,7 @@ fn element_matches_test(elem: &XmlElement<'_>, test: &XPathNodeTest) -> bool {
     }
 }
 
-fn element_matches_predicate(
+pub(crate) fn element_matches_predicate(
     elem: &XmlElement<'_>,
     pred: Option<&XPathPredicate>,
     match_ordinal_1based: usize,
@@ -1743,6 +1749,7 @@ fn element_matches_predicate(
 
 /// Apply an `XPath` rule starting at the XML document root. Returns `true` if the root element
 /// itself should be dropped (emitting SQL `NULL` for the document).
+#[cfg(test)]
 fn apply_xpath_to_root<'a>(
     root: &mut XmlElement<'_>,
     steps: &[XPathStep],
@@ -1785,6 +1792,7 @@ fn apply_xpath_to_root<'a>(
     Ok(false)
 }
 
+#[cfg(test)]
 fn apply_xpath_children<'a>(
     parent: &mut XmlElement<'_>,
     steps: &[XPathStep],
@@ -1878,6 +1886,7 @@ fn apply_xpath_children<'a>(
     Ok(())
 }
 
+#[cfg(test)]
 fn apply_xpath_descendants<'a>(
     parent: &mut XmlElement<'_>,
     steps: &[XPathStep],
@@ -1946,7 +1955,7 @@ fn replace_cow_str(slot: &mut Cow<'_, str>, replacement: &str) {
     }
 }
 
-fn mutate_xml_attributes<'a>(
+pub(crate) fn mutate_xml_attributes<'a>(
     elem: &mut XmlElement<'_>,
     target_attr: Option<&str>,
     rule: &'a CompiledLeafRule,
@@ -1975,7 +1984,7 @@ fn mutate_xml_attributes<'a>(
 }
 
 /// Mutate an XML element's leaf text content. Returns `true` if the element should be dropped.
-fn mutate_xml_element_leaf<'a>(
+pub(crate) fn mutate_xml_element_leaf<'a>(
     elem: &mut XmlElement<'_>,
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
@@ -3251,7 +3260,7 @@ mod tests {
         raw: &str,
         idx: usize,
         batch_rows: usize,
-        compiled_rules: &[(JsonPath, CompiledLeafRule)],
+        compiled_rules: &CompiledJsonPlan,
         scratch: &mut SemiStructuredScratch,
     ) -> DocumentMaskOutcome {
         let mut ctx = RowTransformCtx {
@@ -3915,5 +3924,687 @@ mod tests {
             other => panic!("expected XmlNode::Text, got {other:?}"),
         }
         assert_eq!(ctx.scratch.scramble.as_str(), "");
+    }
+
+    fn eval_json_sequential_ref(
+        raw: &str,
+        rules: &[PathMaskRule],
+        entity_key: Option<&str>,
+        keys: &BTreeMap<String, SecretBytes>,
+    ) -> (Value, usize) {
+        let compiled: Vec<(JsonPath, CompiledLeafRule)> = rules
+            .iter()
+            .map(|pr| {
+                let path = JsonPath::parse(&pr.path).expect("parse jsonpath");
+                let leaf = CompiledLeafRule::compile(
+                    "payload_json",
+                    pr.rule.as_ref(),
+                    &EntityType::Patient,
+                    keys,
+                )
+                .expect("compile leaf");
+                (path, leaf)
+            })
+            .collect();
+        let mut doc: Value = serde_json::from_str(raw).expect("parse json");
+        let mut scratch = SemiStructuredScratch::default();
+        let mut ctx = RowTransformCtx {
+            column: "payload_json",
+            entity_key_column: None,
+            key_row: 0,
+            batch_rows: 1,
+            entity_key,
+            date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            entity_links: None,
+            date_offsets: None,
+            linked_fake_seeds: None,
+            scratch: &mut scratch,
+            date_shift_stats: None,
+            fake_seed_stats: None,
+        };
+        let mut budget =
+            TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Json, 0);
+        for (path, rule) in &compiled {
+            apply_json_segments(&mut doc, path.segments(), rule, &mut ctx, &mut budget)
+                .expect("sequential json");
+        }
+        (doc, MAX_PATH_TRAVERSAL_STEPS - budget.remaining)
+    }
+
+    fn eval_json_automaton_with_steps(
+        raw: &str,
+        rules: &[PathMaskRule],
+        entity_key: Option<&str>,
+        keys: &BTreeMap<String, SecretBytes>,
+    ) -> (Value, usize, usize) {
+        let plan = CompiledSemiStructuredPlan::compile(
+            "payload_json",
+            SemiStructuredFormat::Json,
+            rules,
+            &EntityType::Patient,
+            keys,
+        )
+        .expect("compile json plan");
+        let CompiledPathRules::Json(json_plan) = &plan.rules else {
+            panic!("expected json plan");
+        };
+        let mut scratch = SemiStructuredScratch::default();
+        let mut ctx = RowTransformCtx {
+            column: "payload_json",
+            entity_key_column: None,
+            key_row: 0,
+            batch_rows: 1,
+            entity_key,
+            date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            entity_links: None,
+            date_offsets: None,
+            linked_fake_seeds: None,
+            scratch: &mut scratch,
+            date_shift_stats: None,
+            fake_seed_stats: None,
+        };
+        let mut budget =
+            TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Json, 0);
+        let outcome =
+            mask_json_document(raw, json_plan, &mut ctx, &mut budget).expect("automaton json");
+        assert!(matches!(outcome, DocumentMaskOutcome::Masked));
+        let doc: Value = serde_json::from_str(&scratch.serialize_buf).expect("parse masked json");
+        (
+            doc,
+            MAX_PATH_TRAVERSAL_STEPS - budget.remaining,
+            json_plan.epoch_count(),
+        )
+    }
+
+    fn eval_xml_sequential_ref(
+        raw: &str,
+        rules: &[PathMaskRule],
+        entity_key: Option<&str>,
+        keys: &BTreeMap<String, SecretBytes>,
+    ) -> (Option<String>, usize) {
+        let compiled: Vec<(XPath, CompiledLeafRule)> = rules
+            .iter()
+            .map(|pr| {
+                let path = XPath::parse(&pr.path).expect("parse xpath");
+                let leaf = CompiledLeafRule::compile(
+                    "payload_xml",
+                    pr.rule.as_ref(),
+                    &EntityType::Patient,
+                    keys,
+                )
+                .expect("compile leaf");
+                (path, leaf)
+            })
+            .collect();
+        let mut doc = parse_xml_document(raw).expect("parse xml");
+        let mut scratch = SemiStructuredScratch::default();
+        let mut ctx = RowTransformCtx {
+            column: "payload_xml",
+            entity_key_column: None,
+            key_row: 0,
+            batch_rows: 1,
+            entity_key,
+            date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            entity_links: None,
+            date_offsets: None,
+            linked_fake_seeds: None,
+            scratch: &mut scratch,
+            date_shift_stats: None,
+            fake_seed_stats: None,
+        };
+        let mut budget =
+            TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Xml, 0);
+        for (xpath, rule) in &compiled {
+            if apply_xpath_to_root(&mut doc.root, xpath.steps(), rule, &mut ctx, &mut budget)
+                .expect("sequential xml")
+            {
+                return (None, MAX_PATH_TRAVERSAL_STEPS - budget.remaining);
+            }
+        }
+        serialize_xml_document_into(&doc, &mut scratch.serialize_buf, raw.len());
+        (
+            Some(scratch.serialize_buf.clone()),
+            MAX_PATH_TRAVERSAL_STEPS - budget.remaining,
+        )
+    }
+
+    fn eval_xml_automaton_with_steps(
+        raw: &str,
+        rules: &[PathMaskRule],
+        entity_key: Option<&str>,
+        keys: &BTreeMap<String, SecretBytes>,
+    ) -> (Option<String>, usize, usize) {
+        let plan = CompiledSemiStructuredPlan::compile(
+            "payload_xml",
+            SemiStructuredFormat::Xml,
+            rules,
+            &EntityType::Patient,
+            keys,
+        )
+        .expect("compile xml plan");
+        let CompiledPathRules::Xml(xml_plan) = &plan.rules else {
+            panic!("expected xml plan");
+        };
+        let mut scratch = SemiStructuredScratch::default();
+        let mut ctx = RowTransformCtx {
+            column: "payload_xml",
+            entity_key_column: None,
+            key_row: 0,
+            batch_rows: 1,
+            entity_key,
+            date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            entity_links: None,
+            date_offsets: None,
+            linked_fake_seeds: None,
+            scratch: &mut scratch,
+            date_shift_stats: None,
+            fake_seed_stats: None,
+        };
+        let mut budget =
+            TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Xml, 0);
+        let outcome =
+            mask_xml_document(raw, xml_plan, &mut ctx, &mut budget).expect("automaton xml");
+        let out = match outcome {
+            DocumentMaskOutcome::Masked => Some(scratch.serialize_buf.clone()),
+            DocumentMaskOutcome::Dropped => None,
+            DocumentMaskOutcome::ParseError => panic!("unexpected parse error"),
+        };
+        (
+            out,
+            MAX_PATH_TRAVERSAL_STEPS - budget.remaining,
+            xml_plan.epoch_count(),
+        )
+    }
+
+    fn pmr(path: &str, rule: ColumnRule) -> PathMaskRule {
+        PathMaskRule {
+            path: path.to_owned(),
+            rule: Box::new(rule),
+        }
+    }
+
+    #[test]
+    fn json_automaton_matches_sequential_across_hazards_and_cascades() {
+        let keys = test_keys();
+        let redact = || ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: 4,
+        };
+        let tok = || ColumnRule::Tokenize {
+            key_ref: "k-tok".to_owned(),
+            format_preserving: false,
+        };
+        let shift = || ColumnRule::DateShift {
+            key_ref: "k-shift".to_owned(),
+            max_days: 30,
+            entity_type: None,
+            generalize_over_89: false,
+        };
+
+        let cases: Vec<(&str, &str, Vec<PathMaskRule>)> = vec![
+            (
+                "overlapping_cascading_redact_then_tokenize",
+                r#"{"patient":{"ssn":"900-12-3456","mrn":"12345678"},"extra":{"ssn":"900-99-8888"}}"#,
+                vec![
+                    pmr("$.patient.ssn", redact()),
+                    pmr("$..ssn", tok()),
+                    pmr("$.patient.*", redact()),
+                ],
+            ),
+            (
+                "array_index_drop_shifts_subsequent_index",
+                r#"{"items":["zero","one","two","three"],"nested":[{"id":"a"},{"id":"b"},{"id":"c"}]}"#,
+                vec![
+                    pmr("$.items[0]", ColumnRule::Drop),
+                    pmr("$.items[1]", tok()),
+                    pmr("$.nested[0]", ColumnRule::Drop),
+                    pmr("$.nested[0].id", redact()),
+                ],
+            ),
+            (
+                "container_drop_before_and_after_nested_rules",
+                r#"{"a":{"b":"secret","c":"keep"},"x":{"y":"val","z":"other"}}"#,
+                vec![
+                    pmr("$.a", ColumnRule::Drop),
+                    pmr("$.a.b", tok()),
+                    pmr("$.x.y", redact()),
+                    pmr("$.x", ColumnRule::Drop),
+                ],
+            ),
+            (
+                "container_null_then_recursive_wildcard_drop",
+                r#"{"a":{"b":"secret"},"c":{"d":"val","e":[1,2,{"f":"leaf"}]}}"#,
+                vec![
+                    pmr("$.a", ColumnRule::Null),
+                    pmr("$.a..*", ColumnRule::Drop),
+                    pmr("$.c..*", ColumnRule::Drop),
+                ],
+            ),
+            (
+                "non_idempotent_recursive_multiplicity",
+                r#"{"a":{"a":{"a":"2020-06-15"}}}"#,
+                vec![pmr("$..a..a", shift()), pmr("$..a", tok())],
+            ),
+            (
+                "wildcard_and_recursive_drop_on_nested_same_key",
+                r#"{"a":{"a":"inner","b":"sib"},"k":"v"}"#,
+                vec![pmr("$..a", ColumnRule::Drop), pmr("$.*", redact())],
+            ),
+        ];
+
+        for (label, raw, rules) in cases {
+            let (expected, _) = eval_json_sequential_ref(raw, &rules, Some("PAT-1"), &keys);
+            let (actual, _, _) = eval_json_automaton_with_steps(raw, &rules, Some("PAT-1"), &keys);
+            assert_eq!(actual, expected, "JSON mismatch for case `{label}`");
+        }
+    }
+
+    #[test]
+    fn xml_automaton_matches_sequential_across_hazards_and_cascades() {
+        let keys = test_keys();
+        let redact = || ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: 4,
+        };
+        let tok = || ColumnRule::Tokenize {
+            key_ref: "k-tok".to_owned(),
+            format_preserving: false,
+        };
+        let shift = || ColumnRule::DateShift {
+            key_ref: "k-shift".to_owned(),
+            max_days: 30,
+            entity_type: None,
+            generalize_over_89: false,
+        };
+
+        let cases: Vec<(&str, &str, Vec<PathMaskRule>)> = vec![
+            (
+                "overlapping_cascading_element_and_attr",
+                r#"<doc><patient mrn="12345678" ssn="900-12-3456"><ssn>900-12-3456</ssn></patient></doc>"#,
+                vec![
+                    pmr("//patient/@ssn", redact()),
+                    pmr("//patient/@*", tok()),
+                    pmr("//ssn", redact()),
+                    pmr("/doc/patient/ssn/text()", tok()),
+                ],
+            ),
+            (
+                "positional_predicate_after_sibling_drop",
+                "<doc><item>first</item><item>second</item><item>third</item></doc>",
+                vec![
+                    pmr("/doc/item[1]", ColumnRule::Drop),
+                    pmr("/doc/item[1]", redact()),
+                    pmr("/doc/*[2]", tok()),
+                ],
+            ),
+            (
+                "attr_equals_after_attr_mutation_and_drop",
+                r#"<doc><entry kind="secret" code="A1">alpha</entry><entry kind="public" code="B2">beta</entry></doc>"#,
+                vec![
+                    pmr("//entry/@kind", redact()),
+                    pmr("//entry[@kind='secret']", tok()),
+                    pmr("//entry[@kind='public']", redact()),
+                ],
+            ),
+            (
+                "descendant_attr_and_text_with_drop",
+                r#"<doc id="1"><a id="2">hello<b>world</b></a></doc>"#,
+                vec![
+                    pmr("/doc//@id", tok()),
+                    pmr("/doc//text()", redact()),
+                    pmr("//b/text()", ColumnRule::Drop),
+                ],
+            ),
+            (
+                "non_idempotent_recursive_multiplicity",
+                "<a><a><a>2020-06-15</a></a></a>",
+                vec![pmr("//a//a", shift()), pmr("//a", tok())],
+            ),
+            (
+                "root_drop_short_circuits",
+                "<doc><patient><ssn>900-12-3456</ssn></patient></doc>",
+                vec![
+                    pmr("//ssn", redact()),
+                    pmr("/doc", ColumnRule::Drop),
+                    pmr("//patient", tok()),
+                ],
+            ),
+            (
+                "child_rule_before_parent_drop",
+                "<doc><patient><ssn>900-12-3456</ssn></patient><keep>ok</keep></doc>",
+                vec![
+                    pmr("/doc/patient/ssn", tok()),
+                    pmr("/doc/patient", ColumnRule::Drop),
+                    pmr("/doc/keep", redact()),
+                ],
+            ),
+        ];
+
+        for (label, raw, rules) in cases {
+            let (expected, _) = eval_xml_sequential_ref(raw, &rules, Some("PAT-1"), &keys);
+            let (actual, _, _) = eval_xml_automaton_with_steps(raw, &rules, Some("PAT-1"), &keys);
+            assert_eq!(actual, expected, "XML mismatch for case `{label}`");
+        }
+    }
+
+    #[test]
+    fn epoch_partitioning_fuses_independent_rules_and_splits_hazards() {
+        let keys = test_keys();
+        let redact = || ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: 4,
+        };
+
+        // 32 independent recursive/direct/wildcard JSON rules fuse into 1 epoch.
+        let json_32: Vec<PathMaskRule> = (0..32)
+            .map(|i| pmr(&format!("$..field_{i}"), redact()))
+            .collect();
+        let (_, _, json_epochs) =
+            eval_json_automaton_with_steps(r#"{"a":1}"#, &json_32, None, &keys);
+        assert_eq!(json_epochs, 1);
+
+        // Array Drop before Index splits into 2 epochs.
+        let json_hazard = vec![pmr("$.a[0]", ColumnRule::Drop), pmr("$.a[1]", redact())];
+        let (_, _, hazard_epochs) =
+            eval_json_automaton_with_steps(r#"{"a":["x","y","z"]}"#, &json_hazard, None, &keys);
+        assert_eq!(hazard_epochs, 2);
+
+        // 32 independent XML rules fuse into 1 epoch.
+        let xml_32: Vec<PathMaskRule> = (0..32)
+            .map(|i| pmr(&format!("//field_{i}"), redact()))
+            .collect();
+        let (_, _, xml_epochs) = eval_xml_automaton_with_steps("<doc/>", &xml_32, None, &keys);
+        assert_eq!(xml_epochs, 1);
+
+        // Element Drop before Position splits into 2 epochs.
+        let xml_pos_hazard = vec![
+            pmr("/doc/item[1]", ColumnRule::Drop),
+            pmr("/doc/item[1]", redact()),
+        ];
+        let (_, _, xml_pos_epochs) = eval_xml_automaton_with_steps(
+            "<doc><item>a</item><item>b</item></doc>",
+            &xml_pos_hazard,
+            None,
+            &keys,
+        );
+        assert_eq!(xml_pos_epochs, 2);
+
+        // Attr mutation before AttrEquals splits into 2 epochs.
+        let xml_attr_hazard = vec![
+            pmr("//item/@kind", redact()),
+            pmr("//item[@kind='x']", redact()),
+        ];
+        let (_, _, xml_attr_epochs) = eval_xml_automaton_with_steps(
+            r#"<doc><item kind="x">v</item></doc>"#,
+            &xml_attr_hazard,
+            None,
+            &keys,
+        );
+        assert_eq!(xml_attr_epochs, 2);
+    }
+
+    #[test]
+    fn thirty_two_recursive_rules_stay_well_below_traversal_budget_while_pathological_aborts() {
+        let keys = test_keys();
+        let redact = || ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: 4,
+        };
+
+        // Build a ~250-node nested JSON document and 32 recursive rules.
+        let items: Vec<String> = (0..40)
+            .map(|i| {
+                format!(
+                    r#"{{"ssn":"900-12-{i:04}","mrn":"M{i:06}","note":"ok","k1":"a","k2":"b"}}"#
+                )
+            })
+            .collect();
+        let nested_json = format!(r#"{{"records":[{}]}}"#, items.join(","));
+        let json_rules: Vec<PathMaskRule> = (0..32)
+            .map(|i| {
+                let path = match i {
+                    0 => "$..ssn".to_owned(),
+                    1 => "$..mrn".to_owned(),
+                    _ => format!("$..missing_field_{i}"),
+                };
+                pmr(&path, redact())
+            })
+            .collect();
+        let (seq_json, seq_json_steps) =
+            eval_json_sequential_ref(&nested_json, &json_rules, None, &keys);
+        let (auto_json, auto_json_steps, json_epochs) =
+            eval_json_automaton_with_steps(&nested_json, &json_rules, None, &keys);
+        assert_eq!(auto_json, seq_json);
+        assert_eq!(json_epochs, 1);
+        assert!(
+            auto_json_steps < 2_000,
+            "expected 32-rule JSON automaton steps ({auto_json_steps}) well below MAX_PATH_TRAVERSAL_STEPS"
+        );
+        assert!(
+            auto_json_steps * 8 < seq_json_steps,
+            "expected automaton ({auto_json_steps}) << sequential ({seq_json_steps})"
+        );
+
+        // Same for a ~250-node nested XML document with 32 recursive rules.
+        let mut nested_xml = String::from("<root>");
+        for i in 0..40 {
+            let _ = write!(
+                nested_xml,
+                "<rec><ssn>900-12-{i:04}</ssn><mrn>M{i:06}</mrn><note>ok</note></rec>"
+            );
+        }
+        nested_xml.push_str("</root>");
+        let xml_rules: Vec<PathMaskRule> = (0..32)
+            .map(|i| {
+                let path = match i {
+                    0 => "//ssn".to_owned(),
+                    1 => "//mrn".to_owned(),
+                    _ => format!("//missing_elem_{i}"),
+                };
+                pmr(&path, redact())
+            })
+            .collect();
+        let (seq_xml, seq_xml_steps) =
+            eval_xml_sequential_ref(&nested_xml, &xml_rules, None, &keys);
+        let (auto_xml, auto_xml_steps, xml_epochs) =
+            eval_xml_automaton_with_steps(&nested_xml, &xml_rules, None, &keys);
+        assert_eq!(auto_xml, seq_xml);
+        assert_eq!(xml_epochs, 1);
+        assert!(
+            auto_xml_steps < 2_000,
+            "expected 32-rule XML automaton steps ({auto_xml_steps}) well below MAX_PATH_TRAVERSAL_STEPS"
+        );
+        assert!(
+            auto_xml_steps * 8 < seq_xml_steps,
+            "expected XML automaton ({auto_xml_steps}) << sequential ({seq_xml_steps})"
+        );
+    }
+
+    #[test]
+    fn oversized_flat_json_and_xml_still_exceed_traversal_budget() {
+        let keys = test_keys();
+        let redact = || ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: 4,
+        };
+
+        // Oversized flat JSON document (> MAX_PATH_TRAVERSAL_STEPS) still aborts with TraversalBudgetExceeded.
+        let huge_elems = (0..105_000).map(|_| "1").collect::<Vec<_>>().join(",");
+        let huge_json = format!(r#"{{"arr":[{huge_elems}]}}"#);
+        let err = mask_semi_structured_array(
+            "payload_json",
+            &StringArray::from(vec![Some(huge_json.as_str())]),
+            SemiStructuredFormat::Json,
+            &[pmr("$..ssn", redact())],
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect_err("oversized JSON must exceed traversal budget");
+        assert!(matches!(
+            err,
+            DeidError::TraversalBudgetExceeded {
+                format: "json",
+                max_steps: MAX_PATH_TRAVERSAL_STEPS,
+                ..
+            }
+        ));
+
+        // Oversized flat XML document (> MAX_PATH_TRAVERSAL_STEPS) still aborts with TraversalBudgetExceeded.
+        let huge_xml = format!("<root>{}</root>", "<a/>".repeat(55_000));
+        let err_xml = mask_semi_structured_array(
+            "payload_xml",
+            &StringArray::from(vec![Some(huge_xml.as_str())]),
+            SemiStructuredFormat::Xml,
+            &[pmr("//ssn", redact())],
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect_err("oversized XML must exceed traversal budget");
+        assert!(matches!(
+            err_xml,
+            DeidError::TraversalBudgetExceeded {
+                format: "xml",
+                max_steps: MAX_PATH_TRAVERSAL_STEPS,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn automaton_reuses_scratch_buffers_across_rows_without_reallocation() {
+        let keys = test_keys();
+        let rules = vec![
+            pmr(
+                "$..ssn",
+                ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                },
+            ),
+            pmr(
+                "$.patient.mrn",
+                ColumnRule::Tokenize {
+                    key_ref: "k-tok".to_owned(),
+                    format_preserving: false,
+                },
+            ),
+        ];
+        let plan = CompiledSemiStructuredPlan::compile(
+            "payload_json",
+            SemiStructuredFormat::Json,
+            &rules,
+            &EntityType::Patient,
+            &keys,
+        )
+        .expect("compile plan");
+        let CompiledPathRules::Json(json_plan) = &plan.rules else {
+            panic!("expected json plan");
+        };
+
+        let mut scratch = SemiStructuredScratch::default();
+        let row =
+            r#"{"patient":{"mrn":"12345678","ssn":"900-12-3456","nested":{"ssn":"900-99-0000"}}}"#;
+        // Warm up on row 0.
+        assert!(matches!(
+            test_mask_json_row(row, 0, 4, json_plan, &mut scratch),
+            DocumentMaskOutcome::Masked
+        ));
+        let active_ptr = scratch.path_automaton.active_states.as_ptr();
+        let active_cap = scratch.path_automaton.active_states.capacity();
+
+        for idx in 1..4 {
+            assert!(matches!(
+                test_mask_json_row(row, idx, 4, json_plan, &mut scratch),
+                DocumentMaskOutcome::Masked
+            ));
+            assert_eq!(scratch.path_automaton.active_states.as_ptr(), active_ptr);
+            assert_eq!(scratch.path_automaton.active_states.capacity(), active_cap);
+        }
+    }
+
+    fn proptest_leaf_rule(kind: u8) -> ColumnRule {
+        match kind % 5 {
+            0 => ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 2,
+            },
+            1 => ColumnRule::Tokenize {
+                key_ref: "k-tok".to_owned(),
+                format_preserving: false,
+            },
+            2 => ColumnRule::Null,
+            3 => ColumnRule::Drop,
+            _ => ColumnRule::Keep,
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn prop_json_automaton_matches_sequential(
+            rule_specs in proptest::collection::vec((0_usize..12, 0_u8..5), 1..=8),
+        ) {
+            let paths = [
+                "$.a.b",
+                "$.a",
+                "$.a.*",
+                "$..b",
+                "$..*",
+                "$.arr[0]",
+                "$.arr[1]",
+                "$.arr[*]",
+                "$.arr[*].b",
+                "$.arr[0].b",
+                "$..a..b",
+                "$.other",
+            ];
+            let raw = r#"{"a":{"b":"val1","c":"val2","a":{"b":"val3"}},"arr":[{"b":"x0","k":1},{"b":"x1","k":2},{"b":"x2","k":3}],"other":"keep"}"#;
+            let keys = test_keys();
+            let rules: Vec<PathMaskRule> = rule_specs
+                .into_iter()
+                .map(|(p_idx, r_kind)| pmr(paths[p_idx], proptest_leaf_rule(r_kind)))
+                .collect();
+            let (expected, _) = eval_json_sequential_ref(raw, &rules, Some("PAT-1"), &keys);
+            let (actual, _, _) = eval_json_automaton_with_steps(raw, &rules, Some("PAT-1"), &keys);
+            proptest::prop_assert_eq!(actual, expected);
+        }
+
+        #[test]
+        fn prop_xml_automaton_matches_sequential(
+            rule_specs in proptest::collection::vec((0_usize..12, 0_u8..5), 1..=8),
+        ) {
+            let paths = [
+                "/doc",
+                "/doc/item[1]",
+                "/doc/item[2]",
+                "/doc/*[2]",
+                "//item[@kind='secret']",
+                "//item/@kind",
+                "//item/@*",
+                "/doc//@id",
+                "//sub",
+                "//item/text()",
+                "/doc//text()",
+                "//a//a",
+            ];
+            let raw = r#"<doc id="0"><item id="1" kind="secret">one<sub>s1</sub></item><item id="2" kind="public">two<sub>s2</sub></item><a id="3"><a id="4">deep</a></a></doc>"#;
+            let keys = test_keys();
+            let rules: Vec<PathMaskRule> = rule_specs
+                .into_iter()
+                .map(|(p_idx, r_kind)| pmr(paths[p_idx], proptest_leaf_rule(r_kind)))
+                .collect();
+            let (expected, _) = eval_xml_sequential_ref(raw, &rules, Some("PAT-1"), &keys);
+            let (actual, _, _) = eval_xml_automaton_with_steps(raw, &rules, Some("PAT-1"), &keys);
+            proptest::prop_assert_eq!(actual, expected);
+        }
     }
 }
