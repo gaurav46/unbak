@@ -703,18 +703,92 @@ fn write_block_columns(
     Ok(())
 }
 
+#[inline]
+const fn unpack_byte_to_flags(byte: u8) -> [u8; 8] {
+    // Broadcast `byte` into all 8 byte lanes, isolate bit k in lane k, add (0x80 - (1 << k))
+    // so bit 7 of lane k is set iff bit k of `byte` was 1 (max lane value is 0x80, so no
+    // inter-lane carry), then shift each lane's bit 7 down to bit 0.
+    let lanes = (byte as u64).wrapping_mul(0x0101_0101_0101_0101) & 0x8040_2010_0804_0201;
+    let flags = (lanes.wrapping_add(0x0040_6070_787C_7E7F) & 0x8080_8080_8080_8080) >> 7;
+    flags.to_le_bytes()
+}
+
+#[inline]
+fn unpack_null_bit_chunks(
+    chunks_iter: impl Iterator<Item = u64>,
+    remainder_bits: u64,
+    dst: &mut [u8],
+) {
+    let (dst_chunks, tail) = dst.as_chunks_mut::<64>();
+    for (word, dst_chunk) in chunks_iter.zip(dst_chunks) {
+        let null_bits = !word;
+        if null_bits == 0 {
+            continue;
+        }
+        if null_bits == u64::MAX {
+            dst_chunk.fill(1u8);
+            continue;
+        }
+        let (lanes, _) = dst_chunk.as_chunks_mut::<8>();
+        for (byte, out8) in null_bits.to_le_bytes().into_iter().zip(lanes) {
+            *out8 = unpack_byte_to_flags(byte);
+        }
+    }
+
+    if !tail.is_empty() {
+        let mut rem_null_bits = !remainder_bits;
+        for slot in tail {
+            *slot = u8::from((rem_null_bits & 1) != 0);
+            rem_null_bits >>= 1;
+        }
+    }
+}
+
 fn write_null_map(
     array: &dyn Array,
     num_rows: usize,
     writer: &mut BoundedWriter<'_>,
 ) -> std::result::Result<(), EncodeStepError> {
+    if num_rows == 0 {
+        return Ok(());
+    }
     writer.ensure_additional(num_rows)?;
-    if array.null_count() == 0 {
-        writer.out.resize(writer.out.len() + num_rows, 0u8);
-    } else {
-        for i in 0..num_rows {
-            writer.out.push(u8::from(array.is_null(i)));
+
+    let null_count = array.null_count();
+    if null_count == 0 {
+        let new_len = checked_add_bytes(writer.out.len(), num_rows)?;
+        writer.out.resize(new_len, 0u8);
+        return Ok(());
+    }
+    if array.len() == num_rows && null_count == num_rows {
+        let new_len = checked_add_bytes(writer.out.len(), num_rows)?;
+        writer.out.resize(new_len, 1u8);
+        return Ok(());
+    }
+
+    if let Some(nulls) = array.nulls()
+        && nulls.len() >= num_rows
+    {
+        let start = writer.out.len();
+        let end = checked_add_bytes(start, num_rows)?;
+        writer.out.resize(end, 0u8);
+        let dst = writer.out.get_mut(start..end).ok_or_else(|| {
+            Error::bug("Native encoder output buffer shorter than reserved null map")
+        })?;
+        let bool_buf = nulls.inner();
+        if bool_buf.len() == num_rows {
+            let chunks = bool_buf.bit_chunks();
+            unpack_null_bit_chunks(chunks.iter(), chunks.remainder_bits(), dst);
+        } else {
+            let sliced = bool_buf.slice(0, num_rows);
+            let chunks = sliced.bit_chunks();
+            unpack_null_bit_chunks(chunks.iter(), chunks.remainder_bits(), dst);
         }
+        return Ok(());
+    }
+
+    for i in 0..num_rows {
+        writer.out.push(u8::from(array.is_null(i)));
     }
     Ok(())
 }
@@ -2706,5 +2780,170 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }));
         assert_eq!(rollback_buf, vec![0x55u8; 8]);
+    }
+
+    #[test]
+    fn unpack_byte_to_flags_matches_bit_extraction_for_all_256_bytes() {
+        for byte in 0u8..=u8::MAX {
+            let actual = unpack_byte_to_flags(byte);
+            let expected = std::array::from_fn::<u8, 8, _>(|bit| (byte >> bit) & 1);
+            assert_eq!(actual, expected, "mismatch for byte 0x{byte:02x}");
+        }
+    }
+
+    #[test]
+    fn write_null_map_matches_scalar_reference_across_patterns_lengths_and_bit_offsets() {
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("v", true).unwrap(),
+        ]));
+
+        // Test unaligned row counts across 0, byte, and 64-bit word boundaries for all patterns.
+        type NullPattern = (&'static str, fn(usize) -> bool);
+        let lengths = [0usize, 1, 7, 8, 9, 63, 64, 65, 130];
+        let patterns: [NullPattern; 5] = [
+            ("zero_null", |_| false),
+            ("all_null", |_| true),
+            ("sparse_null", |i| i % 29 == 0),
+            ("alternating_null", |i| i % 2 == 0),
+            ("mixed_word_runs", |i| {
+                // Exercises all-zero 64-bit chunks, all-one 64-bit chunks, and mixed chunks.
+                if (64..128).contains(&i) {
+                    true
+                } else {
+                    i % 7 == 3
+                }
+            }),
+        ];
+
+        for (pat_name, is_null_fn) in patterns {
+            for &len in &lengths {
+                let vals: Vec<Option<i64>> = (0..len)
+                    .map(|i| {
+                        if is_null_fn(i) {
+                            None
+                        } else {
+                            Some(i64::try_from(i).unwrap() * 13 - 7)
+                        }
+                    })
+                    .collect();
+                let batch = RecordBatch::try_new(
+                    Arc::clone(&schema),
+                    vec![Arc::new(Int64Array::from(vals))],
+                )
+                .unwrap();
+
+                let prepared = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[]).unwrap();
+                let mut actual = Vec::new();
+                let written = prepared.append_to(&mut actual).unwrap();
+                assert_eq!(written, prepared.encoded_bytes());
+
+                let expected = encode_block_scalar_reference(&batch);
+                assert_eq!(
+                    actual, expected,
+                    "wire bytes diverged for pattern `{pat_name}` len={len}"
+                );
+            }
+        }
+
+        // Test sliced arrays with every non-zero bit offset in 1..64 across byte and 64-bit word
+        // boundaries, exercising both full 64-bit chunks and remainder_bits().
+        let base_len = 260usize;
+        let base_vals: Vec<Option<i64>> = (0..base_len)
+            .map(|i| {
+                let is_null = (64..132).contains(&i) || (i % 11 == 0) || (i % 17 == 5);
+                if is_null {
+                    None
+                } else {
+                    Some(i64::try_from(i).unwrap())
+                }
+            })
+            .collect();
+        let base_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(base_vals))],
+        )
+        .unwrap();
+
+        for offset in 1usize..64 {
+            for &slice_len in &[1usize, 7, 8, 9, 63, 64, 65, 130] {
+                let sliced = base_batch.slice(offset, slice_len);
+                let prepared = PreparedNativeBlock::prepare(&sliced, WriteMode::Raw, &[]).unwrap();
+                let mut actual = Vec::new();
+                prepared.append_to(&mut actual).unwrap();
+                let expected = encode_block_scalar_reference(&sliced);
+                assert_eq!(
+                    actual, expected,
+                    "wire bytes diverged for sliced offset={offset} len={slice_len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn write_null_map_partial_len_and_bounded_writer_limit_rollback() {
+        // Construct an array of length 10 with 5 nulls where the nulls are NOT all in 0..5.
+        // Calling write_null_map with num_rows = 5 must NOT trigger the all-null fast path
+        // even though array.null_count() == num_rows.
+        let arr = Int64Array::from(vec![
+            Some(1),
+            None,
+            Some(3),
+            None,
+            Some(5),
+            None,
+            None,
+            None,
+            Some(9),
+            Some(10),
+        ]);
+        assert_eq!(arr.null_count(), 5);
+
+        let mut out = Vec::new();
+        let mut writer = BoundedWriter::new(&mut out, 64);
+        write_null_map(&arr, 5, &mut writer).unwrap();
+        assert_eq!(out, vec![0, 1, 0, 1, 0]);
+
+        // Verify BoundedWriter rejects an oversized null map without mutating `out` or growing
+        // capacity past `limit`.
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("v", true).unwrap(),
+        ]));
+        let all_null_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(vec![None; 130]))],
+        )
+        .unwrap();
+        let mixed_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![Arc::new(Int64Array::from(
+                (0..130)
+                    .map(|i| if i % 3 == 0 { None } else { Some(i) })
+                    .collect::<Vec<_>>(),
+            ))],
+        )
+        .unwrap();
+
+        let cached = CachedNativeSchema::prepare(&schema, WriteMode::Lake, &[]).unwrap();
+        for batch in [&all_null_batch, &mixed_batch] {
+            let prepared = PreparedNativeBlock::prepare_with_schema(batch, &cached).unwrap();
+            let exact = prepared.encoded_bytes();
+
+            // Limit smaller than header + null map (forces LimitExceeded inside write_null_map
+            // or pre-check) must preserve prefix and keep capacity <= limit.
+            let prefix = vec![0xABu8; 12];
+            for tight_limit in [prefix.len() + 20, prefix.len() + exact - 1] {
+                let mut buf = prefix.clone();
+                let outcome = cached
+                    .append_batch_bounded(batch, &mut buf, tight_limit)
+                    .unwrap();
+                assert_eq!(outcome, AppendBoundedOutcome::LimitExceeded);
+                assert_eq!(buf, prefix);
+                assert!(
+                    buf.capacity() <= tight_limit,
+                    "capacity {} exceeded limit {tight_limit}",
+                    buf.capacity()
+                );
+            }
+        }
     }
 }

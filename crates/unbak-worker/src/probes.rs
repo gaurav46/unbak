@@ -3179,13 +3179,45 @@ async fn probe_iceberg_warehouse_write(
         };
     }
 
-    // Remote HTTP / S3 / GCS warehouse non-destructive PUT + DELETE marker check.
+    // Remote HTTP / S3 / GCS / Azure warehouse non-destructive write + delete marker check.
     let custom_endpoint = config
         .get("endpoint")
         .or_else(|| config.get("endpoint_url"))
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty());
+
+    if let Some(rest) = warehouse
+        .strip_prefix("gs://")
+        .or_else(|| warehouse.strip_prefix("gcs://"))
+    {
+        return probe_gcs_iceberg_warehouse_write(
+            rest,
+            custom_endpoint,
+            &marker_name,
+            creds,
+            runtime,
+            started,
+        )
+        .await;
+    }
+
+    if let Some(rest) = warehouse
+        .strip_prefix("az://")
+        .or_else(|| warehouse.strip_prefix("abfs://"))
+        .or_else(|| warehouse.strip_prefix("abfss://"))
+    {
+        return probe_azure_iceberg_warehouse_write(
+            rest,
+            custom_endpoint,
+            config,
+            &marker_name,
+            creds,
+            runtime,
+            started,
+        )
+        .await;
+    }
 
     let (target_url, sign_s3_path) = if let Some(rest) = warehouse
         .strip_prefix("s3://")
@@ -3207,11 +3239,7 @@ async fn probe_iceberg_warehouse_write(
             .map(String::as_str)
             .or_else(|| config.get("region").and_then(serde_json::Value::as_str))
             .unwrap_or("us-east-1");
-        let obj_key = if prefix.is_empty() {
-            marker_name.clone()
-        } else {
-            format!("{}/{marker_name}", prefix.trim_end_matches('/'))
-        };
+        let obj_key = build_warehouse_marker_key(prefix, &marker_name);
         if let Some(ep) = custom_endpoint {
             let p = format!("/{bucket}/{obj_key}");
             (
@@ -3237,17 +3265,18 @@ async fn probe_iceberg_warehouse_write(
             None,
         )
     } else {
-        // Fallback: run LIST check for gs:// / az:// when no direct PUT endpoint is provided.
-        return match probe_object_store_list(warehouse, config, creds, runtime).await {
-            Ok(msg) => ProbeStepResult {
-                name: "Warehouse Write Access".to_owned(),
-                status: ProbeStepStatus::Pass,
-                message: msg,
-                hint: None,
-                latency_ms: Some(elapsed_ms(started)),
-            },
-            Err((msg, hint)) => fatal_step("Warehouse Write Access", started, msg, Some(hint)),
-        };
+        return fatal_step(
+            "Warehouse Write Access",
+            started,
+            format!(
+                "Unsupported Iceberg warehouse URI scheme in `{}`",
+                sanitize_error(warehouse)
+            ),
+            Some(
+                "Use `s3://`, `s3a://`, `gs://`, `gcs://`, `az://`, `abfs://`, `abfss://`, `http://`, `https://`, or a confined `file://` path."
+                    .to_owned(),
+            ),
+        );
     };
 
     let PinnedHttpClient { client, host, port } = match runtime
@@ -3377,6 +3406,339 @@ async fn probe_iceberg_warehouse_write(
     }
 }
 
+fn build_warehouse_marker_key(prefix: &str, marker_name: &str) -> String {
+    let trimmed = prefix.trim_matches('/');
+    if trimmed.is_empty() {
+        marker_name.to_owned()
+    } else {
+        format!("{trimmed}/{marker_name}")
+    }
+}
+
+fn has_dot_path_segment(prefix: &str) -> bool {
+    prefix.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+fn is_valid_azure_account_name(account: &str) -> bool {
+    (3..=24).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+async fn probe_gcs_iceberg_warehouse_write(
+    rest: &str,
+    custom_endpoint: Option<&str>,
+    marker_name: &str,
+    creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+    started: Instant,
+) -> ProbeStepResult {
+    let (bucket, prefix) = match split_bucket_prefix(rest) {
+        Ok(parts) => parts,
+        Err(msg) => {
+            return fatal_step(
+                "Warehouse Write Access",
+                started,
+                msg,
+                Some("Use `gs://<bucket>/<prefix>`.".to_owned()),
+            );
+        }
+    };
+    if has_dot_path_segment(prefix) {
+        return fatal_step(
+            "Warehouse Write Access",
+            started,
+            "Object-store URI prefix must not contain `.` or `..` path segments.".to_owned(),
+            Some("Use a normalized `gs://<bucket>/<prefix>` path.".to_owned()),
+        );
+    }
+    let base_url = custom_endpoint
+        .unwrap_or("https://storage.googleapis.com")
+        .trim_end_matches('/');
+    let obj_key = build_warehouse_marker_key(prefix, marker_name);
+    let encoded_key = url_encode_query(&obj_key);
+    let upload_url =
+        format!("{base_url}/upload/storage/v1/b/{bucket}/o?uploadType=media&name={encoded_key}");
+    let delete_url = format!("{base_url}/storage/v1/b/{bucket}/o/{encoded_key}");
+
+    let PinnedHttpClient { client, .. } = match runtime
+        .bootstrap_http_client(
+            &upload_url,
+            "Invalid GCS endpoint URL",
+            Some("Check the GCS bucket or custom endpoint configuration."),
+        )
+        .await
+    {
+        Ok(pinned) => pinned,
+        Err(err) => return err.into_fatal_step("Warehouse Write Access", started),
+    };
+
+    let mut post_req = client
+        .post(&upload_url)
+        .header("content-type", "application/octet-stream")
+        .body(b"unbak-probe".as_slice());
+    if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
+        post_req = post_req.bearer_auth(token);
+    }
+    match post_req.send().await {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            return fatal_step(
+                "Warehouse Write Access",
+                started,
+                format!(
+                    "GCS Iceberg warehouse marker upload failed (HTTP {})",
+                    resp.status().as_u16()
+                ),
+                Some(
+                    "Grant GCS `storage.objects.create` and `storage.objects.delete` permissions on the Iceberg warehouse bucket/prefix."
+                        .to_owned(),
+                ),
+            );
+        }
+        Err(err) => {
+            return fatal_step(
+                "Warehouse Write Access",
+                started,
+                format!(
+                    "GCS Iceberg warehouse marker upload request failed: {}",
+                    sanitize_reqwest_error(err)
+                ),
+                Some(
+                    "Verify GCS endpoint reachability and credentials from the worker.".to_owned(),
+                ),
+            );
+        }
+    }
+
+    let mut del_req = client.delete(&delete_url);
+    if let Some(token) = creds.and_then(ProbeCredentials::effective_token) {
+        del_req = del_req.bearer_auth(token);
+    }
+    match del_req.send().await {
+        Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 404 => {
+            ProbeStepResult {
+                name: "Warehouse Write Access".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: format!(
+                    "Verified non-destructive GCS marker upload and delete on bucket `{bucket}`"
+                ),
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            }
+        }
+        Ok(resp) => fatal_step(
+            "Warehouse Write Access",
+            started,
+            format!(
+                "GCS Iceberg warehouse marker delete cleanup failed (HTTP {})",
+                resp.status().as_u16()
+            ),
+            Some(
+                "Grant GCS `storage.objects.delete` permission on the Iceberg warehouse bucket/prefix."
+                    .to_owned(),
+            ),
+        ),
+        Err(err) => fatal_step(
+            "Warehouse Write Access",
+            started,
+            format!(
+                "GCS Iceberg warehouse marker delete request failed: {}",
+                sanitize_reqwest_error(err)
+            ),
+            Some(
+                "Verify GCS endpoint reachability and `storage.objects.delete` permissions from the worker."
+                    .to_owned(),
+            ),
+        ),
+    }
+}
+
+async fn probe_azure_iceberg_warehouse_write(
+    rest: &str,
+    custom_endpoint: Option<&str>,
+    config: &serde_json::Value,
+    marker_name: &str,
+    creds: Option<&ProbeCredentials>,
+    runtime: &WorkerProbeRuntime,
+    started: Instant,
+) -> ProbeStepResult {
+    let (container, prefix) = match split_bucket_prefix(rest) {
+        Ok(parts) => parts,
+        Err(msg) => {
+            return fatal_step(
+                "Warehouse Write Access",
+                started,
+                msg,
+                Some("Use `az://<container>/<prefix>`.".to_owned()),
+            );
+        }
+    };
+    if has_dot_path_segment(prefix) {
+        return fatal_step(
+            "Warehouse Write Access",
+            started,
+            "Object-store URI prefix must not contain `.` or `..` path segments.".to_owned(),
+            Some("Use a normalized `az://<container>/<prefix>` path.".to_owned()),
+        );
+    }
+    let account = config
+        .get("account_name")
+        .and_then(serde_json::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("storageaccount");
+    if custom_endpoint.is_none() && !is_valid_azure_account_name(account) {
+        return fatal_step(
+            "Warehouse Write Access",
+            started,
+            "Invalid Azure storage account name.".to_owned(),
+            Some("Provide a valid 3-24 character alphanumeric Azure `account_name`.".to_owned()),
+        );
+    }
+    let base_url = custom_endpoint
+        .map(|e| e.trim_end_matches('/').to_owned())
+        .unwrap_or_else(|| {
+            format!(
+                "https://{}.blob.core.windows.net",
+                account.to_ascii_lowercase()
+            )
+        });
+    let obj_key = build_warehouse_marker_key(prefix, marker_name);
+    let encoded_key = url_encode_path_segments(&obj_key);
+    let sas_trimmed = creds
+        .and_then(|c| c.sas_token.as_deref())
+        .map(|s| s.trim_start_matches('?'))
+        .filter(|s| !s.is_empty());
+
+    let Some(url_cap) = base_url
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_add(container.len()))
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(encoded_key.len()))
+        .and_then(|n| {
+            let sas_len = sas_trimmed.map_or(Ok(0usize), |s| s.len().checked_add(1).ok_or(()));
+            sas_len.ok().and_then(|extra| n.checked_add(extra))
+        })
+    else {
+        return fatal_step(
+            "Warehouse Write Access",
+            started,
+            "Azure Blob endpoint URL exceeds maximum length.".to_owned(),
+            None,
+        );
+    };
+    let mut full_url = Zeroizing::new(String::with_capacity(url_cap));
+    full_url.push_str(&base_url);
+    full_url.push('/');
+    full_url.push_str(container);
+    full_url.push('/');
+    full_url.push_str(&encoded_key);
+    if let Some(sas) = sas_trimmed {
+        full_url.push('?');
+        full_url.push_str(sas);
+    }
+
+    let PinnedHttpClient { client, .. } = match runtime
+        .bootstrap_http_client(
+            full_url.as_str(),
+            "Invalid Azure Blob endpoint URL",
+            Some("Check the Azure container or custom endpoint configuration."),
+        )
+        .await
+    {
+        Ok(pinned) => pinned,
+        Err(err) => return err.into_fatal_step("Warehouse Write Access", started),
+    };
+
+    let mut put_req = client
+        .put(full_url.as_str())
+        .header("x-ms-blob-type", "BlockBlob")
+        .header("x-ms-version", "2020-10-02")
+        .body(b"unbak-probe".as_slice());
+    if sas_trimmed.is_none()
+        && let Some(token) = creds.and_then(ProbeCredentials::effective_token)
+    {
+        put_req = put_req.bearer_auth(token);
+    }
+    match put_req.send().await {
+        Ok(resp) if resp.status().is_success() => {}
+        Ok(resp) => {
+            return fatal_step(
+                "Warehouse Write Access",
+                started,
+                format!(
+                    "Azure Blob Iceberg warehouse marker upload failed (HTTP {})",
+                    resp.status().as_u16()
+                ),
+                Some(
+                    "Grant Azure Blob write and delete permissions on the Iceberg warehouse container/prefix."
+                        .to_owned(),
+                ),
+            );
+        }
+        Err(err) => {
+            return fatal_step(
+                "Warehouse Write Access",
+                started,
+                format!(
+                    "Azure Blob Iceberg warehouse marker upload request failed: {}",
+                    sanitize_reqwest_error(err)
+                ),
+                Some(
+                    "Verify Azure Blob endpoint reachability and credentials from the worker."
+                        .to_owned(),
+                ),
+            );
+        }
+    }
+
+    let mut del_req = client
+        .delete(full_url.as_str())
+        .header("x-ms-version", "2020-10-02");
+    if sas_trimmed.is_none()
+        && let Some(token) = creds.and_then(ProbeCredentials::effective_token)
+    {
+        del_req = del_req.bearer_auth(token);
+    }
+    match del_req.send().await {
+        Ok(resp) if resp.status().is_success() || resp.status().as_u16() == 404 => {
+            ProbeStepResult {
+                name: "Warehouse Write Access".to_owned(),
+                status: ProbeStepStatus::Pass,
+                message: format!(
+                    "Verified non-destructive Azure Blob marker upload and delete on container `{container}`"
+                ),
+                hint: None,
+                latency_ms: Some(elapsed_ms(started)),
+            }
+        }
+        Ok(resp) => fatal_step(
+            "Warehouse Write Access",
+            started,
+            format!(
+                "Azure Blob Iceberg warehouse marker delete cleanup failed (HTTP {})",
+                resp.status().as_u16()
+            ),
+            Some(
+                "Grant Azure Blob delete permission on the Iceberg warehouse container/prefix."
+                    .to_owned(),
+            ),
+        ),
+        Err(err) => fatal_step(
+            "Warehouse Write Access",
+            started,
+            format!(
+                "Azure Blob Iceberg warehouse marker delete request failed: {}",
+                sanitize_reqwest_error(err)
+            ),
+            Some(
+                "Verify Azure Blob endpoint reachability and Azure Blob delete permissions from the worker."
+                    .to_owned(),
+            ),
+        ),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Minimal AWS SigV4 Signer (pure Rust, zero OpenSSL)
 // ---------------------------------------------------------------------------
@@ -3499,6 +3861,15 @@ fn url_encode_query(input: &str) -> String {
         }
     }
     out
+}
+
+fn url_encode_path_segments(input: &str) -> String {
+    input
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(url_encode_query)
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

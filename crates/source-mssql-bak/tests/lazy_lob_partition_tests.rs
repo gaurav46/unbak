@@ -1214,3 +1214,257 @@ async fn selective_uncompressed_multi_batch_lob_reuses_cache_and_honors_backpres
     );
     assert_eq!(cancel_budget.stats().in_use, 0);
 }
+
+#[tokio::test]
+async fn v2_multiwindow_lob_chunk_cache_reused_across_windows_and_evicted_under_tight_budget() {
+    let obj_id = 810i32;
+    let hobt_id = 81_001u64;
+    let inrow_au_obj = 810i32;
+    let lob_au_obj = 811i32;
+    let inrow_au = u64::from(inrow_au_obj.cast_unsigned()) << 16;
+    let lob_au = u64::from(lob_au_obj.cast_unsigned()) << 16;
+
+    let lob_count = 16usize;
+    let first_lob_pid = 400i32;
+    let first_data_pid = 600i32;
+    let pad_between_data = 16usize;
+
+    let mut allocated_pages = Vec::new();
+    let mut data_extents = BTreeSet::new();
+    let mut lob_extents = BTreeSet::new();
+    let mut expected_rows = Vec::with_capacity(lob_count);
+
+    for i in 0..lob_count {
+        let lob_pid = first_lob_pid + i32::try_from(i).expect("i32");
+        let data_pid = first_data_pid + i32::try_from(i).expect("i32");
+        allocated_pages.push(usize::try_from(lob_pid).expect("usize"));
+        allocated_pages.push(usize::try_from(data_pid).expect("usize"));
+        lob_extents.insert(usize::try_from(lob_pid / 8).expect("usize"));
+        data_extents.insert(usize::try_from(data_pid / 8).expect("usize"));
+    }
+
+    let p_boot = build_boot_page("v2_lob_cache_db", TEST_LSN, None);
+    let p_pfs = build_pfs_page(&allocated_pages);
+    let p_owners = build_data_page(
+        27,
+        1,
+        1,
+        20,
+        0,
+        TEST_LSN,
+        &[make_sys_record(0, &1i32.to_le_bytes(), Some("dbo"))],
+    );
+    let mut obj = vec![0u8; 15];
+    obj[0..4].copy_from_slice(&obj_id.to_le_bytes());
+    obj[4..8].copy_from_slice(&1i32.to_le_bytes());
+    obj[13..15].copy_from_slice(b"U ");
+    let p_objs = build_data_page(
+        34,
+        1,
+        1,
+        21,
+        0,
+        TEST_LSN,
+        &[make_sys_record(0, &obj, Some("articles"))],
+    );
+    let mut rs = vec![0u8; 35];
+    rs[0..8].copy_from_slice(&hobt_id.to_le_bytes());
+    rs[9..13].copy_from_slice(&obj_id.to_le_bytes());
+    rs[13..17].copy_from_slice(&1i32.to_le_bytes());
+    rs[27..35].copy_from_slice(&4i64.to_le_bytes());
+    let p_rs = build_data_page(5, 0, 1, 22, 0, TEST_LSN, &[make_sys_record(0, &rs, None)]);
+    let make_au = |auid: u64, ty: u8| {
+        let mut au = vec![0u8; 57];
+        au[0..8].copy_from_slice(&auid.to_le_bytes());
+        au[8] = ty;
+        au[9..17].copy_from_slice(&hobt_id.to_le_bytes());
+        au[49..57].copy_from_slice(&3i64.to_le_bytes());
+        make_sys_record(0, &au, None)
+    };
+    let p_au = build_data_page(
+        7,
+        0,
+        1,
+        23,
+        0,
+        TEST_LSN,
+        &[make_au(inrow_au, 1), make_au(lob_au, 3)],
+    );
+    let make_col = |colid: i32, xtype: u8, max_len: i16, name: &str| {
+        let mut c = vec![0u8; 27];
+        c[0..4].copy_from_slice(&obj_id.to_le_bytes());
+        c[6..10].copy_from_slice(&colid.to_le_bytes());
+        c[10] = xtype;
+        c[15..17].copy_from_slice(&max_len.to_le_bytes());
+        make_sys_record(0, &c, Some(name))
+    };
+    let p_cols = build_data_page(
+        41,
+        1,
+        1,
+        24,
+        0,
+        TEST_LSN,
+        &[make_col(1, 56, 4, "id"), make_col(2, 167, 8000, "note")],
+    );
+    let make_rc = |colid: i32, leaf_off: i16, null_bit: u16| {
+        let mut rc = vec![0u8; 50];
+        rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
+        rc[12..16].copy_from_slice(&colid.to_le_bytes());
+        rc[40..42].copy_from_slice(&leaf_off.to_le_bytes());
+        rc[44..46].copy_from_slice(&null_bit.to_le_bytes());
+        make_sys_record(0, &rc, None)
+    };
+    let p_rscols = build_data_page(
+        3,
+        0,
+        1,
+        25,
+        0,
+        TEST_LSN,
+        &[make_rc(1, 4, 1), make_rc(2, -1, 2)],
+    );
+    let data_ext_vec: Vec<usize> = data_extents.into_iter().collect();
+    let lob_ext_vec: Vec<usize> = lob_extents.into_iter().collect();
+    let p_iam_inrow = build_iam_page(30, inrow_au_obj, 0, &data_ext_vec);
+    let p_iam_lob = build_iam_page(31, lob_au_obj, 0, &lob_ext_vec);
+
+    let mut pages = vec![
+        p_boot,
+        p_pfs,
+        p_owners,
+        p_objs,
+        p_rs,
+        p_au,
+        p_cols,
+        p_rscols,
+        p_iam_inrow,
+        p_iam_lob,
+    ];
+
+    let mut lob_page_indices = Vec::with_capacity(lob_count);
+    for i in 0..lob_count {
+        let lob_pid = first_lob_pid + i32::try_from(i).expect("i32");
+        let payload = format!("v2-multiwindow-lob-{i:03}-{}", "Q".repeat(512));
+        lob_page_indices.push(pages.len());
+        pages.push(build_lob_page(1, lob_pid, lob_au_obj, payload.as_bytes()));
+    }
+    for i in 0..lob_count {
+        for _ in 0..pad_between_data {
+            pages.push([0u8; PAGE_SIZE]);
+        }
+        let id = i32::try_from(i + 1).expect("i32");
+        let lob_pid = first_lob_pid + i32::try_from(i).expect("i32");
+        let data_pid = first_data_pid + i32::try_from(i).expect("i32");
+        let payload = format!("v2-multiwindow-lob-{i:03}-{}", "Q".repeat(512));
+        let rec = make_lob_row(id, lob_pid, payload.len());
+        pages.push(build_data_page(
+            inrow_au_obj,
+            0,
+            1,
+            data_pid,
+            0,
+            TEST_LSN,
+            &[rec],
+        ));
+        expected_rows.push((id, payload));
+    }
+
+    let mtf = wrap_pages_in_mtf(&pages, 65_536);
+    let v2 = wrap_mtf_in_mssqlbak_v2(
+        &mtf,
+        MssqlBakV2Options {
+            header_size: 4096,
+            chunk_size: 65_536,
+            compression: MssqlBakCompression::Zstd,
+            trailer: MssqlBakTrailer::SeekIndex28 { stride: 1 },
+        },
+    );
+
+    let container = BakContainer::parse(&v2).expect("parse v2");
+    let mut lob_chunk_payloads = BTreeSet::new();
+    for page_idx in lob_page_indices {
+        let mtf_off = u64::try_from(MTF_MQDA_HEADER_BYTES + page_idx * PAGE_SIZE).expect("u64");
+        for c_idx in chunks_overlapping_page(&container, mtf_off) {
+            let chunk = &container.chunks[c_idx];
+            lob_chunk_payloads.insert((
+                u64::try_from(chunk.payload_offset).expect("u64"),
+                chunk.payload_len,
+            ));
+        }
+    }
+    let unique_lob_chunks = lob_chunk_payloads.len();
+    assert!(
+        unique_lob_chunks <= 3,
+        "expected 16 LOB pages to span <= 3 compressed chunks, got {unique_lob_chunks}"
+    );
+
+    let table_id = TableId::new("dbo", "articles");
+    let sel = Selection::new(
+        table_id.clone(),
+        Projection::for_table(&table_id, vec!["id".to_owned(), "note".to_owned()])
+            .expect("projection"),
+    );
+
+    for mode in [ReadMode::Selective, ReadMode::Streaming] {
+        let reader = CountingBytesReader::new(v2.clone());
+        let source = MssqlBakSource::from_reader(Arc::clone(&reader) as Arc<dyn BakReadAt>)
+            .with_config(MssqlBakConfig {
+                read_mode: Some(mode),
+                chunks_per_partition: 10_000,
+                lob_cache_bytes: 32 * 1024,
+                ..MssqlBakConfig::default()
+            });
+        let plan_ctx = make_ctx(16 * 1024 * 1024);
+        let plan = source.plan(&plan_ctx, &sel).await.expect("plan");
+        assert_eq!(plan.mode, mode);
+        assert_eq!(plan.partitions.len(), 1);
+
+        // 1. Uncontended multi-window run: LOB chunks are decompressed at most once each
+        //    (plus one initial scan pass in Streaming mode when reading past the LOB chunks).
+        reader.reset();
+        let ctx = make_ctx(1024 * 1024);
+        let batches: Vec<RecordBatch> = source
+            .read(&ctx, &plan.partitions[0])
+            .await
+            .expect("read")
+            .try_collect()
+            .await
+            .expect("collect");
+        assert_eq!(collect_rows(&batches), expected_rows);
+        assert_eq!(ctx.budget().stats().in_use, 0);
+
+        let lob_chunk_reads = reader
+            .recorded_ranges()
+            .iter()
+            .filter(|r| lob_chunk_payloads.contains(r))
+            .count();
+        assert!(
+            lob_chunk_reads <= unique_lob_chunks,
+            "mode={mode:?}: expected <= {unique_lob_chunks} LOB chunk reads across windows, got {lob_chunk_reads}"
+        );
+
+        // 2. Tight ByteBudget + backpressure: cleanly evicts scratch and completes deadlock-free.
+        let tight_source = MssqlBakSource::from_reader(Arc::clone(&reader) as Arc<dyn BakReadAt>)
+            .with_config(MssqlBakConfig {
+                read_mode: Some(mode),
+                chunks_per_partition: 10_000,
+                lob_cache_bytes: 16 * 1024,
+                target_batch_bytes: 4 * 1024,
+                channel_capacity: 1,
+                ..MssqlBakConfig::default()
+            });
+        let tight_budget = 256 * 1024;
+        let tight_ctx = make_ctx(tight_budget);
+        let tight_batches: Vec<RecordBatch> = tight_source
+            .read(&tight_ctx, &plan.partitions[0])
+            .await
+            .expect("tight read")
+            .try_collect()
+            .await
+            .expect("tight collect");
+        assert_eq!(collect_rows(&tight_batches), expected_rows);
+        assert!(tight_ctx.budget().stats().peak_in_use <= tight_budget);
+        assert_eq!(tight_ctx.budget().stats().in_use, 0);
+    }
+}

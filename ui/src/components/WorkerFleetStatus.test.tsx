@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -973,7 +973,7 @@ describe('WorkerFleetStatus and System Status', () => {
     }
   });
 
-  it('builds worker remediation command with --token-file and dynamic origin, supports clipboard copy feedback, and navigates to Account Settings', async () => {
+  it('builds worker remediation command with --token-file, --kek-file, --allowed-backup-dir, and dynamic origin, supports path editing, fail-closed warnings, clipboard feedback, and Account Settings navigation', async () => {
     expect(
       buildWorkerRemediationCommand({
         envServerUrl: '',
@@ -981,7 +981,7 @@ describe('WorkerFleetStatus and System Status', () => {
         windowOrigin: 'https://unbak.example.com/',
       }),
     ).toBe(
-      "unbak-worker --server-url 'https://unbak.example.com' --worker-id worker-prod-1 --token-file /path/to/worker-token",
+      "unbak-worker --server-url 'https://unbak.example.com' --worker-id worker-prod-1 --token-file /path/to/worker-token --kek-file '/path/to/kek.json' --allowed-backup-dir '/path/to/backups'",
     );
     expect(
       buildWorkerRemediationCommand({
@@ -990,7 +990,29 @@ describe('WorkerFleetStatus and System Status', () => {
         windowOrigin: 'http://localhost:5173',
       }),
     ).toBe(
-      "unbak-worker --server-url 'http://127.0.0.1:8080' --worker-id worker-prod-1 --token-file /path/to/worker-token",
+      "unbak-worker --server-url 'http://127.0.0.1:8080' --worker-id worker-prod-1 --token-file /path/to/worker-token --kek-file '/path/to/kek.json' --allowed-backup-dir '/path/to/backups'",
+    );
+    expect(
+      buildWorkerRemediationCommand({
+        envServerUrl: '',
+        isDev: false,
+        windowOrigin: 'https://unbak.example.com',
+        kekFile: " /srv/team's keys/kek.json ",
+        allowedBackupDir: "/var/backups/sql's dir",
+      }),
+    ).toBe(
+      "unbak-worker --server-url 'https://unbak.example.com' --worker-id worker-prod-1 --token-file /path/to/worker-token --kek-file '/srv/team'\\''s keys/kek.json' --allowed-backup-dir '/var/backups/sql'\\''s dir'",
+    );
+    expect(
+      buildWorkerRemediationCommand({
+        envServerUrl: '',
+        isDev: false,
+        windowOrigin: 'https://unbak.example.com',
+        kekFile: '',
+        allowedBackupDir: null,
+      }),
+    ).toBe(
+      "unbak-worker --server-url 'https://unbak.example.com' --worker-id worker-prod-1 --token-file /path/to/worker-token",
     );
 
     const user = userEvent.setup();
@@ -1003,10 +1025,17 @@ describe('WorkerFleetStatus and System Status', () => {
     await user.click(systemTab);
 
     const remediation = await screen.findByTestId('worker-offline-remediation');
+    const kekInput = within(remediation).getByLabelText(/kek file path/i);
+    const backupDirInput = within(remediation).getByLabelText(/allowed backup directory/i);
+    expect(kekInput).toHaveValue('/path/to/kek.json');
+    expect(backupDirInput).toHaveValue('/path/to/backups');
+
     const commandEl = within(remediation).getByTestId('worker-remediation-command');
     const expectedCommand = buildWorkerRemediationCommand();
     expect(commandEl).toHaveTextContent(expectedCommand);
     expect(commandEl.textContent).toContain('--token-file /path/to/worker-token');
+    expect(commandEl.textContent).toContain("--kek-file '/path/to/kek.json'");
+    expect(commandEl.textContent).toContain("--allowed-backup-dir '/path/to/backups'");
     expect(commandEl.textContent).not.toContain('--api-token-file');
 
     const copyButton = within(remediation).getByRole('button', { name: /copy command/i });
@@ -1029,6 +1058,60 @@ describe('WorkerFleetStatus and System Status', () => {
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(
       'Failed to copy worker start command to clipboard.',
     );
+
+    // Custom paths with spaces and single quotes are POSIX-escaped in the live command.
+    await user.clear(kekInput);
+    await user.type(kekInput, "/etc/unbak/ops's kek.json");
+    await user.clear(backupDirInput);
+    await user.type(backupDirInput, "/mnt/sql backups/prod's");
+    const customCommand = buildWorkerRemediationCommand({
+      kekFile: "/etc/unbak/ops's kek.json",
+      allowedBackupDir: "/mnt/sql backups/prod's",
+    });
+    expect(within(remediation).getByTestId('worker-remediation-command')).toHaveTextContent(
+      customCommand,
+    );
+    await user.click(within(remediation).getByRole('button', { name: /copy command/i }));
+    await waitFor(() => {
+      expect(writeText).toHaveBeenLastCalledWith(customCommand);
+    });
+
+    // Clearing either field omits its flag and shows an inline fail-closed warning.
+    await user.clear(kekInput);
+    expect(
+      within(remediation).getByText(
+        /Empty: omits --kek-file\. Secret-backed probes stay disabled unless UNBAK_KEK_FILE is set\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(within(remediation).getByTestId('worker-remediation-command').textContent).not.toContain(
+      '--kek-file',
+    );
+
+    await user.clear(backupDirInput);
+    expect(
+      within(remediation).getByText(
+        /Empty: omits --allowed-backup-dir\. Local \.bak discovery and local Iceberg probes fail closed\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(within(remediation).getByTestId('worker-remediation-command').textContent).not.toContain(
+      '--allowed-backup-dir',
+    );
+
+    // Control characters or newlines render role="alert" and disable copying.
+    fireEvent.change(kekInput, { target: { value: '/etc/unbak/kek\t.json' } });
+    expect(within(remediation).getByRole('alert')).toHaveTextContent(
+      'KEK file path must not contain control characters or newlines.',
+    );
+    expect(kekInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(remediation).getByRole('button', { name: /copy command/i })).toBeDisabled();
+
+    fireEvent.change(kekInput, { target: { value: '/path/to/kek.json' } });
+    fireEvent.change(backupDirInput, { target: { value: '/var/backups\0/sql' } });
+    expect(within(remediation).getByRole('alert')).toHaveTextContent(
+      'Allowed backup directory must not contain control characters or newlines.',
+    );
+    expect(backupDirInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(remediation).getByRole('button', { name: /copy command/i })).toBeDisabled();
 
     // Clicking Account Settings navigates to the Account screen.
     const accountLink = within(remediation).getByRole('button', { name: /account settings/i });

@@ -12,19 +12,38 @@
 #![warn(clippy::pedantic)]
 #![expect(clippy::expect_used, clippy::cast_precision_loss)]
 
+#[path = "../tests/common/mod.rs"]
+mod common;
+
+use std::collections::BTreeSet;
 use std::hint::black_box;
+use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use arrow_schema::{DataType, Field, Schema};
+use common::{
+    MssqlBakCompression, MssqlBakTrailer, MssqlBakV2Options, build_boot_page, build_data_page,
+    build_iam_page, build_lob_page as build_mtf_lob_page, build_pfs_page, make_sys_record,
+    wrap_mtf_in_mssqlbak_v2, wrap_pages_in_mtf,
+};
+use futures::TryStreamExt;
+use source_mssql_bak::BakContainer;
 use source_mssql_bak::arrow_builder::ProjectedBatchBuilder;
 use source_mssql_bak::lob::{
     BLOB_FRAGMENT_HEADER_SIZE, COMPLEX_PTR_IN_ROW_ROOT, COMPLEX_PTR_ROW_OVERFLOW,
     DEFAULT_MAX_LOB_BYTES, LOB_CHILD_LINK_SIZE, LobAddress, LobPageStore,
     ROW_OVERFLOW_POINTER_SIZE,
 };
-use source_mssql_bak::{PAGE_SIZE, PhysicalColumn, parse_record};
-use unbak_core::ByteBudget;
+use source_mssql_bak::page::PageLsn;
+use source_mssql_bak::reader::BakReadAt;
+use source_mssql_bak::source::{MssqlBakConfig, MssqlBakSource};
+use source_mssql_bak::{PAGE_SIZE, PhysicalColumn, chunks_overlapping_page, parse_record};
+use tokio_util::sync::CancellationToken;
+use unbak_core::{
+    ByteBudget, Ctx, PartitionSpec, Projection, ReadMode, RunId, Selection, Source, TableId,
+};
 use unbak_types::LogicalType;
 
 const CELLS_PER_ROUND: usize = 10_000;
@@ -280,6 +299,307 @@ fn build_fixtures() -> (Vec<[u8; PAGE_SIZE]>, Vec<u8>, Vec<u8>) {
     (vec![p700, p800, p801, p802, p803, p804], ro_rec, inrow_rec)
 }
 
+const MTF_MQDA_HEADER_BYTES: usize = 168;
+const BENCH_LSN: PageLsn = PageLsn {
+    vlf_seq: 1,
+    block_offset: 1,
+    slot_number: 1,
+};
+
+#[derive(Debug)]
+struct LobChunkCountingReader {
+    data: Arc<[u8]>,
+    lob_chunk_payloads: BTreeSet<(u64, usize)>,
+    lob_chunks_read: AtomicUsize,
+}
+
+impl LobChunkCountingReader {
+    fn new(data: Vec<u8>, lob_chunk_payloads: BTreeSet<(u64, usize)>) -> Arc<Self> {
+        Arc::new(Self {
+            data: Arc::from(data),
+            lob_chunk_payloads,
+            lob_chunks_read: AtomicUsize::new(0),
+        })
+    }
+
+    fn reset(&self) {
+        self.lob_chunks_read.store(0, Ordering::SeqCst);
+    }
+
+    fn lob_chunks_read(&self) -> usize {
+        self.lob_chunks_read.load(Ordering::SeqCst)
+    }
+}
+
+impl BakReadAt for LobChunkCountingReader {
+    fn len(&self) -> u64 {
+        u64::try_from(self.data.len()).unwrap_or(0)
+    }
+
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+        let start = usize::try_from(offset)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "offset overflow"))?;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "end overflow"))?;
+        let slice = self
+            .data
+            .get(start..end)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "eof"))?;
+        buf.copy_from_slice(slice);
+        if self.lob_chunk_payloads.contains(&(offset, buf.len())) {
+            self.lob_chunks_read.fetch_add(1, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+}
+
+fn build_v2_catalog_pages(
+    obj_id: i32,
+    hobt_id: u64,
+    inrow_au: u64,
+    lob_au: u64,
+) -> Vec<[u8; PAGE_SIZE]> {
+    let p_owners = build_data_page(
+        27,
+        1,
+        1,
+        20,
+        0,
+        BENCH_LSN,
+        &[make_sys_record(0, &1i32.to_le_bytes(), Some("dbo"))],
+    );
+    let mut obj = vec![0u8; 15];
+    obj[0..4].copy_from_slice(&obj_id.to_le_bytes());
+    obj[4..8].copy_from_slice(&1i32.to_le_bytes());
+    obj[13..15].copy_from_slice(b"U ");
+    let p_objs = build_data_page(
+        34,
+        1,
+        1,
+        21,
+        0,
+        BENCH_LSN,
+        &[make_sys_record(0, &obj, Some("docs"))],
+    );
+    let mut rs = vec![0u8; 35];
+    rs[0..8].copy_from_slice(&hobt_id.to_le_bytes());
+    rs[9..13].copy_from_slice(&obj_id.to_le_bytes());
+    rs[13..17].copy_from_slice(&1i32.to_le_bytes());
+    rs[27..35].copy_from_slice(&4i64.to_le_bytes());
+    let p_rs = build_data_page(5, 0, 1, 22, 0, BENCH_LSN, &[make_sys_record(0, &rs, None)]);
+
+    let mut au_recs = Vec::new();
+    for (au_id, au_type) in [(inrow_au, 1u8), (lob_au, 3u8)] {
+        let mut au = vec![0u8; 57];
+        au[0..8].copy_from_slice(&au_id.to_le_bytes());
+        au[8] = au_type;
+        au[9..17].copy_from_slice(&hobt_id.to_le_bytes());
+        au[49..57].copy_from_slice(&3i64.to_le_bytes());
+        au_recs.push(make_sys_record(0, &au, None));
+    }
+    let p_au = build_data_page(7, 0, 1, 23, 0, BENCH_LSN, &au_recs);
+
+    let mut col_recs = Vec::new();
+    for (col_id, xtype, max_len, name) in [(1i32, 56u8, 4i16, "id"), (2, 167, 8000, "note")] {
+        let mut col = vec![0u8; 27];
+        col[0..4].copy_from_slice(&obj_id.to_le_bytes());
+        col[6..10].copy_from_slice(&col_id.to_le_bytes());
+        col[10] = xtype;
+        col[15..17].copy_from_slice(&max_len.to_le_bytes());
+        col_recs.push(make_sys_record(0, &col, Some(name)));
+    }
+    let p_cols = build_data_page(41, 1, 1, 24, 0, BENCH_LSN, &col_recs);
+
+    let mut rscol_recs = Vec::new();
+    for (col_id, leaf_off, null_bit) in [(1i32, 4i16, 1u16), (2, -1, 2)] {
+        let mut rc = vec![0u8; 50];
+        rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
+        rc[12..16].copy_from_slice(&col_id.to_le_bytes());
+        rc[40..42].copy_from_slice(&leaf_off.to_le_bytes());
+        rc[44..46].copy_from_slice(&null_bit.to_le_bytes());
+        rscol_recs.push(make_sys_record(0, &rc, None));
+    }
+    let p_rscols = build_data_page(3, 0, 1, 25, 0, BENCH_LSN, &rscol_recs);
+    vec![p_owners, p_objs, p_rs, p_au, p_cols, p_rscols]
+}
+
+fn build_v2_multiwindow_lob_backup() -> (Vec<u8>, TableId, BTreeSet<(u64, usize)>) {
+    let obj_id = 501i32;
+    let hobt_id = 50_001u64;
+    let inrow_au_obj = 710i32;
+    let lob_au_obj = 711i32;
+    let inrow_au = u64::from(inrow_au_obj.cast_unsigned()) << 16;
+    let lob_au = u64::from(lob_au_obj.cast_unsigned()) << 16;
+
+    let p_boot = build_boot_page("lob_bench_db", BENCH_LSN, None);
+
+    // 32 distinct LOB pages packed sequentially into ~4 compressed 64 KiB ZSTD chunks.
+    let lob_count = 32usize;
+    let first_lob_page_id = 400i32;
+    let first_data_page_id = 600i32;
+    let spacer_pages_between_data = 16usize;
+
+    let mut allocated_pages = Vec::new();
+    let mut data_extents = BTreeSet::new();
+    let mut lob_extents = BTreeSet::new();
+    for i in 0..lob_count {
+        let lob_pid = first_lob_page_id + i32::try_from(i).expect("i32");
+        allocated_pages.push(usize::try_from(lob_pid).expect("usize"));
+        lob_extents.insert(usize::try_from(lob_pid / 8).expect("usize"));
+        let data_pid = first_data_page_id + i32::try_from(i).expect("i32");
+        allocated_pages.push(usize::try_from(data_pid).expect("usize"));
+        data_extents.insert(usize::try_from(data_pid / 8).expect("usize"));
+    }
+    let data_extents_vec: Vec<usize> = data_extents.into_iter().collect();
+    let lob_extents_vec: Vec<usize> = lob_extents.into_iter().collect();
+    let p_pfs = build_pfs_page(&allocated_pages);
+    let p_iam_inrow = build_iam_page(30, inrow_au_obj, 0, &data_extents_vec);
+    let p_iam_lob = build_iam_page(31, lob_au_obj, 0, &lob_extents_vec);
+
+    let mut pages = vec![p_boot, p_pfs];
+    pages.extend(build_v2_catalog_pages(obj_id, hobt_id, inrow_au, lob_au));
+    pages.push(p_iam_inrow);
+    pages.push(p_iam_lob);
+
+    // Add 32 distinct LOB pages packed sequentially into ~4 compressed chunks.
+    let mut lob_page_indices = Vec::with_capacity(lob_count);
+    for i in 0..lob_count {
+        let lob_page_id = first_lob_page_id + i32::try_from(i).expect("i32");
+        let payload = format!("multiwindow-lob-payload-{i:04}-{}", "X".repeat(2048));
+        lob_page_indices.push(pages.len());
+        pages.push(build_mtf_lob_page(
+            1,
+            lob_page_id,
+            lob_au_obj,
+            payload.as_bytes(),
+        ));
+    }
+
+    // Emit 32 data pages separated by spacer pages so each data page falls in its own window
+    // while referencing sequential LOB pages within the same compressed LOB chunks.
+    for i in 0..lob_count {
+        for _ in 0..spacer_pages_between_data {
+            pages.push([0u8; PAGE_SIZE]);
+        }
+        let lob_page_id = first_lob_page_id + i32::try_from(i).expect("i32");
+        let payload_len = format!("multiwindow-lob-payload-{i:04}-{}", "X".repeat(2048)).len();
+        let ptr = craft_row_overflow_pointer(
+            u32::try_from(payload_len).expect("u32"),
+            lob_addr(lob_page_id, 0),
+        );
+        let rec = build_complex_record(i32::try_from(i + 1).expect("i32"), &ptr);
+        let data_pid = first_data_page_id + i32::try_from(i).expect("i32");
+        pages.push(build_data_page(
+            inrow_au_obj,
+            0,
+            1,
+            data_pid,
+            0,
+            BENCH_LSN,
+            &[rec],
+        ));
+    }
+
+    let mtf = wrap_pages_in_mtf(&pages, 65_536);
+    let v2 = wrap_mtf_in_mssqlbak_v2(
+        &mtf,
+        MssqlBakV2Options {
+            header_size: 4096,
+            chunk_size: 65_536,
+            compression: MssqlBakCompression::Zstd,
+            trailer: MssqlBakTrailer::SeekIndex28 { stride: 1 },
+        },
+    );
+
+    let container = BakContainer::parse(&v2).expect("parse v2 container");
+    let mut lob_chunk_payloads = BTreeSet::new();
+    for page_idx in lob_page_indices {
+        let mtf_off = u64::try_from(MTF_MQDA_HEADER_BYTES + page_idx * PAGE_SIZE).expect("u64");
+        for c_idx in chunks_overlapping_page(&container, mtf_off) {
+            let chunk = &container.chunks[c_idx];
+            lob_chunk_payloads.insert((
+                u64::try_from(chunk.payload_offset).expect("u64"),
+                chunk.payload_len,
+            ));
+        }
+    }
+
+    (v2, TableId::new("dbo", "docs"), lob_chunk_payloads)
+}
+
+fn bench_v2_multiwindow_lob() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (v2_bytes, table_id, lob_chunk_payloads) = build_v2_multiwindow_lob_backup();
+    let reader = LobChunkCountingReader::new(v2_bytes, lob_chunk_payloads);
+    let sel = Selection::new(
+        table_id.clone(),
+        Projection::for_table(&table_id, vec!["id".to_owned(), "note".to_owned()])
+            .expect("projection"),
+    );
+
+    // Budget sized so each window holds several chunks across the 32 spaced data pages while
+    // leaving uncontended headroom for LazyLobResolver's LRU cache and retained
+    // decomp_scratch_permit in both Selective and Streaming modes.
+    let window_budget_bytes = 1024 * 1024;
+
+    rt.block_on(async {
+        for (label, mode) in [
+            ("V2 multi-window LOB (Selective)", ReadMode::Selective),
+            ("V2 multi-window LOB (Streaming)", ReadMode::Streaming),
+        ] {
+            let source = MssqlBakSource::from_reader(Arc::clone(&reader) as Arc<dyn BakReadAt>)
+                .with_config(MssqlBakConfig {
+                    read_mode: Some(mode),
+                    chunks_per_partition: 10_000,
+                    lob_cache_bytes: 32 * 1024,
+                    ..MssqlBakConfig::default()
+                });
+            let plan_ctx = Ctx::new(
+                RunId::new("lob-bench-plan"),
+                Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("plan budget")),
+                CancellationToken::new(),
+            );
+            let mut plan = source.plan(&plan_ctx, &sel).await.expect("plan");
+            assert_eq!(plan.partitions.len(), 1);
+            let part = plan.partitions.remove(0);
+            if mode == ReadMode::Selective {
+                assert!(matches!(part.spec, PartitionSpec::Selective { .. }));
+            }
+
+            let mut elapsed_secs = Vec::with_capacity(ROUNDS);
+            let mut last_lob_chunks = 0usize;
+            for _ in 0..ROUNDS {
+                reader.reset();
+                let budget = Arc::new(ByteBudget::new(window_budget_bytes).expect("budget"));
+                let ctx = Ctx::new(
+                    RunId::new("lob-bench-run"),
+                    Arc::clone(&budget),
+                    CancellationToken::new(),
+                );
+                let t0 = Instant::now();
+                let stream = source.read(&ctx, &part).await.expect("read");
+                let batches: Vec<_> = stream.try_collect().await.expect("collect");
+                elapsed_secs.push(t0.elapsed().as_secs_f64());
+                let rows: usize = batches.iter().map(arrow_array::RecordBatch::num_rows).sum();
+                assert_eq!(rows, 32);
+                assert_eq!(budget.stats().in_use, 0);
+                last_lob_chunks = reader.lob_chunks_read();
+                black_box(batches);
+            }
+
+            elapsed_secs.sort_by(f64::total_cmp);
+            let median_ms = elapsed_secs[ROUNDS / 2] * 1_000.0;
+            println!(
+                "  {label:<36} median={median_ms:7.3} ms | lob_chunks_decompressed={last_lob_chunks}"
+            );
+        }
+    });
+}
+
 fn main() {
     let (schema, cols) = build_schema_and_cols();
     let (pages, ro_rec, inrow_rec) = build_fixtures();
@@ -313,4 +633,5 @@ fn main() {
         &budget,
         reserved_bytes,
     );
+    bench_v2_multiwindow_lob();
 }

@@ -471,6 +471,7 @@ Manual benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]
 
 ```bash
 cargo bench -p source-mssql-bak --bench columnstore_rle_decode
+cargo bench -p source-mssql-bak --bench container_index
 cargo bench -p source-mssql-bak --bench decode_throughput
 cargo bench -p source-mssql-bak --bench lob_decode
 cargo bench -p source-mssql-bak --bench metadata_scan

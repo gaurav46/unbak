@@ -830,40 +830,54 @@ fn unpack_bitpacked_slice(
     Ok(())
 }
 
-fn validate_rle_payload(payload: &[u8], expected_total_rows: usize) -> BakResult<usize> {
+fn read_rle_run_count(payload: &[u8]) -> BakResult<usize> {
     let rc_raw = payload.get(0..4).ok_or(BakError::InvalidColumnstore {
         detail: "RLE payload missing run_count",
     })?;
-    let run_count = usize::try_from(u32::from_le_bytes([
+    usize::try_from(u32::from_le_bytes([
         rc_raw[0], rc_raw[1], rc_raw[2], rc_raw[3],
     ]))
     .map_err(|_| BakError::Overflow {
         context: "rle_run_count",
-    })?;
+    })
+}
 
+fn read_rle_run_entry(payload: &[u8], pos: usize) -> BakResult<(u64, usize, usize)> {
+    let entry_end = pos.checked_add(12).ok_or(BakError::Overflow {
+        context: "rle_entry_end",
+    })?;
+    let entry = payload
+        .get(pos..entry_end)
+        .ok_or(BakError::InvalidColumnstore {
+            detail: "RLE run entry truncated",
+        })?;
+    let code = u64::from_le_bytes([
+        entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
+    ]);
+    let run_len = usize::try_from(u32::from_le_bytes([
+        entry[8], entry[9], entry[10], entry[11],
+    ]))
+    .map_err(|_| BakError::Overflow {
+        context: "rle_run_len",
+    })?;
+    if run_len == 0 {
+        return Err(BakError::InvalidColumnstore {
+            detail: "RLE run has zero length",
+        });
+    }
+    Ok((code, run_len, entry_end))
+}
+
+fn for_each_rle_run<F>(payload: &[u8], expected_total_rows: usize, mut visit: F) -> BakResult<usize>
+where
+    F: FnMut(u64, usize, usize),
+{
+    let run_count = read_rle_run_count(payload)?;
     let mut pos = 4usize;
     let mut row_cursor = 0usize;
 
     for _ in 0..run_count {
-        let entry_end = pos.checked_add(12).ok_or(BakError::Overflow {
-            context: "rle_entry_end",
-        })?;
-        let entry = payload
-            .get(pos..entry_end)
-            .ok_or(BakError::InvalidColumnstore {
-                detail: "RLE run entry truncated",
-            })?;
-        let run_len = usize::try_from(u32::from_le_bytes([
-            entry[8], entry[9], entry[10], entry[11],
-        ]))
-        .map_err(|_| BakError::Overflow {
-            context: "rle_run_len",
-        })?;
-        if run_len == 0 {
-            return Err(BakError::InvalidColumnstore {
-                detail: "RLE run has zero length",
-            });
-        }
+        let (code, run_len, entry_end) = read_rle_run_entry(payload, pos)?;
         let next_cursor = row_cursor.checked_add(run_len).ok_or(BakError::Overflow {
             context: "rle_row_cursor",
         })?;
@@ -872,6 +886,7 @@ fn validate_rle_payload(payload: &[u8], expected_total_rows: usize) -> BakResult
                 detail: "RLE run lengths exceed segment row_count",
             });
         }
+        visit(code, row_cursor, next_cursor);
         row_cursor = next_cursor;
         pos = entry_end;
     }
@@ -883,6 +898,10 @@ fn validate_rle_payload(payload: &[u8], expected_total_rows: usize) -> BakResult
     }
 
     Ok(run_count)
+}
+
+fn validate_rle_payload(payload: &[u8], expected_total_rows: usize) -> BakResult<usize> {
+    for_each_rle_run(payload, expected_total_rows, |_, _, _| {})
 }
 
 fn unpack_rle_slice_with_cursor(
@@ -906,29 +925,7 @@ fn unpack_rle_slice_with_cursor(
                     detail: "RLE decoded slice row count mismatch",
                 });
             }
-            let entry_end = cursor.next_pos.checked_add(12).ok_or(BakError::Overflow {
-                context: "rle_entry_end",
-            })?;
-            let entry =
-                payload
-                    .get(cursor.next_pos..entry_end)
-                    .ok_or(BakError::InvalidColumnstore {
-                        detail: "RLE run entry truncated",
-                    })?;
-            let code = u64::from_le_bytes([
-                entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
-            ]);
-            let run_len = usize::try_from(u32::from_le_bytes([
-                entry[8], entry[9], entry[10], entry[11],
-            ]))
-            .map_err(|_| BakError::Overflow {
-                context: "rle_run_len",
-            })?;
-            if run_len == 0 {
-                return Err(BakError::InvalidColumnstore {
-                    detail: "RLE run has zero length",
-                });
-            }
+            let (code, run_len, entry_end) = read_rle_run_entry(payload, cursor.next_pos)?;
             cursor.current_code = code;
             cursor.remaining_in_run = run_len;
             cursor.next_pos = entry_end;
@@ -963,73 +960,26 @@ fn unpack_rle_slice(
     slice_rows: usize,
     out: &mut Vec<u64>,
 ) -> BakResult<()> {
-    let rc_raw = payload.get(0..4).ok_or(BakError::InvalidColumnstore {
-        detail: "RLE payload missing run_count",
-    })?;
-    let run_count = usize::try_from(u32::from_le_bytes([
-        rc_raw[0], rc_raw[1], rc_raw[2], rc_raw[3],
-    ]))
-    .map_err(|_| BakError::Overflow {
-        context: "rle_run_count",
-    })?;
     let end_row = start_row
         .checked_add(slice_rows)
         .ok_or(BakError::Overflow {
             context: "rle_end_row",
         })?;
 
-    let mut pos = 4usize;
-    let mut row_cursor = 0usize;
+    for_each_rle_run(
+        payload,
+        expected_total_rows,
+        |code, row_cursor, next_cursor| {
+            // Emit ONLY the intersection of `[row_cursor..next_cursor)` with `[start_row..end_row)`.
+            if next_cursor > start_row && row_cursor < end_row {
+                let emit_start = row_cursor.max(start_row);
+                let emit_end = next_cursor.min(end_row);
+                let emit_count = emit_end - emit_start;
+                out.extend(std::iter::repeat_n(code, emit_count));
+            }
+        },
+    )?;
 
-    for _ in 0..run_count {
-        let entry_end = pos.checked_add(12).ok_or(BakError::Overflow {
-            context: "rle_entry_end",
-        })?;
-        let entry = payload
-            .get(pos..entry_end)
-            .ok_or(BakError::InvalidColumnstore {
-                detail: "RLE run entry truncated",
-            })?;
-        let code = u64::from_le_bytes([
-            entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
-        ]);
-        let run_len = usize::try_from(u32::from_le_bytes([
-            entry[8], entry[9], entry[10], entry[11],
-        ]))
-        .map_err(|_| BakError::Overflow {
-            context: "rle_run_len",
-        })?;
-        if run_len == 0 {
-            return Err(BakError::InvalidColumnstore {
-                detail: "RLE run has zero length",
-            });
-        }
-        let next_cursor = row_cursor.checked_add(run_len).ok_or(BakError::Overflow {
-            context: "rle_row_cursor",
-        })?;
-        if next_cursor > expected_total_rows {
-            return Err(BakError::InvalidColumnstore {
-                detail: "RLE run lengths exceed segment row_count",
-            });
-        }
-
-        // Emit ONLY the intersection of `[row_cursor..next_cursor)` with `[start_row..end_row)`.
-        if next_cursor > start_row && row_cursor < end_row {
-            let emit_start = row_cursor.max(start_row);
-            let emit_end = next_cursor.min(end_row);
-            let emit_count = emit_end - emit_start;
-            out.extend(std::iter::repeat_n(code, emit_count));
-        }
-
-        row_cursor = next_cursor;
-        pos = entry_end;
-    }
-
-    if row_cursor != expected_total_rows {
-        return Err(BakError::InvalidColumnstore {
-            detail: "RLE total run lengths do not equal segment row_count",
-        });
-    }
     if out.len() != slice_rows {
         return Err(BakError::InvalidColumnstore {
             detail: "RLE decoded slice row count mismatch",
@@ -2511,5 +2461,128 @@ mod tests {
             );
             assert_eq!(budget.stats().in_use, 0);
         }
+    }
+
+    #[test]
+    fn unpack_rle_slice_rejects_malformed_payloads() {
+        struct Case<'a> {
+            label: &'a str,
+            payload: &'a [u8],
+            expected_total_rows: usize,
+            start_row: usize,
+            slice_rows: usize,
+            expected_detail: &'a str,
+        }
+
+        let mut truncated_entry = Vec::new();
+        truncated_entry.extend_from_slice(&1u32.to_le_bytes());
+        truncated_entry.extend_from_slice(&42u64.to_le_bytes()); // missing 4-byte run_len
+
+        let mut zero_len_run = Vec::new();
+        zero_len_run.extend_from_slice(&1u32.to_le_bytes());
+        zero_len_run.extend_from_slice(&7u64.to_le_bytes());
+        zero_len_run.extend_from_slice(&0u32.to_le_bytes());
+
+        let mut over_len_runs = Vec::new();
+        over_len_runs.extend_from_slice(&2u32.to_le_bytes());
+        over_len_runs.extend_from_slice(&1u64.to_le_bytes());
+        over_len_runs.extend_from_slice(&4u32.to_le_bytes());
+        over_len_runs.extend_from_slice(&2u64.to_le_bytes());
+        over_len_runs.extend_from_slice(&8u32.to_le_bytes());
+
+        let mut under_len_runs = Vec::new();
+        under_len_runs.extend_from_slice(&1u32.to_le_bytes());
+        under_len_runs.extend_from_slice(&1u64.to_le_bytes());
+        under_len_runs.extend_from_slice(&4u32.to_le_bytes());
+
+        let zero_runs = 0u32.to_le_bytes();
+
+        let cases = [
+            Case {
+                label: "missing run_count (empty)",
+                payload: &[],
+                expected_total_rows: 0,
+                start_row: 0,
+                slice_rows: 0,
+                expected_detail: "RLE payload missing run_count",
+            },
+            Case {
+                label: "missing run_count (3 bytes)",
+                payload: &[1, 0, 0],
+                expected_total_rows: 1,
+                start_row: 0,
+                slice_rows: 1,
+                expected_detail: "RLE payload missing run_count",
+            },
+            Case {
+                label: "truncated run entry",
+                payload: &truncated_entry,
+                expected_total_rows: 1,
+                start_row: 0,
+                slice_rows: 1,
+                expected_detail: "RLE run entry truncated",
+            },
+            Case {
+                label: "zero-length run",
+                payload: &zero_len_run,
+                expected_total_rows: 1,
+                start_row: 0,
+                slice_rows: 1,
+                expected_detail: "RLE run has zero length",
+            },
+            Case {
+                label: "over-length run",
+                payload: &over_len_runs,
+                expected_total_rows: 10,
+                start_row: 0,
+                slice_rows: 5,
+                expected_detail: "RLE run lengths exceed segment row_count",
+            },
+            Case {
+                label: "under-length run",
+                payload: &under_len_runs,
+                expected_total_rows: 10,
+                start_row: 0,
+                slice_rows: 4,
+                expected_detail: "RLE total run lengths do not equal segment row_count",
+            },
+            Case {
+                label: "zero runs with non-zero expected_total_rows",
+                payload: &zero_runs,
+                expected_total_rows: 3,
+                start_row: 0,
+                slice_rows: 3,
+                expected_detail: "RLE total run lengths do not equal segment row_count",
+            },
+        ];
+
+        for case in &cases {
+            let mut out = Vec::new();
+            let err = unpack_rle_slice(
+                case.payload,
+                case.expected_total_rows,
+                case.start_row,
+                case.slice_rows,
+                &mut out,
+            )
+            .expect_err(case.label);
+            assert!(
+                matches!(err, BakError::InvalidColumnstore { detail } if detail == case.expected_detail),
+                "{}: unexpected error {err:?}",
+                case.label
+            );
+        }
+    }
+
+    #[test]
+    fn rle_zero_row_segment_with_zero_runs_succeeds() {
+        let payload = 0u32.to_le_bytes();
+        assert_eq!(
+            validate_rle_payload(&payload, 0).expect("validate zero-row RLE"),
+            0
+        );
+        let mut out = Vec::new();
+        unpack_rle_slice(&payload, 0, 0, 0, &mut out).expect("unpack zero-row RLE");
+        assert_eq!(out, Vec::<u64>::new());
     }
 }

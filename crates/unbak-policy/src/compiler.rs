@@ -1170,6 +1170,141 @@ fn validate_fake(
 }
 
 #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+fn validate_composite_leaf_rule(
+    table_name: &str,
+    col_name: &str,
+    location: &str,
+    sub_rule: &ColumnRule,
+    entity_override: Option<&EntityType>,
+    default_entity: Option<&EntityType>,
+    entity_keys: &BTreeMap<EntityType, String>,
+    required_key_refs: &mut BTreeSet<String>,
+    resolved_entity: &mut Option<EntityType>,
+    resolved_key_col: &mut Option<String>,
+) -> Result<()> {
+    match sub_rule {
+        ColumnRule::JsonMask { .. } | ColumnRule::XmlMask { .. } | ColumnRule::RegexMask { .. } => {
+            unreachable!("nested composite masks are rejected before leaf validation")
+        }
+        ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null => {}
+        ColumnRule::Redact { keep_last, .. } => {
+            if *keep_last > MAX_REDACT_KEEP_LAST {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`redact` keep_last at {location} must be <= {MAX_REDACT_KEEP_LAST} (got {keep_last})"
+                    ),
+                });
+            }
+        }
+        ColumnRule::CharacterScramble {
+            consistent,
+            key_ref,
+            ..
+        } => {
+            if *consistent {
+                let kr = key_ref.as_deref().unwrap_or("");
+                require_key_ref(
+                    table_name,
+                    col_name,
+                    "character_scramble",
+                    kr,
+                    required_key_refs,
+                )?;
+                if resolved_entity.is_none() {
+                    *resolved_entity = Some(
+                        entity_override
+                            .cloned()
+                            .or_else(|| default_entity.cloned())
+                            .unwrap_or(EntityType::Patient),
+                    );
+                }
+            } else if let Some(kr) = key_ref.as_deref()
+                && !kr.trim().is_empty()
+            {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`character_scramble` at {location} cannot specify `key_ref` when `consistent` is false"
+                    ),
+                });
+            }
+        }
+        ColumnRule::Tokenize { key_ref, .. } => {
+            require_key_ref(table_name, col_name, "tokenize", key_ref, required_key_refs)?;
+            if resolved_entity.is_none() {
+                *resolved_entity = Some(
+                    entity_override
+                        .cloned()
+                        .or_else(|| default_entity.cloned())
+                        .unwrap_or(EntityType::Patient),
+                );
+            }
+        }
+        ColumnRule::Fake { key_ref, .. } => {
+            require_key_ref(table_name, col_name, "fake", key_ref, required_key_refs)?;
+            let (effective, key_col) = resolve_entity_key(
+                table_name,
+                col_name,
+                entity_override.cloned().or_else(|| default_entity.cloned()),
+                entity_keys,
+            )?;
+            *resolved_entity = Some(effective);
+            *resolved_key_col = Some(key_col);
+        }
+        ColumnRule::DateShift {
+            key_ref,
+            max_days,
+            entity_type,
+            ..
+        } => {
+            require_key_ref(
+                table_name,
+                col_name,
+                "date_shift",
+                key_ref,
+                required_key_refs,
+            )?;
+            if *max_days == 0 {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!("`date_shift` at {location} requires max_days >= 1"),
+                });
+            }
+            if let Some(ent) = entity_type {
+                ent.validate()?;
+            }
+            let preferred = entity_type
+                .clone()
+                .or_else(|| entity_override.cloned())
+                .or_else(|| default_entity.cloned());
+            let (effective, key_col) =
+                resolve_entity_key(table_name, col_name, preferred, entity_keys)?;
+            *resolved_entity = Some(effective);
+            *resolved_key_col = Some(key_col);
+        }
+        ColumnRule::Generalize { mode } => {
+            if let GeneralizeMode::Bucket(width) = mode
+                && *width < 2
+            {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!("`generalize(bucket)` width at {location} must be at least 2"),
+                });
+            }
+        }
+        ColumnRule::Cast(target) => {
+            target.validate()?;
+        }
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
 fn validate_semi_structured_mask(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -1198,143 +1333,19 @@ fn validate_semi_structured_mask(
         )
         .map_err(|err| map_semi_structured_error(table_name, &col_meta.name, err))?;
 
-        match path_rule.rule.as_ref() {
-            ColumnRule::JsonMask { .. }
-            | ColumnRule::XmlMask { .. }
-            | ColumnRule::RegexMask { .. } => {
-                unreachable!(
-                    "nested composite masks are rejected by validate_semi_structured_path_entry"
-                )
-            }
-            ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null => {}
-            ColumnRule::Redact { keep_last, .. } => {
-                if *keep_last > MAX_REDACT_KEEP_LAST {
-                    return Err(PolicyError::InvalidRule {
-                        table: table_name.to_owned(),
-                        column: col_meta.name.clone(),
-                        reason: format!(
-                            "`redact` keep_last at path_rules[{idx}] must be <= {MAX_REDACT_KEEP_LAST} (got {keep_last})"
-                        ),
-                    });
-                }
-            }
-            ColumnRule::CharacterScramble {
-                consistent,
-                key_ref,
-                ..
-            } => {
-                if *consistent {
-                    let kr = key_ref.as_deref().unwrap_or("");
-                    require_key_ref(
-                        table_name,
-                        &col_meta.name,
-                        "character_scramble",
-                        kr,
-                        required_key_refs,
-                    )?;
-                    if resolved_entity.is_none() {
-                        resolved_entity = Some(
-                            entity_override
-                                .cloned()
-                                .or_else(|| default_entity.cloned())
-                                .unwrap_or(EntityType::Patient),
-                        );
-                    }
-                } else if let Some(kr) = key_ref.as_deref()
-                    && !kr.trim().is_empty()
-                {
-                    return Err(PolicyError::InvalidRule {
-                        table: table_name.to_owned(),
-                        column: col_meta.name.clone(),
-                        reason: format!(
-                            "`character_scramble` at path_rules[{idx}] cannot specify `key_ref` when `consistent` is false"
-                        ),
-                    });
-                }
-            }
-            ColumnRule::Tokenize { key_ref, .. } => {
-                require_key_ref(
-                    table_name,
-                    &col_meta.name,
-                    "tokenize",
-                    key_ref,
-                    required_key_refs,
-                )?;
-                if resolved_entity.is_none() {
-                    resolved_entity = Some(
-                        entity_override
-                            .cloned()
-                            .or_else(|| default_entity.cloned())
-                            .unwrap_or(EntityType::Patient),
-                    );
-                }
-            }
-            ColumnRule::Fake { key_ref, .. } => {
-                require_key_ref(
-                    table_name,
-                    &col_meta.name,
-                    "fake",
-                    key_ref,
-                    required_key_refs,
-                )?;
-                let (effective, key_col) = resolve_entity_key(
-                    table_name,
-                    &col_meta.name,
-                    entity_override.cloned().or_else(|| default_entity.cloned()),
-                    entity_keys,
-                )?;
-                resolved_entity = Some(effective);
-                resolved_key_col = Some(key_col);
-            }
-            ColumnRule::DateShift {
-                key_ref,
-                max_days,
-                entity_type,
-                ..
-            } => {
-                require_key_ref(
-                    table_name,
-                    &col_meta.name,
-                    "date_shift",
-                    key_ref,
-                    required_key_refs,
-                )?;
-                if *max_days == 0 {
-                    return Err(PolicyError::InvalidRule {
-                        table: table_name.to_owned(),
-                        column: col_meta.name.clone(),
-                        reason: format!("`date_shift` at path_rules[{idx}] requires max_days >= 1"),
-                    });
-                }
-                if let Some(ent) = entity_type {
-                    ent.validate()?;
-                }
-                let preferred = entity_type
-                    .clone()
-                    .or_else(|| entity_override.cloned())
-                    .or_else(|| default_entity.cloned());
-                let (effective, key_col) =
-                    resolve_entity_key(table_name, &col_meta.name, preferred, entity_keys)?;
-                resolved_entity = Some(effective);
-                resolved_key_col = Some(key_col);
-            }
-            ColumnRule::Generalize { mode } => {
-                if let GeneralizeMode::Bucket(width) = mode
-                    && *width < 2
-                {
-                    return Err(PolicyError::InvalidRule {
-                        table: table_name.to_owned(),
-                        column: col_meta.name.clone(),
-                        reason: format!(
-                            "`generalize(bucket)` width at path_rules[{idx}] must be at least 2"
-                        ),
-                    });
-                }
-            }
-            ColumnRule::Cast(target) => {
-                target.validate()?;
-            }
-        }
+        let location = format!("path_rules[{idx}]");
+        validate_composite_leaf_rule(
+            table_name,
+            &col_meta.name,
+            &location,
+            path_rule.rule.as_ref(),
+            entity_override,
+            default_entity,
+            entity_keys,
+            required_key_refs,
+            &mut resolved_entity,
+            &mut resolved_key_col,
+        )?;
     }
 
     let nullable = col_meta.nullable || matches!(on_parse_error, ParseErrorFallback::Null);
@@ -1347,7 +1358,7 @@ fn validate_semi_structured_mask(
     ))
 }
 
-#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(clippy::too_many_arguments)]
 fn validate_regex_mask(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -1391,145 +1402,19 @@ fn validate_regex_mask(
             )
             .map_err(|err| map_regex_mask_error(table_name, &col_meta.name, err))?;
 
-            match sub_rule {
-                ColumnRule::JsonMask { .. }
-                | ColumnRule::XmlMask { .. }
-                | ColumnRule::RegexMask { .. } => {
-                    unreachable!(
-                        "nested composite masks are rejected by validate_regex_group_leaf_action"
-                    )
-                }
-                ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null => {}
-                ColumnRule::Redact { keep_last, .. } => {
-                    if *keep_last > MAX_REDACT_KEEP_LAST {
-                        return Err(PolicyError::InvalidRule {
-                            table: table_name.to_owned(),
-                            column: col_meta.name.clone(),
-                            reason: format!(
-                                "`redact` keep_last at regex_rules[{rule_idx}].group_rules[{group_idx}] must be <= {MAX_REDACT_KEEP_LAST} (got {keep_last})"
-                            ),
-                        });
-                    }
-                }
-                ColumnRule::CharacterScramble {
-                    consistent,
-                    key_ref,
-                    ..
-                } => {
-                    if *consistent {
-                        let kr = key_ref.as_deref().unwrap_or("");
-                        require_key_ref(
-                            table_name,
-                            &col_meta.name,
-                            "character_scramble",
-                            kr,
-                            required_key_refs,
-                        )?;
-                        if resolved_entity.is_none() {
-                            resolved_entity = Some(
-                                entity_override
-                                    .cloned()
-                                    .or_else(|| default_entity.cloned())
-                                    .unwrap_or(EntityType::Patient),
-                            );
-                        }
-                    } else if let Some(kr) = key_ref.as_deref()
-                        && !kr.trim().is_empty()
-                    {
-                        return Err(PolicyError::InvalidRule {
-                            table: table_name.to_owned(),
-                            column: col_meta.name.clone(),
-                            reason: format!(
-                                "`character_scramble` at regex_rules[{rule_idx}].group_rules[{group_idx}] cannot specify `key_ref` when `consistent` is false"
-                            ),
-                        });
-                    }
-                }
-                ColumnRule::Tokenize { key_ref, .. } => {
-                    require_key_ref(
-                        table_name,
-                        &col_meta.name,
-                        "tokenize",
-                        key_ref,
-                        required_key_refs,
-                    )?;
-                    if resolved_entity.is_none() {
-                        resolved_entity = Some(
-                            entity_override
-                                .cloned()
-                                .or_else(|| default_entity.cloned())
-                                .unwrap_or(EntityType::Patient),
-                        );
-                    }
-                }
-                ColumnRule::Fake { key_ref, .. } => {
-                    require_key_ref(
-                        table_name,
-                        &col_meta.name,
-                        "fake",
-                        key_ref,
-                        required_key_refs,
-                    )?;
-                    let (effective, key_col) = resolve_entity_key(
-                        table_name,
-                        &col_meta.name,
-                        entity_override.cloned().or_else(|| default_entity.cloned()),
-                        entity_keys,
-                    )?;
-                    resolved_entity = Some(effective);
-                    resolved_key_col = Some(key_col);
-                }
-                ColumnRule::DateShift {
-                    key_ref,
-                    max_days,
-                    entity_type,
-                    ..
-                } => {
-                    require_key_ref(
-                        table_name,
-                        &col_meta.name,
-                        "date_shift",
-                        key_ref,
-                        required_key_refs,
-                    )?;
-                    if *max_days == 0 {
-                        return Err(PolicyError::InvalidRule {
-                            table: table_name.to_owned(),
-                            column: col_meta.name.clone(),
-                            reason: format!(
-                                "`date_shift` at regex_rules[{rule_idx}].group_rules[{group_idx}] requires max_days >= 1"
-                            ),
-                        });
-                    }
-                    if let Some(ent) = entity_type {
-                        ent.validate()?;
-                    }
-                    let preferred = entity_type
-                        .clone()
-                        .or_else(|| entity_override.cloned())
-                        .or_else(|| default_entity.cloned());
-                    let (effective, key_col) =
-                        resolve_entity_key(table_name, &col_meta.name, preferred, entity_keys)?;
-                    resolved_entity = Some(effective);
-                    resolved_key_col = Some(key_col);
-                }
-                ColumnRule::Generalize { mode } => {
-                    if let GeneralizeMode::Bucket(width) = mode
-                        && *width < 2
-                    {
-                        return Err(PolicyError::InvalidRule {
-                            table: table_name.to_owned(),
-                            column: col_meta.name.clone(),
-                            reason: format!(
-                                "`generalize(bucket)` width at regex_rules[{rule_idx}].group_rules[{group_idx}] must be at least 2"
-                            ),
-                        });
-                    }
-                }
-                ColumnRule::Cast(target) => {
-                    target.validate()?;
-                }
-            }
+            let location = format!("regex_rules[{rule_idx}].group_rules[{group_idx}]");
+            validate_composite_leaf_rule(
+                table_name,
+                &col_meta.name,
+                &location,
+                sub_rule,
+                entity_override,
+                default_entity,
+                entity_keys,
+                required_key_refs,
+                &mut resolved_entity,
+                &mut resolved_key_col,
+            )?;
         }
     }
 

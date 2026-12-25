@@ -35,7 +35,11 @@ use arrow_array::{
 };
 use arrow_schema::SchemaRef;
 use tokio_util::sync::CancellationToken;
-use unbak_core::Error as CoreError;
+#[cfg(test)]
+use unbak_core::INITIAL_VARLEN_BYTES_PER_ROW;
+use unbak_core::{
+    Error as CoreError, compute_initial_capacities, fixed_row_bytes, is_varlen_logical, scale_bytes,
+};
 use unbak_types::LogicalType;
 
 use crate::error::{PgResult, PgSourceError};
@@ -1305,9 +1309,6 @@ enum ColumnBuilder {
     TimestampNanosecond(TimestampNanosecondBuilder),
 }
 
-/// Conservative per-row payload byte estimate for variable-length columns before observing batch 1.
-const INITIAL_VARLEN_BYTES_PER_ROW: usize = 64;
-
 #[derive(Debug, Clone, Copy)]
 struct NextBatchBudget {
     max_rows: Option<usize>,
@@ -1341,8 +1342,13 @@ impl ColumnBuilders {
         for field in fields {
             logical_types.push(LogicalType::from_arrow_field(field)?);
         }
+        let batch_byte_cap = config
+            .max_decoded_bytes
+            .map_or(target_batch_bytes, |max_bytes| {
+                target_batch_bytes.min(max_bytes)
+            });
         let (row_capacity, varlen_data_capacity) =
-            compute_initial_capacities(&logical_types, config, target_batch_bytes);
+            compute_initial_capacities(&logical_types, batch_byte_cap, config.max_rows);
 
         let mut slots = Vec::with_capacity(fields.len());
         for (field, logical) in fields.iter().zip(logical_types) {
@@ -1771,95 +1777,6 @@ impl ColumnBuilders {
         }
         Ok(())
     }
-}
-
-fn is_varlen_logical(logical: &LogicalType) -> bool {
-    matches!(
-        logical,
-        LogicalType::Utf8 | LogicalType::LargeUtf8 | LogicalType::Binary | LogicalType::LargeBinary
-    )
-}
-
-fn fixed_row_bytes(logical: &LogicalType) -> usize {
-    match *logical {
-        LogicalType::Boolean | LogicalType::Int8 | LogicalType::UInt8 => 1,
-        LogicalType::Int16 => 2,
-        LogicalType::Int32
-        | LogicalType::Float32
-        | LogicalType::Date32
-        | LogicalType::Utf8
-        | LogicalType::Binary => 4,
-        LogicalType::Int64
-        | LogicalType::Float64
-        | LogicalType::Time64Nanosecond
-        | LogicalType::TimestampMicrosecond
-        | LogicalType::TimestampNanosecond
-        | LogicalType::LargeUtf8
-        | LogicalType::LargeBinary => 8,
-        LogicalType::Decimal { .. } | LogicalType::Uuid => 16,
-        LogicalType::FixedSizeBinary(len) => usize::try_from(len).unwrap_or(0),
-    }
-}
-
-fn scale_bytes(bytes: usize, num: usize, den: usize) -> usize {
-    if den == 0 || bytes == 0 || num == 0 {
-        return 0;
-    }
-    u128::try_from(bytes)
-        .ok()
-        .and_then(|b| u128::try_from(num).ok().and_then(|n| b.checked_mul(n)))
-        .and_then(|prod| u128::try_from(den).ok().map(|d| prod / d))
-        .and_then(|q| usize::try_from(q).ok())
-        .unwrap_or(bytes)
-}
-
-fn compute_initial_capacities(
-    logical_types: &[LogicalType],
-    config: CopyBinaryConfig,
-    target_batch_bytes: usize,
-) -> (usize, usize) {
-    let batch_byte_cap = config
-        .max_decoded_bytes
-        .map_or(target_batch_bytes, |max_bytes| {
-            target_batch_bytes.min(max_bytes)
-        });
-    if batch_byte_cap == 0 || config.max_rows == Some(0) {
-        return (0, 0);
-    }
-
-    let mut total_fixed_bytes = 0usize;
-    let mut est_row_bytes = 0usize;
-    let mut varlen_cols = 0usize;
-    for logical in logical_types {
-        let fixed = fixed_row_bytes(logical);
-        total_fixed_bytes = total_fixed_bytes.saturating_add(fixed);
-        if is_varlen_logical(logical) {
-            varlen_cols = varlen_cols.saturating_add(1);
-            est_row_bytes =
-                est_row_bytes.saturating_add(fixed.saturating_add(INITIAL_VARLEN_BYTES_PER_ROW));
-        } else {
-            est_row_bytes = est_row_bytes.saturating_add(fixed.max(8));
-        }
-    }
-
-    let est_row_bytes = est_row_bytes.max(1);
-    let mut row_capacity = batch_byte_cap / est_row_bytes;
-    if let Some(max_rows) = config.max_rows {
-        row_capacity = row_capacity.min(max_rows);
-    }
-    if row_capacity == 0 {
-        return (0, 0);
-    }
-
-    let fixed_total = row_capacity.saturating_mul(total_fixed_bytes);
-    let remaining_bytes = batch_byte_cap.saturating_sub(fixed_total);
-    let varlen_data_capacity = remaining_bytes
-        .checked_div(varlen_cols)
-        .map_or(0, |per_col| {
-            per_col.min(row_capacity.saturating_mul(INITIAL_VARLEN_BYTES_PER_ROW))
-        });
-
-    (row_capacity, varlen_data_capacity)
 }
 
 fn make_builder(

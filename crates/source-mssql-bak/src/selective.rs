@@ -38,9 +38,6 @@ const IAM_HEADER_RECORD_MIN_LEN: usize = IAM_SINGLE_SLOTS_OFFSET + IAM_SINGLE_PA
 /// `7,988` bytes = `63,904` extents ≈ 4 GiB GAM interval).
 pub(crate) const EXTENT_BITMAP_MAX_BYTES: usize = 7988;
 
-/// Maximum extent-bitmap bytes in IAM slot 1 (`7988` bytes = `63,904` extents ≈ 4 GiB GAM interval).
-pub const IAM_BITMAP_MAX_BYTES: usize = EXTENT_BITMAP_MAX_BYTES;
-
 /// Number of pages tracked by a single SQL Server `PFS` page (`m_type == 11`).
 pub const PFS_INTERVAL_PAGES: i32 = 8088;
 
@@ -48,12 +45,15 @@ pub const PFS_INTERVAL_PAGES: i32 = 8088;
 pub const PFS_FLAG_ALLOCATED: u8 = 0x40;
 
 /// PFS status bit 5 (`0x20`): page belongs to a mixed extent.
+#[cfg(any(test, feature = "test-support"))]
 pub const PFS_FLAG_MIXED_EXTENT: u8 = 0x20;
 
 /// PFS status bit 4 (`0x10`): page is an IAM page.
+#[cfg(any(test, feature = "test-support"))]
 pub const PFS_FLAG_IAM_PAGE: u8 = 0x10;
 
 /// PFS status bit 3 (`0x08`): page contains ghost records.
+#[cfg(any(test, feature = "test-support"))]
 pub const PFS_FLAG_HAS_GHOST: u8 = 0x08;
 
 /// Physical `(file_id, page_id)` identifier of an 8 KiB SQL Server database page.
@@ -362,7 +362,10 @@ impl PfsPage {
         self.status_byte(page_id)
             .map(|b| (b & PFS_FLAG_ALLOCATED) != 0)
     }
+}
 
+#[cfg(any(test, feature = "test-support"))]
+impl PfsPage {
     /// Returns `Some(true)` if `page_id` is marked as an IAM page (`0x10`).
     #[must_use]
     pub fn is_iam_page(&self, page_id: i32) -> Option<bool> {
@@ -724,6 +727,7 @@ pub struct SelectiveReadStats {
     pub total_compressed_bytes: u64,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl SelectiveReadStats {
     /// Fraction of container chunks decompressed (`chunks_decompressed / total_chunks`).
     #[must_use]
@@ -1573,7 +1577,7 @@ mod tests {
 
         // 3. Payloads exceeding 7988 bytes are clamped to 4 + EXTENT_BITMAP_MAX_BYTES, while
         //    sparse zero bytes between set bits are skipped in ascending order.
-        let last_valid_extent = IAM_BITMAP_MAX_BYTES * 8 - 1;
+        let last_valid_extent = EXTENT_BITMAP_MAX_BYTES * 8 - 1;
         let mut clamped = craft_iam_page(
             1,
             239,
@@ -1585,8 +1589,8 @@ mod tests {
         );
         clamped[192..194].copy_from_slice(&u16::MAX.to_le_bytes());
         // Set bits in bytes beyond the 7988-byte limit (194 + 7988 = 8182 < 8188).
-        clamped[194 + IAM_BITMAP_MAX_BYTES] = 0xFF;
-        clamped[194 + IAM_BITMAP_MAX_BYTES + 1] = 0xFF;
+        clamped[194 + EXTENT_BITMAP_MAX_BYTES] = 0xFF;
+        clamped[194 + EXTENT_BITMAP_MAX_BYTES + 1] = 0xFF;
         let iam = IamPage::parse(&Page::parse(&clamped).expect("page")).expect("iam");
         assert_eq!(
             iam.allocated_extents,
