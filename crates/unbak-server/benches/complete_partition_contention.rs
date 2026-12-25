@@ -106,6 +106,7 @@ async fn setup_multi_table_pipeline(
                 key_name: None,
                 transform_params: None,
                 preset_id: None,
+                comment: None,
             }],
             rows: vec![],
         })

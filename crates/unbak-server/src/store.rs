@@ -3169,6 +3169,27 @@ pub fn validate_policy_definition_with_catalog(
     })
 }
 
+/// Maximum character length allowed for a per-column policy comment.
+pub const MAX_POLICY_COLUMN_COMMENT_LEN: usize = 500;
+
+/// Normalize an optional per-column policy comment by trimming leading/trailing whitespace and
+/// collapsing whitespace-only values to `None`.
+#[must_use]
+pub fn normalize_policy_column_comment(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// Normalize per-column comments in a [`PolicyDefinition`] in place.
+pub fn normalize_policy_definition_comments(definition: &mut PolicyDefinition) {
+    for table in &mut definition.tables {
+        for col in &mut table.columns {
+            col.comment = normalize_policy_column_comment(col.comment.as_deref());
+        }
+    }
+}
+
 /// Validate a declarative [`PolicyDefinition`] using a borrowed-key lookup closure for reviewed
 /// catalog classifications.
 ///
@@ -3220,6 +3241,14 @@ pub(crate) fn validate_policy_definition_with_lookup(
             if !seen_cols.insert(col.column.as_str()) {
                 return Err(ServerError::Validation(format!(
                     "duplicate column `{}` in table `{table_key}`",
+                    col.column
+                )));
+            }
+            if let Some(comment) = col.comment.as_deref()
+                && comment.chars().count() > MAX_POLICY_COLUMN_COMMENT_LEN
+            {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` comment must be at most {MAX_POLICY_COLUMN_COMMENT_LEN} characters",
                     col.column
                 )));
             }
@@ -6092,6 +6121,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: vec![],
             }],
@@ -6509,6 +6539,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         }],
                         rows: vec![],
                     },
@@ -6526,6 +6557,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         }],
                         rows: vec![],
                     },
@@ -7160,6 +7192,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         })
                         .collect(),
                     rows: Vec::new(),
@@ -8870,5 +8903,54 @@ mod tests {
         // "ab" (2) + "漢" (3) + "cd" (2) = 7 bytes.
         let cjk = "ab漢cd";
         assert_eq!(truncate_utf8_bytes(cjk, 6), "ab...");
+    }
+
+    #[test]
+    fn validate_policy_column_comment_length_and_normalization() {
+        assert_eq!(
+            normalize_policy_column_comment(Some("  Keep deterministic joins  ")),
+            Some("Keep deterministic joins".to_owned())
+        );
+        assert_eq!(normalize_policy_column_comment(Some("   \n\t  ")), None);
+        assert_eq!(normalize_policy_column_comment(None), None);
+
+        let make_def = |comment: Option<String>| PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "mrn".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Tokenize,
+                    entity_type: None,
+                    key_name: Some("patient-key".to_owned()),
+                    transform_params: None,
+                    preset_id: None,
+                    comment,
+                }],
+                rows: vec![],
+            }],
+            subsetting: None,
+        };
+
+        assert!(
+            validate_policy_definition(
+                PolicyEnvironment::LowerEnv,
+                &make_def(Some("a".repeat(MAX_POLICY_COLUMN_COMMENT_LEN)))
+            )
+            .is_ok()
+        );
+
+        let err = validate_policy_definition(
+            PolicyEnvironment::LowerEnv,
+            &make_def(Some("a".repeat(MAX_POLICY_COLUMN_COMMENT_LEN + 1))),
+        )
+        .expect_err("over-length comment must fail validation");
+        assert!(err.to_string().contains(&format!(
+            "at most {MAX_POLICY_COLUMN_COMMENT_LEN} characters"
+        )));
     }
 }

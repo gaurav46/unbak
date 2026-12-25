@@ -1825,6 +1825,7 @@ impl PreparedTableCompilerInput {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .and_then(|s| EntityType::custom(s).ok()),
+                comment: crate::store::normalize_policy_column_comment(col_rule.comment.as_deref()),
             });
         }
 
@@ -3059,6 +3060,7 @@ mod tests {
                     key_name: Some("patient-mrn-key".to_owned()),
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -3166,6 +3168,7 @@ mod tests {
                         key_name: Some("test-key".to_owned()),
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: Vec::new(),
                 },
@@ -3228,6 +3231,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -3276,6 +3280,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -3310,6 +3315,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -3362,6 +3368,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: Vec::new(),
                 },
@@ -3421,6 +3428,7 @@ mod tests {
             key_name: None,
             transform_params: None,
             preset_id: None,
+            comment: None,
         };
 
         // Too many columns (> MAX_PREVIEW_COLUMNS).
@@ -3532,6 +3540,7 @@ mod tests {
                 ..crate::models::TransformParams::default()
             }),
             preset_id: None,
+            comment: None,
         };
 
         let req = PolicyPreviewRequest {
@@ -3631,6 +3640,7 @@ mod tests {
                         ..Default::default()
                     }),
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -3683,6 +3693,7 @@ mod tests {
                         ..Default::default()
                     }),
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -3732,6 +3743,7 @@ mod tests {
                         key_name: Some("patient-mrn-key".to_owned()),
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -3741,6 +3753,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: vec![PolicyRowRule {
@@ -3908,6 +3921,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 },
                 PolicyColumnRule {
                     column: "first_name".to_owned(),
@@ -3921,6 +3935,7 @@ mod tests {
                         ..Default::default()
                     }),
                     preset_id: None,
+                    comment: None,
                 },
                 PolicyColumnRule {
                     column: "last_name".to_owned(),
@@ -3934,6 +3949,7 @@ mod tests {
                         ..Default::default()
                     }),
                     preset_id: None,
+                    comment: None,
                 },
                 PolicyColumnRule {
                     column: "state".to_owned(),
@@ -3943,6 +3959,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 },
             ],
             rows: vec![
@@ -4057,6 +4074,7 @@ mod tests {
                         ..Default::default()
                     }),
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -4122,6 +4140,7 @@ mod tests {
                         ..Default::default()
                     }),
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -4215,6 +4234,7 @@ mod tests {
                 key_name,
                 transform_params: None,
                 preset_id: None,
+                comment: None,
             });
         }
 
@@ -4334,6 +4354,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "unclassified_col".to_owned(),
@@ -4343,6 +4364,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -4352,6 +4374,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: Vec::new(),
@@ -4408,6 +4431,7 @@ mod tests {
                         key_name: Some("patient-mrn-key".to_owned()),
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -4417,6 +4441,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: vec![
@@ -4557,6 +4582,7 @@ mod tests {
                     key_name: Some("patient-mrn-key".to_owned()),
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 },
                 PolicyColumnRule {
                     column: "zip_code".to_owned(),
@@ -4566,6 +4592,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 },
             ],
             rows: vec![PolicyRowRule {
@@ -4647,6 +4674,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -4656,6 +4684,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: Vec::new(),

@@ -441,6 +441,9 @@ pub struct ColumnPolicy {
     /// `patient_id` and `member_id`).
     #[serde(default)]
     pub entity_override: Option<EntityType>,
+    /// Optional steward or reviewer comment documenting the masking rationale for this column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 impl ColumnPolicy {
@@ -451,6 +454,7 @@ impl ColumnPolicy {
             name: name.into(),
             rule,
             entity_override: None,
+            comment: None,
         }
     }
 
@@ -458,6 +462,15 @@ impl ColumnPolicy {
     #[must_use]
     pub fn with_entity(mut self, entity: EntityType) -> Self {
         self.entity_override = Some(entity);
+        self
+    }
+
+    /// Attach an optional column comment documenting masking rationale.
+    #[must_use]
+    pub fn with_comment(mut self, comment: impl Into<String>) -> Self {
+        let trimmed = comment.into();
+        let trimmed = trimmed.trim();
+        self.comment = (!trimmed.is_empty()).then(|| trimmed.to_owned());
         self
     }
 }
@@ -868,5 +881,35 @@ pub mod logical_type_serde {
             LogicalTypeDto::Uuid => LogicalType::Uuid,
         };
         Ok(ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn column_policy_comment_serde_roundtrip_and_backcompat() {
+        let with_comment = ColumnPolicy::new("mrn", ColumnRule::Keep)
+            .with_comment("  Shared patient key for cohort joins  ");
+        assert_eq!(
+            with_comment.comment.as_deref(),
+            Some("Shared patient key for cohort joins")
+        );
+
+        let json = serde_json::to_string(&with_comment).expect("serialize");
+        assert!(json.contains("\"comment\":\"Shared patient key for cohort joins\""));
+        let decoded: ColumnPolicy = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(decoded, with_comment);
+
+        let without_comment = ColumnPolicy::new("id", ColumnRule::Keep).with_comment("   \t\n  ");
+        assert_eq!(without_comment.comment, None);
+        let json_none = serde_json::to_string(&without_comment).expect("serialize");
+        assert!(!json_none.contains("comment"));
+
+        let legacy_json = r#"{"name":"ssn","rule":{"redact":{"mask_char":"*","keep_last":4}}}"#;
+        let legacy: ColumnPolicy = serde_json::from_str(legacy_json).expect("deserialize legacy");
+        assert_eq!(legacy.name, "ssn");
+        assert_eq!(legacy.comment, None);
     }
 }

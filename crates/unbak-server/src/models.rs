@@ -2633,6 +2633,9 @@ pub struct PolicyColumnRule {
     /// Optional informational metadata recording which workspace preset was applied as a template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset_id: Option<Uuid>,
+    /// Optional steward or reviewer comment documenting the masking rationale for this column.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comment: Option<String>,
 }
 
 /// Parameterized conditional column override specification within a [`PolicyRowRule`].
@@ -3501,6 +3504,9 @@ pub struct ColumnPrivacyStatus {
     pub detector: Option<String>,
     /// Detector confidence score in `[0.0, 1.0]`, if backed by a classification suggestion.
     pub confidence_score: Option<f64>,
+    /// Optional steward or reviewer comment attached to the column's active policy rule.
+    #[serde(default)]
+    pub policy_comment: Option<String>,
 }
 
 /// Policy-wide Privacy Hub coverage summary and grouped rule recommendations returned by

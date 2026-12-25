@@ -530,6 +530,14 @@ export function formatPolicyExportJson(
   return `${JSON.stringify(payload, null, 2)}\n`;
 }
 
+export const MAX_POLICY_COLUMN_COMMENT_LEN = 500;
+
+export function normalizeColumnComment(value: string | null | undefined): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 function validateColumnRule(
   raw: unknown,
   tableKey: string,
@@ -601,6 +609,23 @@ function validateColumnRule(
     };
   }
 
+  if (!isOptionalNullableString(raw.comment)) {
+    return {
+      ok: false,
+      error: `Invalid comment for ${tableKey}.${column}: expected a string or null.`,
+    };
+  }
+  if (
+    typeof raw.comment === 'string' &&
+    Array.from(raw.comment).length > MAX_POLICY_COLUMN_COMMENT_LEN
+  ) {
+    return {
+      ok: false,
+      error: `Invalid comment for ${tableKey}.${column}: must be at most ${MAX_POLICY_COLUMN_COMMENT_LEN} characters.`,
+    };
+  }
+  const normalizedComment = normalizeColumnComment(raw.comment);
+
   const paramsRes = validateTransformParams(raw.transform_params, `${tableKey}.${column}`);
   if (!paramsRes.ok) {
     return paramsRes;
@@ -614,6 +639,7 @@ function validateColumnRule(
     ...(raw.key_name !== undefined ? { key_name: raw.key_name } : {}),
     ...(paramsRes.value !== null ? { transform_params: paramsRes.value } : {}),
     ...(raw.preset_id !== undefined && raw.preset_id !== null ? { preset_id: raw.preset_id } : {}),
+    ...(normalizedComment !== undefined ? { comment: normalizedComment } : {}),
   };
 
   return { ok: true, rule };

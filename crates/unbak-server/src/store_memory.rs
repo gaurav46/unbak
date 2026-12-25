@@ -6761,6 +6761,7 @@ impl InMemoryStore {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: vec![],
             }],
@@ -10749,6 +10750,7 @@ impl MetadataStore for InMemoryStore {
                             key_name: override_spec.key_name.clone(),
                             transform_params: override_spec.transform_params.clone(),
                             preset_id: None,
+                            comment: None,
                         }
                     } else if let Some(label) = catalog_label.or(suggested_label) {
                         let action = if is_sensitive_label(label) {
@@ -10764,6 +10766,7 @@ impl MetadataStore for InMemoryStore {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         }
                     } else {
                         // Deny-by-default: unclassified added columns default to explicit exclusion
@@ -10777,6 +10780,7 @@ impl MetadataStore for InMemoryStore {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         }
                     }
                 };
@@ -19803,6 +19807,7 @@ mod tests {
                                     key_name: Some("tok-key".to_owned()),
                                     transform_params: None,
                                     preset_id: None,
+                                    comment: None,
                                 },
                                 PolicyColumnRule {
                                     column: "status".to_owned(),
@@ -19812,6 +19817,7 @@ mod tests {
                                     key_name: None,
                                     transform_params: None,
                                     preset_id: None,
+                                    comment: None,
                                 },
                             ],
                             rows: vec![],
@@ -21592,6 +21598,7 @@ mod tests {
                                 key_name: None,
                                 transform_params: None,
                                 preset_id: None,
+                                comment: None,
                             }],
                             rows: vec![],
                         }],
@@ -21782,6 +21789,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: vec![],
                 })
@@ -22888,6 +22896,7 @@ mod tests {
                 key_name: None,
                 transform_params: None,
                 preset_id: None,
+                comment: None,
             })
             .collect();
         let (op, pipeline) = setup_lineage_test_pipeline(
@@ -23079,6 +23088,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         },
                         PolicyColumnRule {
                             column: "raw_notes".to_owned(),
@@ -23088,6 +23098,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         },
                         PolicyColumnRule {
                             column: "id".to_owned(),
@@ -23097,6 +23108,7 @@ mod tests {
                             key_name: None,
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         },
                     ],
                     rows: vec![],
@@ -23115,6 +23127,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: vec![],
                 },
@@ -23299,6 +23312,7 @@ mod tests {
                 key_name: None,
                 transform_params: None,
                 preset_id: None,
+                comment: None,
             }],
             rows: vec![],
         }]
@@ -24449,6 +24463,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             }],
@@ -27244,6 +27259,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -27691,6 +27707,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             },
@@ -29601,6 +29618,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -29610,6 +29628,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: Vec::new(),
@@ -31026,6 +31045,7 @@ mod tests {
                         key_name: Some("sample-mask-key".to_owned()),
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: vec![],
                 }],
@@ -31117,6 +31137,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: vec![],
             }],
@@ -31450,6 +31471,7 @@ mod tests {
                         key_name: key_opt.map(str::to_owned),
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
@@ -31459,6 +31481,7 @@ mod tests {
                         key_name: key_opt.map(str::to_owned),
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     },
                 ],
                 rows: Vec::new(),
@@ -31751,6 +31774,7 @@ mod tests {
                                         key_name: Some(secret_names[key_idx].clone()),
                                         transform_params: None,
                                         preset_id: None,
+                                        comment: None,
                                     }
                                 })
                                 .collect();
@@ -31926,6 +31950,7 @@ mod tests {
                             key_name: Some((*kn).to_owned()),
                             transform_params: None,
                             preset_id: None,
+                            comment: None,
                         })
                         .collect(),
                     rows: Vec::new(),
@@ -32267,6 +32292,7 @@ mod tests {
                                         key_name: Some(referenced_keys[key_idx].name.clone()),
                                         transform_params: None,
                                         preset_id: None,
+                                        comment: None,
                                     }
                                 })
                                 .collect();
@@ -32470,6 +32496,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: vec![],
             }],
@@ -32646,6 +32673,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: vec![],
             }],
@@ -36369,6 +36397,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     })
                     .collect(),
                 rows: Vec::new(),
@@ -36465,6 +36494,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: Vec::new(),
                 },
@@ -36483,6 +36513,7 @@ mod tests {
                         key_name: None,
                         transform_params: None,
                         preset_id: None,
+                        comment: None,
                     }],
                     rows: Vec::new(),
                 },
@@ -37599,6 +37630,7 @@ mod tests {
                                     key_name: None,
                                     transform_params: None,
                                     preset_id: None,
+                                    comment: None,
                                 })
                                 .collect(),
                             rows: Vec::new(),
@@ -38009,6 +38041,7 @@ mod tests {
                     key_name: None,
                     transform_params: None,
                     preset_id: None,
+                    comment: None,
                 }],
                 rows: Vec::new(),
             }],
@@ -38420,6 +38453,7 @@ mod tests {
                                 key_name: None,
                                 transform_params: None,
                                 preset_id: None,
+                                comment: None,
                             },
                             PolicyColumnRule {
                                 column: "raw_note".to_owned(),
@@ -38429,6 +38463,7 @@ mod tests {
                                 key_name: None,
                                 transform_params: None,
                                 preset_id: None,
+                                comment: None,
                             },
                         ],
                         rows: Vec::new(),

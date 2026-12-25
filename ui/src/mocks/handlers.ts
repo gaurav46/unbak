@@ -6603,15 +6603,22 @@ export const handlers: HttpHandler[] = [
     const catalogTables = catalog?.tables ?? [];
     const tableRules = new Map<
       string,
-      Map<string, { action: ColumnAction; classification: ClassificationLabel | null }>
+      Map<
+        string,
+        { action: ColumnAction; classification: ClassificationLabel | null; comment: string | null }
+      >
     >();
     for (const t of resolvedDefinition.tables) {
       const colMap = new Map<
         string,
-        { action: ColumnAction; classification: ClassificationLabel | null }
+        { action: ColumnAction; classification: ClassificationLabel | null; comment: string | null }
       >();
       for (const c of t.columns) {
-        colMap.set(c.column, { action: c.action, classification: c.classification ?? null });
+        colMap.set(c.column, {
+          action: c.action,
+          classification: c.classification ?? null,
+          comment: c.comment?.trim() || null,
+        });
       }
       tableRules.set(`${t.schema_name}.${t.table_name}`, colMap);
     }
@@ -6694,6 +6701,7 @@ export const handlers: HttpHandler[] = [
         const bestSug = bestSuggestionByCol.get(col.id);
         const activeRule = activeTable?.get(col.name);
         const currentAction = activeRule?.action ?? null;
+        const policyComment = activeRule?.comment?.trim() || null;
         const approvedLabel = (col.classification_label ?? null) as ClassificationLabel | null;
         let effectiveLabel: ClassificationLabel | null = null;
         let labelSource: 'approved' | 'suggested' | 'policy' | 'none' = 'none';
@@ -6725,6 +6733,7 @@ export const handlers: HttpHandler[] = [
             recommended_action: null,
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
+            policy_comment: policyComment,
           });
           continue;
         }
@@ -6746,6 +6755,7 @@ export const handlers: HttpHandler[] = [
             recommended_action: null,
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
+            policy_comment: null,
           });
           continue;
         }
@@ -6775,6 +6785,7 @@ export const handlers: HttpHandler[] = [
             recommended_action: recAction,
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
+            policy_comment: policyComment,
           });
           const item: RecommendedColumnRule = {
             schema_name: tbl.schema_name,
@@ -6811,6 +6822,7 @@ export const handlers: HttpHandler[] = [
             recommended_action: null,
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
+            policy_comment: policyComment,
           });
         }
       }

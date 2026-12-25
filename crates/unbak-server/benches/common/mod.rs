@@ -94,6 +94,7 @@ pub async fn setup_bench_pipeline(
             key_name: None,
             transform_params: None,
             preset_id: None,
+            comment: None,
         }],
         rows: vec![],
     }];

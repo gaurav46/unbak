@@ -1,6 +1,15 @@
-import { useRef, type ReactNode, type RefObject } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
+import { createPortal } from 'react-dom';
 import { useVirtualizer, type Rect } from '@tanstack/react-virtual';
-import { KeyRound, Lock, Search } from 'lucide-react';
+import { KeyRound, Lock, MessageSquare, MessageSquareText, Search } from 'lucide-react';
 import type {
   ClassificationLabel,
   ColumnAction,
@@ -10,7 +19,7 @@ import type {
   SecretRef,
   TransformPresetRecord,
 } from '../api/types';
-import { Checkbox, Select, TextInput } from '../components/FormControls';
+import { Checkbox, Select, TextArea, TextInput } from '../components/FormControls';
 import { SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { ClassificationBadge } from '../components/StatusBadge';
@@ -22,7 +31,12 @@ import {
   type AllowStateFilter,
   type ClassificationFilterValue,
 } from '../lib/policyColumnRows';
-import { POLICY_CLASSIFICATION_LABELS, POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
+import {
+  MAX_POLICY_COLUMN_COMMENT_LEN,
+  normalizeColumnComment,
+  POLICY_CLASSIFICATION_LABELS,
+  POLICY_COLUMN_ACTIONS,
+} from '../lib/policyJson';
 import { formatClassificationLabel } from '../lib/presentation';
 import {
   actionSupportsKeyName,
@@ -52,6 +66,8 @@ interface PolicyColumnFilterBarProps {
   actionFilter: ActionFilterValue;
   onChangeActionFilter: (next: ActionFilterValue) => void;
   afterSelectsControls?: ReactNode;
+  hasCommentOnly?: boolean;
+  onChangeHasCommentOnly?: (next: boolean) => void;
   hasActiveFilters: boolean;
   onClearFilters: () => void;
   clearFocusReturnRef?: RefObject<HTMLElement | null>;
@@ -67,6 +83,8 @@ export function PolicyColumnFilterBar({
   actionFilter,
   onChangeActionFilter,
   afterSelectsControls,
+  hasCommentOnly = false,
+  onChangeHasCommentOnly,
   hasActiveFilters,
   onClearFilters,
   clearFocusReturnRef,
@@ -126,6 +144,15 @@ export function PolicyColumnFilterBar({
         ))}
       </Select>
       {afterSelectsControls}
+      {onChangeHasCommentOnly && (
+        <label className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 cursor-pointer whitespace-nowrap">
+          <Checkbox
+            checked={hasCommentOnly}
+            onChange={(e) => onChangeHasCommentOnly(e.target.checked)}
+          />
+          Has comment
+        </label>
+      )}
       {hasActiveFilters && (
         <button
           type="button"
@@ -195,25 +222,236 @@ interface PolicyColumnGridProps {
 const GRID_LAYOUTS = {
   single: {
     preview: {
-      minWidthClass: 'min-w-[718px]',
-      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_168px_64px]',
+      minWidthClass: 'min-w-[746px]',
+      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_48px_136px_112px_148px_64px]',
     },
     plain: {
-      minWidthClass: 'min-w-[654px]',
-      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_136px_112px_168px]',
+      minWidthClass: 'min-w-[682px]',
+      gridColsClass: 'grid-cols-[36px_48px_minmax(130px,1fr)_48px_136px_112px_148px]',
     },
   },
   crossTable: {
     preview: {
-      minWidthClass: 'min-w-[1042px]',
-      gridColsClass: 'grid-cols-[36px_48px_180px_minmax(130px,1fr)_136px_112px_144px_168px_64px]',
+      minWidthClass: 'min-w-[964px]',
+      gridColsClass:
+        'grid-cols-[36px_48px_148px_minmax(116px,1fr)_48px_128px_104px_128px_120px_64px]',
     },
     plain: {
-      minWidthClass: 'min-w-[978px]',
-      gridColsClass: 'grid-cols-[36px_48px_180px_minmax(130px,1fr)_136px_112px_144px_168px]',
+      minWidthClass: 'min-w-[900px]',
+      gridColsClass: 'grid-cols-[36px_48px_148px_minmax(116px,1fr)_48px_128px_104px_128px_120px]',
     },
   },
 } as const;
+
+interface ActiveCommentPopoverState {
+  rowKey: string;
+  tableKey: string;
+  columnName: string;
+  triggerEl: HTMLButtonElement;
+  initialComment: string;
+  editable: boolean;
+  readOnlyReason?: string;
+}
+
+const COMMENT_POPOVER_VIEWPORT_MARGIN = 8;
+const COMMENT_POPOVER_GAP = 6;
+
+interface ColumnCommentPopoverProps {
+  target: ActiveCommentPopoverState;
+  scrollContainerRef: RefObject<HTMLDivElement | null>;
+  onSave: (tableKey: string, columnName: string, nextComment: string | undefined) => void;
+  onClose: (restoreFocus: boolean) => void;
+}
+
+function ColumnCommentPopover({
+  target,
+  scrollContainerRef,
+  onSave,
+  onClose,
+}: ColumnCommentPopoverProps) {
+  const popoverRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const [draft, setDraft] = useState(target.initialComment);
+  const targetLabel = `${target.tableKey}.${target.columnName}`;
+
+  useLayoutEffect(() => {
+    const popoverEl = popoverRef.current;
+    if (!popoverEl) return;
+    const triggerRect = target.triggerEl.getBoundingClientRect();
+    const popoverRect = popoverEl.getBoundingClientRect();
+    const width = popoverRect.width > 0 ? popoverRect.width : 310;
+    const height = popoverRect.height > 0 ? popoverRect.height : 176;
+
+    const centeredLeft = triggerRect.left + triggerRect.width / 2 - width / 2;
+    const maxLeft = Math.max(
+      COMMENT_POPOVER_VIEWPORT_MARGIN,
+      window.innerWidth - width - COMMENT_POPOVER_VIEWPORT_MARGIN,
+    );
+    const left = Math.min(Math.max(COMMENT_POPOVER_VIEWPORT_MARGIN, centeredLeft), maxLeft);
+
+    const belowTop = triggerRect.bottom + COMMENT_POPOVER_GAP;
+    const aboveTop = triggerRect.top - height - COMMENT_POPOVER_GAP;
+    const fitsBelow = belowTop + height <= window.innerHeight - COMMENT_POPOVER_VIEWPORT_MARGIN;
+    const top = fitsBelow
+      ? belowTop
+      : aboveTop >= COMMENT_POPOVER_VIEWPORT_MARGIN
+        ? aboveTop
+        : Math.max(
+            COMMENT_POPOVER_VIEWPORT_MARGIN,
+            window.innerHeight - height - COMMENT_POPOVER_VIEWPORT_MARGIN,
+          );
+
+    popoverEl.style.left = `${left}px`;
+    popoverEl.style.top = `${top}px`;
+  }, [target.triggerEl]);
+
+  useEffect(() => {
+    if (target.editable) {
+      textareaRef.current?.focus();
+    } else {
+      closeBtnRef.current?.focus();
+    }
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        onClose(true);
+      }
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const node = event.target;
+      if (!(node instanceof Node)) return;
+      if (popoverRef.current?.contains(node) || target.triggerEl.contains(node)) return;
+      onClose(false);
+    };
+
+    const handleResize = () => onClose(false);
+
+    const scrollEl = scrollContainerRef.current;
+    const initialScrollTop = scrollEl?.scrollTop ?? 0;
+    const initialScrollLeft = scrollEl?.scrollLeft ?? 0;
+    const handleScroll = () => {
+      if (
+        scrollEl &&
+        scrollEl.scrollTop === initialScrollTop &&
+        scrollEl.scrollLeft === initialScrollLeft
+      ) {
+        return;
+      }
+      onClose(false);
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('resize', handleResize, { passive: true });
+    scrollEl?.addEventListener('scroll', handleScroll, { passive: true });
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('resize', handleResize);
+      scrollEl?.removeEventListener('scroll', handleScroll);
+    };
+  }, [onClose, scrollContainerRef, target.editable, target.triggerEl]);
+
+  const handleSave = () => {
+    onSave(target.tableKey, target.columnName, normalizeColumnComment(draft));
+    onClose(true);
+  };
+
+  const handleClear = () => {
+    onSave(target.tableKey, target.columnName, undefined);
+    onClose(true);
+  };
+
+  return createPortal(
+    <div
+      ref={popoverRef}
+      role="dialog"
+      aria-label={`Column comment for ${targetLabel}`}
+      data-testid="column-comment-popover"
+      className="fixed z-50 w-[310px] max-w-[calc(100vw-16px)] rounded-xl border border-slate-200 bg-white p-3 text-left shadow-lg"
+    >
+      <div className="mb-2 flex items-center justify-between gap-2 text-xs font-semibold text-slate-800">
+        <span className="truncate">
+          Column comment · <span className="font-mono text-indigo-800">{targetLabel}</span>
+        </span>
+        {!target.editable && (
+          <span className="shrink-0 rounded-full bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+            Read-only
+          </span>
+        )}
+      </div>
+
+      {target.editable ? (
+        <>
+          <TextArea
+            ref={textareaRef}
+            aria-label={`Comment for ${targetLabel}`}
+            rows={3}
+            maxLength={MAX_POLICY_COLUMN_COMMENT_LEN}
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            placeholder="Document why this column is allowed or masked…"
+            className="w-full resize-none rounded-lg px-2.5 py-2 text-xs leading-relaxed"
+          />
+          <div className="mt-1.5 mb-2.5 flex items-center justify-between gap-2 text-[11px] text-slate-600">
+            <span>Shown in version diff and privacy report exports</span>
+            <span className="shrink-0 tabular-nums">
+              {Array.from(draft).length}/{MAX_POLICY_COLUMN_COMMENT_LEN}
+            </span>
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <button
+              type="button"
+              onClick={handleClear}
+              className="rounded-md px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-100 transition-colors"
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              onClick={handleSave}
+              className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 transition-colors"
+            >
+              Save
+            </button>
+          </div>
+        </>
+      ) : (
+        <>
+          <div
+            data-testid="column-comment-readonly"
+            className="min-h-[4.5rem] rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs leading-relaxed text-slate-800 whitespace-pre-wrap wrap-break-word"
+          >
+            {target.initialComment ? (
+              target.initialComment
+            ) : (
+              <span className="text-slate-600 italic">No comment recorded for this column.</span>
+            )}
+          </div>
+          <p className="mt-1.5 mb-2.5 text-[11px] text-slate-600">
+            {target.readOnlyReason ??
+              'Policy version is read-only. Shown in version diff and privacy report exports.'}
+          </p>
+          <div className="flex items-center justify-end">
+            <button
+              ref={closeBtnRef}
+              type="button"
+              onClick={() => onClose(true)}
+              className="rounded-md border border-outline bg-white px-3 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors"
+            >
+              Close
+            </button>
+          </div>
+        </>
+      )}
+    </div>,
+    document.body,
+  );
+}
 
 export function PolicyColumnGrid({
   scrollContainerTestId,
@@ -242,6 +480,26 @@ export function PolicyColumnGrid({
   onPreviewColumn,
 }: PolicyColumnGridProps) {
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const [activeCommentTarget, setActiveCommentTarget] = useState<ActiveCommentPopoverState | null>(
+    null,
+  );
+
+  const closeCommentPopover = useCallback((restoreFocus: boolean) => {
+    setActiveCommentTarget((current) => {
+      if (restoreFocus && current) {
+        current.triggerEl.focus();
+      }
+      return null;
+    });
+  }, []);
+
+  const handleSaveComment = useCallback(
+    (tKey: string, columnName: string, nextComment: string | undefined) => {
+      onPatchColumn(tKey, columnName, { comment: nextComment });
+    },
+    [onPatchColumn],
+  );
+
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({
     count: rowCount,
@@ -263,7 +521,8 @@ export function PolicyColumnGrid({
 
   const tableColIndex = 3;
   const columnColIndex = hasTableColumn ? 4 : 3;
-  const classificationColIndex = columnColIndex + 1;
+  const notesColIndex = columnColIndex + 1;
+  const classificationColIndex = notesColIndex + 1;
   const actionColIndex = classificationColIndex + 1;
   const keyNameColIndex = actionColIndex + 1;
   const parametersColIndex = hasKeyNameColumn ? keyNameColIndex + 1 : actionColIndex + 1;
@@ -312,6 +571,9 @@ export function PolicyColumnGrid({
             )}
             <div role="columnheader" aria-colindex={columnColIndex}>
               Column
+            </div>
+            <div role="columnheader" aria-colindex={notesColIndex} className="text-center">
+              Notes
             </div>
             <div role="columnheader" aria-colindex={classificationColIndex}>
               Classification
@@ -472,6 +734,70 @@ export function PolicyColumnGrid({
                       {name}
                     </span>
                     {drift ? <SchemaDriftInlineBadge change={drift} /> : null}
+                  </div>
+                  <div
+                    role="cell"
+                    aria-colindex={notesColIndex}
+                    className="flex justify-center pr-1"
+                  >
+                    {col ? (
+                      (() => {
+                        const trimmedComment = col.comment?.trim() ?? '';
+                        const hasComment = trimmedComment.length > 0;
+                        const isCommentOpen = activeCommentTarget?.rowKey === rowKey;
+                        const buttonLabel = rowEditable
+                          ? hasComment
+                            ? `Edit comment for ${ariaLabelName}`
+                            : `Add comment for ${ariaLabelName}`
+                          : hasComment
+                            ? `View comment for ${ariaLabelName}`
+                            : `No comment for ${ariaLabelName}`;
+                        return (
+                          <button
+                            type="button"
+                            aria-label={buttonLabel}
+                            aria-expanded={isCommentOpen}
+                            title={
+                              hasComment
+                                ? trimmedComment
+                                : rowEditable
+                                  ? `Add comment for ${ariaLabelName}`
+                                  : (preservedControlTitle ?? 'Policy version is read-only.')
+                            }
+                            onClick={(e) => {
+                              if (isCommentOpen) {
+                                setActiveCommentTarget(null);
+                              } else {
+                                setActiveCommentTarget({
+                                  rowKey,
+                                  tableKey: tKey,
+                                  columnName: name,
+                                  triggerEl: e.currentTarget,
+                                  initialComment: trimmedComment,
+                                  editable: rowEditable,
+                                  readOnlyReason: preservedControlTitle,
+                                });
+                              }
+                            }}
+                            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
+                              hasComment
+                                ? 'bg-indigo-100 text-indigo-800 ring-1 ring-indigo-300 hover:bg-indigo-200/70'
+                                : 'text-slate-500 hover:bg-slate-100 hover:text-slate-700'
+                            } ${isCommentOpen ? 'ring-2 ring-indigo-500' : ''}`}
+                          >
+                            {hasComment ? (
+                              <MessageSquareText className="h-3.5 w-3.5" aria-hidden="true" />
+                            ) : (
+                              <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+                            )}
+                          </button>
+                        );
+                      })()
+                    ) : (
+                      <span className="text-slate-400" aria-hidden="true">
+                        —
+                      </span>
+                    )}
                   </div>
                   <div role="cell" aria-colindex={classificationColIndex} className="pr-2 min-w-0">
                     {col ? (
@@ -645,6 +971,15 @@ export function PolicyColumnGrid({
           </div>
         )}
       </div>
+      {activeCommentTarget && (
+        <ColumnCommentPopover
+          key={activeCommentTarget.rowKey}
+          target={activeCommentTarget}
+          scrollContainerRef={scrollContainerRef}
+          onSave={handleSaveComment}
+          onClose={closeCommentPopover}
+        />
+      )}
     </ScrollableRegion>
   );
 }
