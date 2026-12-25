@@ -272,4 +272,242 @@ describe('PipelineSyncStatusPanel', () => {
     expect(disabledBtn).toBeDisabled();
     expect(disabledBtn).toHaveAttribute('title', 'Requires Operator or Admin role');
   });
+
+  it('shows full-panel error banner on initial load failure without cached data and recovers on Retry', async () => {
+    let fetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () => {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'service_unavailable',
+                message: 'Service temporarily unavailable (503).',
+              },
+            },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json(PARTIAL_SYNC_SUMMARY);
+      }),
+    );
+
+    renderPanel();
+
+    const errorBanner = await screen.findByTestId(`pipeline-sync-summary-error-${PIPELINE_ID}`);
+    expect(within(errorBanner).getByText('Unable to load sync summary.')).toBeInTheDocument();
+    expect(
+      screen.queryByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId(`pipeline-sync-summary-panel-${PIPELINE_ID}`),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId(`pipeline-sync-summary-refresh-error-${PIPELINE_ID}`),
+    ).not.toBeInTheDocument();
+
+    fireEvent.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+
+    expect(
+      await screen.findByTestId(`pipeline-sync-summary-panel-${PIPELINE_ID}`),
+    ).toBeInTheDocument();
+    expect(screen.getByText('dbo.Patients')).toBeInTheDocument();
+    expect(
+      screen.queryByTestId(`pipeline-sync-summary-error-${PIPELINE_ID}`),
+    ).not.toBeInTheDocument();
+    expect(fetchCount).toBe(2);
+  });
+
+  it('preserves cached charts and table rows with an inline warning banner when a background poll fails and recovers on Retry', async () => {
+    setRunPollIntervalMs(40);
+    let fetchCount = 0;
+    let shouldFail = false;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () => {
+        fetchCount += 1;
+        if (fetchCount === 1) {
+          shouldFail = true;
+          return HttpResponse.json(PARTIAL_SYNC_SUMMARY);
+        }
+        if (shouldFail) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'service_unavailable',
+                message: 'Server temporarily unavailable (503).',
+              },
+            },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json({
+          ...PARTIAL_SYNC_SUMMARY,
+          runs: [
+            {
+              ...PARTIAL_SYNC_SUMMARY.runs[0]!,
+              run_id: RUN_ID_2,
+              status: 'committed',
+              rows_out: 2500,
+              tables_synced: 4,
+              tables_failed: 0,
+            },
+          ],
+        } satisfies PipelineSyncSummaryResponse);
+      }),
+    );
+
+    renderPanel();
+
+    // Initial load renders charts and table rows.
+    const panel = await screen.findByTestId(`pipeline-sync-summary-panel-${PIPELINE_ID}`);
+    expect(screen.getByTestId(`streams-bar-${RUN_ID}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`rows-bar-${RUN_ID}`)).toBeInTheDocument();
+    expect(screen.getByText('dbo.Patients')).toBeInTheDocument();
+
+    // Background poll fails -> compact warning banner appears below statusStrip while telemetry stays mounted.
+    const warningBanner = await screen.findByTestId(
+      `pipeline-sync-summary-refresh-error-${PIPELINE_ID}`,
+    );
+    expect(warningBanner).toHaveAttribute('role', 'alert');
+    expect(
+      within(warningBanner).getByText('Unable to refresh sync summary. Showing last known data.'),
+    ).toBeInTheDocument();
+    expect(
+      within(warningBanner).getByText('Server temporarily unavailable (503).'),
+    ).toBeInTheDocument();
+
+    // Verify warning banner is rendered directly after statusStrip inside the panel.
+    const statusStrip = screen.getByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
+    expect(statusStrip.nextElementSibling).toBe(warningBanner);
+    expect(panel).toContainElement(statusStrip);
+    expect(panel).toContainElement(warningBanner);
+
+    // Cached charts, table freshness, and full-panel absence checks.
+    expect(screen.getByTestId(`streams-bar-${RUN_ID}`)).toBeInTheDocument();
+    expect(screen.getByTestId(`rows-bar-${RUN_ID}`)).toBeInTheDocument();
+    expect(screen.getByText('dbo.Patients')).toBeInTheDocument();
+    expect(
+      screen.queryByTestId(`pipeline-sync-summary-error-${PIPELINE_ID}`),
+    ).not.toBeInTheDocument();
+
+    // Recovery via Retry clears the warning banner and updates charts.
+    shouldFail = false;
+    fireEvent.click(within(warningBanner).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId(`pipeline-sync-summary-refresh-error-${PIPELINE_ID}`),
+      ).not.toBeInTheDocument();
+    });
+    expect(await screen.findByTestId(`streams-bar-${RUN_ID_2}`)).toBeInTheDocument();
+  });
+
+  it('preserves cached telemetry when manual Refresh fails and clears warning when Refresh succeeds', async () => {
+    let fetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () => {
+        fetchCount += 1;
+        if (fetchCount === 2) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'gateway_timeout',
+                message: 'Upstream gateway timeout (504).',
+              },
+            },
+            { status: 504 },
+          );
+        }
+        return HttpResponse.json({
+          ...PARTIAL_SYNC_SUMMARY,
+          runs: [{ ...PARTIAL_SYNC_SUMMARY.runs[0]!, status: 'committed' }],
+        } satisfies PipelineSyncSummaryResponse);
+      }),
+    );
+
+    renderPanel();
+
+    expect(await screen.findByTestId(`streams-bar-${RUN_ID}`)).toBeInTheDocument();
+    expect(screen.getByText('dbo.Patients')).toBeInTheDocument();
+
+    const refreshBtn = screen.getByTestId(`pipeline-sync-summary-refresh-${PIPELINE_ID}`);
+    fireEvent.click(refreshBtn);
+
+    const warningBanner = await screen.findByTestId(
+      `pipeline-sync-summary-refresh-error-${PIPELINE_ID}`,
+    );
+    expect(within(warningBanner).getByText('Upstream gateway timeout (504).')).toBeInTheDocument();
+    expect(screen.getByTestId(`streams-bar-${RUN_ID}`)).toBeInTheDocument();
+    expect(screen.getByText('dbo.Patients')).toBeInTheDocument();
+
+    // Clicking Refresh again clears the warning banner once the refetch succeeds.
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId(`pipeline-sync-summary-refresh-error-${PIPELINE_ID}`),
+      ).not.toBeInTheDocument();
+    });
+    expect(fetchCount).toBe(3);
+  });
+
+  it('preserves cached empty-history state with inline warning banner on refetch failure and recovers on Retry', async () => {
+    let fetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () => {
+        fetchCount += 1;
+        if (fetchCount === 2) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'service_unavailable',
+                message: 'Database connection reset.',
+              },
+            },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          limit: 8,
+          runs: [],
+          tables: [],
+        } satisfies PipelineSyncSummaryResponse);
+      }),
+    );
+
+    renderPanel();
+
+    const emptyPanel = await screen.findByTestId(`pipeline-sync-summary-empty-${PIPELINE_ID}`);
+    expect(screen.getByText('No sync history yet')).toBeInTheDocument();
+
+    const refreshBtn = screen.getByTestId(`pipeline-sync-summary-refresh-${PIPELINE_ID}`);
+    fireEvent.click(refreshBtn);
+
+    const warningBanner = await screen.findByTestId(
+      `pipeline-sync-summary-refresh-error-${PIPELINE_ID}`,
+    );
+    const statusStrip = screen.getByTestId(`pipeline-sync-summary-status-${PIPELINE_ID}`);
+    expect(statusStrip.nextElementSibling).toBe(warningBanner);
+    expect(emptyPanel).toContainElement(warningBanner);
+    expect(screen.getByText('No sync history yet')).toBeInTheDocument();
+    expect(
+      within(warningBanner).getByText('Unable to refresh sync summary. Showing last known data.'),
+    ).toBeInTheDocument();
+
+    fireEvent.click(within(warningBanner).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId(`pipeline-sync-summary-refresh-error-${PIPELINE_ID}`),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByText('No sync history yet')).toBeInTheDocument();
+    expect(fetchCount).toBe(3);
+  });
 });
