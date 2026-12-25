@@ -92,7 +92,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.clear(screen.getByLabelText(/search users/i));
 
     // Create a new user with high-risk role guardrail + permission override.
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     await user.type(within(createForm).getByLabelText(/^username$/i), 'taylor.auditor');
     await user.type(within(createForm).getByLabelText(/display name/i), 'Taylor Auditor');
@@ -296,8 +296,8 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     await screen.findByText('Alex Chen');
 
-    // New user disclosure: aria-expanded, aria-controls, fieldset/legend, Cancel & Escape focus return.
-    const newUserBtn = screen.getByRole('button', { name: /new user/i });
+    // Create manually disclosure: aria-expanded, aria-controls, fieldset/legend, Cancel & Escape focus return.
+    const newUserBtn = screen.getByRole('button', { name: /create manually/i });
     expect(newUserBtn).toHaveAttribute('aria-expanded', 'false');
     expect(newUserBtn).not.toHaveAttribute('aria-controls');
 
@@ -458,7 +458,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const userAccountsRegion = within(usersPanel).getByRole('region', { name: /user accounts/i });
     expect(userAccountsRegion).toBeInTheDocument();
 
-    await user.click(within(usersPanel).getByRole('button', { name: /new user/i }));
+    await user.click(within(usersPanel).getByRole('button', { name: /create manually/i }));
     const usersHeadings = within(usersPanel).getAllByRole('heading');
     expect(usersHeadings[0]?.tagName).toBe('H2');
     expect(usersHeadings[0]).toHaveTextContent('User accounts');
@@ -502,7 +502,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     expect(await screen.findByText('Alex Chen')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     const createPermSelect = within(createForm).getByLabelText(/override permission/i);
     const createEffectSelect = within(createForm).getByLabelText(/override effect/i);
@@ -609,7 +609,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
 
     // 1. CreateUserForm tags Approver as Delegated and shows the separation-of-duties notice.
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     expect(within(createForm).getByText('Delegated')).toBeInTheDocument();
     await user.click(within(createForm).getByLabelText(/^approver$/i));
@@ -902,7 +902,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
 
       // 1. CreateUserForm: shows blocker banner, hides green Encrypted transport pill, disables Create user.
-      await user.click(screen.getByRole('button', { name: /new user/i }));
+      await user.click(screen.getByRole('button', { name: /create manually/i }));
       const createForm = screen.getByRole('form', { name: /create user/i });
       expect(within(createForm).getByRole('alert')).toHaveTextContent(
         /secure connection required/i,
@@ -1045,7 +1045,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
 
     // 1. CreateUserForm: fill override without clicking Add override, then submit.
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     await user.type(within(createForm).getByLabelText(/^username$/i), 'jordan.analyst');
     await user.type(within(createForm).getByLabelText(/display name/i), 'Jordan Analyst');
@@ -1456,7 +1456,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     renderAppAs('casey.admin', 'users');
     expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
 
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     const permissionSelect = within(createForm).getByLabelText(/override permission/i);
     const addOverrideBtn = within(createForm).getByRole('button', { name: /add override/i });

@@ -58,12 +58,13 @@ use crate::models::{
     ClassificationSuggestion, ClonePipelineRequest, ClonePolicyRequest, ColumnAction,
     CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
     CompletePartitionRequest, CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
-    Connection, ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
-    CreatePipelineRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
-    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
-    DEFAULT_FAILURE_AUTO_DISABLE_COUNT, DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
-    DEFAULT_FAILURE_WARNING_COUNT, DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
+    ConfirmPasswordResetResponse, Connection, ConnectionOverview, CreateApiTokenRequest,
+    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
+    CreateNotificationChannelRequest, CreatePipelineRequest, CreatePolicyRequest,
+    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
+    CreateTransformPresetRequest, CreateUserInvitationRequest, DEFAULT_FAILURE_AUTO_DISABLE_COUNT,
+    DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS, DEFAULT_FAILURE_WARNING_COUNT,
+    DEFAULT_FAILURE_WARNING_WINDOW_HOURS, DEFAULT_INVITATION_EXPIRY_HOURS,
     DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS, DEFAULT_RETRY_BACKOFF_MULTIPLIER,
     DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_RETRY_MAX_DELAY_SECS,
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
@@ -72,36 +73,39 @@ use crate::models::{
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
     DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DryRunResponse, EntityType,
     FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
-    GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LeasedWork, LineageEdge, LogoutOtherSessionsResponse, LogoutResponse,
+    GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest, InvitationDeliveryStatus,
+    InvitationStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest,
+    LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse,
+    LogoutOtherSessionsResponse, LogoutResponse, MAX_INVITATION_EXPIRY_HOURS,
     MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
     MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
     MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
     MAX_RETRY_MAX_DELAY_SECS, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
     MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
-    NotificationChannelKind, NotificationDelivery, PartitionStatus, Permission, PermissionEffect,
-    PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
-    PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PlannedReadMode,
-    Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
-    PolicyExport, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
-    PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, ProbeStepStatus, PushPartitionLogItem, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    ReportedLineageEdge, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition,
-    RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
-    TableSyncStatus, TargetMode, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    NotificationChannelKind, NotificationDelivery, PASSWORD_RESET_EXPIRY_SECS, PartitionStatus,
+    Permission, PermissionEffect, PermissionOverride, Pipeline, PipelineFailureAlert,
+    PipelineScheduleStatus, PipelineSyncRunPoint, PipelineSyncSummaryResponse,
+    PipelineTableFreshness, PlannedReadMode, Policy, PolicyColumnRule, PolicyDecisionResponse,
+    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyTableRule, PolicyVersion,
+    PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
+    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
+    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
+    RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
+    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
+    SecretUsageRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot, StartPostJobRequest,
+    StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus, TargetMode,
+    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
+    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
     WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
     WorkspaceSmtpSettings,
 };
@@ -115,11 +119,12 @@ use crate::sample_dataset::{
 };
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
-    AuditSortOrder, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT,
-    DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT, DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
-    DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
-    MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    AuditSortOrder, CreatedPasswordReset, CreatedUserInvitation, DEFAULT_AUDIT_PAGE_LIMIT,
+    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT,
+    DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
+    MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT,
+    MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS, MAX_NOTIFICATION_CHANNELS,
+    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
     MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER, MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES,
     MAX_RUN_LOG_BYTES_PER_RUN, MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
@@ -1424,11 +1429,130 @@ struct StoredUser {
     id: Uuid,
     username: String,
     display_name: String,
+    email: Option<String>,
     roles: Vec<String>,
     permission_overrides: Vec<PermissionOverride>,
     active: bool,
     created_at: Timestamp,
     password_hash: ZeroizingSecret,
+}
+
+const INVITE_TOKEN_PREFIX: &str = "unbak_inv_";
+const INVITE_HASH_DOMAIN: &[u8] = b"unbak-invite-v1:";
+const RESET_TOKEN_PREFIX: &str = "unbak_rst_";
+const RESET_HASH_DOMAIN: &[u8] = b"unbak-reset-v1:";
+
+fn hash_salted_token(domain: &[u8], salt: &[u8; 16], raw_token: &str) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(domain);
+    hasher.update(salt);
+    hasher.update(b":");
+    hasher.update(raw_token.as_bytes());
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn generate_salted_token(
+    id: Uuid,
+    prefix: &str,
+    domain: &[u8],
+) -> Result<(ZeroizingSecret, [u8; 16], [u8; 32])> {
+    let mut secret_bytes = Zeroizing::new([0u8; 32]);
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut *secret_bytes)
+        .map_err(|e| ServerError::Internal(format!("OS CSPRNG failed for token: {e}")))?;
+    getrandom::fill(&mut salt)
+        .map_err(|e| ServerError::Internal(format!("OS CSPRNG failed for token salt: {e}")))?;
+    let encoded_secret = Zeroizing::new(URL_SAFE_NO_PAD.encode(*secret_bytes));
+    let raw = format!("{prefix}{}.{}", id.simple(), encoded_secret.as_str());
+    let hash = hash_salted_token(domain, &salt, &raw);
+    Ok((secret_string(raw), salt, hash))
+}
+
+fn parse_salted_token_id(raw_token: &str, prefix: &str) -> Option<Uuid> {
+    let body = raw_token.trim().strip_prefix(prefix)?;
+    let (id_part, secret_part) = body.split_once('.')?;
+    if secret_part.is_empty() || secret_part.len() > 128 {
+        return None;
+    }
+    Uuid::parse_str(id_part).ok()
+}
+
+fn verify_salted_token(
+    domain: &[u8],
+    salt: &[u8; 16],
+    expected_hash: &[u8; 32],
+    raw_token: &str,
+) -> bool {
+    let actual = hash_salted_token(domain, salt, raw_token.trim());
+    bool::from(actual.ct_eq(expected_hash))
+}
+
+struct StoredUserInvitation {
+    id: Uuid,
+    email: String,
+    username: String,
+    display_name: String,
+    roles: Vec<String>,
+    permission_overrides: Vec<PermissionOverride>,
+    token_salt: [u8; 16],
+    token_hash: [u8; 32],
+    delivery_status: InvitationDeliveryStatus,
+    delivery_error: Option<String>,
+    invited_by_user_id: Uuid,
+    invited_by_username: String,
+    created_at: Timestamp,
+    expires_at: Timestamp,
+    last_sent_at: Option<Timestamp>,
+    redeemed_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
+}
+
+impl StoredUserInvitation {
+    fn effective_status(&self, now: Timestamp) -> InvitationStatus {
+        if self.redeemed_at.is_some() {
+            InvitationStatus::Redeemed
+        } else if self.revoked_at.is_some() {
+            InvitationStatus::Revoked
+        } else if self.expires_at <= now {
+            InvitationStatus::Expired
+        } else {
+            InvitationStatus::Pending
+        }
+    }
+
+    fn to_public(&self, now: Timestamp) -> UserInvitation {
+        UserInvitation {
+            id: self.id,
+            email: self.email.clone(),
+            username: self.username.clone(),
+            display_name: self.display_name.clone(),
+            roles: self.roles.clone(),
+            permission_overrides: self.permission_overrides.clone(),
+            status: self.effective_status(now),
+            delivery_status: self.delivery_status,
+            delivery_error: self.delivery_error.clone(),
+            invited_by_user_id: self.invited_by_user_id,
+            invited_by_username: self.invited_by_username.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            last_sent_at: self.last_sent_at,
+            redeemed_at: self.redeemed_at,
+            revoked_at: self.revoked_at,
+        }
+    }
+}
+
+struct StoredPasswordReset {
+    id: Uuid,
+    user_id: Uuid,
+    token_salt: [u8; 16],
+    token_hash: [u8; 32],
+    expires_at: Timestamp,
+    redeemed_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
 }
 
 struct StoredRole {
@@ -2471,6 +2595,8 @@ impl std::fmt::Debug for StoredTableSampleRows {
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     users: BTreeMap<Uuid, StoredUser>,
+    user_invitations: BTreeMap<Uuid, StoredUserInvitation>,
+    password_resets: BTreeMap<Uuid, StoredPasswordReset>,
     tokens_by_hash: HashMap<TokenHashKey, StoredToken>,
     user_tokens: HashMap<Uuid, HashSet<TokenHashKey>>,
     token_expiries: BTreeSet<(Timestamp, [u8; 32])>,
@@ -2784,6 +2910,8 @@ impl StoreInner {
         Self {
             roles,
             users: BTreeMap::new(),
+            user_invitations: BTreeMap::new(),
+            password_resets: BTreeMap::new(),
             tokens_by_hash: HashMap::new(),
             user_tokens: HashMap::new(),
             token_expiries: BTreeSet::new(),
@@ -3007,6 +3135,7 @@ impl StoreInner {
             id: user.id,
             username: user.username.clone(),
             display_name: user.display_name.clone(),
+            email: user.email.clone(),
             roles: user.roles.clone(),
             permissions: self.effective_permissions_for(
                 &user.roles,
@@ -6118,6 +6247,38 @@ impl InMemoryStore {
         Ok(())
     }
 
+    /// Deterministically backdate an invitation's expiry timestamp for offline tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn expire_invitation_for_test(&self, invitation_id: Uuid) -> Result<()> {
+        let mut guard = self.write()?;
+        if let Some(inv) = guard.user_invitations.get_mut(&invitation_id) {
+            inv.expires_at = Timestamp::now()
+                .checked_sub(SignedDuration::from_secs(60))
+                .unwrap_or(Timestamp::UNIX_EPOCH);
+        }
+        Ok(())
+    }
+
+    /// Deterministically backdate a password reset's expiry timestamp for offline tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn expire_password_reset_for_test(&self, reset_id: Uuid) -> Result<()> {
+        let mut guard = self.write()?;
+        if let Some(reset) = guard.password_resets.get_mut(&reset_id) {
+            reset.expires_at = Timestamp::now()
+                .checked_sub(SignedDuration::from_secs(60))
+                .unwrap_or(Timestamp::UNIX_EPOCH);
+        }
+        Ok(())
+    }
+
     /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`.
     ///
     /// Falls back to an ephemeral in-memory KEK provider only when `UNBAK_KEK_FILE` is unset or
@@ -7700,6 +7861,7 @@ impl MetadataStore for InMemoryStore {
             id: Uuid::new_v4(),
             username: user.username,
             display_name: user.display_name,
+            email: None,
             roles: role_names,
             permission_overrides: Vec::new(),
             active: true,
@@ -16949,6 +17111,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         username: String,
         display_name: String,
+        email: Option<String>,
         password_hash: String,
         roles: Vec<String>,
         permission_overrides: Vec<PermissionOverride>,
@@ -16962,6 +17125,10 @@ impl MetadataStore for InMemoryStore {
                 "display_name must be non-empty".to_owned(),
             ));
         }
+        let normalized_email = match email.as_deref().map(str::trim) {
+            Some(raw) if !raw.is_empty() => Some(validate_email_address(raw, "email")?),
+            _ => None,
+        };
         validate_unique_overrides(&permission_overrides)?;
 
         self.audited_write(|guard| {
@@ -16969,6 +17136,17 @@ impl MetadataStore for InMemoryStore {
             if guard.users.values().any(|u| u.username == trimmed_user) {
                 return Err(ServerError::Conflict(format!(
                     "username `{trimmed_user}` already exists"
+                )));
+            }
+            if let Some(ref email_addr) = normalized_email
+                && guard.users.values().any(|u| {
+                    u.email
+                        .as_deref()
+                        .is_some_and(|existing| existing.eq_ignore_ascii_case(email_addr))
+                })
+            {
+                return Err(ServerError::Conflict(format!(
+                    "email `{email_addr}` is already assigned to another user"
                 )));
             }
             let validated_roles = guard.validate_roles_exist(&roles)?;
@@ -16985,6 +17163,7 @@ impl MetadataStore for InMemoryStore {
                 id: Uuid::new_v4(),
                 username: trimmed_user.to_owned(),
                 display_name: trimmed_display.to_owned(),
+                email: normalized_email,
                 roles: validated_roles,
                 permission_overrides,
                 active: true,
@@ -17009,6 +17188,747 @@ impl MetadataStore for InMemoryStore {
                 }),
             };
             Ok((profile, audit_event))
+        })
+        .await
+    }
+
+    async fn list_user_invitations(&self) -> Result<Vec<UserInvitation>> {
+        let now = Timestamp::now();
+        let guard = self.read()?;
+        let mut out: Vec<UserInvitation> = guard
+            .user_invitations
+            .values()
+            .map(|inv| inv.to_public(now))
+            .collect();
+        out.sort_by_key(|a| std::cmp::Reverse(a.created_at));
+        Ok(out)
+    }
+
+    async fn create_user_invitation(
+        &self,
+        actor: &AuthUser,
+        req: CreateUserInvitationRequest,
+    ) -> Result<CreatedUserInvitation> {
+        let normalized_email = validate_email_address(&req.email, "email")?;
+        let trimmed_user = req.username.trim();
+        validate_username(trimmed_user)?;
+        let trimmed_display = req.display_name.trim();
+        if trimmed_display.is_empty() {
+            return Err(ServerError::Validation(
+                "display_name must be non-empty".to_owned(),
+            ));
+        }
+        let expiry_hours = req
+            .expires_in_hours
+            .unwrap_or(DEFAULT_INVITATION_EXPIRY_HOURS);
+        if expiry_hours == 0 || expiry_hours > MAX_INVITATION_EXPIRY_HOURS {
+            return Err(ServerError::Validation(format!(
+                "expires_in_hours must be between 1 and {MAX_INVITATION_EXPIRY_HOURS}"
+            )));
+        }
+        validate_unique_overrides(&req.permission_overrides)?;
+
+        let invitation_id = Uuid::new_v4();
+        let (raw_token, token_salt, token_hash) =
+            generate_salted_token(invitation_id, INVITE_TOKEN_PREFIX, INVITE_HASH_DOMAIN)?;
+        let now = Timestamp::now();
+        let expires_at = now
+            .checked_add(SignedDuration::from_hours(i64::from(expiry_hours)))
+            .map_err(|_| {
+                ServerError::Internal("invitation expiry timestamp overflow".to_owned())
+            })?;
+
+        let invitation = self
+            .audited_write(|guard| {
+                let (_, actor_perms) =
+                    guard.actor_effective_state(actor, Permission::UsersManage)?;
+                if guard.users.values().any(|u| u.username == trimmed_user) {
+                    return Err(ServerError::Conflict(format!(
+                        "username `{trimmed_user}` already exists"
+                    )));
+                }
+                if guard.users.values().any(|u| {
+                    u.email
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(&normalized_email))
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "email `{normalized_email}` is already assigned to an existing user"
+                    )));
+                }
+                if guard.user_invitations.values().any(|inv| {
+                    inv.effective_status(now) == InvitationStatus::Pending
+                        && (inv.username == trimmed_user
+                            || inv.email.eq_ignore_ascii_case(&normalized_email))
+                }) {
+                    return Err(ServerError::Conflict(
+                        "a pending invitation already exists for this username or email".to_owned(),
+                    ));
+                }
+
+                let validated_roles = guard.validate_roles_exist(&req.roles)?;
+                let granted_perms = guard.effective_permissions_for(
+                    &validated_roles,
+                    &req.permission_overrides,
+                    None,
+                );
+                let delegable_perms = delegable_permissions_for(&actor_perms);
+                require_permission_subset(
+                    &delegable_perms,
+                    &granted_perms,
+                    "privilege escalation blocked: cannot invite with permissions you do not hold",
+                )?;
+
+                let high_risk = granted_perms.iter().any(|p| p.is_high_risk());
+                let stored = StoredUserInvitation {
+                    id: invitation_id,
+                    email: normalized_email.clone(),
+                    username: trimmed_user.to_owned(),
+                    display_name: trimmed_display.to_owned(),
+                    roles: validated_roles,
+                    permission_overrides: req.permission_overrides.clone(),
+                    token_salt,
+                    token_hash,
+                    delivery_status: InvitationDeliveryStatus::ManualLink,
+                    delivery_error: None,
+                    invited_by_user_id: actor.id(),
+                    invited_by_username: actor.profile.username.clone(),
+                    created_at: now,
+                    expires_at,
+                    last_sent_at: None,
+                    redeemed_at: None,
+                    revoked_at: None,
+                };
+                let public_inv = stored.to_public(now);
+                guard.user_invitations.insert(invitation_id, stored);
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "user.invitation.create".to_owned(),
+                    resource_kind: "user_invitation".to_owned(),
+                    resource_id: invitation_id.to_string(),
+                    metadata: json!({
+                        "username": public_inv.username,
+                        "roles": public_inv.roles,
+                        "override_count": public_inv.permission_overrides.len(),
+                        "expires_in_hours": expiry_hours,
+                        "high_risk": high_risk,
+                    }),
+                };
+                Ok((public_inv, audit_event))
+            })
+            .await?;
+
+        Ok(CreatedUserInvitation {
+            invitation,
+            raw_token,
+        })
+    }
+
+    async fn record_user_invitation_delivery(
+        &self,
+        invitation_id: Uuid,
+        delivery_status: InvitationDeliveryStatus,
+        delivery_error: Option<String>,
+        sent_at: Option<Timestamp>,
+    ) -> Result<UserInvitation> {
+        let now = Timestamp::now();
+        let mut guard = self.write()?;
+        let stored =
+            guard
+                .user_invitations
+                .get_mut(&invitation_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "user_invitation",
+                    id: invitation_id.to_string(),
+                })?;
+        stored.delivery_status = delivery_status;
+        stored.delivery_error = delivery_error.map(|e| sanitize_error_detail(&e));
+        if let Some(ts) = sent_at {
+            stored.last_sent_at = Some(ts);
+        }
+        Ok(stored.to_public(now))
+    }
+
+    async fn resend_user_invitation(
+        &self,
+        actor: &AuthUser,
+        invitation_id: Uuid,
+    ) -> Result<CreatedUserInvitation> {
+        let (raw_token, token_salt, token_hash) =
+            generate_salted_token(invitation_id, INVITE_TOKEN_PREFIX, INVITE_HASH_DOMAIN)?;
+        let now = Timestamp::now();
+        let expires_at = now
+            .checked_add(SignedDuration::from_hours(i64::from(
+                DEFAULT_INVITATION_EXPIRY_HOURS,
+            )))
+            .map_err(|_| {
+                ServerError::Internal("invitation expiry timestamp overflow".to_owned())
+            })?;
+
+        let invitation = self
+            .audited_write(|guard| {
+                let (_, actor_perms) = guard.actor_effective_state(actor, Permission::UsersManage)?;
+                let existing = guard
+                    .user_invitations
+                    .get(&invitation_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "user_invitation",
+                        id: invitation_id.to_string(),
+                    })?;
+                if existing.redeemed_at.is_some() {
+                    return Err(ServerError::Conflict(
+                        "invitation has already been redeemed".to_owned(),
+                    ));
+                }
+                if existing.revoked_at.is_some() {
+                    return Err(ServerError::Conflict(
+                        "revoked invitations cannot be resent; create a new invitation".to_owned(),
+                    ));
+                }
+                let roles = existing.roles.clone();
+                let overrides = existing.permission_overrides.clone();
+                let username = existing.username.clone();
+                let granted_perms = guard.effective_permissions_for(&roles, &overrides, None);
+                let delegable_perms = delegable_permissions_for(&actor_perms);
+                require_permission_subset(
+                    &delegable_perms,
+                    &granted_perms,
+                    "privilege escalation blocked: cannot resend invitation with permissions you do not hold",
+                )?;
+
+                if guard.users.values().any(|u| u.username == username) {
+                    return Err(ServerError::Conflict(format!(
+                        "username `{username}` already exists"
+                    )));
+                }
+
+                let inv_mut = guard
+                    .user_invitations
+                    .get_mut(&invitation_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "user_invitation",
+                        id: invitation_id.to_string(),
+                    })?;
+                inv_mut.token_salt = token_salt;
+                inv_mut.token_hash = token_hash;
+                inv_mut.expires_at = expires_at;
+                inv_mut.delivery_status = InvitationDeliveryStatus::ManualLink;
+                inv_mut.delivery_error = None;
+                let public_inv = inv_mut.to_public(now);
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "user.invitation.resend".to_owned(),
+                    resource_kind: "user_invitation".to_owned(),
+                    resource_id: invitation_id.to_string(),
+                    metadata: json!({
+                        "username": public_inv.username,
+                        "roles": public_inv.roles,
+                    }),
+                };
+                Ok((public_inv, audit_event))
+            })
+            .await?;
+
+        Ok(CreatedUserInvitation {
+            invitation,
+            raw_token,
+        })
+    }
+
+    async fn revoke_user_invitation(
+        &self,
+        actor: &AuthUser,
+        invitation_id: Uuid,
+    ) -> Result<UserInvitation> {
+        let now = Timestamp::now();
+        self.audited_write(|guard| {
+            let (_, _actor_perms) = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let inv =
+                guard
+                    .user_invitations
+                    .get_mut(&invitation_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "user_invitation",
+                        id: invitation_id.to_string(),
+                    })?;
+            if inv.redeemed_at.is_some() {
+                return Err(ServerError::Conflict(
+                    "invitation has already been redeemed and cannot be revoked".to_owned(),
+                ));
+            }
+            if inv.revoked_at.is_none() {
+                inv.revoked_at = Some(now);
+            }
+            let public_inv = inv.to_public(now);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "user.invitation.revoke".to_owned(),
+                resource_kind: "user_invitation".to_owned(),
+                resource_id: invitation_id.to_string(),
+                metadata: json!({
+                    "username": public_inv.username,
+                }),
+            };
+            Ok((public_inv, audit_event))
+        })
+        .await
+    }
+
+    async fn validate_user_invitation(
+        &self,
+        raw_token: &str,
+    ) -> Result<ValidateInvitationResponse> {
+        let now = Timestamp::now();
+        let Some(invitation_id) = parse_salted_token_id(raw_token, INVITE_TOKEN_PREFIX) else {
+            return Err(ServerError::NotFound {
+                resource: "user_invitation",
+                id: "invalid".to_owned(),
+            });
+        };
+        let guard = self.read()?;
+        let Some(inv) = guard.user_invitations.get(&invitation_id) else {
+            return Err(ServerError::NotFound {
+                resource: "user_invitation",
+                id: "invalid".to_owned(),
+            });
+        };
+        if !verify_salted_token(
+            INVITE_HASH_DOMAIN,
+            &inv.token_salt,
+            &inv.token_hash,
+            raw_token,
+        ) {
+            return Err(ServerError::NotFound {
+                resource: "user_invitation",
+                id: "invalid".to_owned(),
+            });
+        }
+        match inv.effective_status(now) {
+            InvitationStatus::Pending => Ok(ValidateInvitationResponse {
+                valid: true,
+                invitation_id: inv.id,
+                email: inv.email.clone(),
+                username: inv.username.clone(),
+                display_name: inv.display_name.clone(),
+                roles: inv.roles.clone(),
+                expires_at: inv.expires_at,
+                invited_by_username: inv.invited_by_username.clone(),
+            }),
+            InvitationStatus::Redeemed => Err(ServerError::Conflict(
+                "this invitation link has already been used; sign in with your password instead"
+                    .to_owned(),
+            )),
+            InvitationStatus::Revoked => Err(ServerError::Conflict(
+                "this invitation was revoked by an administrator; request a new invitation"
+                    .to_owned(),
+            )),
+            InvitationStatus::Expired => Err(ServerError::Conflict(
+                "this invitation link has expired; ask an administrator to resend it".to_owned(),
+            )),
+        }
+    }
+
+    async fn accept_user_invitation(
+        &self,
+        raw_token: &str,
+        password_hash: String,
+        pqc_transport: &str,
+        device: &str,
+    ) -> Result<LoginResponse> {
+        let now = Timestamp::now();
+        let Some(invitation_id) = parse_salted_token_id(raw_token, INVITE_TOKEN_PREFIX) else {
+            return Err(ServerError::NotFound {
+                resource: "user_invitation",
+                id: "invalid".to_owned(),
+            });
+        };
+
+        let profile = self
+            .audited_write(|guard| {
+                let (username, display_name, email, roles, overrides) = {
+                    let Some(inv) = guard.user_invitations.get(&invitation_id) else {
+                        return Err(ServerError::NotFound {
+                            resource: "user_invitation",
+                            id: "invalid".to_owned(),
+                        });
+                    };
+                    if !verify_salted_token(
+                        INVITE_HASH_DOMAIN,
+                        &inv.token_salt,
+                        &inv.token_hash,
+                        raw_token,
+                    ) {
+                        return Err(ServerError::NotFound {
+                            resource: "user_invitation",
+                            id: "invalid".to_owned(),
+                        });
+                    }
+                    match inv.effective_status(now) {
+                        InvitationStatus::Pending => {}
+                        InvitationStatus::Redeemed => {
+                            return Err(ServerError::Conflict(
+                                "this invitation link has already been used".to_owned(),
+                            ));
+                        }
+                        InvitationStatus::Revoked => {
+                            return Err(ServerError::Conflict(
+                                "this invitation was revoked by an administrator".to_owned(),
+                            ));
+                        }
+                        InvitationStatus::Expired => {
+                            return Err(ServerError::Conflict(
+                                "this invitation link has expired".to_owned(),
+                            ));
+                        }
+                    }
+                    (
+                        inv.username.clone(),
+                        inv.display_name.clone(),
+                        inv.email.clone(),
+                        inv.roles.clone(),
+                        inv.permission_overrides.clone(),
+                    )
+                };
+
+                if guard.users.values().any(|u| u.username == username) {
+                    return Err(ServerError::Conflict(format!(
+                        "username `{username}` already exists"
+                    )));
+                }
+                if guard.users.values().any(|u| {
+                    u.email
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(&email))
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "email `{email}` is already assigned to an existing user"
+                    )));
+                }
+                let validated_roles = guard.validate_roles_exist(&roles)?;
+                let user_id = Uuid::new_v4();
+                let stored = StoredUser {
+                    id: user_id,
+                    username: username.clone(),
+                    display_name,
+                    email: Some(email),
+                    roles: validated_roles,
+                    permission_overrides: overrides,
+                    active: true,
+                    created_at: now,
+                    password_hash: secret_string(password_hash),
+                };
+                let profile = guard.user_profile(&stored);
+                let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
+                guard.users.insert(user_id, stored);
+
+                if let Some(inv_mut) = guard.user_invitations.get_mut(&invitation_id) {
+                    inv_mut.redeemed_at = Some(now);
+                }
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(user_id),
+                    actor_role: profile
+                        .roles
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "viewer".to_owned()),
+                    action: "user.invitation.redeem".to_owned(),
+                    resource_kind: "user_invitation".to_owned(),
+                    resource_id: invitation_id.to_string(),
+                    metadata: json!({
+                        "user_id": user_id,
+                        "username": profile.username,
+                        "roles": profile.roles,
+                        "transport_crypto": pqc_transport,
+                        "high_risk": high_risk,
+                    }),
+                };
+                Ok((profile, audit_event))
+            })
+            .await?;
+
+        let expires_at = now
+            .checked_add(SignedDuration::from_hours(8))
+            .map_err(|_| ServerError::Internal("session expiry timestamp overflow".to_owned()))?;
+        let token = self
+            .mint_pqc_session_token_with_metadata(
+                profile.id,
+                "invite-activation",
+                expires_at,
+                SessionClientMetadata {
+                    user_agent: Some(device.to_owned()),
+                    client_ip: None,
+                },
+            )
+            .await?;
+
+        Ok(LoginResponse {
+            access_token: token.expose_secret().as_str().to_owned(),
+            token_type: "Bearer".to_owned(),
+            expires_at,
+            pqc_transport: pqc_transport.to_owned(),
+            token_signature_algorithm: PQC_SIG_ALGORITHM.to_owned(),
+            user: profile,
+        })
+    }
+
+    async fn create_password_reset_for_identifier(
+        &self,
+        identifier: &str,
+    ) -> Result<Option<CreatedPasswordReset>> {
+        let trimmed = identifier.trim();
+        if trimmed.is_empty() {
+            return Err(ServerError::Validation(
+                "email or username must be non-empty".to_owned(),
+            ));
+        }
+        let reset_id = Uuid::new_v4();
+        let (raw_token, token_salt, token_hash) =
+            generate_salted_token(reset_id, RESET_TOKEN_PREFIX, RESET_HASH_DOMAIN)?;
+        let now = Timestamp::now();
+        let expires_at = now
+            .checked_add(SignedDuration::from_secs(PASSWORD_RESET_EXPIRY_SECS))
+            .map_err(|_| ServerError::Internal("reset expiry timestamp overflow".to_owned()))?;
+
+        let matched = self
+            .audited_write_optional(|guard| {
+                let candidate = guard.users.values().find(|u| {
+                    u.active
+                        && (u.username == trimmed
+                            || u.email
+                                .as_deref()
+                                .is_some_and(|e| e.eq_ignore_ascii_case(trimmed)))
+                });
+                let Some(user) = candidate else {
+                    return Ok((None, None));
+                };
+                let Some(email) = user.email.clone() else {
+                    return Ok((None, None));
+                };
+                let user_id = user.id;
+                let username = user.username.clone();
+                let display_name = user.display_name.clone();
+                let actor_role = user
+                    .roles
+                    .first()
+                    .cloned()
+                    .unwrap_or_else(|| "viewer".to_owned());
+
+                for existing in guard.password_resets.values_mut() {
+                    if existing.user_id == user_id
+                        && existing.redeemed_at.is_none()
+                        && existing.revoked_at.is_none()
+                    {
+                        existing.revoked_at = Some(now);
+                    }
+                }
+
+                guard.password_resets.insert(
+                    reset_id,
+                    StoredPasswordReset {
+                        id: reset_id,
+                        user_id,
+                        token_salt,
+                        token_hash,
+                        expires_at,
+                        redeemed_at: None,
+                        revoked_at: None,
+                    },
+                );
+
+                let audit_event = AuditEvent {
+                    actor_id: Some(user_id),
+                    actor_role,
+                    action: "auth.password_reset.request".to_owned(),
+                    resource_kind: "user".to_owned(),
+                    resource_id: user_id.to_string(),
+                    metadata: json!({
+                        "reset_id": reset_id,
+                        "username": username,
+                    }),
+                };
+                Ok((Some((email, username, display_name)), Some(audit_event)))
+            })
+            .await?;
+
+        Ok(
+            matched.map(|(email, username, display_name)| CreatedPasswordReset {
+                reset_id,
+                email,
+                username,
+                display_name,
+                raw_token,
+            }),
+        )
+    }
+
+    async fn validate_password_reset(
+        &self,
+        raw_token: &str,
+    ) -> Result<ValidatePasswordResetResponse> {
+        let now = Timestamp::now();
+        let Some(reset_id) = parse_salted_token_id(raw_token, RESET_TOKEN_PREFIX) else {
+            return Err(ServerError::NotFound {
+                resource: "password_reset",
+                id: "invalid".to_owned(),
+            });
+        };
+        let guard = self.read()?;
+        let Some(reset) = guard.password_resets.get(&reset_id) else {
+            return Err(ServerError::NotFound {
+                resource: "password_reset",
+                id: "invalid".to_owned(),
+            });
+        };
+        if !verify_salted_token(
+            RESET_HASH_DOMAIN,
+            &reset.token_salt,
+            &reset.token_hash,
+            raw_token,
+        ) {
+            return Err(ServerError::NotFound {
+                resource: "password_reset",
+                id: "invalid".to_owned(),
+            });
+        }
+        if reset.redeemed_at.is_some() {
+            return Err(ServerError::Conflict(
+                "this password reset link has already been used".to_owned(),
+            ));
+        }
+        if reset.revoked_at.is_some() {
+            return Err(ServerError::Conflict(
+                "this password reset link is no longer valid; request a new reset email".to_owned(),
+            ));
+        }
+        if reset.expires_at <= now {
+            return Err(ServerError::Conflict(
+                "this password reset link has expired; request a new reset email".to_owned(),
+            ));
+        }
+        let Some(user) = guard.users.get(&reset.user_id) else {
+            return Err(ServerError::NotFound {
+                resource: "user",
+                id: reset.user_id.to_string(),
+            });
+        };
+        if !user.active {
+            return Err(ServerError::Conflict(
+                "this account is deactivated; contact an administrator".to_owned(),
+            ));
+        }
+        Ok(ValidatePasswordResetResponse {
+            valid: true,
+            reset_id: reset.id,
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            expires_at: reset.expires_at,
+        })
+    }
+
+    async fn confirm_password_reset(
+        &self,
+        raw_token: &str,
+        password_hash: String,
+        pqc_transport: &str,
+    ) -> Result<ConfirmPasswordResetResponse> {
+        let now = Timestamp::now();
+        let Some(reset_id) = parse_salted_token_id(raw_token, RESET_TOKEN_PREFIX) else {
+            return Err(ServerError::NotFound {
+                resource: "password_reset",
+                id: "invalid".to_owned(),
+            });
+        };
+
+        self.audited_write(|guard| {
+            let user_id = {
+                let Some(reset) = guard.password_resets.get(&reset_id) else {
+                    return Err(ServerError::NotFound {
+                        resource: "password_reset",
+                        id: "invalid".to_owned(),
+                    });
+                };
+                if !verify_salted_token(
+                    RESET_HASH_DOMAIN,
+                    &reset.token_salt,
+                    &reset.token_hash,
+                    raw_token,
+                ) {
+                    return Err(ServerError::NotFound {
+                        resource: "password_reset",
+                        id: "invalid".to_owned(),
+                    });
+                }
+                if reset.redeemed_at.is_some() {
+                    return Err(ServerError::Conflict(
+                        "this password reset link has already been used".to_owned(),
+                    ));
+                }
+                if reset.revoked_at.is_some() {
+                    return Err(ServerError::Conflict(
+                        "this password reset link is no longer valid".to_owned(),
+                    ));
+                }
+                if reset.expires_at <= now {
+                    return Err(ServerError::Conflict(
+                        "this password reset link has expired".to_owned(),
+                    ));
+                }
+                reset.user_id
+            };
+
+            let (username, actor_role) = {
+                let user = guard.users.get_mut(&user_id).ok_or(ServerError::NotFound {
+                    resource: "user",
+                    id: user_id.to_string(),
+                })?;
+                if !user.active {
+                    return Err(ServerError::Conflict(
+                        "this account is deactivated; contact an administrator".to_owned(),
+                    ));
+                }
+                user.password_hash = secret_string(password_hash);
+                (
+                    user.username.clone(),
+                    user.roles
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "viewer".to_owned()),
+                )
+            };
+
+            if let Some(reset_mut) = guard.password_resets.get_mut(&reset_id) {
+                reset_mut.redeemed_at = Some(now);
+            }
+            let revoked = guard.revoke_user_tokens_locked(user_id, true);
+            let revoked_sessions = revoked
+                .revoked_sessions
+                .saturating_add(revoked.revoked_api_tokens);
+
+            let response = ConfirmPasswordResetResponse {
+                reset: true,
+                username: username.clone(),
+                revoked_sessions,
+            };
+            let audit_event = AuditEvent {
+                actor_id: Some(user_id),
+                actor_role,
+                action: "auth.password_reset.confirm".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "reset_id": reset_id,
+                    "username": username,
+                    "revoked_sessions": revoked_sessions,
+                    "transport_crypto": pqc_transport,
+                }),
+            };
+            Ok((response, audit_event))
         })
         .await
     }
@@ -17133,9 +18053,31 @@ impl MetadataStore for InMemoryStore {
                     || touches_approver_permissions(&prev_perms)
                     || touches_approver_permissions(&next_perms);
 
+                let normalized_email = match req.email.as_deref().map(str::trim) {
+                    Some("") => Some(None),
+                    Some(raw) => {
+                        let valid = validate_email_address(raw, "email")?;
+                        if guard.users.values().any(|u| {
+                            u.id != user_id
+                                && u.email
+                                    .as_deref()
+                                    .is_some_and(|existing| existing.eq_ignore_ascii_case(&valid))
+                        }) {
+                            return Err(ServerError::Conflict(format!(
+                                "email `{valid}` is already assigned to another user"
+                            )));
+                        }
+                        Some(Some(valid))
+                    }
+                    None => None,
+                };
+
                 if let Some(u) = guard.users.get_mut(&user_id) {
                     if let Some(dn) = req.display_name {
                         u.display_name = dn.trim().to_owned();
+                    }
+                    if let Some(next_email) = normalized_email {
+                        u.email = next_email;
                     }
                     u.active = next_active;
                     u.roles = next_roles;
@@ -20636,6 +21578,7 @@ mod tests {
                 stale_admin.id(),
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: None,
                     roles: Some(vec![Role::Viewer.as_str().to_owned()]),
                     permission_overrides: None,
@@ -21501,6 +22444,7 @@ mod tests {
                     &admin,
                     format!("bench-user-{i}"),
                     format!("Bench User {i}"),
+                    None,
                     "$argon2id$synthetic-placeholder".to_owned(),
                     vec![custom_role.name.clone()],
                     vec![],
@@ -34317,6 +35261,7 @@ mod tests {
                 approver.id,
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: None,
                     roles: None,
                     permission_overrides: Some(vec![PermissionOverride {
@@ -34338,6 +35283,7 @@ mod tests {
                 approver.id,
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: None,
                     roles: None,
                     permission_overrides: Some(Vec::new()),
@@ -34359,6 +35305,7 @@ mod tests {
                 approver.id,
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: Some(false),
                     roles: None,
                     permission_overrides: None,
@@ -34385,6 +35332,7 @@ mod tests {
                 viewer.id,
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: None,
                     roles: None,
                     permission_overrides: Some(vec![PermissionOverride {

@@ -574,7 +574,7 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       // 7. Users & Access (check Users tab + New user form, Roles tab, and PQC tab)
       await page.getByRole('link', { name: /users & access/i }).click();
       await expect(page.getByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
-      await page.getByRole('button', { name: /new user/i }).click();
+      await page.getByRole('button', { name: /create manually/i }).click();
       const usersTabAudit = await auditScreenContrast(page, `${theme} / Users & Access (Users)`);
       expect(usersTabAudit.checkedControls).toBeGreaterThanOrEqual(8);
       expect(usersTabAudit.checkedButtons).toBeGreaterThanOrEqual(4);

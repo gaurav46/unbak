@@ -9,16 +9,29 @@ import {
   type RefObject,
   type SubmitEvent,
 } from 'react';
-import { ChevronUp, KeyRound, MoreVertical, Pin, Search, UserPlus, Users } from 'lucide-react';
+import {
+  ChevronUp,
+  KeyRound,
+  Mail,
+  MoreVertical,
+  Pin,
+  Search,
+  UserPlus,
+  Users,
+} from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import {
   useCreateUser,
+  useCreateUserInvitation,
   useDeleteUser,
   usePqcKeys,
+  useResendUserInvitation,
   useResetUserPassword,
+  useRevokeUserInvitation,
   useRevokeUserSessions,
   useRoles,
   useUpdateUser,
+  useUserInvitations,
   useUsers,
 } from '../../api/hooks';
 import type {
@@ -28,6 +41,7 @@ import type {
   PqcEncryptedEnvelope,
   PqcPublicKeysResponse,
   RoleRecord,
+  UserInvitation,
   UserProfile,
 } from '../../api/types';
 import { AsyncSection } from '../../components/AsyncSection';
@@ -58,6 +72,7 @@ import {
   type RequestNavigation,
 } from '../../lib/dirtyGuard';
 import { formatTimestamp } from '../../lib/format';
+import { InviteUserForm, PendingInvitationsCard, type FreshInviteLink } from './InvitationsSection';
 import {
   ConcurrentUpdateBanner,
   DELEGABLE_APPROVER_PERMISSIONS,
@@ -79,6 +94,7 @@ import {
 
 interface UserBaseline {
   display_name: string;
+  email: string;
   roles: string[];
   permission_overrides: PermissionOverride[];
 }
@@ -86,6 +102,7 @@ interface UserBaseline {
 function snapshotUser(user: UserProfile): UserBaseline {
   return {
     display_name: user.display_name,
+    email: user.email ?? '',
     roles: [...user.roles],
     permission_overrides: user.permission_overrides.map((ov) => ({ ...ov })),
   };
@@ -105,6 +122,7 @@ function matchesUserFilters(
   return (
     user.username.toLowerCase().includes(q) ||
     user.display_name.toLowerCase().includes(q) ||
+    (user.email?.toLowerCase().includes(q) ?? false) ||
     user.roles.some((r) => r.toLowerCase().includes(q))
   );
 }
@@ -155,7 +173,11 @@ export function UsersTab({
   const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
+  const invitationsQuery = useUserInvitations(true);
   const createUser = useCreateUser();
+  const createInvitation = useCreateUserInvitation();
+  const resendInvitation = useResendUserInvitation();
+  const revokeInvitation = useRevokeUserInvitation();
   const updateUser = useUpdateUser();
   const resetPassword = useResetUserPassword();
   const revokeSessions = useRevokeUserSessions();
@@ -166,6 +188,11 @@ export function UsersTab({
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [showCreateForm, setShowCreateForm] = useState(false);
+  const [showInviteForm, setShowInviteForm] = useState(false);
+  const [freshLinksById, setFreshLinksById] = useState<Record<string, string>>({});
+  const [latestFreshLink, setLatestFreshLink] = useState<FreshInviteLink | null>(null);
+  const [resendingInviteId, setResendingInviteId] = useState<string | null>(null);
+  const [revokingInviteId, setRevokingInviteId] = useState<string | null>(null);
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
   const [isEditingDirty, setIsEditingDirty] = useState(false);
   const [resetUserId, setResetUserId] = useState<string | null>(null);
@@ -199,6 +226,15 @@ export function UsersTab({
 
   const users = useMemo(() => usersQuery.data ?? [], [usersQuery.data]);
   const roles = useMemo(() => rolesQuery.data ?? [], [rolesQuery.data]);
+  const invitations = useMemo(
+    () => invitationsQuery.data?.invitations ?? [],
+    [invitationsQuery.data?.invitations],
+  );
+  const smtpConfigured = invitationsQuery.data?.smtp_configured ?? false;
+  const pendingInvitationsCount = useMemo(
+    () => invitations.filter((inv) => inv.status === 'pending').length,
+    [invitations],
+  );
 
   const filteredUsers = useMemo(
     () => users.filter((u) => matchesUserFilters(u, search, statusFilter, roleFilter)),
@@ -278,6 +314,59 @@ export function UsersTab({
 
   const activeCount = users.filter((u) => u.active).length;
   const totalSessions = users.reduce((sum, u) => sum + u.active_sessions, 0);
+
+  const handleResendInvitation = async (inv: UserInvitation) => {
+    setFeedback(null);
+    setResendingInviteId(inv.id);
+    try {
+      const res = await resendInvitation.mutateAsync(inv.id);
+      setFreshLinksById((prev) => ({ ...prev, [res.invitation.id]: res.invite_path }));
+      setLatestFreshLink({
+        invitationId: res.invitation.id,
+        email: res.invitation.email,
+        displayName: res.invitation.display_name,
+        deliveryStatus: res.invitation.delivery_status,
+        deliveryError: res.invitation.delivery_error ?? null,
+        invitePath: res.invite_path,
+      });
+      shouldFocusFeedbackRef.current = true;
+      setFeedback({
+        kind: 'ok',
+        text:
+          res.invitation.delivery_status === 'email_sent'
+            ? `Resent invitation email to ${res.invitation.email}.`
+            : `Generated a fresh one-time activation link for ${res.invitation.email}.`,
+      });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to resend invitation.') });
+    } finally {
+      setResendingInviteId(null);
+    }
+  };
+
+  const handleRevokeInvitation = async (inv: UserInvitation) => {
+    setFeedback(null);
+    setRevokingInviteId(inv.id);
+    try {
+      await revokeInvitation.mutateAsync(inv.id);
+      setFreshLinksById((prev) => {
+        if (!(inv.id in prev)) return prev;
+        const next = { ...prev };
+        delete next[inv.id];
+        return next;
+      });
+      setLatestFreshLink((prev) => (prev?.invitationId === inv.id ? null : prev));
+      shouldFocusFeedbackRef.current = true;
+      setFeedback({
+        kind: 'ok',
+        text: `Revoked invitation for ${inv.email}.`,
+      });
+    } catch (err) {
+      setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to revoke invitation.') });
+    } finally {
+      setRevokingInviteId(null);
+    }
+  };
 
   const handleToggleActive = async (target: UserProfile) => {
     setFeedback(null);
@@ -371,8 +460,12 @@ export function UsersTab({
           <KpiCard label="Active accounts" value={String(activeCount)} />
           <KpiCard label="Active sessions" value={String(totalSessions)} />
           <KpiCard
-            label="Available roles"
-            value={rolesQuery.isLoading || rolesQuery.error ? '—' : String(roles.length)}
+            label="Pending invites"
+            value={
+              invitationsQuery.isLoading || invitationsQuery.error
+                ? '—'
+                : String(pendingInvitationsCount)
+            }
           />
         </div>
 
@@ -383,6 +476,16 @@ export function UsersTab({
             fallback="Could not load available roles. Role filters and role assignment lists are unavailable."
             onRetry={() => void rolesQuery.refetch()}
             isRetrying={rolesQuery.isFetching}
+          />
+        )}
+
+        {invitationsQuery.error && (
+          <QueryErrorBanner
+            error={invitationsQuery.error}
+            title="Unable to load invitations."
+            fallback="Could not load pending user invitations."
+            onRetry={() => void invitationsQuery.refetch()}
+            isRetrying={invitationsQuery.isFetching}
           />
         )}
 
@@ -397,7 +500,7 @@ export function UsersTab({
                       ref={searchInputRef}
                       type="search"
                       aria-label="Search users"
-                      placeholder="Search username, name, or role…"
+                      placeholder="Search username, name, email, or role…"
                       value={search}
                       onChange={(e) => handleSearchChange(e.target.value)}
                       className="w-full sm:w-64 rounded-lg px-3 py-2 text-sm"
@@ -429,18 +532,34 @@ export function UsersTab({
                     </Select>
                   </div>
 
-                  <ActionButton
-                    {...triggerProps}
-                    tone="primary"
-                    icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
-                    onClick={() => {
-                      toggle();
-                      setFeedback(null);
-                    }}
-                    className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
-                  >
-                    {open ? 'Close form' : 'New user'}
-                  </ActionButton>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <OutlinedButton
+                      {...triggerProps}
+                      onClick={() => {
+                        setShowInviteForm(false);
+                        toggle();
+                        setFeedback(null);
+                      }}
+                      className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold"
+                    >
+                      <UserPlus className="h-4 w-4" aria-hidden="true" />
+                      <span>{open ? 'Close form' : 'Create manually'}</span>
+                    </OutlinedButton>
+                    <ActionButton
+                      type="button"
+                      tone="primary"
+                      aria-expanded={showInviteForm}
+                      icon={<Mail className="h-4 w-4" aria-hidden="true" />}
+                      onClick={() => {
+                        setShowCreateForm(false);
+                        setShowInviteForm((prev) => !prev);
+                        setFeedback(null);
+                      }}
+                      className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
+                    >
+                      {showInviteForm ? 'Close invite' : 'Invite user'}
+                    </ActionButton>
+                  </div>
                 </div>
 
                 <LiveStatusRegion
@@ -453,6 +572,41 @@ export function UsersTab({
                   className="mt-4"
                 />
               </div>
+
+              {showInviteForm && (
+                <InviteUserForm
+                  roles={roles}
+                  permissions={permissions}
+                  callerPermissions={callerPermissions}
+                  smtpConfigured={smtpConfigured}
+                  pending={createInvitation.isPending}
+                  onSubmit={async (payload) => {
+                    const res = await createInvitation.mutateAsync(payload);
+                    setShowInviteForm(false);
+                    setFreshLinksById((prev) => ({
+                      ...prev,
+                      [res.invitation.id]: res.invite_path,
+                    }));
+                    setLatestFreshLink({
+                      invitationId: res.invitation.id,
+                      email: res.invitation.email,
+                      displayName: res.invitation.display_name,
+                      deliveryStatus: res.invitation.delivery_status,
+                      deliveryError: res.invitation.delivery_error ?? null,
+                      invitePath: res.invite_path,
+                    });
+                    shouldFocusFeedbackRef.current = true;
+                    setFeedback({
+                      kind: 'ok',
+                      text:
+                        res.invitation.delivery_status === 'email_sent'
+                          ? `Sent invitation email to ${res.invitation.email}.`
+                          : `Created one-time activation link for ${res.invitation.email}.`,
+                    });
+                  }}
+                  onCancel={() => setShowInviteForm(false)}
+                />
+              )}
 
               {open && (
                 <div {...panelProps}>
@@ -481,6 +635,18 @@ export function UsersTab({
             </>
           )}
         </InlineDisclosure>
+
+        <PendingInvitationsCard
+          invitations={invitations}
+          smtpConfigured={smtpConfigured}
+          freshLinksById={freshLinksById}
+          latestFreshLink={latestFreshLink}
+          onDismissFreshLink={() => setLatestFreshLink(null)}
+          resendingId={resendingInviteId}
+          revokingId={revokingInviteId}
+          onResend={handleResendInvitation}
+          onRevoke={handleRevokeInvitation}
+        />
 
         {/* Users List */}
         <section className="space-y-3" aria-labelledby={usersHeadingId}>
@@ -554,7 +720,12 @@ export function UsersTab({
                             <h3 className="text-base font-semibold text-slate-900">
                               {u.display_name}
                             </h3>
-                            <span className="font-mono text-xs text-slate-500">@{u.username}</span>
+                            <span className="font-mono text-xs text-slate-600">@{u.username}</span>
+                            {u.email && (
+                              <span className="text-xs text-slate-600 wrap-break-word">
+                                {u.email}
+                              </span>
+                            )}
                             <span
                               className={`rounded-full px-2 py-0.5 text-xs font-semibold ${
                                 u.active
@@ -791,7 +962,7 @@ export function UsersTab({
                       onClick: handleResetFilters,
                     }
                   : {
-                      label: 'New user',
+                      label: 'Create manually',
                       onClick: () => {
                         setShowCreateForm(true);
                         setFeedback(null);
@@ -1042,6 +1213,7 @@ interface CreateUserFormProps {
   onSubmit: (body: {
     username: string;
     display_name: string;
+    email?: string;
     pqc_encrypted_password: PqcEncryptedEnvelope;
     roles: string[];
     permission_overrides: PermissionOverride[];
@@ -1064,6 +1236,7 @@ function CreateUserForm({
 }: CreateUserFormProps) {
   const [username, setUsername] = useState('');
   const [displayName, setDisplayName] = useState('');
+  const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [selectedRoles, setSelectedRoles] = useState<string[]>(['viewer']);
   const [overrides, setOverrides] = useState<PermissionOverride[]>([]);
@@ -1190,6 +1363,7 @@ function CreateUserForm({
       await onSubmit({
         username: trimmedUser,
         display_name: displayName.trim(),
+        email: email.trim() ? email.trim().toLowerCase() : undefined,
         pqc_encrypted_password: envelope,
         roles: selectedRoles,
         permission_overrides: effectiveOverrides,
@@ -1263,7 +1437,7 @@ function CreateUserForm({
         )
       )}
 
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
         <FormField id="new-user-username" label="Username" error={fieldErrors.username}>
           {(controlProps) => (
             <TextInput
@@ -1296,6 +1470,18 @@ function CreateUserForm({
                   setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
                 }
               }}
+              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
+        <FormField id="new-user-email" label="Email (optional)">
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="email"
+              placeholder="taylor.auditor@acme.io"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
               className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
             />
           )}
@@ -1463,6 +1649,7 @@ interface EditUserAccessPanelProps {
   onDirtyChange?: (dirty: boolean) => void;
   onSave: (body: {
     display_name: string;
+    email?: string;
     roles: string[];
     permission_overrides: PermissionOverride[];
   }) => Promise<void>;
@@ -1484,6 +1671,7 @@ function EditUserAccessPanel({
 }: EditUserAccessPanelProps) {
   const [baseline, setBaseline] = useState<UserBaseline>(() => snapshotUser(user));
   const [displayName, setDisplayName] = useState(user.display_name);
+  const [email, setEmail] = useState(user.email ?? '');
   const [selectedRoles, setSelectedRoles] = useState<string[]>([...user.roles]);
   const [overrides, setOverrides] = useState<PermissionOverride[]>(
     user.permission_overrides.map((ov) => ({ ...ov })),
@@ -1502,18 +1690,21 @@ function EditUserAccessPanel({
 
   const isDirty =
     displayName !== baseline.display_name ||
+    email !== baseline.email ||
     !sameStringSet(selectedRoles, baseline.roles) ||
     !sameOverrides(overrides, baseline.permission_overrides) ||
     overrideDraft.hasPendingDraft;
 
   const serverDiffersFromBaseline =
     user.display_name !== baseline.display_name ||
+    (user.email ?? '') !== baseline.email ||
     !sameStringSet(user.roles, baseline.roles) ||
     !sameOverrides(user.permission_overrides, baseline.permission_overrides);
 
   if (!isDirty && serverDiffersFromBaseline) {
     setBaseline(snapshotUser(user));
     setDisplayName(user.display_name);
+    setEmail(user.email ?? '');
     setSelectedRoles([...user.roles]);
     setOverrides(user.permission_overrides.map((ov) => ({ ...ov })));
     setHighRiskConfirmed(false);
@@ -1567,6 +1758,7 @@ function EditUserAccessPanel({
   const reloadLatest = useCallback(() => {
     setBaseline(snapshotUser(user));
     setDisplayName(user.display_name);
+    setEmail(user.email ?? '');
     setSelectedRoles([...user.roles]);
     setOverrides(user.permission_overrides.map((ov) => ({ ...ov })));
     overrideDraft.clearDraft();
@@ -1645,11 +1837,12 @@ function EditUserAccessPanel({
       }
       await onSave({
         display_name: displayName.trim(),
+        email: email.trim(),
         roles: selectedRoles,
         permission_overrides: effectiveOverrides,
       });
     },
-    [validateEditFields, displayName, selectedRoles, onSave],
+    [validateEditFields, displayName, email, selectedRoles, onSave],
   );
 
   const discardChanges = useCallback(() => {
@@ -1755,28 +1948,42 @@ function EditUserAccessPanel({
       )}
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <FormField
-          id={`edit-display-${user.id}`}
-          label="Display name"
-          error={fieldErrors.displayName}
-        >
-          {(controlProps) => (
-            <TextInput
-              {...controlProps}
-              ref={displayNameInputRef}
-              type="text"
-              required
-              value={displayName}
-              onChange={(e) => {
-                setDisplayName(e.target.value);
-                if (fieldErrors.displayName) {
-                  setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
-                }
-              }}
-              className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
-            />
-          )}
-        </FormField>
+        <div className="space-y-3">
+          <FormField
+            id={`edit-display-${user.id}`}
+            label="Display name"
+            error={fieldErrors.displayName}
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                ref={displayNameInputRef}
+                type="text"
+                required
+                value={displayName}
+                onChange={(e) => {
+                  setDisplayName(e.target.value);
+                  if (fieldErrors.displayName) {
+                    setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
+                  }
+                }}
+                className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+              />
+            )}
+          </FormField>
+          <FormField id={`edit-email-${user.id}`} label="Email (optional)">
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                type="email"
+                placeholder="name@company.com"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+              />
+            )}
+          </FormField>
+        </div>
         <fieldset
           ref={rolesFieldsetRef}
           aria-invalid={fieldErrors.roles ? true : undefined}

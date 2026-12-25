@@ -668,6 +668,9 @@ pub struct UserProfile {
     pub username: String,
     /// Human-readable display name.
     pub display_name: String,
+    /// Optional contact email address for invitations and self-service password recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
     /// Assigned RBAC role slugs (built-in or custom).
     pub roles: Vec<String>,
     /// Server-resolved effective granular permissions (`(role_perms U grants) \ denies`).
@@ -696,6 +699,9 @@ pub struct CreateUserRequest {
     pub username: String,
     /// Human-readable display name.
     pub display_name: String,
+    /// Optional contact email address.
+    #[serde(default)]
+    pub email: Option<String>,
     /// Optional plaintext password over TLS (redacted in logs).
     #[serde(default)]
     pub password: Option<String>,
@@ -714,6 +720,7 @@ impl fmt::Debug for CreateUserRequest {
         f.debug_struct("CreateUserRequest")
             .field("username", &self.username)
             .field("display_name", &self.display_name)
+            .field("email", &self.email)
             .field("password", &"<redacted>")
             .field(
                 "pqc_encrypted_password",
@@ -730,12 +737,289 @@ impl fmt::Debug for CreateUserRequest {
 pub struct UpdateUserRequest {
     /// Updated display name.
     pub display_name: Option<String>,
+    /// Updated email address (pass empty string to clear).
+    #[serde(default)]
+    pub email: Option<String>,
     /// Activate or deactivate account (deactivating revokes all active sessions immediately).
     pub active: Option<bool>,
     /// Replacement assigned RBAC role slugs.
     pub roles: Option<Vec<String>>,
     /// Replacement per-user permission overrides.
     pub permission_overrides: Option<Vec<PermissionOverride>>,
+}
+
+/// Default expiry window for email user invitations (72 hours).
+pub const DEFAULT_INVITATION_EXPIRY_HOURS: u32 = 72;
+
+/// Maximum configurable expiry window for email user invitations (168 hours / 7 days).
+pub const MAX_INVITATION_EXPIRY_HOURS: u32 = 168;
+
+/// Fixed expiry window for self-service password reset links (1 hour).
+pub const PASSWORD_RESET_EXPIRY_SECS: i64 = 60 * 60;
+
+/// Lifecycle state of a user invitation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationStatus {
+    /// Open and awaiting self-service activation by the recipient.
+    Pending,
+    /// Redeemed by the recipient to create and activate their account.
+    Redeemed,
+    /// Cancelled by an administrator before redemption.
+    Revoked,
+    /// Past its expiry timestamp without being redeemed.
+    Expired,
+}
+
+/// Delivery state of a user invitation's activation link.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InvitationDeliveryStatus {
+    /// Invitation email was accepted by the workspace SMTP relay.
+    EmailSent,
+    /// Workspace SMTP relay is not configured; admin must share the generated link manually.
+    ManualLink,
+    /// SMTP delivery failed; admin can share the generated link manually or resend after fixing SMTP.
+    EmailFailed,
+}
+
+/// Public representation of a workspace user invitation (never includes raw token material).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserInvitation {
+    /// Unique invitation identifier.
+    pub id: Uuid,
+    /// Recipient email address.
+    pub email: String,
+    /// Assigned login username for the invited user.
+    pub username: String,
+    /// Human-readable display name for the invited user.
+    pub display_name: String,
+    /// Assigned RBAC role slugs.
+    pub roles: Vec<String>,
+    /// Explicit per-user permission overrides applied upon activation.
+    #[serde(default)]
+    pub permission_overrides: Vec<PermissionOverride>,
+    /// Current lifecycle state (`pending`, `redeemed`, `revoked`, `expired`).
+    pub status: InvitationStatus,
+    /// Email delivery outcome (`email_sent`, `manual_link`, `email_failed`).
+    pub delivery_status: InvitationDeliveryStatus,
+    /// Sanitized SMTP delivery failure detail when `delivery_status` is `email_failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery_error: Option<String>,
+    /// Administrator user ID who created the invitation.
+    pub invited_by_user_id: Uuid,
+    /// Administrator username who created the invitation.
+    pub invited_by_username: String,
+    /// Invitation creation timestamp.
+    pub created_at: Timestamp,
+    /// Expiration timestamp after which the invitation cannot be redeemed.
+    pub expires_at: Timestamp,
+    /// Timestamp of the last successful SMTP send attempt, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sent_at: Option<Timestamp>,
+    /// Timestamp when the invitation was redeemed, if redeemed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redeemed_at: Option<Timestamp>,
+    /// Timestamp when the invitation was revoked, if revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<Timestamp>,
+}
+
+/// Request body for `POST /api/users/invitations`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateUserInvitationRequest {
+    /// Recipient email address (RFC 5322 validated).
+    pub email: String,
+    /// Unique login username (`^[a-zA-Z0-9._-]{2,64}$`).
+    pub username: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Assigned RBAC role slugs (at least one role required).
+    pub roles: Vec<String>,
+    /// Optional explicit per-user permission overrides.
+    #[serde(default)]
+    pub permission_overrides: Vec<PermissionOverride>,
+    /// Optional expiry window in hours (defaults to 72; must be between 1 and 168).
+    #[serde(default)]
+    pub expires_in_hours: Option<u32>,
+}
+
+/// Response returned ONLY on initial `POST /api/users/invitations` creation or
+/// `POST /api/users/invitations/{id}/resend`.
+///
+/// Subsequent `GET /api/users/invitations` list calls never return raw invite tokens.
+/// Custom [`fmt::Debug`] redacts `invite_path` and `invite_url`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateUserInvitationResponse {
+    /// Created or refreshed invitation metadata.
+    pub invitation: UserInvitation,
+    /// Relative Governance Console activation path (`/invite/<token>`), shown once.
+    pub invite_path: String,
+    /// Absolute Governance Console activation URL when the caller origin is known, shown once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_url: Option<String>,
+    /// Whether workspace SMTP relay was configured at send time.
+    pub smtp_configured: bool,
+}
+
+impl fmt::Debug for CreateUserInvitationResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateUserInvitationResponse")
+            .field("invitation", &self.invitation)
+            .field("invite_path", &"<redacted>")
+            .field(
+                "invite_url",
+                &self.invite_url.as_ref().map(|_| "<redacted>"),
+            )
+            .field("smtp_configured", &self.smtp_configured)
+            .finish()
+    }
+}
+
+/// Response returned by `GET /api/users/invitations`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ListUserInvitationsResponse {
+    /// Workspace invitations (never contains raw tokens).
+    pub invitations: Vec<UserInvitation>,
+    /// Whether workspace SMTP relay is currently configured.
+    pub smtp_configured: bool,
+    /// Default invitation expiry window in hours (`72`).
+    pub default_expiry_hours: u32,
+}
+
+/// Response returned by `POST /api/users/invitations/{id}/revoke`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeUserInvitationResponse {
+    /// Updated revoked invitation record.
+    pub invitation: UserInvitation,
+}
+
+/// Public response returned by `GET /api/invitations/{token}` when validating an activation link.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidateInvitationResponse {
+    /// Always `true` when returned with HTTP 200.
+    pub valid: bool,
+    /// Invitation UUID (used as AAD scope for PQC password encryption).
+    pub invitation_id: Uuid,
+    /// Recipient email address.
+    pub email: String,
+    /// Pre-assigned login username.
+    pub username: String,
+    /// Pre-assigned display name.
+    pub display_name: String,
+    /// Assigned RBAC role slugs.
+    pub roles: Vec<String>,
+    /// Invitation expiry timestamp.
+    pub expires_at: Timestamp,
+    /// Username of the administrator who sent the invitation.
+    pub invited_by_username: String,
+}
+
+/// Public request body for `POST /api/invitations/{token}/accept`.
+///
+/// Accepts either `pqc_encrypted_password` (ML-KEM-768 + AES-256-GCM) or plaintext `password`
+/// over TLS. Custom [`fmt::Debug`] redacts all credential fields.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptInvitationRequest {
+    /// Optional plaintext password over TLS (redacted in logs).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_password: Option<PqcEncryptedEnvelope>,
+}
+
+impl fmt::Debug for AcceptInvitationRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AcceptInvitationRequest")
+            .field("password", &"<redacted>")
+            .field(
+                "pqc_encrypted_password",
+                &self.pqc_encrypted_password.as_ref().map(|e| &e.key_id),
+            )
+            .finish()
+    }
+}
+
+/// Public response returned by `GET /api/auth/password-reset/status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PasswordResetStatusResponse {
+    /// Whether workspace SMTP relay is configured for self-service password reset emails.
+    pub smtp_configured: bool,
+}
+
+/// Public request body for `POST /api/auth/password-reset/request`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestPasswordResetRequest {
+    /// Account email address or login username.
+    pub identifier: String,
+}
+
+/// Public response returned by `POST /api/auth/password-reset/request`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestPasswordResetResponse {
+    /// `true` when SMTP is configured and the request was processed; `false` when SMTP is disabled.
+    pub accepted: bool,
+    /// Whether workspace SMTP relay is configured.
+    pub smtp_configured: bool,
+    /// Safe user-facing status or guidance message (never reveals whether an account exists).
+    pub message: String,
+}
+
+/// Public response returned by `GET /api/auth/password-reset/{token}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidatePasswordResetResponse {
+    /// Always `true` when returned with HTTP 200.
+    pub valid: bool,
+    /// Reset request UUID (used as AAD scope for PQC password encryption).
+    pub reset_id: Uuid,
+    /// Login username of the account being recovered.
+    pub username: String,
+    /// Display name of the account being recovered.
+    pub display_name: String,
+    /// Reset token expiry timestamp.
+    pub expires_at: Timestamp,
+}
+
+/// Public request body for `POST /api/auth/password-reset/{token}/confirm`.
+///
+/// Accepts either `pqc_encrypted_password` (ML-KEM-768 + AES-256-GCM) or plaintext `password`
+/// over TLS. Custom [`fmt::Debug`] redacts all credential fields.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmPasswordResetRequest {
+    /// Optional plaintext password over TLS (redacted in logs).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_password: Option<PqcEncryptedEnvelope>,
+}
+
+impl fmt::Debug for ConfirmPasswordResetRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConfirmPasswordResetRequest")
+            .field("password", &"<redacted>")
+            .field(
+                "pqc_encrypted_password",
+                &self.pqc_encrypted_password.as_ref().map(|e| &e.key_id),
+            )
+            .finish()
+    }
+}
+
+/// Public response returned by `POST /api/auth/password-reset/{token}/confirm`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ConfirmPasswordResetResponse {
+    /// Always `true` on success.
+    pub reset: bool,
+    /// Login username whose password was updated.
+    pub username: String,
+    /// Number of prior active sessions revoked by the password reset.
+    pub revoked_sessions: u32,
 }
 
 /// Request body for `POST /api/users/{id}/reset-password` (Admin-only).
@@ -5904,6 +6188,7 @@ mod tests {
         let create_user_req = CreateUserRequest {
             username: "new_u".to_owned(),
             display_name: "New User".to_owned(),
+            email: None,
             password: Some("CANARY_CREATE_PW_456".to_owned()),
             pqc_encrypted_password: None,
             roles: vec!["viewer".to_owned()],
@@ -5932,6 +6217,7 @@ mod tests {
                 id: Uuid::new_v4(),
                 username: "op".to_owned(),
                 display_name: "Op".to_owned(),
+                email: None,
                 roles: vec!["operator".to_owned()],
                 permissions: Role::Operator.default_permissions().to_vec(),
                 permission_overrides: vec![],

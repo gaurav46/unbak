@@ -453,6 +453,122 @@ pub fn build_email_alert_content(
     }
 }
 
+/// Build plain-text and HTML email content for a user account invitation.
+#[must_use]
+pub fn build_invitation_email_content(
+    display_name: &str,
+    username: &str,
+    invited_by_username: &str,
+    roles: &[String],
+    invite_link: &str,
+    expires_in_hours: u32,
+) -> EmailAlertContent {
+    let subject = sanitize_header_single_line("[unbak] You're invited to join the workspace");
+    let roles_label = roles.join(", ");
+    let text_body = format!(
+        "Hello {display_name},\n\
+         \n\
+         {invited_by_username} invited you to join unbak.\n\
+         \n\
+         Username: {username}\n\
+         Assigned roles: {roles_label}\n\
+         Activation link (expires in {expires_in_hours} hours): {invite_link}\n\
+         \n\
+         Open the link above to choose your own password and activate your account.\n\
+         If you were not expecting this invitation, you can safely ignore this message.\n"
+    );
+
+    let esc_display = escape_html(display_name);
+    let esc_username = escape_html(username);
+    let esc_inviter = escape_html(invited_by_username);
+    let esc_roles = escape_html(&roles_label);
+    let esc_link = escape_html(invite_link);
+    let link_cta = if invite_link.starts_with("https://") || invite_link.starts_with("http://") {
+        format!(
+            "<p style=\"margin:16px 0;\"><a href=\"{esc_link}\" style=\"display:inline-block;background:#0c6e63;color:#ffffff;text-decoration:none;font-weight:600;padding:10px 18px;border-radius:999px;font-size:14px;\">Activate account</a></p>"
+        )
+    } else {
+        String::new()
+    };
+
+    let html_body = format!(
+        "<!doctype html>\
+         <html lang=\"en\">\
+         <body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#1e293b;background:#f8fafc;margin:0;padding:24px;\">\
+         <div style=\"max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;\">\
+         <h2 style=\"margin:0 0 12px 0;font-size:18px;color:#0f172a;\">You're invited to unbak</h2>\
+         <p style=\"margin:0 0 12px 0;font-size:14px;line-height:1.5;\">Hello {esc_display}, <strong>{esc_inviter}</strong> invited you to join the workspace.</p>\
+         <table style=\"width:100%;border-collapse:collapse;font-size:13px;\">\
+         <tr><td style=\"padding:6px 8px;color:#475569;border-top:1px solid #e2e8f0;\"><strong>Username</strong></td><td style=\"padding:6px 8px;border-top:1px solid #e2e8f0;\"><code>{esc_username}</code></td></tr>\
+         <tr><td style=\"padding:6px 8px;color:#475569;border-top:1px solid #e2e8f0;\"><strong>Assigned roles</strong></td><td style=\"padding:6px 8px;border-top:1px solid #e2e8f0;\">{esc_roles}</td></tr>\
+         <tr><td style=\"padding:6px 8px;color:#475569;border-top:1px solid #e2e8f0;\"><strong>Expires in</strong></td><td style=\"padding:6px 8px;border-top:1px solid #e2e8f0;\">{expires_in_hours} hours</td></tr>\
+         </table>\
+         {link_cta}\
+         <p style=\"margin:12px 0 0 0;font-size:12px;color:#475569;\">Activation link: <code>{esc_link}</code></p>\
+         <p style=\"margin:16px 0 0 0;font-size:11px;color:#64748b;\">Single-use invitation link from unbak. If you were not expecting this invitation, you can ignore this email.</p>\
+         </div>\
+         </body>\
+         </html>"
+    );
+
+    EmailAlertContent {
+        subject,
+        text_body,
+        html_body,
+    }
+}
+
+/// Build plain-text and HTML email content for a self-service password reset link.
+#[must_use]
+pub fn build_password_reset_email_content(
+    display_name: &str,
+    username: &str,
+    reset_link: &str,
+) -> EmailAlertContent {
+    let subject = sanitize_header_single_line("[unbak] Password reset request");
+    let text_body = format!(
+        "Hello {display_name},\n\
+         \n\
+         A password reset was requested for your unbak account ({username}).\n\
+         \n\
+         Reset link (expires in 1 hour): {reset_link}\n\
+         \n\
+         If you did not request a password reset, you can safely ignore this email and your password will remain unchanged.\n"
+    );
+
+    let esc_display = escape_html(display_name);
+    let esc_username = escape_html(username);
+    let esc_link = escape_html(reset_link);
+    let link_cta = if reset_link.starts_with("https://") || reset_link.starts_with("http://") {
+        format!(
+            "<p style=\"margin:16px 0;\"><a href=\"{esc_link}\" style=\"display:inline-block;background:#0c6e63;color:#ffffff;text-decoration:none;font-weight:600;padding:10px 18px;border-radius:999px;font-size:14px;\">Reset password</a></p>"
+        )
+    } else {
+        String::new()
+    };
+
+    let html_body = format!(
+        "<!doctype html>\
+         <html lang=\"en\">\
+         <body style=\"font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;color:#1e293b;background:#f8fafc;margin:0;padding:24px;\">\
+         <div style=\"max-width:600px;margin:0 auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:8px;padding:24px;\">\
+         <h2 style=\"margin:0 0 12px 0;font-size:18px;color:#0f172a;\">Reset your unbak password</h2>\
+         <p style=\"margin:0 0 12px 0;font-size:14px;line-height:1.5;\">Hello {esc_display}, a password reset was requested for account <code>{esc_username}</code>.</p>\
+         {link_cta}\
+         <p style=\"margin:12px 0 0 0;font-size:12px;color:#475569;\">Reset link (expires in 1 hour): <code>{esc_link}</code></p>\
+         <p style=\"margin:16px 0 0 0;font-size:11px;color:#64748b;\">Single-use password reset link from unbak. If you did not request this, you can ignore this email.</p>\
+         </div>\
+         </body>\
+         </html>"
+    );
+
+    EmailAlertContent {
+        subject,
+        text_body,
+        html_body,
+    }
+}
+
 /// Build the metadata-only JSON preview payload for an `email` notification channel.
 #[must_use]
 pub fn build_email_preview_payload(
@@ -678,7 +794,7 @@ fn build_smtp_transport(
         .build()
         .map_err(|_| "failed to initialize SMTP TLS parameters".to_owned())?;
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     let tls_config = if key.allow_insecure_smtp_tls_for_tests {
         Tls::None
     } else {
@@ -687,7 +803,7 @@ fn build_smtp_transport(
             SmtpTlsMode::Tls => Tls::Wrapper(tls_params),
         }
     };
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-support")))]
     let tls_config = match key.tls_mode {
         SmtpTlsMode::StartTls => Tls::Required(tls_params),
         SmtpTlsMode::Tls => Tls::Wrapper(tls_params),
@@ -1091,6 +1207,154 @@ async fn send_email_attempt(
             ),
             response_snippet: None,
         },
+    }
+}
+
+/// Outcome of a synchronous transactional email send (invitation or password reset).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransactionalEmailOutcome {
+    /// Workspace SMTP relay is not configured; callers should fall back to manual link delivery.
+    NotConfigured,
+    /// SMTP relay accepted the email message.
+    Sent,
+    /// SMTP relay delivery failed with a sanitized error description.
+    Failed(String),
+}
+
+/// Send a single transactional email (such as a user invitation or password reset link) through
+/// the configured workspace SMTP relay using the same SSRF and TLS validation as alert delivery.
+pub async fn send_transactional_email(
+    store: &dyn MetadataStore,
+    recipient: &str,
+    content: EmailAlertContent,
+    config: NotificationDispatcherConfig,
+) -> TransactionalEmailOutcome {
+    let smtp = match store.get_smtp_settings().await {
+        Ok(settings) => settings,
+        Err(_) => {
+            return TransactionalEmailOutcome::Failed(
+                "failed to load workspace SMTP relay settings".to_owned(),
+            );
+        }
+    };
+    if !smtp.configured {
+        return TransactionalEmailOutcome::NotConfigured;
+    }
+    let (Some(host), Some(port), Some(tls_mode), Some(from_address)) = (
+        smtp.host.as_deref(),
+        smtp.port,
+        smtp.tls_mode,
+        smtp.from_address.as_deref(),
+    ) else {
+        return TransactionalEmailOutcome::Failed(
+            "workspace SMTP relay configuration is incomplete".to_owned(),
+        );
+    };
+
+    let target_ip = match resolve_and_validate_smtp_ip(host, config.probe_policy).await {
+        Ok(ip) => ip,
+        Err(SsrfDnsError::Blocked(detail) | SsrfDnsError::Transient(detail)) => {
+            return TransactionalEmailOutcome::Failed(detail);
+        }
+    };
+
+    let from_mailbox: Mailbox = match from_address.parse() {
+        Ok(mb) => mb,
+        Err(_) => {
+            return TransactionalEmailOutcome::Failed(
+                "workspace SMTP sender address is invalid".to_owned(),
+            );
+        }
+    };
+    let to_mailbox: Mailbox = match recipient.parse() {
+        Ok(mb) => mb,
+        Err(_) => {
+            return TransactionalEmailOutcome::Failed(
+                "recipient email address is invalid".to_owned(),
+            );
+        }
+    };
+
+    let message = match Message::builder()
+        .from(from_mailbox)
+        .to(to_mailbox)
+        .subject(&content.subject)
+        .multipart(MultiPart::alternative_plain_html(
+            content.text_body,
+            content.html_body,
+        )) {
+        Ok(msg) => msg,
+        Err(_) => {
+            return TransactionalEmailOutcome::Failed(
+                "failed to construct outbound email message".to_owned(),
+            );
+        }
+    };
+
+    let credentials = match (smtp.username.as_deref(), smtp.secret_id) {
+        (username, Some(secret_id)) => {
+            let secret_bytes = match store.unwrap_smtp_credential_secret(secret_id).await {
+                Ok(bytes) => bytes,
+                Err(_) => {
+                    return TransactionalEmailOutcome::Failed(
+                        "SMTP credential secret unavailable or could not be unwrapped".to_owned(),
+                    );
+                }
+            };
+            let password = match std::str::from_utf8(secret_bytes.expose_secret()) {
+                Ok(s) => Zeroizing::new(s.to_owned()),
+                Err(_) => {
+                    return TransactionalEmailOutcome::Failed(
+                        "SMTP credential secret is not valid UTF-8".to_owned(),
+                    );
+                }
+            };
+            Some((username.unwrap_or_default().to_owned(), password))
+        }
+        (Some(username), None) => Some((username.to_owned(), Zeroizing::new(String::new()))),
+        (None, None) => None,
+    };
+
+    let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
+    let credentials_digest = credentials
+        .as_ref()
+        .map(|(username, password)| hash_smtp_credentials(username, password));
+    let cache_key = SmtpTransportCacheKey {
+        target_ip,
+        host: host.to_owned(),
+        port,
+        tls_mode,
+        per_attempt_timeout,
+        allow_insecure_smtp_tls_for_tests: config.allow_insecure_smtp_tls_for_tests,
+        credentials_digest,
+    };
+    let transport = match shared_smtp_transport(cache_key, credentials).await {
+        Ok(transport) => transport,
+        Err(detail) => return TransactionalEmailOutcome::Failed(detail),
+    };
+
+    match timeout(per_attempt_timeout, transport.send(message)).await {
+        Ok(Ok(_)) => TransactionalEmailOutcome::Sent,
+        Ok(Err(err)) => {
+            let smtp_code = err
+                .status()
+                .and_then(|code| code.to_string().parse::<u16>().ok());
+            let detail = if err.is_timeout() {
+                format!(
+                    "SMTP request timed out after {} s",
+                    per_attempt_timeout.as_secs()
+                )
+            } else if let Some(code) = smtp_code {
+                format!("SMTP relay returned status {code}")
+            } else {
+                "outbound SMTP transport error".to_owned()
+            };
+            TransactionalEmailOutcome::Failed(sanitize_error_detail(&detail))
+        }
+        Err(_) => TransactionalEmailOutcome::Failed(format!(
+            "SMTP delivery timed out after {} s",
+            per_attempt_timeout.as_secs()
+        )),
     }
 }
 

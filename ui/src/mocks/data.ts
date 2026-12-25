@@ -15,6 +15,8 @@ import type {
   ComplianceReport,
   Connection,
   DiscoveryJob,
+  InvitationDeliveryStatus,
+  InvitationStatus,
   LineageEdge,
   NotificationChannel,
   NotificationDelivery,
@@ -37,6 +39,7 @@ import type {
   SourceSnapshot,
   TransformParams,
   TransformPresetRecord,
+  UserInvitation,
   UserProfile,
   WorkspaceSmtpSettings,
 } from '../api/types';
@@ -373,6 +376,7 @@ export interface MockUser {
   id: string;
   username: string;
   display_name: string;
+  email: string | null;
   roles: string[];
   permission_overrides: PermissionOverride[];
   active: boolean;
@@ -385,6 +389,7 @@ function seedUser(n: number, username: string, displayName: string, roles: strin
     id: mockId(ID.user, n),
     username,
     display_name: displayName,
+    email: `${username}@unbak.example.com`,
     roles,
     permission_overrides: [],
     active: true,
@@ -422,6 +427,7 @@ export function toProfile(u: MockUser, state?: MockState): UserProfile {
     id: u.id,
     username: u.username,
     display_name: u.display_name,
+    email: u.email,
     roles: [...u.roles],
     permissions: resolveEffectivePermissions(u.roles, u.permission_overrides, roles),
     permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
@@ -1084,8 +1090,64 @@ export interface MockInteractiveSession {
   expires_at: string;
 }
 
+export interface MockUserInvitation {
+  id: string;
+  email: string;
+  display_name: string;
+  username: string;
+  roles: string[];
+  permission_overrides: PermissionOverride[];
+  status: InvitationStatus;
+  delivery_status: InvitationDeliveryStatus;
+  delivery_error: string | null;
+  invited_by: string;
+  invited_by_username: string;
+  created_at: string;
+  expires_at: string;
+  redeemed_at: string | null;
+  revoked_at: string | null;
+  last_sent_at: string | null;
+  /** Stored only in mock memory to resolve public `/invitations/{token}` requests. */
+  raw_token: string;
+}
+
+export interface MockPasswordReset {
+  id: string;
+  user_id: string;
+  username: string;
+  display_name: string;
+  expires_at: string;
+  used_at: string | null;
+  raw_token: string;
+}
+
+export function toPublicInvitation(inv: MockUserInvitation): UserInvitation {
+  const effectiveStatus: InvitationStatus =
+    inv.status === 'pending' && Date.parse(inv.expires_at) <= Date.now() ? 'expired' : inv.status;
+  return {
+    id: inv.id,
+    email: inv.email,
+    display_name: inv.display_name,
+    username: inv.username,
+    roles: [...inv.roles],
+    permission_overrides: inv.permission_overrides.map((ov) => ({ ...ov })),
+    status: effectiveStatus,
+    delivery_status: inv.delivery_status,
+    delivery_error: inv.delivery_error,
+    invited_by_user_id: inv.invited_by,
+    invited_by_username: inv.invited_by_username,
+    created_at: inv.created_at,
+    expires_at: inv.expires_at,
+    redeemed_at: inv.redeemed_at,
+    revoked_at: inv.revoked_at,
+    last_sent_at: inv.last_sent_at,
+  };
+}
+
 export interface MockState {
   users: MockUser[];
+  invitations: MockUserInvitation[];
+  passwordResets: MockPasswordReset[];
   roles: RoleRecord[];
   tokens: Map<string, string>;
   sessions: Map<string, MockInteractiveSession>;
@@ -2538,12 +2600,68 @@ export function createInitialMockState(): MockState {
     },
   ];
 
+  const nowMs = Date.now();
+  const adminSeed = MOCK_USERS.find((u) => u.username === 'casey.admin') ?? MOCK_USERS[0]!;
+  const seededInvitations: MockUserInvitation[] = [
+    {
+      id: mockId(ID.user, 901),
+      email: 'elena.rostova@acme.io',
+      display_name: 'Elena Rostova',
+      username: 'elena.rostova',
+      roles: ['operator'],
+      permission_overrides: [],
+      status: 'pending',
+      delivery_status: 'email_sent',
+      delivery_error: null,
+      invited_by: adminSeed.id,
+      invited_by_username: adminSeed.username,
+      created_at: new Date(nowMs - 3600 * 1000).toISOString(),
+      expires_at: new Date(nowMs + 71 * 3600 * 1000).toISOString(),
+      redeemed_at: null,
+      revoked_at: null,
+      last_sent_at: new Date(nowMs - 3600 * 1000).toISOString(),
+      raw_token: 'unbak_inv_seed_elena_demo',
+    },
+    {
+      id: mockId(ID.user, 902),
+      email: 'marcus.chen@acme.io',
+      display_name: 'Marcus Chen',
+      username: 'marcus.chen',
+      roles: ['approver'],
+      permission_overrides: [],
+      status: 'pending',
+      delivery_status: 'manual_link',
+      delivery_error: null,
+      invited_by: adminSeed.id,
+      invited_by_username: adminSeed.username,
+      created_at: new Date(nowMs - 25 * 3600 * 1000).toISOString(),
+      expires_at: new Date(nowMs + 47 * 3600 * 1000).toISOString(),
+      redeemed_at: null,
+      revoked_at: null,
+      last_sent_at: null,
+      raw_token: 'unbak_inv_seed_marcus_demo',
+    },
+  ];
+  const seededPasswordResets: MockPasswordReset[] = [
+    {
+      id: mockId(ID.user, 951),
+      user_id: adminSeed.id,
+      username: adminSeed.username,
+      display_name: adminSeed.display_name,
+      expires_at: new Date(nowMs + 3600 * 1000).toISOString(),
+      used_at: null,
+      raw_token: 'unbak_rst_seed_casey_demo',
+    },
+  ];
+
   return {
     users: MOCK_USERS.map((u) => ({
       ...u,
       roles: [...u.roles],
       permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
     })),
+    invitations: seededInvitations,
+    passwordResets: seededPasswordResets,
     roles: createInitialRoles(),
     tokens: initialTokens,
     sessions: new Map(),
