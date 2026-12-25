@@ -49,11 +49,11 @@ describe('useCopyFeedback', () => {
     }
   });
 
-  it('copies a single value with default 1800 ms reset and supports numeric resetMs overload', async () => {
+  it('copies a single value and resets after a custom resetMs option', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     setClipboard({ writeText });
 
-    const { result } = renderHook(() => useCopyFeedback(2000));
+    const { result } = renderHook(() => useCopyFeedback({ resetMs: 2000 }));
     expect(result.current.copiedValue).toBeNull();
     expect(result.current.copiedKey).toBeNull();
     expect(result.current.status).toBe('idle');
@@ -73,6 +73,31 @@ describe('useCopyFeedback', () => {
       vi.advanceTimersByTime(1999);
     });
     expect(result.current.copiedValue).toBe('run-123');
+    expect(result.current.status).toBe('copied');
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(result.current.copiedValue).toBeNull();
+    expect(result.current.status).toBe('idle');
+  });
+
+  it('defaults to 1800 ms reset when called without options', async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    setClipboard({ writeText });
+
+    const { result } = renderHook(() => useCopyFeedback());
+
+    await act(async () => {
+      expect(await result.current.copy('run-default')).toBe(true);
+    });
+    expect(result.current.copiedValue).toBe('run-default');
+    expect(result.current.status).toBe('copied');
+
+    act(() => {
+      vi.advanceTimersByTime(1799);
+    });
+    expect(result.current.copiedValue).toBe('run-default');
     expect(result.current.status).toBe('copied');
 
     act(() => {

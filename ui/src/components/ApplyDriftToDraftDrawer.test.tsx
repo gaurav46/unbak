@@ -639,4 +639,176 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
       labelSpy.mockRestore();
     }
   });
+
+  it('keeps retry preview button focusable while retrying, ignores duplicate clicks, and restores focus to close button on recovery', async () => {
+    const user = userEvent.setup();
+    let attempt = 0;
+    let releaseRetry: (() => void) | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        attempt += 1;
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        if (attempt === 1) {
+          return HttpResponse.json(
+            {
+              error: { code: 'internal_error', message: 'preview backend temporarily unavailable' },
+            },
+            { status: 500 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          releaseRetry = resolve;
+        });
+        return HttpResponse.json(buildServerPreview(LOWER_POLICY, body.schema_change_ids));
+      }),
+    );
+
+    renderDrawer({ changes: [SAMPLE_CHANGES[0]!] });
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const errorBanner = await within(dialog).findByTestId('apply-drift-preview-error');
+    const retryBtn = within(errorBanner).getByRole('button', { name: /retry preview/i });
+
+    await user.click(retryBtn);
+
+    // Retry button stays in focus with aria-disabled/aria-busy instead of dropping focus.
+    expect(retryBtn).toHaveFocus();
+    expect(retryBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+    expect(retryBtn).not.toBeDisabled();
+    expect(attempt).toBe(2);
+
+    // Duplicate click while in flight is ignored.
+    await user.click(retryBtn);
+    expect(attempt).toBe(2);
+
+    // Resolve retry and verify focus restores to the drawer close button.
+    releaseRetry!();
+    expect(
+      await within(dialog).findByLabelText(/^default transform for public\.patients\.ssn$/i),
+    ).toHaveValue('tokenize');
+    expect(within(dialog).getByRole('button', { name: /close drawer/i })).toHaveFocus();
+  });
+
+  it('consolidates duplicate column rows, merges change-kind badges and forbidden actions, and emits one override per column', async () => {
+    const user = userEvent.setup();
+    const onStaged = vi.fn();
+    let capturedApplyBody: { column_overrides?: { column_name: string; action: string }[] } | null =
+      null;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, () =>
+        HttpResponse.json({
+          policy_id: LOWER_POLICY.id,
+          environment: 'lower-env',
+          base_version: 3,
+          rows: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              column_name: 'ssn',
+              type_hint: 'nvarchar(11)',
+              change_kind: 'column_added',
+              classification: 'phi.direct',
+              default_action: 'tokenize',
+              forbidden_actions: ['keep'],
+              existing_rule: null,
+              editable: true,
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              column_name: 'ssn',
+              type_hint: 'nvarchar(20)',
+              change_kind: 'type_changed',
+              classification: 'phi.direct',
+              default_action: 'redact',
+              forbidden_actions: ['null'],
+              existing_rule: null,
+              editable: true,
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              column_name: 'legacy_mrn',
+              type_hint: 'varchar(32)',
+              change_kind: 'type_changed',
+              classification: 'phi.direct',
+              default_action: 'redact',
+              forbidden_actions: ['keep'],
+              existing_rule: {
+                column: 'legacy_mrn',
+                action: 'tokenize',
+                classification: 'phi.direct',
+              },
+              editable: true,
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              column_name: 'legacy_mrn',
+              type_hint: 'varchar(32)',
+              change_kind: 'column_removed',
+              classification: 'phi.direct',
+              default_action: null,
+              forbidden_actions: [],
+              existing_rule: {
+                column: 'legacy_mrn',
+                action: 'tokenize',
+                classification: 'phi.direct',
+              },
+              editable: false,
+            },
+          ],
+        }),
+      ),
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, async ({ request }) => {
+        capturedApplyBody = (await request.json()) as {
+          column_overrides?: { column_name: string; action: string }[];
+        };
+        return HttpResponse.json({
+          policy_id: LOWER_POLICY.id,
+          version: 4,
+          status: 'draft',
+          added_columns: 1,
+          removed_columns: 1,
+          resolved_change_ids: SAMPLE_CHANGES.slice(0, 2).map((c) => c.id),
+        });
+      }),
+    );
+
+    renderDrawer({ changes: SAMPLE_CHANGES.slice(0, 2), onStaged });
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    expect(await within(dialog).findByText('Selected Changes (2)')).toBeInTheDocument();
+
+    const ssnKinds = within(dialog).getByTestId('apply-drift-row-kinds-ssn');
+    expect(within(ssnKinds).getByText('Column Added')).toBeInTheDocument();
+    expect(within(ssnKinds).getByText('Type Changed')).toBeInTheDocument();
+
+    const ssnSelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      /^default transform for dbo\.Patients\.ssn$/i,
+    );
+    expect(
+      within(ssnSelect).getByRole<HTMLOptionElement>('option', { name: 'Keep (pass-through)' })
+        .disabled,
+    ).toBe(true);
+    expect(
+      within(ssnSelect).getByRole<HTMLOptionElement>('option', { name: 'Null' }).disabled,
+    ).toBe(true);
+
+    // Removal wins over type_changed on legacy_mrn.
+    const removedRow = within(dialog).getByTestId('apply-drift-row-legacy_mrn');
+    expect(within(removedRow).getByText('Remove rule')).toBeInTheDocument();
+    expect(within(removedRow).queryByRole('combobox')).not.toBeInTheDocument();
+
+    await user.selectOptions(ssnSelect, 'redact');
+    await user.click(within(dialog).getByRole('button', { name: /^stage draft v4$/i }));
+
+    await waitFor(() => {
+      expect(onStaged).toHaveBeenCalledTimes(1);
+    });
+    expect(capturedApplyBody!.column_overrides).toEqual([
+      expect.objectContaining({ column_name: 'ssn', action: 'redact' }),
+    ]);
+  });
 });

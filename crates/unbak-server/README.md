@@ -220,11 +220,18 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `character_scramble_array`, `regex_mask_array`) on `tokio::task::spawn_blocking` with
   deterministic ephemeral keys derived via `unbak-keys` (never touching production key material) over
   cached `masked_samples` (capped at 10 values per column, 64 columns per request, 128 KiB request
-  body, and deterministic type-matched synthetic fallback when a column has no suggestion). Enforces
-  cross-connection snapshot ownership (`snapshot.connection_id == policy.connection_id`), requires
-  `samples:view_masked` plus `policies:author` or `policies:approve`; opt-in unmasked previews
-  additionally require `samples:unmask` and a bounded non-empty business reason, wrap cached samples
-  in `Sensitive<Zeroizing<Vec<String>>>`, validate requests before recording a
+  body, and deterministic type-matched synthetic fallback when a column has no suggestion). Cached
+  table rows are masked fail-closed for non-`Public` or unclassified columns via
+  `mask_table_rows_for_classifications` on discovery ingest (and on masked preview reads) and
+  re-masked in place via `mask_cached_cell_if_needed` when a classification review marks a column
+  non-`Public`. Enforces cross-connection snapshot ownership
+  (`snapshot.connection_id == policy.connection_id`), requires `samples:view_masked` plus
+  `policies:author` or `policies:approve`; opt-in unmasked previews additionally require
+  `samples:unmask` and a bounded non-empty business reason, wrap cached samples in
+  `Sensitive<Zeroizing<Vec<String>>>`, validate requests and collect accessed columns via
+  `collect_preview_accessed_columns` (covering targeted preview columns, `row_filter`, parseable
+  row-rule `exclude_when` / `when` predicates, and `entity_key_column`) before preview store lookup
+  so unmasked table-row reads project and record every accessed column in the
   `sample.preview_unmasked` audit event (metadata only), and never broadcast sample values over
   real-time events.
 - **Policy privacy summary (`POST /api/policies/{id}/privacy-summary`):** requires `catalog:read`

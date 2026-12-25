@@ -519,6 +519,197 @@ pub fn is_valid_object_store_bucket(bucket: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
+/// Returns `true` if `scheme` is an Azure object-store URI scheme (`az`, `abfs`, `abfss`).
+#[must_use]
+pub fn is_azure_object_store_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("az")
+        || scheme.eq_ignore_ascii_case("abfs")
+        || scheme.eq_ignore_ascii_case("abfss")
+}
+
+/// Returns `true` if `account` is a valid Azure Storage account name:
+/// 3 to 24 lowercase ASCII alphanumeric characters (`^[a-z0-9]{3,24}$`).
+#[must_use]
+pub fn is_valid_azure_account_name(account: &str) -> bool {
+    (3..=24).contains(&account.len())
+        && account
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// Parsed components of an Azure object-store URI (`az://`, `abfs://`, or `abfss://`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedAzureUri<'a> {
+    /// Canonical lowercase scheme (`"az"`, `"abfs"`, or `"abfss"`).
+    pub scheme: &'static str,
+    /// Container (filesystem) name.
+    pub container: &'a str,
+    /// Optional storage account name parsed from an `@<account>.(dfs|blob).core.windows.net`
+    /// host authority (only valid on `abfs://` and `abfss://`).
+    pub uri_account: Option<String>,
+    /// Object path prefix after the authority (leading `/` trimmed).
+    pub prefix: &'a str,
+}
+
+/// Parse an Azure object-store URI (`az://`, `abfs://`, or `abfss://`).
+///
+/// Returns:
+/// - `Ok(None)` if `uri` does not use an Azure scheme;
+/// - `Ok(Some(ParsedAzureUri))` if `uri` is a valid short (`az://<container>/<prefix>`,
+///   `abfs(s)://<container>/<prefix>`) or `@`-authority Azure URI
+///   (`abfs(s)://<container>@<account>.dfs.core.windows.net[:443]/<prefix>` or
+///   `abfs(s)://<container>@<account>.blob.core.windows.net[:443]/<prefix>`);
+/// - `Err(msg)` if the Azure URI is malformed, contains embedded credentials, or has an invalid
+///   container or storage account host.
+///
+/// # Errors
+/// Returns an error string when an Azure-schemed URI is malformed or violates ADR 0008.
+pub fn parse_azure_uri(uri: &str) -> std::result::Result<Option<ParsedAzureUri<'_>>, String> {
+    let trimmed = uri.trim();
+    let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
+        return Ok(None);
+    };
+    let scheme: &'static str = if raw_scheme.eq_ignore_ascii_case("az") {
+        "az"
+    } else if raw_scheme.eq_ignore_ascii_case("abfs") {
+        "abfs"
+    } else if raw_scheme.eq_ignore_ascii_case("abfss") {
+        "abfss"
+    } else {
+        return Ok(None);
+    };
+
+    if rest.contains('?') || rest.contains('#') {
+        return Err(
+            "Azure object-store URI must not contain query parameters or fragments; store credentials in `secrets` and reference via `secret_id` (ADR 0008)."
+                .to_owned(),
+        );
+    }
+    if rest.contains('\\') || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(
+            "Azure object-store URI must not contain backslashes, whitespace, or control characters."
+                .to_owned(),
+        );
+    }
+
+    let (authority, prefix) = match rest.split_once('/') {
+        Some((a, p)) => (a, p.trim_start_matches('/')),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        return Err("Azure object-store URI is missing a container name.".to_owned());
+    }
+    if authority_has_embedded_credentials(scheme, authority) {
+        return Err(
+            "Azure object-store URI must not contain embedded URL credentials; store credentials in `secrets` and reference via `secret_id` (ADR 0008)."
+                .to_owned(),
+        );
+    }
+
+    if let Some((container, host_part)) = authority.split_once('@') {
+        if !is_valid_object_store_bucket(container) {
+            return Err("Azure object-store URI contains an invalid container name.".to_owned());
+        }
+        let host_lower = host_part.to_ascii_lowercase();
+        let host_no_port = host_lower.strip_suffix(":443").unwrap_or(&host_lower);
+        let account = host_no_port
+            .strip_suffix(".dfs.core.windows.net")
+            .or_else(|| host_no_port.strip_suffix(".blob.core.windows.net"))
+            .ok_or_else(|| {
+                "Azure `@`-authority host must end with `.dfs.core.windows.net` or `.blob.core.windows.net`."
+                    .to_owned()
+            })?;
+        if !is_valid_azure_account_name(account) {
+            return Err(
+                "Invalid Azure storage account name in URI authority; expected 3-24 lowercase ASCII alphanumeric characters."
+                    .to_owned(),
+            );
+        }
+        Ok(Some(ParsedAzureUri {
+            scheme,
+            container,
+            uri_account: Some(account.to_owned()),
+            prefix,
+        }))
+    } else {
+        if !is_valid_object_store_bucket(authority) {
+            return Err("Azure object-store URI contains an invalid container name.".to_owned());
+        }
+        Ok(Some(ParsedAzureUri {
+            scheme,
+            container: authority,
+            uri_account: None,
+            prefix,
+        }))
+    }
+}
+
+/// Resolve the effective Azure storage account name from an optional URI authority account and an
+/// optional `config.account_name` field.
+///
+/// Enforces fail-closed validation:
+/// - Rejects conflicting account names when both URI authority and `account_name` are provided.
+/// - When `has_custom_endpoint` is `false`, requires a resolved account name and validates it
+///   against [`is_valid_azure_account_name`].
+/// - When `has_custom_endpoint` is `true` (e.g. Azurite), `account_name` is optional.
+///
+/// # Errors
+/// Returns an actionable error string when account resolution fails or values conflict.
+pub fn resolve_azure_account_name(
+    uri_account: Option<&str>,
+    config_account: Option<&str>,
+    has_custom_endpoint: bool,
+) -> std::result::Result<Option<String>, String> {
+    let uri_acct = uri_account.map(str::trim).filter(|s| !s.is_empty());
+    let cfg_acct = config_account.map(str::trim).filter(|s| !s.is_empty());
+
+    match (uri_acct, cfg_acct) {
+        (Some(u), Some(c)) => {
+            if !has_custom_endpoint && !is_valid_azure_account_name(c) {
+                return Err(
+                    "Invalid Azure storage account name; provide a valid 3-24 character lowercase alphanumeric `account_name`."
+                        .to_owned(),
+                );
+            }
+            if !u.eq_ignore_ascii_case(c) {
+                return Err(
+                    "Azure storage account mismatch: URI authority account does not match configured `account_name`."
+                        .to_owned(),
+                );
+            }
+            Ok(Some(u.to_ascii_lowercase()))
+        }
+        (Some(u), None) => {
+            if !has_custom_endpoint && !is_valid_azure_account_name(u) {
+                return Err(
+                    "Invalid Azure storage account name in URI authority; expected 3-24 lowercase ASCII alphanumeric characters."
+                        .to_owned(),
+                );
+            }
+            Ok(Some(u.to_ascii_lowercase()))
+        }
+        (None, Some(c)) => {
+            if !has_custom_endpoint && !is_valid_azure_account_name(c) {
+                return Err(
+                    "Invalid Azure storage account name; provide a valid 3-24 character lowercase alphanumeric `account_name`."
+                        .to_owned(),
+                );
+            }
+            Ok(Some(c.to_ascii_lowercase()))
+        }
+        (None, None) => {
+            if has_custom_endpoint {
+                Ok(None)
+            } else {
+                Err(
+                    "Azure storage URI requires `account_name` (or an `@<account>.dfs.core.windows.net` / `@<account>.blob.core.windows.net` authority) unless a custom `endpoint_url` is configured."
+                        .to_owned(),
+                )
+            }
+        }
+    }
+}
+
 fn normalize_uri_target(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -532,6 +723,14 @@ fn normalize_uri_target(raw: &str) -> Option<String> {
         }
         if scheme_lower == "file" {
             return Some(format!("file:{}", rest.trim_end_matches('/')));
+        }
+        if is_azure_object_store_scheme(&scheme_lower) {
+            let parsed = parse_azure_uri(trimmed).ok()??;
+            let container = parsed.container.to_ascii_lowercase();
+            return Some(match parsed.uri_account {
+                Some(acct) => format!("{}://{container}@{acct}", parsed.scheme),
+                None => format!("{}://{container}", parsed.scheme),
+            });
         }
         if ALLOWED_MSSQL_BAK_REMOTE_SCHEMES.contains(&scheme_lower.as_str()) {
             if rest.contains(['?', '#', '@', '\\'])
@@ -668,23 +867,39 @@ fn resolve_consistent_uri_target(config: &serde_json::Value, keys: &[&str]) -> O
 }
 
 /// Qualify an object-store URI target with cloud-provider host qualifiers (`region` for S3,
-/// `account_name` for Azure Blob) that influence the worker's resolved outbound host.
-fn qualify_object_store_target(base_target: String, config: &serde_json::Value) -> String {
+/// `account_name` or URI-authority account for Azure Blob/ADLS) that influence the worker's
+/// resolved outbound host. Fails closed (`None`) if an Azure target is missing a valid account
+/// name (without a custom endpoint) or has conflicting URI-authority and `account_name` values.
+fn qualify_object_store_target(
+    base_target: String,
+    config: &serde_json::Value,
+    has_custom_endpoint: bool,
+) -> Option<String> {
     if base_target.starts_with("s3://") || base_target.starts_with("s3a://") {
         let region = config_trimmed_str(config, "region")
             .unwrap_or("us-east-1")
             .to_ascii_lowercase();
-        format!("{base_target}|region={region}")
-    } else if base_target.starts_with("az://")
-        || base_target.starts_with("abfs://")
-        || base_target.starts_with("abfss://")
+        Some(format!("{base_target}|region={region}"))
+    } else if let Some((scheme, authority)) = base_target
+        .split_once("://")
+        .filter(|(s, _)| is_azure_object_store_scheme(s))
     {
-        let account = config_trimmed_str(config, "account_name")
-            .unwrap_or("storageaccount")
-            .to_ascii_lowercase();
-        format!("{base_target}|account={account}")
+        let (container, uri_account) = match authority.split_once('@') {
+            Some((c, acct)) => (c, Some(acct)),
+            None => (authority, None),
+        };
+        let resolved_account = resolve_azure_account_name(
+            uri_account,
+            config_trimmed_str(config, "account_name"),
+            has_custom_endpoint,
+        )
+        .ok()?;
+        Some(match resolved_account {
+            Some(account) => format!("{scheme}://{container}|account={account}"),
+            None => format!("{scheme}://{container}"),
+        })
     } else {
-        base_target
+        Some(base_target)
     }
 }
 
@@ -744,9 +959,10 @@ pub fn extract_secret_target_binding(
                 config,
                 &["uri", "backup_uri", "backup_path", "path"],
             )?;
-            let primary_target = qualify_object_store_target(raw_primary, config);
             let custom_endpoint =
                 resolve_consistent_http_origin(config, &["endpoint", "endpoint_url"])?;
+            let primary_target =
+                qualify_object_store_target(raw_primary, config, custom_endpoint.is_some())?;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
@@ -771,11 +987,12 @@ pub fn extract_secret_target_binding(
         (ProbeJobTargetKind::Sink, "iceberg") => {
             let warehouse = object_store_url.map(str::trim).filter(|s| !s.is_empty())?;
             let raw_primary = normalize_uri_target(warehouse)?;
-            let primary_target = qualify_object_store_target(raw_primary, config);
             let secondary_target =
                 resolve_consistent_http_origin(config, &["catalog_url", "catalog_uri"])?;
             let storage_endpoint =
                 resolve_consistent_http_origin(config, &["endpoint", "endpoint_url"])?;
+            let primary_target =
+                qualify_object_store_target(raw_primary, config, storage_endpoint.is_some())?;
             Some(SecretTargetBinding {
                 target_kind,
                 connector_kind: kind,
@@ -4408,6 +4625,9 @@ pub fn validate_object_store_url(base_url: &str) -> Result<()> {
                 .to_owned(),
         ));
     }
+    if is_azure_object_store_scheme(scheme_name) {
+        parse_azure_uri(trimmed).map_err(ServerError::Validation)?;
+    }
     Ok(())
 }
 
@@ -4626,12 +4846,14 @@ fn validate_mssql_bak_location(
                 )));
             }
             let (raw_bucket, _) = rest.split_once('/').unwrap_or((rest, ""));
-            if raw_bucket.contains('@') {
+            if authority_has_embedded_credentials(&scheme, raw_bucket) {
                 return Err(ServerError::Validation(format!(
                     "mssql-bak config `{field_name}` must not contain embedded URL credentials; store credentials in `secrets` and reference via `secret_id` (ADR 0008)"
                 )));
             }
-            if !is_valid_object_store_bucket(raw_bucket) {
+            if is_azure_object_store_scheme(&scheme) {
+                parse_azure_uri(trimmed).map_err(ServerError::Validation)?;
+            } else if !is_valid_object_store_bucket(raw_bucket) {
                 return Err(ServerError::Validation(format!(
                     "mssql-bak config `{field_name}` must specify a valid object-store bucket or container name"
                 )));
@@ -4860,6 +5082,28 @@ pub fn validate_connection_config(
     if trimmed_kind != "mssql-bak" {
         return Ok(());
     }
+    let has_custom_endpoint = ["endpoint", "endpoint_url"]
+        .iter()
+        .any(|k| config_trimmed_str(config, k).is_some());
+    let config_account = if let Some(val) = obj.get("account_name") {
+        if val.is_null() {
+            None
+        } else {
+            let Some(raw) = val.as_str() else {
+                return Err(ServerError::Validation(
+                    "mssql-bak config `account_name` must be a string".to_owned(),
+                ));
+            };
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+    } else {
+        None
+    };
     for key in ["uri", "backup_uri", "backup_path", "path"] {
         if let Some(val) = obj.get(key) {
             if val.is_null() {
@@ -4871,6 +5115,14 @@ pub fn validate_connection_config(
                 )));
             };
             validate_mssql_bak_location(key, raw, allowed_backup_prefix)?;
+            if let Some(parsed) = parse_azure_uri(raw).map_err(ServerError::Validation)? {
+                resolve_azure_account_name(
+                    parsed.uri_account.as_deref(),
+                    config_account,
+                    has_custom_endpoint,
+                )
+                .map_err(ServerError::Validation)?;
+            }
         }
     }
     Ok(())
@@ -5486,10 +5738,10 @@ pub fn policy_definition_references_change(
     definition.tables.iter().any(|t| {
         t.schema_name == change.schema_name
             && t.table_name == change.table_name
-            && match change.column_name.as_deref() {
-                Some(col) => t.columns.iter().any(|c| c.column == col),
-                None => true,
-            }
+            && change
+                .column_name
+                .as_deref()
+                .is_none_or(|col| t.columns.iter().any(|c| c.column == col))
     })
 }
 
@@ -5962,15 +6214,6 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
     BUILTIN_TRANSFORM_PRESET_NAMES
         .iter()
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
-}
-
-/// Returns `true` when `action` always accepts a logical `key_name` reference.
-#[must_use]
-pub const fn action_supports_key_name(action: ColumnAction) -> bool {
-    matches!(
-        action,
-        ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift
-    )
 }
 
 /// Returns `true` when `(action, params)` accepts a logical `key_name` reference.
@@ -7271,15 +7514,35 @@ mod tests {
             "s3a://synthetic-bucket/prefix/file.bak",
             "gs://bucket_1/prefix/file.bak",
             "gcs://synthetic-bucket/file.bak",
-            "az://prod-container/prefix/file.bak",
-            "abfs://prod-container/prefix/file.bak",
-            "abfss://prod-container/prefix/file.bak",
+            "abfs://container@prodacct01.dfs.core.windows.net/file.bak",
+            "abfss://container@prodacct01.dfs.core.windows.net/file.bak",
+            "abfss://container@prodacct01.blob.core.windows.net/file.bak",
+            "abfss://container@prodacct01.dfs.core.windows.net:443/file.bak",
         ] {
             validate_connection_config("mssql-bak", &json!({"uri": ok_uri}), None)
                 .unwrap_or_else(|e| panic!("expected `{ok_uri}` to pass: {e}"));
             assert!(
                 normalize_uri_target(ok_uri).is_some(),
                 "expected normalize_uri_target(`{ok_uri}`) to return Some"
+            );
+        }
+
+        for ok_short_azure in [
+            "az://prod-container/prefix/file.bak",
+            "abfs://prod-container/prefix/file.bak",
+            "abfss://prod-container/prefix/file.bak",
+        ] {
+            validate_connection_config(
+                "mssql-bak",
+                &json!({"uri": ok_short_azure, "account_name": "prodacct01"}),
+                None,
+            )
+            .unwrap_or_else(|e| {
+                panic!("expected `{ok_short_azure}` with account_name to pass: {e}")
+            });
+            assert!(
+                normalize_uri_target(ok_short_azure).is_some(),
+                "expected normalize_uri_target(`{ok_short_azure}`) to return Some"
             );
         }
 
@@ -7308,8 +7571,12 @@ mod tests {
             "s3://trailing-dash-/file.bak",
             "s3://double..dot/file.bak",
             "s3://bucket\\evil/file.bak",
-            "abfs://container@account.dfs.core.windows.net/file.bak",
-            "abfss://container@account.dfs.core.windows.net/file.bak",
+            "az://container@prodacct01.blob.core.windows.net/file.bak",
+            "abfs://container:pw@prodacct01.dfs.core.windows.net/file.bak",
+            "abfss://@prodacct01.dfs.core.windows.net/file.bak",
+            "abfss://a@b@prodacct01.dfs.core.windows.net/file.bak",
+            "abfss://container@evil.example.com/file.bak",
+            "abfss://container@ab.dfs.core.windows.net/file.bak",
         ] {
             let err = validate_connection_config("mssql-bak", &json!({"uri": bad_uri}), None)
                 .expect_err(&format!("expected `{bad_uri}` to be rejected"));
@@ -7339,6 +7606,109 @@ mod tests {
                 "expected extract_secret_target_binding(`{bad_uri}`) to fail closed (None)"
             );
         }
+    }
+
+    #[test]
+    fn azure_uri_authority_and_account_binding_enforces_fail_closed_contract() {
+        // 1. Standard @-authority URIs bind secrets to the resolved account name without needing
+        //    a separate `account_name` field, matching the canonical form of short URIs.
+        let abfss_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            "mssql-bak",
+            None,
+            &json!({"uri": "abfss://backups@prodacct01.dfs.core.windows.net/sql/"}),
+        )
+        .expect("abfss @-authority should bind");
+        assert_eq!(
+            abfss_binding.primary_target,
+            "abfss://backups|account=prodacct01"
+        );
+
+        let blob_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Sink,
+            "iceberg",
+            Some("abfss://warehouse@prodacct01.blob.core.windows.net/iceberg/"),
+            &json!({"namespace": "clinical"}),
+        )
+        .expect("abfss blob @-authority sink should bind");
+        assert_eq!(
+            blob_binding.primary_target,
+            "abfss://warehouse|account=prodacct01"
+        );
+
+        // 2. Omitted `account_name` without custom `endpoint_url` fails closed (never falls back
+        //    to `"storageaccount"`).
+        assert_eq!(
+            extract_secret_target_binding(
+                ProbeJobTargetKind::Connection,
+                "mssql-bak",
+                None,
+                &json!({"uri": "az://backups/sql/"}),
+            ),
+            None
+        );
+        assert_eq!(
+            extract_secret_target_binding(
+                ProbeJobTargetKind::Sink,
+                "iceberg",
+                Some("az://warehouse/iceberg/"),
+                &json!({"namespace": "clinical"}),
+            ),
+            None
+        );
+        assert!(
+            validate_connection_config("mssql-bak", &json!({"uri": "az://backups/sql/"}), None)
+                .is_err()
+        );
+
+        // 3. Omitted `account_name` WITH custom `endpoint_url` (e.g. Azurite) succeeds.
+        let azurite_binding = extract_secret_target_binding(
+            ProbeJobTargetKind::Connection,
+            "mssql-bak",
+            None,
+            &json!({
+                "uri": "az://backups/sql/",
+                "endpoint_url": "http://127.0.0.1:10000/devstoreaccount1"
+            }),
+        )
+        .expect("custom endpoint should allow omitted account_name");
+        assert_eq!(azurite_binding.primary_target, "az://backups");
+        assert!(
+            validate_connection_config(
+                "mssql-bak",
+                &json!({
+                    "uri": "az://backups/sql/",
+                    "endpoint_url": "http://127.0.0.1:10000/devstoreaccount1"
+                }),
+                None,
+            )
+            .is_ok()
+        );
+
+        // 4. Conflicting @-authority account and explicit `account_name` fail closed.
+        assert_eq!(
+            extract_secret_target_binding(
+                ProbeJobTargetKind::Connection,
+                "mssql-bak",
+                None,
+                &json!({
+                    "uri": "abfss://backups@prodacct01.dfs.core.windows.net/sql/",
+                    "account_name": "otheracct02"
+                }),
+            ),
+            None
+        );
+        assert!(
+            validate_connection_config(
+                "mssql-bak",
+                &json!({
+                    "uri": "abfss://backups@prodacct01.dfs.core.windows.net/sql/",
+                    "account_name": "otheracct02"
+                }),
+                None,
+            )
+            .is_err()
+        );
     }
 
     fn test_column(
