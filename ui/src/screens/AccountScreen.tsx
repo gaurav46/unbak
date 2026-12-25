@@ -62,11 +62,13 @@ import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
 import {
   escapePosixSingleQuoted,
-  hasControlCharacters,
   isViteDevProxyUrl,
   resolveDefaultServerUrl,
   validateServerUrl,
+  validateWorkerPath,
   type ServerUrlValidation,
+  type WorkerPathValidation,
+  type WorkerSnippetOptions,
 } from '../lib/workerCommand';
 import { groupPermissions } from './user-management/shared';
 
@@ -638,32 +640,18 @@ function CopyCurlButton({ copied, disabled, onClick }: CopyCurlButtonProps) {
 const PREVIEW_TOKEN_PLACEHOLDER = 'unbak_pqt_...';
 
 /** @testOnly */
-export { escapePosixSingleQuoted, isViteDevProxyUrl, resolveDefaultServerUrl, validateServerUrl };
+export {
+  escapePosixSingleQuoted,
+  isViteDevProxyUrl,
+  resolveDefaultServerUrl,
+  validateServerUrl,
+  validateWorkerPath,
+  type WorkerPathValidation,
+  type WorkerSnippetOptions,
+};
 
 function defaultServerUrl(): string {
   return resolveDefaultServerUrl();
-}
-
-export type WorkerPathValidation =
-  { ok: true; value: string | null } | { ok: false; error: string };
-
-export function validateWorkerPath(raw: string, label: string): WorkerPathValidation {
-  if (hasControlCharacters(raw)) {
-    return {
-      ok: false,
-      error: `${label} must not contain control characters or newlines.`,
-    };
-  }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return { ok: true, value: null };
-  }
-  return { ok: true, value: trimmed };
-}
-
-export interface WorkerSnippetOptions {
-  kekFile?: string | null;
-  allowedBackupDir?: string | null;
 }
 
 export function buildTokenFileSnippet(
