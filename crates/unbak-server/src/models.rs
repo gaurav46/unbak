@@ -3856,6 +3856,91 @@ const fn default_pre_run_freshness_limit_secs() -> u32 {
     DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS
 }
 
+/// Maximum allowed character length of a workspace pipeline tag name.
+pub const MAX_PIPELINE_TAG_NAME_LEN: usize = 40;
+
+/// Maximum number of tags that may be assigned to a single pipeline.
+pub const MAX_TAGS_PER_PIPELINE: usize = 10;
+
+/// Preset accessible color token for workspace pipeline tags.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineTagColor {
+    /// Blue accent palette.
+    Blue,
+    /// Purple accent palette.
+    Purple,
+    /// Emerald green palette.
+    Emerald,
+    /// Amber warning/warm palette.
+    Amber,
+    /// Rose red palette.
+    Rose,
+    /// Neutral slate palette.
+    Slate,
+}
+
+impl PipelineTagColor {
+    /// Canonical lowercase token name for serialization and SQL storage.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Blue => "blue",
+            Self::Purple => "purple",
+            Self::Emerald => "emerald",
+            Self::Amber => "amber",
+            Self::Rose => "rose",
+            Self::Slate => "slate",
+        }
+    }
+}
+
+/// Workspace-managed color-coded tag assignable to pipelines.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineTag {
+    /// Unique tag ID.
+    pub id: Uuid,
+    /// Trimmed workspace-unique (case-insensitive) tag name (`1..=40` chars).
+    pub name: String,
+    /// Preset accessible color token.
+    pub color: PipelineTagColor,
+    /// Creator user ID.
+    pub created_by: Uuid,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+}
+
+/// Request body for `POST /api/pipeline-tags`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CreatePipelineTagRequest {
+    /// Workspace-unique (case-insensitive) tag name (`1..=40` chars after trimming).
+    pub name: String,
+    /// Preset accessible color token.
+    pub color: PipelineTagColor,
+}
+
+/// Request body for `PATCH /api/pipeline-tags/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct UpdatePipelineTagRequest {
+    /// Optional updated tag name (`1..=40` chars after trimming; omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional updated color token (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<PipelineTagColor>,
+}
+
+/// Response returned by `DELETE /api/pipeline-tags/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeletePipelineTagResponse {
+    /// Deleted tag ID.
+    pub tag_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pipeline {
@@ -3958,6 +4043,9 @@ pub struct Pipeline {
     /// Optional prefix prepended to every destination table name written by this pipeline.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Workspace-managed tags assigned to this pipeline.
+    #[serde(default)]
+    pub tags: Vec<PipelineTag>,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -4020,6 +4108,9 @@ pub struct CreatePipelineRequest {
     /// Optional destination table name prefix.
     #[serde(default)]
     pub destination_table_prefix: Option<String>,
+    /// Optional workspace tag IDs to assign to this pipeline (max 10).
+    #[serde(default)]
+    pub tag_ids: Vec<Uuid>,
 }
 
 /// Request body for `PATCH /api/pipelines/{id}`.
@@ -4098,6 +4189,9 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub destination_table_prefix: Option<Option<String>>,
+    /// Optional updated list of workspace tag IDs assigned to this pipeline (omitted leaves unchanged; max 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_ids: Option<Vec<Uuid>>,
 }
 
 /// Response returned by `DELETE /api/pipelines/{id}`.
@@ -4274,6 +4368,9 @@ pub struct ClonePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub destination_table_prefix: Option<Option<String>>,
+    /// Optional workspace tag IDs override (omitted inherits source pipeline tags; max 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag_ids: Option<Vec<Uuid>>,
 }
 
 /// Request body for `POST /api/pipelines/bulk-schedule`.

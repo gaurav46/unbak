@@ -798,6 +798,42 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pipeline-tags": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List workspace-managed pipeline tags sorted by name (catalog:read) */
+        get: operations["listPipelineTags"];
+        put?: never;
+        /** Create a workspace-managed color-coded pipeline tag (pipelines:manage) */
+        post: operations["createPipelineTag"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pipeline-tags/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /** Delete a workspace-managed pipeline tag and remove it from all pipelines (pipelines:manage) */
+        delete: operations["deletePipelineTag"];
+        options?: never;
+        head?: never;
+        /** Rename or recolor a workspace-managed pipeline tag (pipelines:manage) */
+        patch: operations["updatePipelineTag"];
+        trace?: never;
+    };
     "/api/pipelines": {
         parameters: {
             query?: never;
@@ -805,7 +841,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List configured pipelines with optional name substring and schedule status filters */
+        /** List configured pipelines with optional name substring, schedule status, and tag filters */
         get: operations["listPipelines"];
         put?: never;
         /** Create a pipeline referencing an approved policy version (pipelines:manage) */
@@ -2245,6 +2281,7 @@ export interface components {
             schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id?: string;
+            tag_ids?: string[];
             target_mode?: components["schemas"]["TargetMode"];
         };
         ClonePolicyRequest: {
@@ -2462,7 +2499,12 @@ export interface components {
             schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id: string;
+            tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
+        };
+        CreatePipelineTagRequest: {
+            color: components["schemas"]["PipelineTagColor"];
+            name: string;
         };
         CreatePolicyRequest: {
             /** Format: uuid */
@@ -2536,6 +2578,11 @@ export interface components {
             deleted: boolean;
             /** Format: uuid */
             pipeline_id: string;
+        };
+        DeletePipelineTagResponse: {
+            deleted: boolean;
+            /** Format: uuid */
+            tag_id: string;
         };
         DeleteRoleResponse: {
             deleted: boolean;
@@ -2925,6 +2972,7 @@ export interface components {
             schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id: string;
+            tags: components["schemas"]["PipelineTag"][];
             target_mode: components["schemas"]["TargetMode"];
         };
         /** @enum {string} */
@@ -2964,6 +3012,18 @@ export interface components {
             table_name: string;
             table_schema: string;
         };
+        PipelineTag: {
+            color: components["schemas"]["PipelineTagColor"];
+            /** Format: date-time */
+            created_at: string;
+            /** Format: uuid */
+            created_by: string;
+            /** Format: uuid */
+            id: string;
+            name: string;
+        };
+        /** @enum {string} */
+        PipelineTagColor: "blue" | "purple" | "emerald" | "amber" | "rose" | "slate";
         /** @enum {string} */
         PlannedReadMode: "streaming" | "selective" | "columnstore";
         Policy: {
@@ -3903,6 +3963,7 @@ export interface components {
             schedule_timezone?: string | null;
             /** Format: uuid */
             sink_id?: string;
+            tag_ids?: string[];
             target_mode?: components["schemas"]["TargetMode"];
         };
         UpdatePipelineScheduleRequest: {
@@ -3917,6 +3978,10 @@ export interface components {
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
+        };
+        UpdatePipelineTagRequest: {
+            color?: components["schemas"]["PipelineTagColor"];
+            name?: string;
         };
         UpdatePolicyRequest: {
             /** Format: uuid */
@@ -8474,6 +8539,308 @@ export interface operations {
             };
         };
     };
+    listPipelineTags: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PipelineTag"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    createPipelineTag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreatePipelineTagRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PipelineTag"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    deletePipelineTag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DeletePipelineTagResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    updatePipelineTag: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdatePipelineTagRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PipelineTag"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     listPipelines: {
         parameters: {
             query?: {
@@ -8481,6 +8848,8 @@ export interface operations {
                 q?: string;
                 /** @description Optional schedule status filter (active, paused, or manual) */
                 schedule_status?: components["schemas"]["PipelineScheduleStatus"];
+                /** @description Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags) */
+                tag_ids?: string;
             };
             header?: never;
             path?: never;

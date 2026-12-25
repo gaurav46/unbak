@@ -31,6 +31,7 @@ import type {
   CreateConnectionRequest,
   CreateNotificationChannelRequest,
   CreatePipelineRequest,
+  CreatePipelineTagRequest,
   CreatePolicyRequest,
   CreateRoleRequest,
   CreateSecretRequest,
@@ -70,6 +71,7 @@ import type {
   UpdateNotificationChannelRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
+  UpdatePipelineTagRequest,
   UpdatePolicyRequest,
   UpdateRoleRequest,
   UpdateSecretRequest,
@@ -1293,6 +1295,7 @@ export function usePolicyDecision() {
 export interface PipelineListFilters {
   q?: string;
   schedule_status?: PipelineScheduleStatus;
+  tag_ids?: readonly string[];
 }
 
 export interface UsePipelinesOptions extends PipelineListFilters {
@@ -1305,17 +1308,64 @@ export function usePipelines(enabledOrOptions: boolean | UsePipelinesOptions = t
   const enabled = options.enabled ?? true;
   const q = options.q?.trim() || undefined;
   const schedule_status = options.schedule_status || undefined;
-  const hasFilters = Boolean(q || schedule_status);
+  const normalizedTagIds = Array.from(
+    new Set((options.tag_ids ?? []).map((id) => id.trim()).filter(Boolean)),
+  ).sort();
+  const tag_ids = normalizedTagIds.length > 0 ? normalizedTagIds.join(',') : undefined;
+  const hasFilters = Boolean(q || schedule_status || tag_ids);
   return useQuery({
-    queryKey: hasFilters ? ['pipelines', 'list', { q, schedule_status }] : ['pipelines'],
+    queryKey: hasFilters ? ['pipelines', 'list', { q, schedule_status, tag_ids }] : ['pipelines'],
     enabled,
     placeholderData: hasFilters ? keepPreviousData : undefined,
     ...(hasFilters ? { gcTime: SEARCH_QUERY_GC_TIME_MS } : {}),
     queryFn: ({ signal }) =>
       apiCall('get', '/pipelines', {
-        query: hasFilters ? { q, schedule_status } : undefined,
+        query: hasFilters ? { q, schedule_status, tag_ids } : undefined,
         signal,
       }),
+  });
+}
+
+export function usePipelineTags(enabled = true) {
+  return useQuery({
+    queryKey: ['pipeline-tags'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/pipeline-tags', { signal }),
+  });
+}
+
+export function useCreatePipelineTag() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreatePipelineTagRequest) => apiCall('post', '/pipeline-tags', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-tags'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+    },
+  });
+}
+
+export function useUpdatePipelineTag() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ tagId, body }: { tagId: string; body: UpdatePipelineTagRequest }) =>
+      apiCall('patch', '/pipeline-tags/{id}', { path: { id: tagId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-tags'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+    },
+  });
+}
+
+export function useDeletePipelineTag() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (tagId: string) =>
+      apiCall('delete', '/pipeline-tags/{id}', { path: { id: tagId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-tags'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+    },
   });
 }
 

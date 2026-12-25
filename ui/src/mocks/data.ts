@@ -22,6 +22,7 @@ import type {
   PermissionInfo,
   PermissionOverride,
   Pipeline,
+  PipelineTag,
   Policy,
   PolicyDefinition,
   PolicyEnvironment,
@@ -87,6 +88,7 @@ const ID = {
   notificationDelivery: 25,
   transformPreset: 26,
   session: 27,
+  pipelineTag: 28,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -1108,6 +1110,7 @@ export interface MockState {
   policies: Policy[];
   policyVersions: PolicyVersion[];
   approvals: ApprovalRecord[];
+  pipelineTags: PipelineTag[];
   pipelines: Pipeline[];
   runs: Run[];
   runLogs: Map<
@@ -2087,6 +2090,36 @@ export function createInitialMockState(): MockState {
     },
   ];
 
+  const TAG_CLINICAL: PipelineTag = {
+    id: mockId(ID.pipelineTag, 1),
+    name: 'clinical',
+    color: 'blue',
+    created_by: OPERATOR,
+    created_at: '2026-11-12T08:00:00Z',
+  };
+  const TAG_LOWER_ENV: PipelineTag = {
+    id: mockId(ID.pipelineTag, 2),
+    name: 'lower-env',
+    color: 'purple',
+    created_by: OPERATOR,
+    created_at: '2026-11-12T08:05:00Z',
+  };
+  const TAG_CLAIMS: PipelineTag = {
+    id: mockId(ID.pipelineTag, 3),
+    name: 'claims',
+    color: 'emerald',
+    created_by: OPERATOR,
+    created_at: '2026-11-12T08:10:00Z',
+  };
+  const TAG_PRODUCTION: PipelineTag = {
+    id: mockId(ID.pipelineTag, 4),
+    name: 'production',
+    color: 'rose',
+    created_by: OPERATOR,
+    created_at: '2026-11-12T08:15:00Z',
+  };
+  const pipelineTags: PipelineTag[] = [TAG_CLAIMS, TAG_CLINICAL, TAG_LOWER_ENV, TAG_PRODUCTION];
+
   const pipelines: Pipeline[] = [
     {
       id: PIPELINE_CLINICAL,
@@ -2141,6 +2174,7 @@ export function createInitialMockState(): MockState {
       destination_namespace_mode: 'destination_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,
+      tags: [TAG_CLINICAL, TAG_LOWER_ENV],
       created_by: OPERATOR,
       created_at: '2026-11-19T09:00:00Z',
     },
@@ -2189,6 +2223,7 @@ export function createInitialMockState(): MockState {
       destination_namespace_mode: 'source_defined',
       destination_namespace_format: null,
       destination_table_prefix: null,
+      tags: [TAG_CLAIMS, TAG_PRODUCTION],
       created_by: OPERATOR,
       created_at: '2026-11-14T09:00:00Z',
     },
@@ -2565,6 +2600,7 @@ export function createInitialMockState(): MockState {
     policies,
     policyVersions,
     approvals,
+    pipelineTags,
     pipelines,
     runs: [],
     runLogs: new Map(),

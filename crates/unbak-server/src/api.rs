@@ -43,11 +43,11 @@ use crate::models::{
     ComplianceReport, Connection, ConnectionOverview, ConnectionTestResponse,
     CreateApiTokenRequest, CreateApiTokenResponse, CreateClassificationRulePackRequest,
     CreateConnectionRequest, CreateNotificationChannelRequest, CreatePipelineRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, CreateTransformPresetRequest, CreateUserRequest,
+    CreatePipelineTagRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest, CreateUserRequest,
     DeleteClassificationRulePackResponse, DeleteConnectionResponse,
-    DeleteNotificationChannelResponse, DeletePipelineResponse, DeleteRoleResponse,
-    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
+    DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
     FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness,
     HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, KeyMetadataResponse,
@@ -56,21 +56,22 @@ use crate::models::{
     LeasedWork, LineageEdge, LoginRequest, LoginResponse, LogoutOtherSessionsResponse,
     LogoutResponse, NotificationChannel, NotificationDelivery, PartitionStatus, Permission,
     PermissionInfo, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
-    PipelineSyncSummaryResponse, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ResetPasswordRequest,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
-    RunLogsResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity,
-    SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
-    TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePolicyRequest, UpdateRoleRequest,
-    UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    PipelineSyncSummaryResponse, PipelineTag, Policy, PolicyDecisionResponse, PolicyExport,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    PqcEncryptedEnvelope, PqcPublicKeysResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
+    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest,
+    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
+    ResetPasswordRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
+    SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse,
+    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SystemStatusResponse,
+    TestConnectionRequest, TestSinkRequest, TransformPresetRecord, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, WorkerActivityKind,
     WorkerStatus, WorkspaceSmtpSettings,
 };
@@ -633,6 +634,14 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/policies/{id}/export", get(export_policy))
         .route("/api/approvals/queue", get(list_approval_queue))
+        .route(
+            "/api/pipeline-tags",
+            get(list_pipeline_tags).post(create_pipeline_tag),
+        )
+        .route(
+            "/api/pipeline-tags/{id}",
+            patch(update_pipeline_tag).delete(delete_pipeline_tag),
+        )
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
         .route(
             "/api/pipelines/bulk-schedule",
@@ -3194,10 +3203,109 @@ async fn policy_subset_estimate(
     Ok(Json(resp))
 }
 
+async fn list_pipeline_tags(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<PipelineTag>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_pipeline_tags().await?))
+}
+
+async fn create_pipeline_tag(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreatePipelineTagRequest>,
+) -> Result<(StatusCode, Json<PipelineTag>)> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let created = state.store.create_pipeline_tag(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline_tag",
+        created.id.to_string(),
+        None,
+        format!(
+            "{} created pipeline tag \"{}\"",
+            user.profile.username, created.name
+        ),
+        None,
+        EventSeverity::Success,
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_pipeline_tag(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(tag_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdatePipelineTagRequest>,
+) -> Result<Json<PipelineTag>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let updated = state.store.update_pipeline_tag(&user, tag_id, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline_tag",
+        updated.id.to_string(),
+        None,
+        format!(
+            "{} updated pipeline tag \"{}\"",
+            user.profile.username, updated.name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn delete_pipeline_tag(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(tag_id): ApiPath<Uuid>,
+) -> Result<Json<DeletePipelineTagResponse>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let deleted = state.store.delete_pipeline_tag(&user, tag_id).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::PipelineUpdated,
+        "pipeline_tag",
+        tag_id.to_string(),
+        None,
+        format!("{} deleted a pipeline tag", user.profile.username),
+        None,
+        EventSeverity::Warning,
+    );
+    Ok(Json(deleted))
+}
+
 #[derive(Debug, Deserialize)]
 struct PipelineListQuery {
     q: Option<String>,
     schedule_status: Option<PipelineScheduleStatus>,
+    tag_ids: Option<String>,
+}
+
+fn parse_csv_uuids(raw: Option<&str>, field_name: &str) -> Result<Vec<Uuid>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let mut ids = Vec::new();
+    for segment in raw.split(',') {
+        let trimmed = segment.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id = Uuid::parse_str(trimmed).map_err(|_| {
+            ServerError::BadRequest(format!(
+                "invalid UUID `{trimmed}` in `{field_name}` query parameter"
+            ))
+        })?;
+        ids.push(id);
+    }
+    Ok(ids)
 }
 
 async fn list_pipelines(
@@ -3206,12 +3314,14 @@ async fn list_pipelines(
     ApiQuery(query): ApiQuery<PipelineListQuery>,
 ) -> Result<Json<Vec<Pipeline>>> {
     user.require_permission(Permission::CatalogRead)?;
+    let tag_ids = parse_csv_uuids(query.tag_ids.as_deref(), "tag_ids")?;
     Ok(Json(
         state
             .store
             .list_pipelines_filtered(PipelineListParams {
                 q: query.q,
                 schedule_status: query.schedule_status,
+                tag_ids,
             })
             .await?,
     ))

@@ -1090,6 +1090,14 @@
             "format": "uuid",
             "type": "string"
           },
+          "tag_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
           }
@@ -2020,6 +2028,14 @@
             "format": "uuid",
             "type": "string"
           },
+          "tag_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
           }
@@ -2031,6 +2047,24 @@
           "policy_id",
           "policy_version",
           "target_mode"
+        ],
+        "type": "object"
+      },
+      "CreatePipelineTagRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "color": {
+            "$ref": "#/components/schemas/PipelineTagColor"
+          },
+          "name": {
+            "maxLength": 40,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "color"
         ],
         "type": "object"
       },
@@ -2320,6 +2354,22 @@
         },
         "required": [
           "pipeline_id",
+          "deleted"
+        ],
+        "type": "object"
+      },
+      "DeletePipelineTagResponse": {
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "tag_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag_id",
           "deleted"
         ],
         "type": "object"
@@ -3920,6 +3970,12 @@
             "format": "uuid",
             "type": "string"
           },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineTag"
+            },
+            "type": "array"
+          },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
           }
@@ -3945,6 +4001,7 @@
           "retry_max_delay_secs",
           "retry_backoff_multiplier",
           "destination_namespace_mode",
+          "tags",
           "created_by",
           "created_at"
         ],
@@ -4108,6 +4165,49 @@
           "latest_run_id"
         ],
         "type": "object"
+      },
+      "PipelineTag": {
+        "properties": {
+          "color": {
+            "$ref": "#/components/schemas/PipelineTagColor"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 40,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "color",
+          "created_by",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "PipelineTagColor": {
+        "enum": [
+          "blue",
+          "purple",
+          "emerald",
+          "amber",
+          "rose",
+          "slate"
+        ],
+        "type": "string"
       },
       "PlannedReadMode": {
         "enum": [
@@ -8178,6 +8278,14 @@
             "format": "uuid",
             "type": "string"
           },
+          "tag_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
           }
@@ -8242,6 +8350,20 @@
               "string",
               "null"
             ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdatePipelineTagRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "color": {
+            "$ref": "#/components/schemas/PipelineTagColor"
+          },
+          "name": {
+            "maxLength": 40,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "type": "object"
@@ -14109,6 +14231,363 @@
         ]
       }
     },
+    "/api/pipeline-tags": {
+      "get": {
+        "operationId": "listPipelineTags",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PipelineTag"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List workspace-managed pipeline tags sorted by name (catalog:read)",
+        "tags": [
+          "pipelines"
+        ]
+      },
+      "post": {
+        "operationId": "createPipelineTag",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePipelineTagRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineTag"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a workspace-managed color-coded pipeline tag (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipeline-tags/{id}": {
+      "delete": {
+        "operationId": "deletePipelineTag",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletePipelineTagResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a workspace-managed pipeline tag and remove it from all pipelines (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      },
+      "patch": {
+        "operationId": "updatePipelineTag",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePipelineTagRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineTag"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Rename or recolor a workspace-managed pipeline tag (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
     "/api/pipelines": {
       "get": {
         "operationId": "listPipelines",
@@ -14129,6 +14608,15 @@
             "required": false,
             "schema": {
               "$ref": "#/components/schemas/PipelineScheduleStatus"
+            }
+          },
+          {
+            "description": "Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags)",
+            "in": "query",
+            "name": "tag_ids",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -14205,7 +14693,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List configured pipelines with optional name substring and schedule status filters",
+        "summary": "List configured pipelines with optional name substring, schedule status, and tag filters",
         "tags": [
           "pipelines"
         ]

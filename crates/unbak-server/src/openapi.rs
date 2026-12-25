@@ -1088,12 +1088,62 @@ fn build_paths() -> Value {
         );
     }
     add(
+        "/api/pipeline-tags",
+        json!({
+            "get": op(
+                "listPipelineTags",
+                "pipelines",
+                "List workspace-managed pipeline tags sorted by name (catalog:read)",
+                true,
+                json!([]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("PipelineTag") })
+            ),
+            "post": op(
+                "createPipelineTag",
+                "pipelines",
+                "Create a workspace-managed color-coded pipeline tag (pipelines:manage)",
+                true,
+                json!([]),
+                Some(req_body("CreatePipelineTagRequest")),
+                "201",
+                ref_schema("PipelineTag")
+            )
+        }),
+    );
+    add(
+        "/api/pipeline-tags/{id}",
+        json!({
+            "patch": op(
+                "updatePipelineTag",
+                "pipelines",
+                "Rename or recolor a workspace-managed pipeline tag (pipelines:manage)",
+                true,
+                json!([id_param.clone()]),
+                Some(req_body("UpdatePipelineTagRequest")),
+                "200",
+                ref_schema("PipelineTag")
+            ),
+            "delete": op(
+                "deletePipelineTag",
+                "pipelines",
+                "Delete a workspace-managed pipeline tag and remove it from all pipelines (pipelines:manage)",
+                true,
+                json!([id_param.clone()]),
+                None,
+                "200",
+                ref_schema("DeletePipelineTagResponse")
+            )
+        }),
+    );
+    add(
         "/api/pipelines",
         json!({
             "get": op(
                 "listPipelines",
                 "pipelines",
-                "List configured pipelines with optional name substring and schedule status filters",
+                "List configured pipelines with optional name substring, schedule status, and tag filters",
                 true,
                 json!([
                     {
@@ -1109,6 +1159,13 @@ fn build_paths() -> Value {
                         "required": false,
                         "description": "Optional schedule status filter (active, paused, or manual)",
                         "schema": ref_schema("PipelineScheduleStatus")
+                    },
+                    {
+                        "name": "tag_ids",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags)",
+                        "schema": { "type": "string" }
                     }
                 ]),
                 None,
@@ -1960,6 +2017,14 @@ fn pipeline_mutation_properties() -> Value {
     props.insert(
         "post_job_scripts".to_owned(),
         json!({ "type": "array", "items": ref_schema("PostJobScriptInput") }),
+    );
+    props.insert(
+        "tag_ids".to_owned(),
+        json!({
+            "type": "array",
+            "items": { "type": "string", "format": "uuid" },
+            "maxItems": 10
+        }),
     );
     insert_pipeline_retry_properties(&mut props);
     Value::Object(props)
@@ -4513,6 +4578,10 @@ fn build_schemas() -> Value {
                 "post_job_scripts",
                 json!({ "type": "array", "items": ref_schema("PostJobScript") }),
             ),
+            (
+                "tags",
+                json!({ "type": "array", "items": ref_schema("PipelineTag") }),
+            ),
             ("created_by", json!({ "type": "string", "format": "uuid" })),
             (
                 "created_at",
@@ -4546,6 +4615,61 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PipelineTagColor",
+        json!({
+            "type": "string",
+            "enum": ["blue", "purple", "emerald", "amber", "rose", "slate"]
+        }),
+    );
+    add(
+        "PipelineTag",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "color", "created_by", "created_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+                "color": ref_schema("PipelineTagColor"),
+                "created_by": { "type": "string", "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "CreatePipelineTagRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "color"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+                "color": ref_schema("PipelineTagColor")
+            }
+        }),
+    );
+    add(
+        "UpdatePipelineTagRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 40 },
+                "color": ref_schema("PipelineTagColor")
+            }
+        }),
+    );
+    add(
+        "DeletePipelineTagResponse",
+        json!({
+            "type": "object",
+            "required": ["tag_id", "deleted"],
+            "properties": {
+                "tag_id": { "type": "string", "format": "uuid" },
+                "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "Pipeline",
         json!({
             "type": "object",
@@ -4570,6 +4694,7 @@ fn build_schemas() -> Value {
                 "retry_max_delay_secs",
                 "retry_backoff_multiplier",
                 "destination_namespace_mode",
+                "tags",
                 "created_by",
                 "created_at"
             ],
@@ -4622,6 +4747,14 @@ fn build_schemas() -> Value {
     let mut clone_pipeline_props = serde_json::Map::new();
     insert_pipeline_core_properties(&mut clone_pipeline_props);
     clone_pipeline_props.insert("schedule_enabled".to_owned(), json!({ "type": "boolean" }));
+    clone_pipeline_props.insert(
+        "tag_ids".to_owned(),
+        json!({
+            "type": "array",
+            "items": { "type": "string", "format": "uuid" },
+            "maxItems": 10
+        }),
+    );
     add(
         "ClonePipelineRequest",
         json!({

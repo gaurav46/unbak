@@ -2400,6 +2400,7 @@ describe('PipelinesRunsScreen', () => {
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
         destination_namespace_mode: 'destination_defined',
+        tags: [],
         created_at: '2026-11-19T09:00:00Z',
       },
       {
@@ -2433,6 +2434,7 @@ describe('PipelinesRunsScreen', () => {
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
         destination_namespace_mode: 'destination_defined',
+        tags: [],
         created_at: '2026-11-14T09:00:00Z',
       },
     ];
@@ -7543,6 +7545,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        tags: [],
         created_by: '00000000-0000-4000-8001-000000000002',
         created_at: '2026-11-19T09:00:00Z',
       },
@@ -7645,6 +7648,7 @@ describe('PipelinesRunsScreen', () => {
       retry_initial_delay_secs: 10,
       retry_max_delay_secs: 300,
       retry_backoff_multiplier: 2,
+      tags: [],
       created_by: '00000000-0000-4000-8001-000000000002',
       created_at: '2026-11-19T09:00:00Z',
     };
@@ -7859,6 +7863,7 @@ describe('PipelinesRunsScreen', () => {
       retry_initial_delay_secs: 10,
       retry_max_delay_secs: 300,
       retry_backoff_multiplier: 2,
+      tags: [],
       created_by: '00000000-0000-4000-8001-000000000002',
       created_at: '2026-11-19T09:00:00Z',
     };
@@ -8783,6 +8788,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        tags: [],
         created_by: '00000000-0000-4000-8001-000000000002',
         created_at: '2026-11-18T09:00:00Z',
       },
@@ -8822,6 +8828,7 @@ describe('PipelinesRunsScreen', () => {
         retry_initial_delay_secs: 10,
         retry_max_delay_secs: 300,
         retry_backoff_multiplier: 2,
+        tags: [],
         created_by: '00000000-0000-4000-8001-000000000002',
         created_at: '2026-11-19T09:00:00Z',
       },
