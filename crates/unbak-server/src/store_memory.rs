@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDequ
 use std::hash::{Hash, Hasher};
 use std::ops::Bound;
 use std::path::PathBuf;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::Duration;
@@ -6037,9 +6038,13 @@ pub struct InMemoryStore {
     audit_verify_semaphore: Arc<Semaphore>,
     audit_verify_timeout: Duration,
     argon2_limiter: Argon2Limiter,
+    #[cfg(any(test, feature = "test-support"))]
     pqc_verify_count: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-support"))]
     token_auth_count: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-support"))]
     token_last_used_write_count: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-support"))]
     inner_read_lock_count: Arc<AtomicUsize>,
     allowed_backup_dir: Option<PathBuf>,
     notification_deliveries: Arc<StdMutex<VecDeque<NotificationDelivery>>>,
@@ -6171,9 +6176,13 @@ impl InMemoryStore {
             audit_verify_semaphore: Arc::new(Semaphore::new(max_concurrent)),
             audit_verify_timeout: timeout,
             argon2_limiter,
+            #[cfg(any(test, feature = "test-support"))]
             pqc_verify_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
             token_auth_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
             token_last_used_write_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
             inner_read_lock_count: Arc::new(AtomicUsize::new(0)),
             allowed_backup_dir: None,
             notification_deliveries: Arc::new(StdMutex::new(VecDeque::new())),
@@ -6388,6 +6397,7 @@ impl InMemoryStore {
     }
 
     /// Override the TTL for single-use PQC credential challenges (defaults to 60 seconds).
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_pqc_challenge_ttl(self, ttl: SignedDuration) -> Self {
         if let Ok(mut replay) = self.pqc_replay.lock() {
@@ -6398,18 +6408,21 @@ impl InMemoryStore {
 
     /// Return the number of times [`MetadataStore::verify_pqc_token`] has been invoked on this
     /// store instance (shared across clones).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pqc_verify_count(&self) -> usize {
         self.pqc_verify_count.load(Ordering::Relaxed)
     }
 
     /// Return the number of times [`MetadataStore::authenticate_token`] has been invoked on this
     /// store instance (shared across clones).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn token_auth_count(&self) -> usize {
         self.token_auth_count.load(Ordering::Relaxed)
     }
 
     /// Return the number of throttled `last_used_at` writes persisted for personal API tokens on
     /// this store instance (shared across clones).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn token_last_used_write_count(&self) -> usize {
         self.token_last_used_write_count.load(Ordering::Relaxed)
     }
@@ -6910,6 +6923,7 @@ impl InMemoryStore {
     }
 
     fn read(&self) -> Result<RwLockReadGuard<'_, StoreInner>> {
+        #[cfg(any(test, feature = "test-support"))]
         self.inner_read_lock_count.fetch_add(1, Ordering::Relaxed);
         self.inner
             .read()
@@ -7754,6 +7768,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken> {
+        #[cfg(any(test, feature = "test-support"))]
         self.token_auth_count.fetch_add(1, Ordering::Relaxed);
         let now = Timestamp::now();
         let key = TokenHashKey(*token_hash);
@@ -7809,6 +7824,7 @@ impl MetadataStore for InMemoryStore {
             };
             if still_stale {
                 rec.last_used_at = Some(now);
+                #[cfg(any(test, feature = "test-support"))]
                 self.token_last_used_write_count
                     .fetch_add(1, Ordering::Relaxed);
             }
@@ -7819,6 +7835,7 @@ impl MetadataStore for InMemoryStore {
             && now.as_second() - tok.last_seen_at.as_second() >= SESSION_LAST_SEEN_THROTTLE_SECS
         {
             tok.last_seen_at = now;
+            #[cfg(any(test, feature = "test-support"))]
             self.token_last_used_write_count
                 .fetch_add(1, Ordering::Relaxed);
         }
@@ -16778,6 +16795,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid> {
+        #[cfg(any(test, feature = "test-support"))]
         self.pqc_verify_count.fetch_add(1, Ordering::Relaxed);
         let keys = {
             let pqc = self.pqc_read()?;
