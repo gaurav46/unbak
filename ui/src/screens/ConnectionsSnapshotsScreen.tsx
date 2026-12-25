@@ -263,6 +263,13 @@ export function ConnectionsSnapshotsScreen({
     removeSampleDialogOpen &&
     canReadCatalog &&
     (removalPoliciesQuery.isLoading || pipelinesQuery.isLoading);
+  const sampleDependentsErrorObject =
+    removeSampleDialogOpen && canReadCatalog
+      ? (removalPoliciesQuery.error ?? pipelinesQuery.error)
+      : null;
+  const sampleDependentsError = sampleDependentsErrorObject
+    ? errorMessage(sampleDependentsErrorObject)
+    : null;
   const hasSampleDependents =
     dependentSamplePolicies.length > 0 || dependentSamplePipelines.length > 0;
   const canCascadeDeleteSample = canAuthorPolicies && canManagePipelines;
@@ -320,7 +327,12 @@ export function ConnectionsSnapshotsScreen({
     setRemoveSampleDialogOpen(true);
   };
 
+  const handleRetrySampleDependents = () => {
+    void Promise.all([removalPoliciesQuery.refetch(), pipelinesQuery.refetch()]);
+  };
+
   const handleConfirmRemoveSampleDataset = (forceCascade = false) => {
+    if (loadingSampleDependents) return;
     const shouldCascade =
       forceCascade || hasSampleDependents || removeSampleError.kind === 'cascade-conflict';
     if (shouldCascade && !canCascadeDeleteSample) {
@@ -1317,6 +1329,8 @@ export function ConnectionsSnapshotsScreen({
         }))}
         dependentPipelineNames={dependentSamplePipelines.map((pipeline) => pipeline.name)}
         loadingDependents={loadingSampleDependents}
+        dependentsError={sampleDependentsError}
+        onRetryDependents={handleRetrySampleDependents}
         canCascadeDelete={canCascadeDeleteSample}
         missingCascadePermissionsLabel={missingCascadePermissionsLabel}
         deleting={deleteSampleDataset.isPending}

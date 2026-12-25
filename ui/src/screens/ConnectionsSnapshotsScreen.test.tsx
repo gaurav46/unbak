@@ -6282,4 +6282,123 @@ describe('ConnectionsSnapshotsScreen', () => {
       window.history.replaceState(null, '', '/');
     }
   });
+
+  it('shows inline warning and retries failed sample dependency checks before cascade removal', async () => {
+    const user = userEvent.setup();
+    const sampleConnId = '5a000000-0000-4000-8000-000000000021';
+    const sampleSinkId = '5a000000-0000-4000-8000-000000000022';
+    const sampleSnapId = '5a000000-0000-4000-8000-000000000023';
+    const sampleConnection = {
+      id: sampleConnId,
+      name: 'sample-clinical-bak',
+      kind: 'mssql-bak',
+      config: { path: '/synthetic/ClinicalDW_full_20261201.bak' },
+      secret_id: null,
+      created_at: '2026-12-01T00:00:00Z',
+      latest_snapshot_id: sampleSnapId,
+      is_sample: true,
+    };
+    const sampleSink = {
+      id: sampleSinkId,
+      name: 'sample-clickhouse-sandbox',
+      kind: 'clickhouse',
+      object_store_url: null,
+      config: { endpoint: 'http://clickhouse.synthetic.example:8123' },
+      secret_id: null,
+      created_at: '2026-12-01T00:00:00Z',
+      is_sample: true,
+    };
+    const sampleSnapshot = {
+      id: sampleSnapId,
+      connection_id: sampleConnId,
+      snapshot_key: 'ClinicalDW_full_20261201.bak',
+      database_name: 'ClinicalDW',
+      discovered_at: '2026-12-01T00:00:00Z',
+      is_sample: true,
+    };
+    const archivedSamplePolicy = {
+      id: 'pol-sample-archived-retry',
+      name: 'clinical-pii-masking',
+      description: 'Archived sample masking policy',
+      connection_id: sampleConnId,
+      sink_id: sampleSinkId,
+      environment: 'lower-env',
+      target_mode: 'lake',
+      created_by: 'u-admin',
+      created_at: '2026-12-01T00:00:00Z',
+      archived_at: '2026-12-02T00:00:00Z',
+      archived_by: 'u-admin',
+    };
+
+    let resolveFirstPolicies!: () => void;
+    const firstPoliciesGate = new Promise<void>((resolve) => {
+      resolveFirstPolicies = resolve;
+    });
+    let failArchivedPolicies = true;
+
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: true,
+          has_snapshots: true,
+          has_approver: true,
+        }),
+      ),
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: sampleConnection,
+            snapshots: [sampleSnapshot],
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([sampleConnection])),
+      http.get(`${API_BASE}/connections/${sampleConnId}/snapshots`, () =>
+        HttpResponse.json([sampleSnapshot]),
+      ),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([sampleSink])),
+      http.get(`${API_BASE}/policies`, async ({ request }) => {
+        const includeArchived = new URL(request.url).searchParams.get('include_archived');
+        if (includeArchived !== 'true') {
+          return HttpResponse.json([]);
+        }
+        if (failArchivedPolicies) {
+          await firstPoliciesGate;
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'policy catalog temporarily offline' } },
+            { status: 400 },
+          );
+        }
+        return HttpResponse.json([archivedSamplePolicy]);
+      }),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const sampleBar = await screen.findByTestId('sample-dataset-bar');
+    await user.click(within(sampleBar).getByRole('button', { name: /remove sample data/i }));
+
+    const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
+    expect(dialog).toHaveTextContent(/checking dependent policies and pipelines/i);
+    expect(within(dialog).getByRole('button', { name: /remove sample data/i })).toBeDisabled();
+
+    resolveFirstPolicies();
+    const errorNote = await within(dialog).findByTestId('remove-sample-dependents-error');
+    expect(errorNote).toHaveTextContent(/could not check dependent policies or pipelines/i);
+    expect(errorNote).toHaveTextContent(/policy catalog temporarily offline/i);
+
+    failArchivedPolicies = false;
+    await user.click(within(errorNote).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(
+        within(dialog).queryByTestId('remove-sample-dependents-error'),
+      ).not.toBeInTheDocument();
+    });
+    expect(dialog).toHaveTextContent('clinical-pii-masking');
+    expect(dialog).toHaveTextContent('Archived Policy');
+    expect(
+      within(dialog).getByRole('button', { name: /remove sample data & dependents/i }),
+    ).toBeEnabled();
+  });
 });

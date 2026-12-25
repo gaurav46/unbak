@@ -17,6 +17,8 @@ export interface RemoveSampleDatasetDialogProps {
   dependentPolicies: readonly DependentPolicySummary[];
   dependentPipelineNames: readonly string[];
   loadingDependents?: boolean;
+  dependentsError?: string | null;
+  onRetryDependents?: () => void;
   canCascadeDelete: boolean;
   missingCascadePermissionsLabel?: string | null;
   deleting: boolean;
@@ -60,6 +62,8 @@ export function RemoveSampleDatasetDialog({
   dependentPolicies,
   dependentPipelineNames,
   loadingDependents = false,
+  dependentsError = null,
+  onRetryDependents,
   canCascadeDelete,
   missingCascadePermissionsLabel = null,
   deleting,
@@ -185,6 +189,28 @@ export function RemoveSampleDatasetDialog({
       <p className="mt-3 text-xs text-slate-500">
         User-owned connections, sinks, policies, and pipelines will not be affected.
       </p>
+
+      {!loadingDependents && dependentsError && !conflictRequiresCascade && (
+        <div
+          role="note"
+          data-testid="remove-sample-dependents-error"
+          className="mt-3 flex items-start justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+        >
+          <div className="min-w-0">
+            <p className="font-semibold">Could not check dependent policies or pipelines.</p>
+            <p className="mt-0.5">{dependentsError}</p>
+          </div>
+          {onRetryDependents && (
+            <OutlinedButton
+              disabled={deleting}
+              onClick={onRetryDependents}
+              className="shrink-0 rounded-full px-3 py-1 text-xs font-medium"
+            >
+              Retry
+            </OutlinedButton>
+          )}
+        </div>
+      )}
 
       {conflictRequiresCascade && (
         <div
