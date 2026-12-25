@@ -4,7 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { getRunPollIntervalMs, setRunPollIntervalMs } from '../api/hooks';
-import type { PipelineSyncSummaryResponse } from '../api/types';
+import type { PipelineSyncSummaryResponse, PipelineTimelineResponse } from '../api/types';
 import { server } from '../mocks/server';
 import { PipelineSyncStatusPanel } from './PipelineSyncStatusPanel';
 
@@ -290,6 +290,191 @@ describe('PipelineSyncStatusPanel', () => {
       expect(refreshBtn).not.toBeDisabled();
     });
     expect(fetchCount).toBe(settledCount + 1);
+  });
+
+  it('defaults to Sync Status, lazily loads Timeline on tab switch, filters by category and timeframe, paginates, and deep-links View run', async () => {
+    const timelineRequests: {
+      event_types: string | null;
+      from: string | null;
+      limit: string | null;
+      offset: string | null;
+    }[] = [];
+
+    const mockItems: PipelineTimelineResponse['items'] = [
+      {
+        id: 'audit:10',
+        category: 'auto_pause',
+        action: 'pipeline.schedule.auto_disabled',
+        occurred_at: '2026-12-24T14:18:00Z',
+        actor_display: 'System',
+        actor_role: 'system:scheduler',
+        summary: 'Schedule auto-paused after 3 consecutive failures',
+        run_id: null,
+        schema_change_id: null,
+        metadata: { consecutive_failures: 3 },
+      },
+      {
+        id: `run:${RUN_ID}`,
+        category: 'run',
+        action: 'run.failed',
+        occurred_at: '2026-12-24T14:17:00Z',
+        actor_display: 'riley.operator',
+        actor_role: 'operator',
+        summary: 'Run run-000000 failed (2 of 4 tables committed)',
+        run_id: RUN_ID,
+        schema_change_id: null,
+        metadata: { status: 'failed' },
+      },
+      {
+        id: 'schema:1',
+        category: 'schema_change',
+        action: 'schema_change.detected',
+        occurred_at: '2026-12-24T14:02:00Z',
+        actor_display: 'System',
+        actor_role: 'system:discovery',
+        summary: 'Breaking schema change detected on dbo.Patients (column_removed)',
+        run_id: null,
+        schema_change_id: '00000000-0000-4000-8090-000000000001',
+        metadata: { severity: 'breaking' },
+      },
+      {
+        id: 'audit:5',
+        category: 'config_schedule',
+        action: 'pipeline.schedule.updated',
+        occurred_at: '2026-12-23T18:45:00Z',
+        actor_display: 'riley.operator',
+        actor_role: 'operator',
+        summary: 'Schedule updated to 0 */6 * * * (UTC)',
+        run_id: null,
+        schema_change_id: null,
+        metadata: {},
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/timeline`, ({ request }) => {
+        const url = new URL(request.url);
+        const eventTypes = url.searchParams.get('event_types');
+        const from = url.searchParams.get('from');
+        const limit = url.searchParams.get('limit');
+        const offset = url.searchParams.get('offset');
+        timelineRequests.push({ event_types: eventTypes, from, limit, offset });
+
+        const filtered = eventTypes
+          ? mockItems.filter((item) => eventTypes.split(',').includes(item.category))
+          : mockItems;
+        const offsetNum = Number(offset ?? '0');
+        const total = eventTypes ? filtered.length : 30;
+        const pageItems = offsetNum === 0 ? filtered : [mockItems[3]!];
+
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          items: pageItems,
+          total,
+          limit: Number(limit ?? '25'),
+          offset: offsetNum,
+          has_more: offsetNum + pageItems.length < total,
+        } satisfies PipelineTimelineResponse);
+      }),
+    );
+
+    const onSelectRun = vi.fn();
+    renderPanel(onSelectRun);
+
+    // Sync Status is selected by default and Timeline API has NOT been called yet.
+    const syncTab = await screen.findByTestId(`pipeline-sync-tab-${PIPELINE_ID}`);
+    const timelineTab = screen.getByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`);
+    expect(syncTab).toHaveAttribute('aria-selected', 'true');
+    expect(timelineTab).toHaveAttribute('aria-selected', 'false');
+    expect(timelineRequests).toHaveLength(0);
+
+    // Switching to Timeline lazily fetches `/timeline` with default Last 7d timeframe (`from` set).
+    fireEvent.click(timelineTab);
+    expect(
+      await screen.findByText('Schedule auto-paused after 3 consecutive failures'),
+    ).toBeInTheDocument();
+    expect(screen.getByText('Run run-000000 failed (2 of 4 tables committed)')).toBeInTheDocument();
+    expect(screen.getByText('Showing 1–4 of 30 events')).toBeInTheDocument();
+    expect(timelineRequests).toHaveLength(1);
+    expect(timelineRequests[0]!.event_types).toBeNull();
+    expect(timelineRequests[0]!.from).not.toBeNull();
+    expect(timelineRequests[0]!.offset).toBe('0');
+
+    // Clicking "View run" deep-links to the run details drawer via onSelectRun.
+    fireEvent.click(screen.getByTestId(`timeline-view-run-run:${RUN_ID}`));
+    expect(onSelectRun).toHaveBeenCalledWith(RUN_ID);
+
+    // Pagination Next advances offset to 25, then Previous returns to 0.
+    const nextBtn = screen.getByTestId(`pipeline-timeline-next-${PIPELINE_ID}`);
+    const prevBtn = screen.getByTestId(`pipeline-timeline-prev-${PIPELINE_ID}`);
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).not.toBeDisabled();
+
+    fireEvent.click(nextBtn);
+    await waitFor(() => {
+      expect(timelineRequests.at(-1)?.offset).toBe('25');
+    });
+    expect(prevBtn).not.toBeDisabled();
+
+    // Filtering by category passes event_types and resets offset to 0.
+    fireEvent.click(screen.getByTestId(`pipeline-timeline-filter-auto_pause-${PIPELINE_ID}`));
+    await waitFor(() => {
+      expect(timelineRequests.at(-1)?.event_types).toBe('auto_pause');
+      expect(timelineRequests.at(-1)?.offset).toBe('0');
+    });
+    expect(
+      screen.getByText('Schedule auto-paused after 3 consecutive failures'),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByText('Run run-000000 failed (2 of 4 tables committed)'),
+    ).not.toBeInTheDocument();
+
+    // Changing timeframe to All time clears `from`.
+    fireEvent.change(screen.getByTestId(`pipeline-timeline-timeframe-${PIPELINE_ID}`), {
+      target: { value: 'all' },
+    });
+    await waitFor(() => {
+      expect(timelineRequests.at(-1)?.from).toBeNull();
+      expect(timelineRequests.at(-1)?.offset).toBe('0');
+    });
+  });
+
+  it('renders Timeline error and empty states with recovery actions', async () => {
+    let shouldFail = true;
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(PARTIAL_SYNC_SUMMARY),
+      ),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/timeline`, () => {
+        if (shouldFail) {
+          return HttpResponse.json({ error: 'timeline_unavailable' }, { status: 500 });
+        }
+        return HttpResponse.json({
+          pipeline_id: PIPELINE_ID,
+          items: [],
+          total: 0,
+          limit: 25,
+          offset: 0,
+          has_more: false,
+        } satisfies PipelineTimelineResponse);
+      }),
+    );
+
+    renderPanel();
+    fireEvent.click(await screen.findByTestId(`pipeline-timeline-tab-${PIPELINE_ID}`));
+
+    const errorBanner = await screen.findByTestId(`pipeline-timeline-error-${PIPELINE_ID}`);
+    expect(errorBanner).toBeInTheDocument();
+
+    shouldFail = false;
+    fireEvent.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+
+    const emptyState = await screen.findByTestId(`pipeline-timeline-empty-${PIPELINE_ID}`);
+    expect(within(emptyState).getByText('No matching timeline events')).toBeInTheDocument();
+    expect(within(emptyState).getByRole('button', { name: 'Show all events' })).toBeInTheDocument();
   });
 
   it('renders per-table Clear button when onClearTable is provided and disables with role tooltip when unauthorized', async () => {

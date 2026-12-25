@@ -5217,6 +5217,93 @@ pub struct PipelineSyncSummaryResponse {
     pub tables: Vec<PipelineTableFreshness>,
 }
 
+/// High-level event category for entries returned by `GET /api/pipelines/{id}/timeline`.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum PipelineTimelineCategory {
+    /// Pipeline execution run lifecycle events.
+    Run,
+    /// Pipeline configuration, schedule, and post-job script updates.
+    ConfigSchedule,
+    /// Automatic schedule pause events triggered by consecutive failure thresholds.
+    AutoPause,
+    /// Policy-scoped schema drift detections and draft policy applications.
+    SchemaChange,
+}
+
+impl PipelineTimelineCategory {
+    /// Canonical lowercase snake_case wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::ConfigSchedule => "config_schedule",
+            Self::AutoPause => "auto_pause",
+            Self::SchemaChange => "schema_change",
+        }
+    }
+
+    /// Parse a category token from a query parameter.
+    #[must_use]
+    pub fn parse_query_token(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "run" => Some(Self::Run),
+            "config_schedule" => Some(Self::ConfigSchedule),
+            "auto_pause" => Some(Self::AutoPause),
+            "schema_change" => Some(Self::SchemaChange),
+            _ => None,
+        }
+    }
+}
+
+/// Sanitized, pipeline-scoped timeline entry returned by `GET /api/pipelines/{id}/timeline`.
+///
+/// Omits raw audit hash-chain fields (`prev_hash`, `entry_hash`, `pqc_signature_b64`) and any
+/// internal secrets or raw data samples.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineTimelineItem {
+    /// Stable deterministic entry identifier (for example `audit:<uuid>`, `run:<uuid>`, or `schema_change:<uuid>`).
+    pub id: String,
+    /// UTC timestamp when the event occurred.
+    pub occurred_at: Timestamp,
+    /// Normalized timeline category.
+    pub category: PipelineTimelineCategory,
+    /// Specific action identifier (for example `run.commit`, `pipeline.schedule.update`, `pipeline.schedule.auto_disabled`, `schema_change.detected`).
+    pub action: String,
+    /// Human-readable, metadata-only summary of the event.
+    pub summary: String,
+    /// Actor display label (username or `"System"`).
+    pub actor_display: String,
+    /// Optional primary actor role label (for example `"operator"`, `"admin"`, `"system:scheduler"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_role: Option<String>,
+    /// Associated run UUID when this entry relates to a pipeline run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<Uuid>,
+    /// Associated schema change UUID when this entry relates to a schema change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_change_id: Option<Uuid>,
+    /// Safe, sanitized summary metadata for UI rendering.
+    pub metadata: serde_json::Value,
+}
+
+/// Paginated response returned by `GET /api/pipelines/{id}/timeline`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineTimelineResponse {
+    /// Owning pipeline UUID.
+    pub pipeline_id: Uuid,
+    /// Matching timeline entries for the requested page, ordered newest first (`occurred_at DESC, id DESC`).
+    pub items: Vec<PipelineTimelineItem>,
+    /// Total number of matching timeline entries prior to pagination.
+    pub total: u64,
+    /// Effective page size limit applied to this response (`1..=100`).
+    pub limit: u64,
+    /// Zero-based starting offset applied to this response.
+    pub offset: u64,
+    /// Whether additional matching entries exist beyond `offset + items.len()`.
+    pub has_more: bool,
+}
+
 /// Request body for `POST /api/pipelines/{id}/runs`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StartRunRequest {

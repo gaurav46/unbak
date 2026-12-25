@@ -76,6 +76,9 @@ import type {
   PipelineTableFreshness,
   PipelineTag,
   PipelineTagColor,
+  PipelineTimelineCategory,
+  PipelineTimelineItem,
+  PipelineTimelineResponse,
   PolicyColumnRule,
   TableSyncStatus,
   PolicyDefinition,
@@ -9402,6 +9405,369 @@ export const handlers: HttpHandler[] = [
       limit: effectiveLimit,
       runs: runPoints,
       tables,
+    };
+    return response;
+  }),
+  route('get', '/pipelines/{id}/timeline', ({ params, url, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const pipeline = state.pipelines.find((p) => p.id === params.id);
+    if (!pipeline) {
+      throw notFound('pipeline', params.id ?? '');
+    }
+
+    const validCategories = new Set<PipelineTimelineCategory>([
+      'run',
+      'config_schedule',
+      'auto_pause',
+      'schema_change',
+    ]);
+    const rawEventTypes = url.searchParams.get('event_types');
+    let allowedCategories: Set<PipelineTimelineCategory> | null = null;
+    if (rawEventTypes && rawEventTypes.trim() !== '') {
+      allowedCategories = new Set<PipelineTimelineCategory>();
+      for (const token of rawEventTypes.split(',')) {
+        const normalized = token.trim().toLowerCase() as PipelineTimelineCategory;
+        if (!normalized) continue;
+        if (!validCategories.has(normalized)) {
+          throw validation(`unsupported timeline event_type '${token.trim()}'`);
+        }
+        allowedCategories.add(normalized);
+      }
+      if (allowedCategories.size === 0) {
+        allowedCategories = null;
+      }
+    }
+
+    const fromParam = url.searchParams.get('from');
+    const toParam = url.searchParams.get('to');
+    const fromMs = fromParam ? Date.parse(fromParam) : null;
+    const toMs = toParam ? Date.parse(toParam) : null;
+    if (fromMs !== null && Number.isNaN(fromMs)) {
+      throw validation('invalid from timestamp');
+    }
+    if (toMs !== null && Number.isNaN(toMs)) {
+      throw validation('invalid to timestamp');
+    }
+    if (fromMs !== null && toMs !== null && fromMs > toMs) {
+      throw validation('from must be less than or equal to to');
+    }
+
+    const rawLimit = url.searchParams.get('limit');
+    const parsedLimit = rawLimit && rawLimit.trim() !== '' ? Number(rawLimit) : 25;
+    const effectiveLimit = Math.min(
+      100,
+      Math.max(1, Number.isFinite(parsedLimit) ? Math.floor(parsedLimit) : 25),
+    );
+    const rawOffset = url.searchParams.get('offset');
+    const parsedOffset = rawOffset && rawOffset.trim() !== '' ? Number(rawOffset) : 0;
+    const offset = Math.max(0, Number.isFinite(parsedOffset) ? Math.floor(parsedOffset) : 0);
+
+    const wantCategory = (cat: PipelineTimelineCategory) =>
+      allowedCategories === null || allowedCategories.has(cat);
+
+    const userById = new Map(state.users.map((u) => [u.id, u.username]));
+    const pipelineRuns = state.runs.filter((r) => r.pipeline_id === pipeline.id);
+    const runById = new Map(pipelineRuns.map((r) => [r.id, r]));
+    const items: PipelineTimelineItem[] = [];
+
+    // 1. Policy-scoped schema changes on the pipeline connection.
+    if (wantCategory('schema_change')) {
+      const pv = state.policyVersions.find(
+        (v) => v.policy_id === pipeline.policy_id && v.version === pipeline.policy_version,
+      );
+      const policyTableSet = new Set(
+        (pv?.definition.tables ?? []).map((t) => `${t.schema_name}\u0000${t.table_name}`),
+      );
+      for (const change of state.schemaChanges) {
+        if (change.connection_id !== pipeline.connection_id) continue;
+        const inPolicy =
+          change.affected_policy_ids.includes(pipeline.policy_id) ||
+          policyTableSet.has(`${change.schema_name}\u0000${change.table_name}`);
+        if (!inPolicy) continue;
+        const prefix =
+          change.severity === 'breaking'
+            ? 'Breaking schema change detected on'
+            : 'Schema change detected on';
+        const summary = change.details.trim()
+          ? `${prefix} ${change.schema_name}.${change.table_name} (${change.details})`
+          : `${prefix} ${change.schema_name}.${change.table_name}`;
+        items.push({
+          id: `schema_change:${change.id}`,
+          occurred_at: change.detected_at,
+          category: 'schema_change',
+          action: 'schema_change.detected',
+          summary,
+          actor_display: 'System',
+          actor_role: 'system',
+          schema_change_id: change.id,
+          metadata: {
+            schema_name: change.schema_name,
+            table_name: change.table_name,
+            column_name: change.column_name,
+            change_kind: change.change_kind,
+            severity: change.severity,
+            status: change.status,
+          },
+        });
+      }
+    }
+
+    // 2. Pipeline-scoped audit events.
+    const runsWithAudit = new Set<string>();
+    const runStartActor = new Map<string, { display: string; role: string | null }>();
+    for (const entry of state.auditEntries) {
+      const actorDisplay = entry.actor_id ? (userById.get(entry.actor_id) ?? 'System') : 'System';
+      const actorRole = entry.actor_role && entry.actor_role.trim() ? entry.actor_role : null;
+      const meta = (entry.metadata ?? {}) as Record<string, unknown>;
+
+      if (
+        entry.action === 'run.start' ||
+        entry.action === 'run.commit' ||
+        entry.action === 'run.commit_rejected' ||
+        entry.action === 'run.abort' ||
+        entry.action === 'run.retry_failed'
+      ) {
+        if (entry.resource_kind !== 'run') continue;
+        const matches = runById.has(entry.resource_id) || meta.pipeline_id === pipeline.id;
+        if (!matches) continue;
+        runsWithAudit.add(entry.resource_id);
+        if (entry.action === 'run.start') {
+          runStartActor.set(entry.resource_id, { display: actorDisplay, role: actorRole });
+        }
+        if (!wantCategory('run')) continue;
+        const shortId = `run-${entry.resource_id.slice(0, 6)}`;
+        const runObj = runById.get(entry.resource_id);
+        let summary = `Run ${shortId} ${entry.action.replace('run.', '')}`;
+        if (entry.action === 'run.start') {
+          const partCount = typeof meta.partition_count === 'number' ? meta.partition_count : null;
+          summary =
+            partCount !== null
+              ? `Run ${shortId} started (${partCount} partitions)`
+              : `Run ${shortId} started`;
+        } else if (entry.action === 'run.commit') {
+          const rowsOut =
+            typeof meta.rows_out === 'number' ? meta.rows_out : (runObj?.rows_out ?? 0);
+          summary = `Run ${shortId} committed (${rowsOut.toLocaleString()} rows)`;
+        } else if (entry.action === 'run.abort') {
+          summary =
+            typeof meta.reason === 'string' && meta.reason.trim()
+              ? `Run ${shortId} aborted (${meta.reason})`
+              : `Run ${shortId} aborted`;
+        } else if (entry.action === 'run.commit_rejected') {
+          const reason = typeof meta.reason === 'string' ? meta.reason : 'compliance gate rejected';
+          summary = `Run ${shortId} commit rejected (${reason})`;
+        } else if (entry.action === 'run.retry_failed') {
+          const requeued =
+            typeof meta.requeued_pending_count === 'number' ? meta.requeued_pending_count : 0;
+          summary = `Run ${shortId} retried failed partitions (${requeued} requeued)`;
+        }
+        items.push({
+          id: `audit:${entry.id}`,
+          occurred_at: entry.occurred_at,
+          category: 'run',
+          action: entry.action,
+          summary,
+          actor_display: actorDisplay,
+          actor_role: actorRole,
+          run_id: entry.resource_id,
+          metadata: {},
+        });
+      } else if (
+        entry.action === 'pipeline.create' ||
+        entry.action === 'pipeline.clone' ||
+        entry.action === 'pipeline.update' ||
+        entry.action === 'pipeline.schedule.update' ||
+        entry.action === 'pipeline.schedule.deferred' ||
+        entry.action === 'pipeline.schedule.skipped' ||
+        entry.action.startsWith('pipeline.post_job_script.')
+      ) {
+        if (!wantCategory('config_schedule')) continue;
+        const matches =
+          (entry.resource_kind === 'pipeline' && entry.resource_id === pipeline.id) ||
+          meta.pipeline_id === pipeline.id;
+        if (!matches) continue;
+        let summary = `Pipeline event: ${entry.action}`;
+        if (entry.action === 'pipeline.create') {
+          summary = `Pipeline ${pipeline.name} created`;
+        } else if (entry.action === 'pipeline.clone') {
+          summary = `Pipeline ${pipeline.name} cloned`;
+        } else if (entry.action === 'pipeline.update') {
+          summary = `Pipeline configuration updated for ${pipeline.name}`;
+        } else if (entry.action === 'pipeline.schedule.update') {
+          const cron = typeof meta.schedule_cron === 'string' ? meta.schedule_cron : null;
+          const tz = typeof meta.schedule_timezone === 'string' ? meta.schedule_timezone : 'UTC';
+          summary = cron ? `Schedule updated to ${cron} (${tz})` : 'Schedule updated';
+        } else if (entry.action === 'pipeline.schedule.skipped') {
+          summary = `Scheduled run skipped (${typeof meta.reason === 'string' ? meta.reason : 'schedule gate'})`;
+        } else if (entry.action === 'pipeline.schedule.deferred') {
+          summary = `Scheduled run deferred (${typeof meta.reason === 'string' ? meta.reason : 'freshness discovery'})`;
+        }
+        items.push({
+          id: `audit:${entry.id}`,
+          occurred_at: entry.occurred_at,
+          category: 'config_schedule',
+          action: entry.action,
+          summary,
+          actor_display: actorDisplay,
+          actor_role: actorRole,
+          metadata: {},
+        });
+      } else if (entry.action === 'pipeline.schedule.bulk_update') {
+        if (!wantCategory('config_schedule')) continue;
+        const updatedIds = Array.isArray(meta.updated_ids) ? meta.updated_ids : [];
+        if (!updatedIds.includes(pipeline.id)) continue;
+        items.push({
+          id: `audit:${entry.id}`,
+          occurred_at: entry.occurred_at,
+          category: 'config_schedule',
+          action: entry.action,
+          summary:
+            meta.schedule_enabled === false
+              ? 'Schedule paused via bulk schedule update'
+              : 'Schedule resumed via bulk schedule update',
+          actor_display: actorDisplay,
+          actor_role: actorRole,
+          metadata: {},
+        });
+      } else if (entry.action === 'pipeline.schedule.auto_disabled') {
+        if (!wantCategory('auto_pause')) continue;
+        if (entry.resource_kind !== 'pipeline' || entry.resource_id !== pipeline.id) continue;
+        const reason =
+          typeof meta.reason === 'string' && meta.reason.trim()
+            ? meta.reason
+            : 'Schedule auto-paused after consecutive failures';
+        items.push({
+          id: `audit:${entry.id}`,
+          occurred_at: entry.occurred_at,
+          category: 'auto_pause',
+          action: entry.action,
+          summary: reason,
+          actor_display: actorDisplay,
+          actor_role: actorRole,
+          run_id: typeof meta.run_id === 'string' ? meta.run_id : null,
+          metadata: {},
+        });
+      } else if (entry.action === 'schema_change.apply_to_draft') {
+        if (!wantCategory('schema_change')) continue;
+        if (meta.policy_id !== pipeline.policy_id) continue;
+        const version = typeof meta.version === 'number' ? meta.version : null;
+        const ids = Array.isArray(meta.schema_change_ids) ? meta.schema_change_ids : [];
+        items.push({
+          id: `audit:${entry.id}`,
+          occurred_at: entry.occurred_at,
+          category: 'schema_change',
+          action: entry.action,
+          summary: version
+            ? `Applied ${ids.length} schema change${ids.length === 1 ? '' : 's'} to policy draft v${version}`
+            : `Applied ${ids.length} schema change${ids.length === 1 ? '' : 's'} to policy draft`,
+          actor_display: actorDisplay,
+          actor_role: actorRole,
+          schema_change_id: typeof ids[0] === 'string' ? ids[0] : null,
+          metadata: {},
+        });
+      }
+    }
+
+    // 3. Synthesize auto-pause event if pipeline is currently auto-paused and no audit entry exists.
+    if (
+      wantCategory('auto_pause') &&
+      pipeline.auto_disabled_at &&
+      !items.some((i) => i.action === 'pipeline.schedule.auto_disabled')
+    ) {
+      items.push({
+        id: `auto-pause:${pipeline.id}`,
+        occurred_at: pipeline.auto_disabled_at,
+        category: 'auto_pause',
+        action: 'pipeline.schedule.auto_disabled',
+        summary:
+          pipeline.auto_disable_reason ??
+          `Schedule auto-paused after ${pipeline.consecutive_failures ?? 0} consecutive failures`,
+        actor_display: 'System',
+        actor_role: 'system:scheduler',
+        metadata: {},
+      });
+    }
+
+    // 4. Synthesize run events for failed runs or runs without audit entries.
+    if (wantCategory('run')) {
+      for (const run of pipelineRuns) {
+        const shortId = `run-${run.id.slice(0, 6)}`;
+        const actor = runStartActor.get(run.id) ?? { display: 'System', role: 'system' };
+        if (run.status === 'failed') {
+          const failedPart = (run.partitions ?? []).find((p) => p.status === 'failed');
+          const errSuffix = failedPart?.error_kind ? `, ${failedPart.error_kind}` : '';
+          const distinctTables = new Set(
+            (run.partitions ?? []).map((p) => `${p.table_schema}.${p.table_name}`),
+          );
+          const completedTables = new Set(
+            (run.partitions ?? [])
+              .filter((p) => p.status === 'completed')
+              .map((p) => `${p.table_schema}.${p.table_name}`),
+          );
+          const summary =
+            distinctTables.size > 0
+              ? `Run ${shortId} failed (${completedTables.size} of ${distinctTables.size} tables committed${errSuffix})`
+              : `Run ${shortId} failed`;
+          items.push({
+            id: `run-failed:${run.id}`,
+            occurred_at: run.finished_at ?? run.started_at,
+            category: 'run',
+            action: 'run.failed',
+            summary,
+            actor_display: actor.display,
+            actor_role: actor.role,
+            run_id: run.id,
+            metadata: { status: run.status },
+          });
+        } else if (!runsWithAudit.has(run.id)) {
+          const summary =
+            run.status === 'committed'
+              ? `Run ${shortId} committed (${run.rows_out.toLocaleString()} rows)`
+              : run.status === 'aborted'
+                ? `Run ${shortId} aborted`
+                : `Run ${shortId} started`;
+          items.push({
+            id: `run:${run.id}`,
+            occurred_at: run.finished_at ?? run.started_at,
+            category: 'run',
+            action:
+              run.status === 'committed'
+                ? 'run.commit'
+                : run.status === 'aborted'
+                  ? 'run.abort'
+                  : 'run.start',
+            summary,
+            actor_display: actor.display,
+            actor_role: actor.role,
+            run_id: run.id,
+            metadata: { status: run.status, rows_out: run.rows_out },
+          });
+        }
+      }
+    }
+
+    const filtered = items.filter((item) => {
+      const ts = Date.parse(item.occurred_at);
+      if (fromMs !== null && ts < fromMs) return false;
+      if (toMs !== null && ts > toMs) return false;
+      return true;
+    });
+
+    filtered.sort((a, b) => {
+      const cmp = Date.parse(b.occurred_at) - Date.parse(a.occurred_at);
+      return cmp !== 0 ? cmp : b.id.localeCompare(a.id);
+    });
+
+    const total = filtered.length;
+    const start = Math.min(offset, total);
+    const end = Math.min(start + effectiveLimit, total);
+    const response: PipelineTimelineResponse = {
+      pipeline_id: pipeline.id,
+      items: filtered.slice(start, end),
+      total,
+      limit: effectiveLimit,
+      offset,
+      has_more: end < total,
     };
     return response;
   }),
