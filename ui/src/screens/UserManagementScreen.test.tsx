@@ -1844,7 +1844,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(roleFilter).toHaveTextContent(/roles unavailable/i);
 
     // CreateUserForm shows inline role error with Retry and disables Create user.
-    await user.click(screen.getByRole('button', { name: /new user/i }));
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
     const createForm = screen.getByRole('form', { name: /create user/i });
     const createRolesError = within(createForm).getByTestId('create-user-roles-error-banner');
     expect(createRolesError).toHaveTextContent(/roles could not be loaded/i);

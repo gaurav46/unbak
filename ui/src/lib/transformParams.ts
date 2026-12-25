@@ -825,12 +825,14 @@ export function applyRuleActionChange(
                 preserve_nulls: sanitized?.preserve_nulls ?? true,
               }
             : nextAction === 'custom_categorical' &&
-            (!sanitized?.values || sanitized.values.length === 0)
-          ? {
-              values: defaultCustomCategories(),
-              ...(sanitized?.consistent !== undefined ? { consistent: sanitized.consistent } : {}),
-            }
-          : sanitized;
+                (!sanitized?.values || sanitized.values.length === 0)
+              ? {
+                  values: defaultCustomCategories(),
+                  ...(sanitized?.consistent !== undefined
+                    ? { consistent: sanitized.consistent }
+                    : {}),
+                }
+              : sanitized;
   const nextKeyName = actionSupportsKeyName(nextAction, nextTransformParams)
     ? options?.keyName !== undefined
       ? options.keyName?.trim() || null

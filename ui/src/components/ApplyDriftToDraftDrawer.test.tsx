@@ -259,7 +259,9 @@ function buildLargePreview(count: number): {
   };
 }
 
-function makeDraftResponse(body: ApplySchemaChangesToDraftRequest): ApplySchemaChangesToDraftResponse {
+function makeDraftResponse(
+  body: ApplySchemaChangesToDraftRequest,
+): ApplySchemaChangesToDraftResponse {
   return {
     policy_id: body.policy_id,
     policy_name: LOWER_POLICY.name,
@@ -617,7 +619,9 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
         value: 4000,
       });
       fireEvent.scroll(previewRegion);
-      expect(within(previewRegion).queryByTestId('apply-drift-row-col_0_0')).not.toBeInTheDocument();
+      expect(
+        within(previewRegion).queryByTestId('apply-drift-row-col_0_0'),
+      ).not.toBeInTheDocument();
 
       fireEvent.click(screen.getByRole('button', { name: /^stage draft v4$/i }));
       await waitFor(() => {

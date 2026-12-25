@@ -1524,7 +1524,13 @@ export function validateTransformParams(
   if (hasCharScrambleOnly && action !== 'character_scramble') {
     return `${context}: character_scramble parameter (\`preserve_case\`) is only valid for action \`character_scramble\`, not \`${action}\``;
   }
-  if (hasConsistent && action !== 'character_scramble' && action !== 'noise' && action !== 'categorical' && action !== 'custom_categorical') {
+  if (
+    hasConsistent &&
+    action !== 'character_scramble' &&
+    action !== 'noise' &&
+    action !== 'categorical' &&
+    action !== 'custom_categorical'
+  ) {
     return `${context}: \`consistent\` parameter is only valid for \`character_scramble\` or \`noise\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {

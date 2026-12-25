@@ -1285,7 +1285,6 @@ export function LeafTransformParamsEditor({
     );
   }
 
-
   if (action === 'categorical') {
     const consistent = Boolean(params?.consistent);
     const maxCategories = params?.max_categories ?? '';
