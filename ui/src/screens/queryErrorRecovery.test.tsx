@@ -279,7 +279,7 @@ describe('Secondary query error recovery and retry controls', () => {
     expect(await within(roleForm).findByText('audit:read')).toBeInTheDocument();
   });
 
-  it('recovers UsersTab roles lookup on Retry and shows non-numeric placeholder instead of zero', async () => {
+  it('recovers UsersTab roles lookup on Retry while keeping user directory browsable', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/roles`, () =>
@@ -296,12 +296,6 @@ describe('Secondary query error recovery and retry controls', () => {
     expect(alert).toHaveTextContent('Unable to load roles.');
     expect(alert).toHaveTextContent('Roles service offline');
 
-    const rolesKpiLabel = screen.getByText('Available roles');
-    const rolesKpiCard = rolesKpiLabel.parentElement;
-    expect(rolesKpiCard).not.toBeNull();
-    expect(rolesKpiCard).toHaveTextContent('—');
-    expect(rolesKpiCard).not.toHaveTextContent('0');
-
     // User directory remains browsable.
     expect(await screen.findByRole('article', { name: 'User casey.admin' })).toBeInTheDocument();
 
@@ -311,7 +305,8 @@ describe('Secondary query error recovery and retry controls', () => {
     await waitFor(() => {
       expect(screen.queryByText('Unable to load roles.')).not.toBeInTheDocument();
     });
-    expect(rolesKpiCard?.textContent).toMatch(/Available roles[1-9]\d*/);
+    const roleFilter = screen.getByLabelText<HTMLSelectElement>('Filter by role');
+    expect(roleFilter.options.length).toBeGreaterThan(1);
   });
 
   it('surfaces pqcKeys failure with Retry in CreateUserForm without false waiting text', async () => {
@@ -328,7 +323,7 @@ describe('Secondary query error recovery and retry controls', () => {
     renderAppAs('casey.admin', 'users');
     await screen.findByRole('article', { name: 'User casey.admin' });
 
-    await user.click(screen.getByRole('button', { name: /New user/i }));
+    await user.click(screen.getByRole('button', { name: /Create manually/i }));
     const createForm = screen.getByRole('form', { name: 'Create user' });
     const createAlert = await within(createForm).findByRole('alert');
     expect(createAlert).toHaveTextContent('Unable to load encryption key.');

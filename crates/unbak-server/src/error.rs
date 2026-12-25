@@ -65,6 +65,10 @@ pub enum ServerError {
     #[error("validation error: {0}")]
     Validation(String),
 
+    /// Client-supplied preview `row_filter` predicate exceeded length bounds or failed parsing/evaluation.
+    #[error("invalid row filter: {0}")]
+    InvalidRowFilter(String),
+
     /// Request rejected due to concurrency limit or load-shedding backpressure.
     #[error("too many requests: {0}")]
     TooManyRequests(String),
@@ -96,7 +100,7 @@ impl ServerError {
             Self::NotFound { .. } => StatusCode::NOT_FOUND,
             Self::Conflict(_) => StatusCode::CONFLICT,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
-            Self::Validation(_) => StatusCode::UNPROCESSABLE_ENTITY,
+            Self::Validation(_) | Self::InvalidRowFilter(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::AuditIntegrity { .. } | Self::Crypto(_) | Self::Internal(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -114,6 +118,7 @@ impl ServerError {
             Self::Conflict(_) => "conflict",
             Self::BadRequest(_) => "bad_request",
             Self::Validation(_) => "validation_error",
+            Self::InvalidRowFilter(_) => "invalid_row_filter",
             Self::TooManyRequests(_) => "too_many_requests",
             Self::AuditIntegrity { .. } => "audit_integrity_error",
             Self::Crypto(_) => "crypto_error",
@@ -163,6 +168,54 @@ where
         match Json::<T>::from_request(req, state).await {
             Ok(Json(value)) => Ok(Self(value)),
             Err(rejection) => Err(json_rejection_to_response(rejection)),
+        }
+    }
+}
+
+/// Optional JSON extractor that treats an empty request body as `T::default()`, while still
+/// validating non-empty JSON payloads with structured, value-free [`ErrorEnvelope`] errors.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct OptionalApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for OptionalApiJson<T>
+where
+    T: Default + DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> std::result::Result<Self, Self::Rejection> {
+        let bytes = match axum::body::Bytes::from_request(req, state).await {
+            Ok(b) => b,
+            Err(rejection) => {
+                if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE {
+                    let body = ErrorEnvelope {
+                        error: ErrorBody {
+                            code: "payload_too_large".to_owned(),
+                            message: "request body exceeds maximum allowed size".to_owned(),
+                        },
+                    };
+                    return Err((StatusCode::PAYLOAD_TOO_LARGE, Json(body)).into_response());
+                }
+                return Err(
+                    ServerError::Validation("failed to read JSON request body".to_owned())
+                        .into_response(),
+                );
+            }
+        };
+        if bytes.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Self(T::default()));
+        }
+        match serde_json::from_slice::<T>(&bytes) {
+            Ok(value) => Ok(Self(value)),
+            Err(err) if err.is_data() => Err(ServerError::Validation(
+                "request body does not match the expected JSON schema".to_owned(),
+            )
+            .into_response()),
+            Err(_) => Err(ServerError::Validation(
+                "request body contains malformed JSON".to_owned(),
+            )
+            .into_response()),
         }
     }
 }
@@ -309,6 +362,11 @@ mod tests {
                 ServerError::Validation("bad field".to_owned()),
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "validation_error",
+            ),
+            (
+                ServerError::InvalidRowFilter("unterminated string literal".to_owned()),
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_row_filter",
             ),
             (
                 ServerError::TooManyRequests("login capacity exceeded".to_owned()),
