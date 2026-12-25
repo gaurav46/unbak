@@ -27,7 +27,11 @@ import type {
   PolicyEnvironment,
   SchemaChange,
 } from '../api/types';
-import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
+import {
+  formatChangeKindLabel,
+  formatClassificationLabel,
+  formatColumnAction,
+} from '../lib/presentation';
 import { ActionButton, OutlinedButton, Select } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
@@ -123,14 +127,74 @@ interface PreviewRow {
   columnName: string | null;
   typeHint: string | null;
   kind: SchemaChange['change_kind'];
+  kinds: SchemaChange['change_kind'][];
   classification: ClassificationLabel | null;
   defaultAction: ColumnAction | null;
   existingRule: PolicyColumnRule | null;
   editable: boolean;
 }
 
+function getPreviewRowTargetKey(
+  schemaName: string,
+  tableName: string,
+  columnName: string | null,
+): string {
+  return columnName !== null
+    ? `col:${schemaName}\0${tableName}\0${columnName}`
+    : `tbl:${schemaName}\0${tableName}`;
+}
+
 function getPreviewRowKey(row: PreviewRow): string {
-  return `${row.kind}:${row.key}`;
+  return getPreviewRowTargetKey(row.schemaName, row.tableName, row.columnName);
+}
+
+function mergePreviewRow(existing: PreviewRow, incoming: PreviewRow): PreviewRow {
+  const kinds = [...existing.kinds];
+  for (const kind of incoming.kinds) {
+    if (!kinds.includes(kind)) {
+      kinds.push(kind);
+    }
+  }
+
+  const isColumnRemoval = existing.kind === 'column_removed' || incoming.kind === 'column_removed';
+  const isTableRemoval = existing.kind === 'table_removed' || incoming.kind === 'table_removed';
+  if (isColumnRemoval || isTableRemoval) {
+    return {
+      ...existing,
+      kind: isColumnRemoval ? 'column_removed' : 'table_removed',
+      kinds,
+      typeHint: existing.typeHint ?? incoming.typeHint,
+      classification: existing.classification ?? incoming.classification,
+      existingRule: existing.existingRule ?? incoming.existingRule,
+      defaultAction: null,
+      editable: false,
+    };
+  }
+
+  const existingIsAddition = existing.kind === 'column_added' || existing.kind === 'table_added';
+  const incomingIsAddition = incoming.kind === 'column_added' || incoming.kind === 'table_added';
+  if (incomingIsAddition && !existingIsAddition) {
+    return {
+      ...existing,
+      kind: incoming.kind,
+      kinds,
+      typeHint: existing.typeHint ?? incoming.typeHint,
+      classification: existing.classification ?? incoming.classification,
+      existingRule: existing.existingRule ?? incoming.existingRule,
+      defaultAction: incoming.defaultAction ?? existing.defaultAction,
+      editable: incoming.editable || existing.editable,
+    };
+  }
+
+  return {
+    ...existing,
+    kinds,
+    typeHint: existing.typeHint ?? incoming.typeHint,
+    classification: existing.classification ?? incoming.classification,
+    existingRule: existing.existingRule ?? incoming.existingRule,
+    defaultAction: existing.defaultAction ?? incoming.defaultAction,
+    editable: existing.editable || incoming.editable,
+  };
 }
 
 function getPreviewRowItemClassName(_row: PreviewRow, index: number): string | undefined {
@@ -152,6 +216,7 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
   disabled,
   onActionChange,
 }: ApplyDriftPreviewRowProps) {
+  const actionSelectId = useId();
   const isRemoval = row.kind === 'column_removed' || row.kind === 'table_removed';
   const isAddition = row.kind === 'column_added' || row.kind === 'table_added';
   const identifier = row.columnName
@@ -165,20 +230,44 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
       className="px-3.5 py-3 space-y-2 bg-white"
     >
       <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0 flex items-center gap-1.5">
+        <div className="min-w-0 flex items-start gap-1.5">
           {isRemoval ? (
-            <MinusCircle className="h-3.5 w-3.5 text-rose-600 shrink-0" aria-hidden="true" />
+            <MinusCircle className="mt-0.5 h-3.5 w-3.5 text-rose-600 shrink-0" aria-hidden="true" />
           ) : isAddition ? (
-            <PlusCircle className="h-3.5 w-3.5 text-emerald-700 shrink-0" aria-hidden="true" />
+            <PlusCircle
+              className="mt-0.5 h-3.5 w-3.5 text-emerald-700 shrink-0"
+              aria-hidden="true"
+            />
           ) : (
-            <RefreshCw className="h-3.5 w-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+            <RefreshCw className="mt-0.5 h-3.5 w-3.5 text-amber-700 shrink-0" aria-hidden="true" />
           )}
-          <span className="font-mono text-xs font-medium text-slate-900 truncate">
-            {identifier}
-          </span>
-          {row.typeHint && (
-            <span className="font-mono text-[11px] text-slate-600 shrink-0">({row.typeHint})</span>
-          )}
+          <div className="min-w-0 space-y-1.5">
+            <div className="min-w-0 flex items-center gap-1.5">
+              <span className="font-mono text-xs font-medium text-slate-900 truncate">
+                {identifier}
+              </span>
+              {row.typeHint && (
+                <span className="font-mono text-[11px] text-slate-600 shrink-0">
+                  ({row.typeHint})
+                </span>
+              )}
+            </div>
+            {row.kinds.length > 1 && (
+              <div
+                data-testid={`apply-drift-row-kinds-${row.columnName ?? row.tableName}`}
+                className="flex flex-wrap items-center gap-1.5"
+              >
+                {row.kinds.map((kind) => (
+                  <span
+                    key={kind}
+                    className="inline-flex items-center rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-700"
+                  >
+                    {formatChangeKindLabel(kind)}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
         </div>
 
         {isRemoval ? (
@@ -206,11 +295,11 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
         </p>
       ) : row.editable ? (
         <div className="flex items-center justify-between gap-3">
-          <label htmlFor={`drift-action-${row.key}`} className="text-xs text-slate-600">
+          <label htmlFor={actionSelectId} className="text-xs text-slate-600">
             {labelText}
           </label>
           <Select
-            id={`drift-action-${row.key}`}
+            id={actionSelectId}
             aria-label={`${labelText} for ${identifier}`}
             value={currentValue}
             disabled={disabled}
@@ -415,7 +504,17 @@ function ApplyDriftToDraftDrawerContent({
   }, [catalogQuery.data]);
 
   const previewRows = useMemo<PreviewRow[]>(() => {
-    const rows: PreviewRow[] = [];
+    const rowMap = new Map<string, PreviewRow>();
+    const upsertRow = (nextRow: PreviewRow) => {
+      const targetKey = getPreviewRowKey(nextRow);
+      const existing = rowMap.get(targetKey);
+      if (existing) {
+        rowMap.set(targetKey, mergePreviewRow(existing, nextRow));
+      } else {
+        rowMap.set(targetKey, nextRow);
+      }
+    };
+
     for (const ch of changes) {
       if (ch.change_kind === 'table_added') {
         const catTbl = catalogTableByKey.get(getCatalogTableKey(ch.schema_name, ch.table_name));
@@ -423,13 +522,14 @@ function ApplyDriftToDraftDrawerContent({
           for (const col of catTbl.columns) {
             const key = `${ch.schema_name}.${ch.table_name}.${col.name}`;
             const label = classificationByKey.get(key) ?? null;
-            rows.push({
+            upsertRow({
               key,
               schemaName: ch.schema_name,
               tableName: ch.table_name,
               columnName: col.name,
               typeHint: col.native_type || col.logical_type,
               kind: 'table_added',
+              kinds: ['table_added'],
               classification: label,
               defaultAction: computeSafeDefaultAction(
                 label,
@@ -442,13 +542,14 @@ function ApplyDriftToDraftDrawerContent({
             });
           }
         } else {
-          rows.push({
+          upsertRow({
             key: `${ch.schema_name}.${ch.table_name}`,
             schemaName: ch.schema_name,
             tableName: ch.table_name,
             columnName: null,
             typeHint: null,
             kind: 'table_added',
+            kinds: ['table_added'],
             classification: null,
             defaultAction: null,
             existingRule: null,
@@ -458,13 +559,14 @@ function ApplyDriftToDraftDrawerContent({
       } else if (ch.change_kind === 'column_added' && ch.column_name) {
         const key = `${ch.schema_name}.${ch.table_name}.${ch.column_name}`;
         const label = classificationByKey.get(key) ?? null;
-        rows.push({
+        upsertRow({
           key,
           schemaName: ch.schema_name,
           tableName: ch.table_name,
           columnName: ch.column_name,
           typeHint: ch.new_native_type ?? ch.new_logical_type ?? null,
           kind: 'column_added',
+          kinds: ['column_added'],
           classification: label,
           defaultAction: computeSafeDefaultAction(
             label,
@@ -477,26 +579,28 @@ function ApplyDriftToDraftDrawerContent({
         });
       } else if (ch.change_kind === 'column_removed' && ch.column_name) {
         const key = `${ch.schema_name}.${ch.table_name}.${ch.column_name}`;
-        rows.push({
+        upsertRow({
           key,
           schemaName: ch.schema_name,
           tableName: ch.table_name,
           columnName: ch.column_name,
           typeHint: ch.previous_native_type ?? ch.previous_logical_type ?? null,
           kind: 'column_removed',
+          kinds: ['column_removed'],
           classification: classificationByKey.get(key) ?? null,
           defaultAction: null,
           existingRule: existingRuleByKey.get(key) ?? null,
           editable: false,
         });
       } else if (ch.change_kind === 'table_removed') {
-        rows.push({
+        upsertRow({
           key: `${ch.schema_name}.${ch.table_name}`,
           schemaName: ch.schema_name,
           tableName: ch.table_name,
           columnName: null,
           typeHint: null,
           kind: 'table_removed',
+          kinds: ['table_removed'],
           classification: null,
           defaultAction: null,
           existingRule: null,
@@ -506,13 +610,14 @@ function ApplyDriftToDraftDrawerContent({
         const key = `${ch.schema_name}.${ch.table_name}.${ch.column_name}`;
         const existing = existingRuleByKey.get(key) ?? null;
         const label = existing?.classification ?? classificationByKey.get(key) ?? null;
-        rows.push({
+        upsertRow({
           key,
           schemaName: ch.schema_name,
           tableName: ch.table_name,
           columnName: ch.column_name,
           typeHint: ch.new_native_type ?? ch.previous_native_type ?? null,
           kind: ch.change_kind,
+          kinds: [ch.change_kind],
           classification: label,
           defaultAction: existing?.action ?? null,
           existingRule: existing,
@@ -520,7 +625,7 @@ function ApplyDriftToDraftDrawerContent({
         });
       }
     }
-    return rows;
+    return Array.from(rowMap.values());
   }, [
     changes,
     catalogTableByKey,
@@ -542,10 +647,14 @@ function ApplyDriftToDraftDrawerContent({
     if (!canSubmit) return;
     setSubmitError(null);
     const columnOverrides: ApplyDriftColumnOverride[] = [];
+    const seenOverrideKeys = new Set<string>();
     for (const row of previewRows) {
       if (!row.editable || !row.columnName) continue;
       const chosenAction = actionOverrides[row.key];
       if (!chosenAction) continue;
+      const overrideKey = `${row.schemaName}\0${row.tableName}\0${row.columnName}`;
+      if (seenOverrideKeys.has(overrideKey)) continue;
+      seenOverrideKeys.add(overrideKey);
       columnOverrides.push({
         schema_name: row.schemaName,
         table_name: row.tableName,

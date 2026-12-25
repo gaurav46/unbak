@@ -1,4 +1,4 @@
-import type { ClassificationLabel, ColumnAction, TableMode } from '../api/types';
+import type { ClassificationLabel, ColumnAction, SchemaChangeKind, TableMode } from '../api/types';
 
 const CLASSIFICATION_LABELS: Record<ClassificationLabel, string> = {
   'phi.direct': 'Direct PHI',
@@ -30,6 +30,16 @@ const TABLE_MODE_LABELS: Record<TableMode, string> = {
   de_identify: 'De-identify',
   truncate: 'Truncate (0 rows)',
   preserve_destination: 'Preserve destination',
+};
+
+const SCHEMA_CHANGE_KIND_LABELS: Record<SchemaChangeKind, string> = {
+  table_added: 'Table Added',
+  table_removed: 'Table Removed',
+  column_added: 'Column Added',
+  column_removed: 'Column Removed',
+  type_changed: 'Type Changed',
+  nullability_changed: 'Nullability Changed',
+  primary_key_changed: 'PK Changed',
 };
 
 function isKnownClassification(label: string): label is ClassificationLabel {
@@ -64,6 +74,11 @@ export function formatTableMode(mode: string | null | undefined): string {
   const trimmed = mode?.trim();
   if (!trimmed) return TABLE_MODE_LABELS.de_identify;
   return isKnownTableMode(trimmed) ? TABLE_MODE_LABELS[trimmed] : trimmed;
+}
+
+/** Maps canonical `SchemaChangeKind` wire values to readable display labels. */
+export function formatChangeKindLabel(kind: SchemaChangeKind): string {
+  return SCHEMA_CHANGE_KIND_LABELS[kind];
 }
 
 export interface ActorIdentity {

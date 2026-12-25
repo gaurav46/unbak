@@ -45,6 +45,7 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { formatChangeKindLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
@@ -114,24 +115,7 @@ function formatDriftPolicyLabel(policy: DriftPolicy): string {
   }
 }
 
-export function formatChangeKindLabel(kind: SchemaChangeKind): string {
-  switch (kind) {
-    case 'table_added':
-      return 'Table Added';
-    case 'table_removed':
-      return 'Table Removed';
-    case 'column_added':
-      return 'Column Added';
-    case 'column_removed':
-      return 'Column Removed';
-    case 'type_changed':
-      return 'Type Changed';
-    case 'nullability_changed':
-      return 'Nullability Changed';
-    case 'primary_key_changed':
-      return 'PK Changed';
-  }
-}
+export { formatChangeKindLabel };
 
 function formatShortDriftBadgeLabel(kind: SchemaChangeKind): string {
   switch (kind) {
