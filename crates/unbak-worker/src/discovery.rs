@@ -27,8 +27,10 @@ use unbak_core::{
 };
 use unbak_server::models::{
     CatalogColumnDto, CatalogFkDto, CatalogTableDto, ClassificationLabel,
-    CompleteDiscoveryJobRequest, Connection, LeasedDiscoveryJob, MAX_PREVIEW_ROWS,
-    ReportedClassificationSuggestion, ReportedTableSampleRows,
+    CompleteDiscoveryJobRequest, Connection, LeasedDiscoveryJob, MAX_DISCOVERY_TABLE_SAMPLES_BYTES,
+    MAX_PREVIEW_ROWS, MAX_SAMPLE_CELL_BYTES, MAX_TABLE_SAMPLE_BYTES,
+    ReportedClassificationSuggestion, ReportedTableSampleRows, bound_discovery_table_samples,
+    estimated_sample_row_json_bytes, estimated_table_sample_header_json_bytes, truncate_utf8_bytes,
 };
 use uuid::Uuid;
 
@@ -311,7 +313,9 @@ async fn sample_and_classify_tables(
     }
 
     if next_idx >= tables.len() {
-        return Ok((suggestions, table_samples));
+        let bounded_samples =
+            bound_discovery_table_samples(table_samples, MAX_DISCOVERY_TABLE_SAMPLES_BYTES);
+        return Ok((suggestions, bounded_samples));
     }
 
     if run_concurrency <= 1 {
@@ -323,7 +327,9 @@ async fn sample_and_classify_tables(
                 table_samples.push(rows);
             }
         }
-        return Ok((suggestions, table_samples));
+        let bounded_samples =
+            bound_discovery_table_samples(table_samples, MAX_DISCOVERY_TABLE_SAMPLES_BYTES);
+        return Ok((suggestions, bounded_samples));
     }
 
     let remaining = &tables[next_idx..];
@@ -398,7 +404,9 @@ async fn sample_and_classify_tables(
         }
     }
 
-    Ok((suggestions, table_samples))
+    let bounded_samples =
+        bound_discovery_table_samples(table_samples, MAX_DISCOVERY_TABLE_SAMPLES_BYTES);
+    Ok((suggestions, bounded_samples))
 }
 
 async fn resolve_classifier(custom_rule_packs: &[RulePack]) -> Result<Arc<Classifier>> {
@@ -571,8 +579,12 @@ fn capture_masked_table_rows(
     if col_names.is_empty() {
         return None;
     }
+    let mut table_bytes = estimated_table_sample_header_json_bytes(table_ref, col_names);
+    if table_bytes > MAX_TABLE_SAMPLE_BYTES {
+        return None;
+    }
     let mut masked_rows: Vec<Vec<Option<String>>> = Vec::new();
-    for batch in batches {
+    'batches: for batch in batches {
         if masked_rows.len() >= MAX_PREVIEW_ROWS {
             break;
         }
@@ -592,9 +604,23 @@ fn capture_masked_table_rows(
                     .map_or(ClassificationLabel::Confidential, |(_, label)| *label);
                 let cell = col_indices[ci]
                     .and_then(|arr_idx| format_batch_cell(batch.column(arr_idx).as_ref(), row_idx))
-                    .map(|raw| masker.mask_value(&Sensitive::new(raw.as_str()), effective_label));
+                    .map(|raw| {
+                        let masked =
+                            masker.mask_value(&Sensitive::new(raw.as_str()), effective_label);
+                        if masked.len() <= MAX_SAMPLE_CELL_BYTES {
+                            masked
+                        } else {
+                            truncate_utf8_bytes(&masked, MAX_SAMPLE_CELL_BYTES).to_owned()
+                        }
+                    });
                 tuple.push(cell);
             }
+            let row_bytes = estimated_sample_row_json_bytes(&tuple)
+                .saturating_add(usize::from(!masked_rows.is_empty()));
+            if table_bytes.saturating_add(row_bytes) > MAX_TABLE_SAMPLE_BYTES {
+                break 'batches;
+            }
+            table_bytes = table_bytes.saturating_add(row_bytes);
             masked_rows.push(tuple);
         }
     }
@@ -617,11 +643,11 @@ fn format_batch_cell(array: &dyn Array, index: usize) -> Option<String> {
         DataType::Utf8 => array
             .as_any()
             .downcast_ref::<StringArray>()
-            .map(|a| a.value(index).to_owned()),
+            .map(|a| truncate_utf8_bytes(a.value(index), MAX_SAMPLE_CELL_BYTES).to_owned()),
         DataType::LargeUtf8 => array
             .as_any()
             .downcast_ref::<LargeStringArray>()
-            .map(|a| a.value(index).to_owned()),
+            .map(|a| truncate_utf8_bytes(a.value(index), MAX_SAMPLE_CELL_BYTES).to_owned()),
         DataType::Boolean => array
             .as_any()
             .downcast_ref::<BooleanArray>()
@@ -1553,5 +1579,266 @@ mod tests {
         assert_eq!(row1[1], None);
         assert_eq!(row1[2].as_deref(), Some("<redacted:15 chars>"));
         assert_eq!(row1[3], None);
+    }
+
+    #[test]
+    fn format_batch_cell_bounds_large_and_multibyte_utf8_cells() {
+        let huge_ascii = "A".repeat(2 * 1024 * 1024);
+        // 4-byte emoji repeated so MAX_SAMPLE_CELL_BYTES + 1 lands mid-codepoint.
+        let prefix_plus_emoji = format!("x{}", "🧪".repeat(MAX_SAMPLE_CELL_BYTES));
+        // 3-byte CJK characters.
+        let cjk = "漢".repeat(MAX_SAMPLE_CELL_BYTES);
+        // 2-byte accented characters.
+        let accented = "é".repeat(MAX_SAMPLE_CELL_BYTES);
+
+        let utf8_arr = StringArray::from(vec![
+            Some(huge_ascii.as_str()),
+            Some(prefix_plus_emoji.as_str()),
+            Some(cjk.as_str()),
+            Some(accented.as_str()),
+            None,
+        ]);
+        for i in 0..4 {
+            let cell = format_batch_cell(&utf8_arr, i).expect("non-null cell");
+            assert!(
+                cell.len() <= MAX_SAMPLE_CELL_BYTES,
+                "Utf8 cell {i} exceeded cap: {} > {MAX_SAMPLE_CELL_BYTES}",
+                cell.len()
+            );
+            assert!(
+                !cell.is_empty(),
+                "Utf8 cell {i} should retain bounded prefix"
+            );
+        }
+        assert!(format_batch_cell(&utf8_arr, 4).is_none());
+
+        // Verify exact char-boundary truncation: `x` (1B) + 63 * 4B emoji = 253B <= 256B.
+        let emoji_cell = format_batch_cell(&utf8_arr, 1).expect("emoji cell");
+        assert_eq!(emoji_cell.len(), 1 + ((MAX_SAMPLE_CELL_BYTES - 1) / 4) * 4);
+        assert!(emoji_cell.starts_with('x'));
+
+        let large_utf8_arr = LargeStringArray::from(vec![
+            Some(huge_ascii.as_str()),
+            Some(prefix_plus_emoji.as_str()),
+        ]);
+        for i in 0..2 {
+            let cell = format_batch_cell(&large_utf8_arr, i).expect("non-null LargeUtf8 cell");
+            assert!(
+                cell.len() <= MAX_SAMPLE_CELL_BYTES,
+                "LargeUtf8 cell {i} exceeded cap: {} > {MAX_SAMPLE_CELL_BYTES}",
+                cell.len()
+            );
+        }
+    }
+
+    #[test]
+    fn capture_masked_table_rows_enforces_table_byte_budget_and_masks_after_truncation() {
+        use arrow_schema::{Field, Schema};
+
+        let col_count = 160usize;
+        let col_names: Vec<String> = (0..col_count).map(|c| format!("col_{c:03}")).collect();
+        let fields: Vec<Field> = col_names
+            .iter()
+            .map(|c| Field::new(c, DataType::LargeUtf8, true))
+            .collect();
+        let long_public = "p".repeat(64 * 1024);
+        let long_secret_phi = format!("SYNTHETIC-PHI-TOKEN-{}", "s".repeat(64 * 1024));
+        let arrays: Vec<Arc<dyn Array>> = (0..col_count)
+            .map(|c| {
+                let val = if c == 0 {
+                    long_secret_phi.as_str()
+                } else {
+                    long_public.as_str()
+                };
+                Arc::new(LargeStringArray::from(vec![Some(val); MAX_PREVIEW_ROWS]))
+                    as Arc<dyn Array>
+            })
+            .collect();
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).expect("batch");
+
+        let mut best_label_by_col = BTreeMap::new();
+        best_label_by_col.insert("col_000".to_owned(), (0.99, ClassificationLabel::PhiDirect));
+        let masker = SampleMasker::new();
+
+        let captured = capture_masked_table_rows(
+            "dbo.WideNotes",
+            &col_names,
+            &[batch],
+            &best_label_by_col,
+            &masker,
+        )
+        .expect("bounded rows captured");
+
+        // Must be strictly under per-table byte cap and fewer than 25 rows under fail-closed masking.
+        assert!(captured.masked_rows.len() < MAX_PREVIEW_ROWS);
+        let serialized_len = serde_json::to_vec(&captured).expect("serialize").len();
+        assert!(
+            serialized_len <= MAX_TABLE_SAMPLE_BYTES,
+            "captured table JSON {serialized_len} exceeded MAX_TABLE_SAMPLE_BYTES ({MAX_TABLE_SAMPLE_BYTES})"
+        );
+        for row in &captured.masked_rows {
+            let masked_phi = row[0].as_deref().expect("masked phi cell");
+            assert!(
+                !masked_phi.contains("SYNTHETIC-PHI-TOKEN"),
+                "raw unmasked PHI must never leave worker: {masked_phi}"
+            );
+            let masked_unflagged = row[1].as_deref().expect("masked unflagged cell");
+            assert!(
+                !masked_unflagged.contains("pppp"),
+                "unflagged column must remain masked fail-closed: {masked_unflagged}"
+            );
+            for cell in row.iter().flatten() {
+                assert!(cell.len() <= MAX_SAMPLE_CELL_BYTES);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn sample_and_classify_tables_enforces_total_table_samples_budget() {
+        use arrow_schema::{Field, Schema};
+        use unbak_core::{ColumnMeta, TableId};
+
+        struct WideLargeUtf8Source {
+            catalog: Catalog,
+            cell_value: String,
+        }
+
+        #[async_trait::async_trait]
+        impl Source for WideLargeUtf8Source {
+            fn kind(&self) -> &'static str {
+                "synthetic-wide-test"
+            }
+
+            async fn discover(&self, _ctx: &Ctx) -> unbak_core::Result<Catalog> {
+                Ok(self.catalog.clone())
+            }
+
+            async fn sample(
+                &self,
+                _ctx: &Ctx,
+                req: SampleRequest,
+            ) -> unbak_core::Result<unbak_core::SendableBatchStream> {
+                let table = self
+                    .catalog
+                    .tables
+                    .iter()
+                    .find(|t| t.id == req.table)
+                    .expect("table exists");
+                let n_rows = MAX_PREVIEW_ROWS.min(req.max_rows);
+                let fields: Vec<Field> = table
+                    .columns
+                    .iter()
+                    .map(|c| Field::new(&c.name, DataType::LargeUtf8, true))
+                    .collect();
+                let vals = vec![Some(self.cell_value.as_str()); n_rows];
+                let arrays: Vec<Arc<dyn Array>> = table
+                    .columns
+                    .iter()
+                    .map(|_| Arc::new(LargeStringArray::from(vals.clone())) as Arc<dyn Array>)
+                    .collect();
+                let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)
+                    .expect("record batch");
+                Ok(Box::pin(futures::stream::iter(vec![Ok(batch)])))
+            }
+
+            async fn plan(
+                &self,
+                _ctx: &Ctx,
+                _sel: &unbak_core::Selection,
+            ) -> unbak_core::Result<unbak_core::ReadPlan> {
+                unimplemented!()
+            }
+
+            async fn read(
+                &self,
+                _ctx: &Ctx,
+                _part: &unbak_core::Partition,
+            ) -> unbak_core::Result<unbak_core::SendableBatchStream> {
+                Ok(Box::pin(futures::stream::empty()))
+            }
+
+            fn capabilities(&self) -> unbak_core::SourceCaps {
+                unbak_core::SourceCaps::default()
+            }
+        }
+
+        let mut tables = Vec::with_capacity(50);
+        for t in 0..50 {
+            let columns: Vec<ColumnMeta> = (0..20)
+                .map(|c| ColumnMeta {
+                    name: format!("col_{c:02}"),
+                    ordinal: c as u32,
+                    logical_type: unbak_types::LogicalType::Utf8,
+                    nullable: true,
+                    native_type: unbak_types::NativeType::new("nvarchar(max)"),
+                    is_primary_key: false,
+                })
+                .collect();
+            tables.push(TableMeta {
+                id: TableId {
+                    schema: "dbo".to_owned(),
+                    name: format!("wide_table_{t:02}"),
+                },
+                columns,
+                primary_key: Vec::new(),
+                foreign_keys: Vec::new(),
+                estimated_rows: Some(MAX_PREVIEW_ROWS as u64),
+                estimated_bytes: None,
+            });
+        }
+
+        let source = WideLargeUtf8Source {
+            catalog: Catalog {
+                source_kind: "mssql-bak".to_owned(),
+                database_name: Some("wide_test_db".to_owned()),
+                tables,
+                snapshot_id: Some("00000001:00000001:0001".to_owned()),
+            },
+            cell_value: "w".repeat(64 * 1024),
+        };
+        let conn = Connection {
+            id: Uuid::new_v4(),
+            name: "wide-test-conn".to_owned(),
+            kind: "mssql-bak".to_owned(),
+            config: serde_json::json!({"path": "wide.bak"}),
+            secret_id: None,
+            ssh_tunnel_secret_id: None,
+            created_by: Some(Uuid::new_v4()),
+            created_at: jiff::Timestamp::now(),
+            latest_snapshot_id: None,
+            is_sample: false,
+        };
+        let ctx = Ctx::new(
+            RunId::new("wide-budget-test"),
+            Arc::new(ByteBudget::new(512 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+
+        let req =
+            discover_and_classify_source_with_concurrency(&ctx, "worker-1", &conn, &source, &[], 1)
+                .await
+                .expect("wide discovery succeeds");
+
+        assert_eq!(req.table_samples.len(), 50);
+        let samples_json_len = serde_json::to_vec(&req.table_samples)
+            .expect("serialize table_samples")
+            .len();
+        assert!(
+            samples_json_len <= MAX_DISCOVERY_TABLE_SAMPLES_BYTES,
+            "table_samples JSON ({samples_json_len}) exceeded MAX_DISCOVERY_TABLE_SAMPLES_BYTES ({MAX_DISCOVERY_TABLE_SAMPLES_BYTES})"
+        );
+        let total_json_len = serde_json::to_vec(&req).expect("serialize request").len();
+        assert!(
+            total_json_len < 2 * 1024 * 1024,
+            "CompleteDiscoveryJobRequest JSON ({total_json_len}) exceeded 2 MiB default HTTP body limit"
+        );
+        for table_sample in &req.table_samples {
+            assert!(!table_sample.masked_rows.is_empty());
+            for row in &table_sample.masked_rows {
+                for cell in row.iter().flatten() {
+                    assert!(cell.len() <= MAX_SAMPLE_CELL_BYTES);
+                }
+            }
+        }
     }
 }
