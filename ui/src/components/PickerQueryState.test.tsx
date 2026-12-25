@@ -70,7 +70,10 @@ describe('PickerQueryState', () => {
 
     expect(screen.getByLabelText('Preserved secret UUID')).toHaveValue('sec-123');
     expect(screen.getByRole('alert')).toHaveTextContent('Could not load secrets');
-    expect(screen.getByRole('button', { name: 'Retrying…' })).toBeDisabled();
+    const retryingButton = screen.getByRole('button', { name: 'Retrying…' });
+    expect(retryingButton).toHaveAttribute('aria-disabled', 'true');
+    expect(retryingButton).toHaveAttribute('aria-busy', 'true');
+    expect(retryingButton).not.toBeDisabled();
     expect(screen.queryByText('Ready picker')).not.toBeInTheDocument();
   });
 

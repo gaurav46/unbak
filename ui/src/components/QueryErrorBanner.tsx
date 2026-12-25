@@ -1,6 +1,9 @@
+import type { RefObject } from 'react';
 import { AlertCircle, AlertTriangle, RefreshCw } from 'lucide-react';
 import { errorMessage } from '../api/client';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { OutlinedButton } from './FormControls';
+import { useModalFocusContext } from './ModalDialog';
 
 export type QueryErrorBannerTone = 'error' | 'warning';
 
@@ -23,6 +26,8 @@ export interface QueryErrorBannerProps {
   className?: string;
   /** Optional `data-testid` for targeted testing. */
   testId?: string;
+  /** Optional element to focus when recovery unmounts the banner after Retry. */
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 const BANNER_TONE_STYLES: Record<
@@ -68,7 +73,22 @@ export function QueryErrorBanner({
   compact = false,
   className,
   testId,
+  returnFocusRef,
 }: QueryErrorBannerProps) {
+  const modalFocus = useModalFocusContext();
+  const armFocusRestore = useDismissFocusRestore({
+    returnFocusRef,
+    onFallbackFocus: modalFocus?.restoreModalFocus,
+    fallbackToMainContent: modalFocus === null,
+    restoreOnUnmount: true,
+  });
+
+  const handleRetryClick = () => {
+    if (isRetrying) return;
+    armFocusRestore();
+    onRetry();
+  };
+
   const detail = errorMessage(error, fallback);
   const styles = BANNER_TONE_STYLES[tone];
   const Icon = tone === 'warning' ? AlertTriangle : AlertCircle;
@@ -104,8 +124,9 @@ export function QueryErrorBanner({
       </div>
       <OutlinedButton
         tone={styles.buttonTone}
-        disabled={isRetrying}
-        onClick={onRetry}
+        aria-disabled={isRetrying || undefined}
+        aria-busy={isRetrying || undefined}
+        onClick={handleRetryClick}
         className={`inline-flex items-center gap-1.5 rounded-lg text-xs font-medium shrink-0 transition-colors ${
           compact ? 'px-2.5 py-1' : 'px-3 py-1.5'
         }`}

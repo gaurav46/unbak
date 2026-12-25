@@ -8,6 +8,12 @@ interface UseDismissFocusRestoreOptions {
   /** Optional secondary element to focus when `returnFocusRef` is unavailable or disabled. */
   fallbackRef?: RefObject<HTMLElement | null>;
   /**
+   * Optional custom fallback callback invoked when `returnFocusRef` and `fallbackRef` are
+   * unavailable or disabled (for example, restoring focus inside an enclosing `ModalDialog`).
+   * Return `true` to indicate focus was restored.
+   */
+  onFallbackFocus?: () => boolean | void;
+  /**
    * Whether to fall back to `#main-content` if `returnFocusRef` and `fallbackRef` are unavailable.
    * Defaults to `true`. Set to `false` inside modal dialogs so focus never escapes the dialog.
    */
@@ -41,6 +47,7 @@ function focusFirstAvailable(candidates: readonly (HTMLElement | null | undefine
   for (const element of candidates) {
     if (!element || !element.isConnected) continue;
     if ('disabled' in element && (element as HTMLButtonElement).disabled) continue;
+    if (element.getAttribute('aria-disabled') === 'true') continue;
     element.focus();
     if (document.activeElement === element) return true;
   }
@@ -136,6 +143,7 @@ export function useDismissFocusRestore({
   isVisible = true,
   returnFocusRef,
   fallbackRef,
+  onFallbackFocus,
   fallbackToMainContent = true,
   restoreOnUnmount = false,
 }: UseDismissFocusRestoreOptions = {}): () => void {
@@ -143,15 +151,29 @@ export function useDismissFocusRestore({
   const pendingFocusRestoreRef = useRef(false);
   const returnFocusRefRef = useRef(returnFocusRef);
   const fallbackRefRef = useRef(fallbackRef);
+  const onFallbackFocusRef = useRef(onFallbackFocus);
   const fallbackToMainContentRef = useRef(fallbackToMainContent);
   const restoreOnUnmountRef = useRef(restoreOnUnmount);
 
   useEffect(() => {
     returnFocusRefRef.current = returnFocusRef;
     fallbackRefRef.current = fallbackRef;
+    onFallbackFocusRef.current = onFallbackFocus;
     fallbackToMainContentRef.current = fallbackToMainContent;
     restoreOnUnmountRef.current = restoreOnUnmount;
-  }, [returnFocusRef, fallbackRef, fallbackToMainContent, restoreOnUnmount]);
+  }, [returnFocusRef, fallbackRef, onFallbackFocus, fallbackToMainContent, restoreOnUnmount]);
+
+  const restoreFocus = useCallback(() => {
+    const restored = focusFirstAvailable([
+      returnFocusRefRef.current?.current,
+      fallbackRefRef.current?.current,
+    ]);
+    if (restored) return;
+    if (onFallbackFocusRef.current?.() === true) return;
+    if (fallbackToMainContentRef.current) {
+      focusFirstAvailable([document.getElementById('main-content')]);
+    }
+  }, []);
 
   useEffect(() => {
     const wasVisible = wasVisibleRef.current;
@@ -162,14 +184,10 @@ export function useDismissFocusRestore({
       pendingFocusRestoreRef.current = false;
       const active = document.activeElement;
       if (shouldRestore && (active === null || active === document.body)) {
-        focusFirstAvailable([
-          returnFocusRefRef.current?.current,
-          fallbackRefRef.current?.current,
-          fallbackToMainContentRef.current ? document.getElementById('main-content') : undefined,
-        ]);
+        restoreFocus();
       }
     }
-  }, [isVisible]);
+  }, [isVisible, restoreFocus]);
 
   useEffect(() => {
     return () => {
@@ -177,15 +195,11 @@ export function useDismissFocusRestore({
         pendingFocusRestoreRef.current = false;
         const active = document.activeElement;
         if (active === null || active === document.body) {
-          focusFirstAvailable([
-            returnFocusRefRef.current?.current,
-            fallbackRefRef.current?.current,
-            fallbackToMainContentRef.current ? document.getElementById('main-content') : undefined,
-          ]);
+          restoreFocus();
         }
       }
     };
-  }, []);
+  }, [restoreFocus]);
 
   return useCallback(() => {
     pendingFocusRestoreRef.current = true;
