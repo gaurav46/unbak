@@ -792,42 +792,168 @@ fn unpack_bitpacked_slice(
     slice_rows: usize,
     out: &mut Vec<u64>,
 ) -> BakResult<()> {
+    if bit_width > 64 {
+        return Err(BakError::InvalidColumnstore {
+            detail: "bit-packed bit_width exceeds 64",
+        });
+    }
     let bw = usize::from(bit_width);
+    let end_row = start_row
+        .checked_add(slice_rows)
+        .ok_or(BakError::Overflow {
+            context: "bitpack_end_row",
+        })?;
+    let end_bits = end_row.checked_mul(bw).ok_or(BakError::Overflow {
+        context: "bitpack_end_bits",
+    })?;
+    let required_bytes = end_bits.div_ceil(8);
+    if payload.len() < required_bytes {
+        return Err(BakError::InvalidColumnstore {
+            detail: "bit-packed payload out of bounds",
+        });
+    }
+    if slice_rows == 0 {
+        return Ok(());
+    }
     if bw == 0 {
-        out.resize(slice_rows, 0);
+        let new_len = out
+            .len()
+            .checked_add(slice_rows)
+            .ok_or(BakError::Overflow {
+                context: "bitpack_out_len",
+            })?;
+        out.resize(new_len, 0);
         return Ok(());
     }
 
-    for rel in 0..slice_rows {
-        let row_idx = start_row.checked_add(rel).ok_or(BakError::Overflow {
-            context: "bitpack_row_idx",
-        })?;
-        let bit_offset = row_idx.checked_mul(bw).ok_or(BakError::Overflow {
-            context: "bitpack_bit_offset",
-        })?;
+    out.reserve(slice_rows);
+    match bit_width {
+        8 => {
+            out.extend(payload[start_row..end_row].iter().map(|&b| u64::from(b)));
+        }
+        16 => {
+            let start_byte = start_row * 2;
+            let end_byte = end_row * 2;
+            out.extend(
+                payload[start_byte..end_byte]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|&c| u64::from(u16::from_le_bytes(c))),
+            );
+        }
+        32 => {
+            let start_byte = start_row * 4;
+            let end_byte = end_row * 4;
+            out.extend(
+                payload[start_byte..end_byte]
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|&c| u64::from(u32::from_le_bytes(c))),
+            );
+        }
+        64 => {
+            let start_byte = start_row * 8;
+            let end_byte = end_row * 8;
+            out.extend(
+                payload[start_byte..end_byte]
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
+                    .map(|&c| u64::from_le_bytes(c)),
+            );
+        }
+        1..=57 => {
+            unpack_bitpacked_unaligned_le57(payload, bw, start_row * bw, slice_rows, out);
+        }
+        58..=63 => {
+            unpack_bitpacked_unaligned_58_to_63(payload, bw, start_row * bw, slice_rows, out);
+        }
+        // `bit_width == 0` and `bit_width > 64` are handled above.
+        0 | 65..=u8::MAX => {}
+    }
+
+    Ok(())
+}
+
+fn unpack_bitpacked_unaligned_le57(
+    payload: &[u8],
+    bw: usize,
+    mut bit_pos: usize,
+    slice_rows: usize,
+    out: &mut Vec<u64>,
+) {
+    let mask = (1u64 << bw) - 1;
+    let mut remaining = slice_rows;
+    while remaining > 0 {
+        let byte_idx = bit_pos >> 3;
+        let Some(w) = payload.get(byte_idx..byte_idx + 8) else {
+            break;
+        };
+        let word = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+        out.push((word >> (bit_pos & 7)) & mask);
+        bit_pos += bw;
+        remaining -= 1;
+    }
+    if remaining > 0 {
+        unpack_bitpacked_tail_scalar(payload, bw, bit_pos, remaining, out);
+    }
+}
+
+fn unpack_bitpacked_unaligned_58_to_63(
+    payload: &[u8],
+    bw: usize,
+    mut bit_pos: usize,
+    slice_rows: usize,
+    out: &mut Vec<u64>,
+) {
+    let mask = (1u64 << bw) - 1;
+    let mut remaining = slice_rows;
+    while remaining > 0 {
+        let byte_idx = bit_pos >> 3;
+        let Some(w) = payload.get(byte_idx..byte_idx + 9) else {
+            break;
+        };
+        let bit_in_byte = bit_pos & 7;
+        let word = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
+        let mut val = word >> bit_in_byte;
+        if bit_in_byte + bw > 64 {
+            val |= u64::from(w[8]) << (64 - bit_in_byte);
+        }
+        out.push(val & mask);
+        bit_pos += bw;
+        remaining -= 1;
+    }
+    if remaining > 0 {
+        unpack_bitpacked_tail_scalar(payload, bw, bit_pos, remaining, out);
+    }
+}
+
+fn unpack_bitpacked_tail_scalar(
+    payload: &[u8],
+    bw: usize,
+    mut bit_pos: usize,
+    remaining_rows: usize,
+    out: &mut Vec<u64>,
+) {
+    for _ in 0..remaining_rows {
         let mut val = 0u64;
         let mut bits_read = 0usize;
         while bits_read < bw {
-            let cur_bit = bit_offset
-                .checked_add(bits_read)
-                .ok_or(BakError::Overflow {
-                    context: "bitpack_cur_bit",
-                })?;
-            let byte_idx = cur_bit / 8;
-            let bit_in_byte = cur_bit % 8;
+            let cur_bit = bit_pos + bits_read;
+            let byte_idx = cur_bit >> 3;
+            let bit_in_byte = cur_bit & 7;
             let take = (8 - bit_in_byte).min(bw - bits_read);
-            let byte = *payload.get(byte_idx).ok_or(BakError::InvalidColumnstore {
-                detail: "bit-packed payload out of bounds",
-            })?;
-            let mask: u8 = if take == 8 { 0xff } else { (1u8 << take) - 1 };
-            let chunk = u64::from((byte >> bit_in_byte) & mask);
+            let byte = payload[byte_idx];
+            let chunk_mask: u8 = if take == 8 { 0xff } else { (1u8 << take) - 1 };
+            let chunk = u64::from((byte >> bit_in_byte) & chunk_mask);
             val |= chunk << bits_read;
             bits_read += take;
         }
         out.push(val);
+        bit_pos += bw;
     }
-
-    Ok(())
 }
 
 fn read_rle_run_count(payload: &[u8]) -> BakResult<usize> {
@@ -2585,5 +2711,153 @@ mod tests {
         let mut out = Vec::new();
         unpack_rle_slice(&payload, 0, 0, 0, &mut out).expect("unpack zero-row RLE");
         assert_eq!(out, Vec::<u64>::new());
+    }
+
+    fn unpack_bitpacked_reference(
+        payload: &[u8],
+        bit_width: u8,
+        start_row: usize,
+        slice_rows: usize,
+    ) -> Vec<u64> {
+        let bw = usize::from(bit_width);
+        if bw == 0 {
+            return vec![0; slice_rows];
+        }
+        let mut out = Vec::with_capacity(slice_rows);
+        for rel in 0..slice_rows {
+            let bit_offset = (start_row + rel) * bw;
+            let mut val = 0u64;
+            for b in 0..bw {
+                let abs_bit = bit_offset + b;
+                let bit = u64::from((payload[abs_bit / 8] >> (abs_bit % 8)) & 1);
+                val |= bit << b;
+            }
+            out.push(val);
+        }
+        out
+    }
+
+    #[test]
+    fn unpack_bitpacked_slice_matches_scalar_reference_for_all_widths_and_offsets() {
+        // Deterministic pseudo-random byte buffer large enough for 128 rows * 64 bits = 1024 bytes.
+        let mut full_payload = vec![0u8; 1024];
+        let mut state = 0x1234_5678_9abc_def0u64;
+        for byte in &mut full_payload {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            *byte = u8::try_from(state >> 56).expect("top byte fits u8");
+        }
+
+        for bit_width in 0u8..=64 {
+            let bw = usize::from(bit_width);
+            // Test every start_row in 0..=15 across multiple slice sizes, including exact-length
+            // payloads (no trailing padding bytes) to exercise short tail fallbacks and 9-byte
+            // boundary crossings for bit_width 58..=64.
+            for start_row in 0usize..=15 {
+                for slice_rows in [0usize, 1, 2, 3, 7, 8, 9, 17, 65] {
+                    let end_row = start_row + slice_rows;
+                    let exact_len = (end_row * bw).div_ceil(8);
+                    let exact_payload = &full_payload[..exact_len];
+
+                    let expected =
+                        unpack_bitpacked_reference(exact_payload, bit_width, start_row, slice_rows);
+                    let mut actual = Vec::new();
+                    unpack_bitpacked_slice(
+                        exact_payload,
+                        bit_width,
+                        start_row,
+                        slice_rows,
+                        &mut actual,
+                    )
+                    .expect("unpack exact payload");
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for bit_width={bit_width}, start_row={start_row}, slice_rows={slice_rows} (exact payload)"
+                    );
+
+                    // Also verify when payload has trailing bytes (exercises fast word path through
+                    // the end of the slice without entering the tail fallback).
+                    let padded_len = (exact_len + 16).min(full_payload.len());
+                    let padded_payload = &full_payload[..padded_len];
+                    let mut actual_padded = Vec::new();
+                    unpack_bitpacked_slice(
+                        padded_payload,
+                        bit_width,
+                        start_row,
+                        slice_rows,
+                        &mut actual_padded,
+                    )
+                    .expect("unpack padded payload");
+                    assert_eq!(
+                        actual_padded, expected,
+                        "mismatch for bit_width={bit_width}, start_row={start_row}, slice_rows={slice_rows} (padded payload)"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unpack_bitpacked_slice_rejects_invalid_width_overflow_and_truncation_upfront() {
+        // 1. bit_width > 64 rejected upfront.
+        let mut out = Vec::new();
+        let err = unpack_bitpacked_slice(&[0u8; 64], 65, 0, 1, &mut out)
+            .expect_err("bit_width > 64 must fail");
+        assert!(matches!(err, BakError::InvalidColumnstore { .. }));
+        assert_eq!(out, Vec::<u64>::new());
+
+        // 2. start_row + slice_rows overflow rejected upfront.
+        let err = unpack_bitpacked_slice(&[0u8; 64], 8, usize::MAX, 1, &mut out)
+            .expect_err("start_row + slice_rows overflow must fail");
+        assert!(matches!(
+            err,
+            BakError::Overflow {
+                context: "bitpack_end_row"
+            }
+        ));
+        assert_eq!(out, Vec::<u64>::new());
+
+        // 3. end_row * bit_width overflow rejected upfront.
+        let err = unpack_bitpacked_slice(&[0u8; 64], 64, usize::MAX / 32, 1, &mut out)
+            .expect_err("end_row * bit_width overflow must fail");
+        assert!(matches!(
+            err,
+            BakError::Overflow {
+                context: "bitpack_end_bits"
+            }
+        ));
+        assert_eq!(out, Vec::<u64>::new());
+
+        // 4. Truncated payload rejected upfront before pushing any codes (even for 1 byte short).
+        for &(bit_width, start_row, slice_rows) in &[
+            (1u8, 0usize, 9usize), // needs 2 bytes
+            (7, 3, 10),            // needs ceil(91/8) = 12 bytes
+            (8, 2, 5),             // needs 7 bytes
+            (16, 1, 4),            // needs 10 bytes
+            (32, 0, 3),            // needs 12 bytes
+            (59, 2, 5),            // needs ceil(413/8) = 52 bytes
+            (64, 1, 2),            // needs 24 bytes
+        ] {
+            let needed = ((start_row + slice_rows) * usize::from(bit_width)).div_ceil(8);
+            let short = vec![0xAAu8; needed - 1];
+            let mut codes = Vec::new();
+            let err = unpack_bitpacked_slice(&short, bit_width, start_row, slice_rows, &mut codes)
+                .expect_err("truncated payload must fail");
+            assert!(
+                matches!(
+                    err,
+                    BakError::InvalidColumnstore {
+                        detail: "bit-packed payload out of bounds"
+                    }
+                ),
+                "unexpected error for bit_width={bit_width}: {err:?}"
+            );
+            assert_eq!(
+                codes,
+                Vec::<u64>::new(),
+                "upfront validation must fail before pushing any codes (bit_width={bit_width})"
+            );
+        }
     }
 }
