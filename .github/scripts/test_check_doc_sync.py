@@ -597,7 +597,7 @@ class CheckDocSyncTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
         self.assertIn("Doc-sync contract check passed", proc.stdout)
         self.assertIn("24 migration(s)", proc.stdout)
-        self.assertIn("33 workspace benchmark(s)", proc.stdout)
+        self.assertIn("34 workspace benchmark(s)", proc.stdout)
 
     def test_valid_fixture_passes_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
