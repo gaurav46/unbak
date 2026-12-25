@@ -4652,7 +4652,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
   });
 
-  it('conditionally renders PostgreSQL CA PEM input and optional mTLS disclosure for verify-ca/verify-full with PEM validation and PEM summary', async () => {
+  it('renders mode-aware PostgreSQL TLS panel across non-disable SSL modes with strict PEM validation and mTLS disclosure', async () => {
     const user = userEvent.setup();
     const validCaPem = '-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----';
     const tlsSecretId = '00000000-0000-4000-8013-000000000777';
@@ -4716,13 +4716,14 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.type(within(addForm).getByLabelText(/^host$/i), 'pg.synthetic.example');
     await user.type(within(addForm).getByLabelText(/^database$/i), 'claims');
 
-    // Hidden by default on sslmode=require.
-    expect(within(addForm).queryByLabelText(/ca certificate \(pem\)/i)).not.toBeInTheDocument();
+    // Visible by default on sslmode=require with optional badge and WebPKI roots note.
+    expect(within(addForm).getByLabelText(/ca certificate \(pem\)/i)).toBeInTheDocument();
+    expect(within(addForm).getByText(/optional for require/i)).toBeInTheDocument();
+    expect(within(addForm).getByText(/leave blank to use webpki roots/i)).toBeInTheDocument();
 
-    // Selecting verify-full reveals the conditional TLS panel.
+    // Selecting verify-full marks CA Certificate as required.
     await user.selectOptions(within(addForm).getByLabelText(/ssl mode/i), 'verify-full');
     const caTextarea = within(addForm).getByLabelText(/ca certificate \(pem\)/i);
-    expect(caTextarea).toBeInTheDocument();
     expect(within(addForm).getByText(/required for verify-full/i)).toBeInTheDocument();
 
     // Submitting with empty CA PEM shows inline validation error.
@@ -4731,19 +4732,36 @@ describe('ConnectionsSnapshotsScreen', () => {
       within(addForm).getByText(/ca certificate \(pem\) is required when ssl mode is verify-full/i),
     ).toBeInTheDocument();
 
+    // Rejects empty PEM blocks via hasPemCertificateBlock.
+    await user.type(caTextarea, '-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----');
+    await user.click(within(addForm).getByRole('button', { name: /save source connection/i }));
+    expect(
+      within(addForm).getByText(/ca certificate must contain at least one pem certificate block/i),
+    ).toBeInTheDocument();
+
+    // Rejects reversed PEM blocks via hasPemCertificateBlock.
+    await user.clear(caTextarea);
+    await user.type(caTextarea, '-----END CERTIFICATE-----\nMAMCAQE=\n-----BEGIN CERTIFICATE-----');
+    await user.click(within(addForm).getByRole('button', { name: /save source connection/i }));
+    expect(
+      within(addForm).getByText(/ca certificate must contain at least one pem certificate block/i),
+    ).toBeInTheDocument();
+
     // Rejects PRIVATE KEY blocks (ADR 0008).
+    await user.clear(caTextarea);
     await user.type(caTextarea, '-----BEGIN PRIVATE KEY-----\nMAMCAQE=\n-----END PRIVATE KEY-----');
     await user.click(within(addForm).getByRole('button', { name: /save source connection/i }));
     expect(
       within(addForm).getByText(/ca certificate must not contain a private key/i),
     ).toBeInTheDocument();
+    expect(capturedPayloads).toHaveLength(0);
 
-    // Switching back to require hides the panel and clears the validation error.
-    await user.selectOptions(within(addForm).getByLabelText(/ssl mode/i), 'require');
+    // Switching to disable hides the TLS panel and shows an inline warning because CA text is present.
+    await user.selectOptions(within(addForm).getByLabelText(/ssl mode/i), 'disable');
     expect(within(addForm).queryByLabelText(/ca certificate \(pem\)/i)).not.toBeInTheDocument();
-    expect(
-      within(addForm).queryByText(/ca certificate must not contain a private key/i),
-    ).not.toBeInTheDocument();
+    expect(within(addForm).getByRole('alert')).toHaveTextContent(
+      /tls is disabled.*saving with disable will omit/i,
+    );
 
     // Switch to verify-ca, enter valid PEM, expand mTLS disclosure, select tls_client_cert secret, and save.
     await user.selectOptions(within(addForm).getByLabelText(/ssl mode/i), 'verify-ca');
@@ -4760,6 +4778,9 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     const tlsSecretSelect = within(addForm).getByLabelText(/tls client certificate secret/i);
     await user.selectOptions(tlsSecretSelect, tlsSecretId);
+    expect(
+      within(addForm).getByText(/valid tls_client_cert secret — preserved on save/i),
+    ).toBeInTheDocument();
 
     await user.click(within(addForm).getByRole('button', { name: /save source connection/i }));
 
@@ -4776,11 +4797,118 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
   });
 
-  it('allows collapsing and expanding the mTLS accordion with a selected secret and shows an amber alert for disallowed secret purposes', async () => {
+  it('preserves ca_certificate and tls_client_secret_id when editing a PostgreSQL connection under sslmode=require', async () => {
+    const user = userEvent.setup();
+    const validCaPem = '-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----';
+    const tlsSecretId = '00000000-0000-4000-8013-000000000780';
+    const connId = '00000000-0000-4000-8002-000000000780';
+    const capturedUpdates: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.get(`${API_BASE}/keys`, () =>
+        HttpResponse.json([
+          {
+            id: tlsSecretId,
+            name: 'pg-mtls-client',
+            purpose: 'tls_client_cert',
+            kek_id: 'kek-primary-2026',
+            algorithm: 'AES-256-GCM',
+            version: 2,
+            created_by: '00000000-0000-4000-8001-000000000005',
+            created_at: '2026-11-02T09:46:00Z',
+            rotated_at: null,
+            used_by: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'prod-claims-pg-require',
+              kind: 'postgres',
+              config: {
+                host: 'pg.synthetic.example',
+                port: 5432,
+                database: 'claims',
+                sslmode: 'require',
+                ca_certificate: validCaPem,
+                tls_client_secret_id: tlsSecretId,
+              },
+              secret_id: null,
+              created_at: '2026-12-01T00:00:00Z',
+            },
+            snapshots: [],
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+      http.patch(`${API_BASE}/connections/${connId}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedUpdates.push(body);
+        return HttpResponse.json({
+          id: connId,
+          name: String(body.name),
+          kind: String(body.kind),
+          config: body.config,
+          secret_id: body.secret_id ?? null,
+          created_by: '00000000-0000-4000-8001-000000000005',
+          created_at: '2026-12-01T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: 'prod-claims-pg-require' });
+
+    await user.click(screen.getByRole('button', { name: /^edit prod-claims-pg-require$/i }));
+    const editForm = screen.getByRole('form', {
+      name: /edit source connection prod-claims-pg-require/i,
+    });
+
+    // TLS panel is visible for require, marked optional, and mTLS is auto-expanded with the secret selected.
+    expect(within(editForm).getByText(/optional for require/i)).toBeInTheDocument();
+    expect(within(editForm).getByLabelText(/ca certificate \(pem\)/i)).toHaveValue(validCaPem);
+    const mtlsToggle = within(editForm).getByRole('button', {
+      name: /client authentication \(mtls, optional\)/i,
+    });
+    expect(mtlsToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(within(editForm).getByLabelText(/tls client certificate secret/i)).toHaveValue(
+      tlsSecretId,
+    );
+    expect(
+      within(editForm).getByText(
+        /valid tls_client_cert secret — preserved on save for sslmode=require/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Update port and save -> both ca_certificate and tls_client_secret_id are preserved.
+    const portInput = within(editForm).getByLabelText(/^port$/i);
+    await user.clear(portInput);
+    await user.type(portInput, '5433');
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(capturedUpdates).toHaveLength(1);
+    });
+    expect(capturedUpdates[0]?.config).toEqual({
+      host: 'pg.synthetic.example',
+      port: 5433,
+      database: 'claims',
+      sslmode: 'require',
+      ca_certificate: validCaPem,
+      tls_client_secret_id: tlsSecretId,
+    });
+  });
+
+  it('blocks submit for disallowed mTLS secret purposes and allows collapsing/expanding after selecting a valid secret', async () => {
     const user = userEvent.setup();
     const validCaPem = '-----BEGIN CERTIFICATE-----\nMAMCAQE=\n-----END CERTIFICATE-----';
     const tlsSecretId = '00000000-0000-4000-8013-000000000778';
     const backupCertSecretId = '00000000-0000-4000-8013-000000000779';
+    const connId = '00000000-0000-4000-8002-000000000778';
+    let updateRequests = 0;
 
     server.use(
       http.get(`${API_BASE}/keys`, () =>
@@ -4815,7 +4943,7 @@ describe('ConnectionsSnapshotsScreen', () => {
         HttpResponse.json([
           {
             connection: {
-              id: '00000000-0000-4000-8002-000000000778',
+              id: connId,
               name: 'prod-claims-pg-mtls',
               kind: 'postgres',
               config: {
@@ -4834,6 +4962,10 @@ describe('ConnectionsSnapshotsScreen', () => {
           },
         ]),
       ),
+      http.patch(`${API_BASE}/connections/${connId}`, () => {
+        updateRequests += 1;
+        return HttpResponse.json({ id: connId }, { status: 200 });
+      }),
     );
 
     renderAppAs('casey.admin', 'connections');
@@ -4854,6 +4986,19 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(warningAlert).toHaveTextContent(
       /selected key prod-backup-key has purpose backup_cert and cannot be used for postgresql mtls/i,
     );
+
+    // Attempting to save with the disallowed secret blocks submission with an inline field error.
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    expect(updateRequests).toBe(0);
+    expect(within(editForm).getByLabelText(/tls client certificate secret/i)).toHaveAttribute(
+      'aria-invalid',
+      'true',
+    );
+    expect(
+      within(editForm).getByText(
+        /selected key prod-backup-key has purpose backup_cert and cannot be used for postgresql mtls/i,
+      ),
+    ).toBeInTheDocument();
 
     // Switch to a valid tls_client_cert secret -> warning clears, and accordion can be collapsed and re-expanded.
     const tlsSecretSelect = within(editForm).getByLabelText(/tls client certificate secret/i);
