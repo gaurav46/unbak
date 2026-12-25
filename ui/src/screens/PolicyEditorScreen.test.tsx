@@ -4486,4 +4486,79 @@ describe('PolicyEditorScreen', () => {
     expect(within(dialog).getByLabelText(/^action$/i)).toBeDisabled();
     expect(within(dialog).queryByTestId('apply-override-button')).not.toBeInTheDocument();
   });
+
+  it('populates compliant transform_params when bulk-applying regex_mask, json_mask, and xml_mask to previously denied columns and succeeds on Save and Table Preview', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const grid = screen.getByTestId('policy-column-grid');
+    const mrnAllow = within(grid).getByRole('checkbox', { name: 'Allow column mrn' });
+    const dobAllow = within(grid).getByRole('checkbox', { name: 'Allow column date_of_birth' });
+    const zipAllow = within(grid).getByRole('checkbox', { name: 'Allow column zip_code' });
+
+    // First deny three columns so they are removed from rule.columns and become newly added on bulk apply.
+    await user.click(mrnAllow);
+    await user.click(dobAllow);
+    await user.click(zipAllow);
+    expect(mrnAllow).not.toBeChecked();
+    expect(dobAllow).not.toBeChecked();
+    expect(zipAllow).not.toBeChecked();
+
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+
+    // Helper to select a single denied column and bulk-apply a composite action + classification.
+    const bulkApplyToColumn = async (
+      colName: string,
+      action: 'regex_mask' | 'json_mask' | 'xml_mask',
+      classification: string,
+    ) => {
+      const selectCb = within(grid).getByRole('checkbox', { name: `Select column ${colName}` });
+      await user.click(selectCb);
+      await user.selectOptions(
+        within(bulkBar).getByLabelText(/bulk classification/i),
+        classification,
+      );
+      await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), action);
+      await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+      await user.click(selectCb);
+    };
+
+    // Bulk-apply regex_mask to denied `mrn` as `secret` in lower-env (must seed non-redact defaults).
+    await bulkApplyToColumn('mrn', 'regex_mask', 'secret');
+    // Bulk-apply json_mask to denied `date_of_birth` as `phi.direct`.
+    await bulkApplyToColumn('date_of_birth', 'json_mask', 'phi.direct');
+    // Bulk-apply xml_mask to denied `zip_code` as `pii`.
+    await bulkApplyToColumn('zip_code', 'xml_mask', 'pii');
+
+    // All three columns are now allowed with valid default parameter summaries.
+    expect(within(grid).getByRole('checkbox', { name: 'Allow column mrn' })).toBeChecked();
+    expect(
+      within(grid).getByRole('checkbox', { name: 'Allow column date_of_birth' }),
+    ).toBeChecked();
+    expect(within(grid).getByRole('checkbox', { name: 'Allow column zip_code' })).toBeChecked();
+    expect(
+      within(grid).getByRole('button', { name: /configure parameters for mrn/i }),
+    ).toHaveTextContent(/1 rule · fallback: null/i);
+    expect(
+      within(grid).getByRole('button', { name: /configure parameters for date_of_birth/i }),
+    ).toHaveTextContent(/1 path · fallback: null/i);
+    expect(
+      within(grid).getByRole('button', { name: /configure parameters for zip_code/i }),
+    ).toHaveTextContent(/1 path · fallback: null/i);
+
+    // Save draft succeeds without validation errors (proves backend-valid lower-env secret regex_mask + json_mask + xml_mask).
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await within(screen.getByRole('main')).findByRole('status')).toHaveTextContent(
+      /saved as draft v4/i,
+    );
+
+    // Table Preview tab renders without validation error alerts.
+    await user.click(await screen.findByRole('tab', { name: /table preview/i }));
+    const previewPanel = await screen.findByRole('tabpanel', { name: /table preview/i });
+    await waitFor(() => {
+      expect(within(previewPanel).queryByRole('alert')).not.toBeInTheDocument();
+      expect(within(previewPanel).getAllByText('mrn').length).toBeGreaterThan(0);
+    });
+  });
 });
