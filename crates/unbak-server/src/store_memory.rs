@@ -6395,6 +6395,8 @@ pub struct InMemoryStore {
     run_logs_sanitize_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
     dry_run_estimate_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
+    #[cfg(test)]
+    discovery_precompute_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
 
 impl Default for InMemoryStore {
@@ -6567,6 +6569,8 @@ impl InMemoryStore {
             run_logs_sanitize_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             dry_run_estimate_blocking_gate: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            discovery_precompute_blocking_gate: Arc::new(StdMutex::new(None)),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             store.spawn_audit_worker_on(&handle);
@@ -6741,6 +6745,20 @@ impl InMemoryStore {
         gate: Option<AuditVerifyBlockingGate>,
     ) {
         if let Ok(mut slot) = self.dry_run_estimate_blocking_gate.lock() {
+            *slot = gate;
+        }
+    }
+
+    /// Test helper: install `(entered, release)` barriers executed inside the
+    /// `spawn_blocking` precomputation closure of `complete_discovery_job_inner` to
+    /// deterministically verify that `StoreInner` locks are not held during drift,
+    /// hashing, and sample masking.
+    #[cfg(test)]
+    pub(crate) fn set_discovery_precompute_blocking_gate_for_test(
+        &self,
+        gate: Option<AuditVerifyBlockingGate>,
+    ) {
+        if let Ok(mut slot) = self.discovery_precompute_blocking_gate.lock() {
             *slot = gate;
         }
     }
@@ -7685,6 +7703,209 @@ fn plan_deterministic_partitions(
     Ok((mode, out))
 }
 
+const MAX_DISCOVERY_PRECOMPUTE_RETRIES: usize = 3;
+
+struct DiscoveryDriftInputs {
+    prev_snapshot_id: Uuid,
+    prev_tables: Arc<Vec<CatalogTableDto>>,
+    owned_policies: Vec<(Policy, PolicyVersion)>,
+    policy_fingerprint: Vec<(Uuid, u32, String)>,
+}
+
+struct CappedTableSample {
+    table_ref: String,
+    columns: Vec<String>,
+    rows: Vec<Vec<Option<String>>>,
+}
+
+type BestSuggestedLabels = HashMap<(String, String), (f64, ClassificationLabel)>;
+
+struct PrecomputedDiscoveryWork {
+    content_hash: String,
+    drift: Vec<SchemaChange>,
+    suggestions: Vec<ClassificationSuggestion>,
+    best_suggested_label: Arc<BestSuggestedLabels>,
+    masked_samples: Vec<(String, StoredTableSampleRows)>,
+}
+
+enum DiscoveryCommitOutcome {
+    Committed(Box<CompleteDiscoveryJobResponse>),
+    Retry {
+        stale_drift: Option<Option<DiscoveryDriftInputs>>,
+        stale_sample_labels: Option<Vec<(Uuid, Option<ClassificationLabel>)>>,
+    },
+}
+
+fn capture_discovery_drift_inputs(
+    guard: &StoreInner,
+    connection_id: Uuid,
+    previous_snapshot_id: Option<Uuid>,
+) -> Option<DiscoveryDriftInputs> {
+    previous_snapshot_id.map(|prev_snapshot_id| {
+        let prev_tables = guard
+            .catalog_tables
+            .get(&prev_snapshot_id)
+            .map(Arc::clone)
+            .unwrap_or_else(|| Arc::new(Vec::new()));
+        let owned_policies: Vec<(Policy, PolicyVersion)> = guard
+            .policies
+            .values()
+            .filter(|p| p.connection_id == connection_id && p.archived_at.is_none())
+            .filter_map(|p| {
+                guard
+                    .policy_versions
+                    .range((p.id, 0)..=(p.id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|(_, pv)| (p.clone(), pv.clone()))
+            })
+            .collect();
+        let policy_fingerprint: Vec<(Uuid, u32, String)> = owned_policies
+            .iter()
+            .map(|(p, pv)| (p.id, pv.version, p.name.clone()))
+            .collect();
+        DiscoveryDriftInputs {
+            prev_snapshot_id,
+            prev_tables,
+            owned_policies,
+            policy_fingerprint,
+        }
+    })
+}
+
+fn snapshot_sample_classification_labels(
+    guard: &StoreInner,
+    sample_column_ids: &[Uuid],
+) -> Vec<(Uuid, Option<ClassificationLabel>)> {
+    sample_column_ids
+        .iter()
+        .map(|&col_id| (col_id, guard.latest_classification_label_for_column(col_id)))
+        .collect()
+}
+
+fn compute_drift_from_inputs(
+    connection_id: Uuid,
+    snapshot_id: Uuid,
+    inputs: Option<&DiscoveryDriftInputs>,
+    new_tables: &[CatalogTableDto],
+    detected_at: Timestamp,
+) -> Vec<SchemaChange> {
+    let Some(inputs) = inputs else {
+        return Vec::new();
+    };
+    let active_policies: Vec<ActivePolicyContext<'_>> = inputs
+        .owned_policies
+        .iter()
+        .map(|(p, pv)| ActivePolicyContext {
+            policy: p,
+            version: pv,
+        })
+        .collect();
+    compute_schema_drift(
+        connection_id,
+        inputs.prev_snapshot_id,
+        snapshot_id,
+        &inputs.prev_tables,
+        new_tables,
+        &active_policies,
+        detected_at,
+    )
+}
+
+fn build_discovery_suggestions(
+    snapshot_id: Uuid,
+    column_ids: &HashMap<(String, String), Uuid>,
+    reported_suggestions: Vec<crate::models::ReportedClassificationSuggestion>,
+) -> (Vec<ClassificationSuggestion>, BestSuggestedLabels) {
+    let mut prebuilt = Vec::with_capacity(reported_suggestions.len());
+    let mut best_suggested_label: BestSuggestedLabels = HashMap::new();
+    for reported in reported_suggestions {
+        let Some(&column_id) =
+            column_ids.get(&(reported.table_ref.clone(), reported.column_name.clone()))
+        else {
+            continue;
+        };
+        let score = reported.score.clamp(0.0, 1.0);
+        let sug_key = (reported.table_ref.clone(), reported.column_name.clone());
+        best_suggested_label
+            .entry(sug_key)
+            .and_modify(|entry| {
+                if score > entry.0 {
+                    *entry = (score, reported.suggested_label);
+                }
+            })
+            .or_insert((score, reported.suggested_label));
+        let suggestion_id = Uuid::new_v4();
+        let mut hasher = Sha256::new();
+        hasher.update(snapshot_id.as_bytes());
+        hasher.update(column_id.as_bytes());
+        hasher.update(reported.detector.as_bytes());
+        hasher.update(reported.suggested_label.as_str().as_bytes());
+        let evidence_hash = hex::encode(hasher.finalize());
+
+        prebuilt.push(ClassificationSuggestion {
+            id: suggestion_id,
+            snapshot_id,
+            column_id,
+            table_ref: reported.table_ref,
+            column_name: reported.column_name,
+            suggested_label: reported.suggested_label,
+            recommended_action: unbak_classify::recommended_v1_action(reported.suggested_label)
+                .to_owned(),
+            detector: reported.detector,
+            score,
+            match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
+            evidence_hash,
+            masked_samples: reported.masked_samples,
+            status: SuggestionStatus::Pending,
+            approved_classification: None,
+        });
+    }
+    (prebuilt, best_suggested_label)
+}
+
+fn mask_discovery_table_samples(
+    raw_samples: &[CappedTableSample],
+    column_ids: &HashMap<(String, String), Uuid>,
+    best_suggested_label: &BestSuggestedLabels,
+    approved_sample_labels: &[(Uuid, Option<ClassificationLabel>)],
+) -> Vec<(String, StoredTableSampleRows)> {
+    let mut out = Vec::with_capacity(raw_samples.len());
+    for sample in raw_samples {
+        let mut capped = sample.rows.clone();
+        let mut col_classifications: BTreeMap<String, ClassificationLabel> = BTreeMap::new();
+        for col_name in &sample.columns {
+            let col_key = (sample.table_ref.clone(), col_name.clone());
+            let approved_label = column_ids.get(&col_key).and_then(|col_id| {
+                approved_sample_labels
+                    .binary_search_by_key(col_id, |&(id, _)| id)
+                    .ok()
+                    .and_then(|idx| approved_sample_labels[idx].1)
+            });
+            if let Some(label) = approved_label {
+                col_classifications.insert(col_name.clone(), label);
+            } else if let Some((_, suggested)) = best_suggested_label.get(&col_key)
+                && *suggested != ClassificationLabel::Public
+            {
+                col_classifications.insert(col_name.clone(), *suggested);
+            }
+        }
+        crate::preview::mask_table_rows_for_classifications(
+            &sample.columns,
+            &mut capped,
+            &col_classifications,
+        );
+        out.push((
+            sample.table_ref.clone(),
+            StoredTableSampleRows {
+                columns: sample.columns.clone(),
+                rows: Sensitive::new(Zeroizing::new(capped)),
+            },
+        ));
+    }
+    out
+}
+
 impl InMemoryStore {
     #[allow(clippy::too_many_lines)]
     async fn complete_discovery_job_inner<F, Fut>(
@@ -7704,10 +7925,62 @@ impl InMemoryStore {
             ));
         }
 
+        // Build column lookup and capped raw sample rows before Phase 1 so the read lock
+        // can snapshot approved classification labels without cloning records.
+        let new_tables = Arc::new(req.tables);
+        let mut column_ids_map: HashMap<(String, String), Uuid> = HashMap::new();
+        for table in new_tables.iter() {
+            let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+            for col in &table.columns {
+                column_ids_map.insert((table_ref.clone(), col.name.clone()), col.id);
+            }
+        }
+        let column_ids = Arc::new(column_ids_map);
+        let tables_discovered = u32::try_from(new_tables.len()).unwrap_or(u32::MAX);
+
+        let mut raw_samples_vec = Vec::new();
+        let mut sample_column_ids = Vec::new();
+        let per_table_bounded: Vec<crate::models::ReportedTableSampleRows> = req
+            .table_samples
+            .into_iter()
+            .filter_map(|reported_rows| {
+                crate::models::bound_reported_table_sample_rows(
+                    reported_rows,
+                    crate::models::MAX_PREVIEW_ROWS,
+                    crate::models::MAX_SAMPLE_CELL_BYTES,
+                    crate::models::MAX_TABLE_SAMPLE_BYTES,
+                )
+            })
+            .collect();
+        let bounded_samples = crate::models::bound_discovery_table_samples(
+            per_table_bounded,
+            crate::models::MAX_DISCOVERY_TABLE_SAMPLES_BYTES,
+        );
+        for reported_rows in bounded_samples {
+            if reported_rows.columns.is_empty() || reported_rows.masked_rows.is_empty() {
+                continue;
+            }
+            for col_name in &reported_rows.columns {
+                if let Some(&col_id) =
+                    column_ids.get(&(reported_rows.table_ref.clone(), col_name.clone()))
+                {
+                    sample_column_ids.push(col_id);
+                }
+            }
+            raw_samples_vec.push(CappedTableSample {
+                table_ref: reported_rows.table_ref,
+                columns: reported_rows.columns,
+                rows: reported_rows.masked_rows,
+            });
+        }
+        sample_column_ids.sort_unstable();
+        sample_column_ids.dedup();
+        let raw_table_samples = Arc::new(raw_samples_vec);
+
         // Phase 1: Under a brief read lock, check idempotency/lease/uniqueness and capture
-        // O(1) Arc handle to previous catalog tables + active policy snapshots so drift
-        // computation can run without holding the global write lock.
-        let (connection_id, precompute_inputs) = {
+        // O(1) Arc handle to previous catalog tables, active policy snapshots, and approved
+        // sample classification labels so all CPU-bound work runs off-lock.
+        let (connection_id, drift_inputs, mut approved_sample_labels) = {
             let guard = self.read()?;
             let connection_id = match guard.validate_discovery_completion(
                 job_id,
@@ -7721,332 +7994,372 @@ impl InMemoryStore {
             };
 
             let previous_snapshot_id = guard.latest_snapshot_id_for_connection(connection_id);
-            let precompute_inputs = previous_snapshot_id.map(|prev_snap_id| {
-                let prev_tables = guard
-                    .catalog_tables
-                    .get(&prev_snap_id)
-                    .map(Arc::clone)
-                    .unwrap_or_else(|| Arc::new(Vec::new()));
-                let owned_policies: Vec<(Policy, PolicyVersion)> = guard
-                    .policies
-                    .values()
-                    .filter(|p| p.connection_id == connection_id && p.archived_at.is_none())
-                    .filter_map(|p| {
-                        guard
-                            .policy_versions
-                            .range((p.id, 0)..=(p.id, u32::MAX))
-                            .rev()
-                            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
-                            .map(|(_, pv)| (p.clone(), pv.clone()))
-                    })
-                    .collect();
-                let policy_fingerprint: Vec<(Uuid, u32, String)> = owned_policies
-                    .iter()
-                    .map(|(p, pv)| (p.id, pv.version, p.name.clone()))
-                    .collect();
-                (
-                    prev_snap_id,
-                    prev_tables,
-                    owned_policies,
-                    policy_fingerprint,
-                )
-            });
+            let drift_inputs =
+                capture_discovery_drift_inputs(&guard, connection_id, previous_snapshot_id);
+            let approved_sample_labels =
+                snapshot_sample_classification_labels(&guard, &sample_column_ids);
 
-            (connection_id, precompute_inputs)
+            (connection_id, drift_inputs, approved_sample_labels)
         };
 
-        // Unlocked phase: prepare column lookup map, snapshot hash, and compute schema drift
-        // without holding any store lock.
-        let new_tables = Arc::new(req.tables);
-        let mut column_ids: HashMap<(String, String), Uuid> = HashMap::new();
-        for table in new_tables.iter() {
-            let table_ref = format!("{}.{}", table.schema_name, table.table_name);
-            for col in &table.columns {
-                column_ids.insert((table_ref.clone(), col.name.clone()), col.id);
-            }
-        }
-        let tables_discovered = u32::try_from(new_tables.len()).unwrap_or(u32::MAX);
-
+        // Unlocked phase: run snapshot hashing, schema drift, suggestion SHA-256 hashing,
+        // and sample masking in `spawn_blocking` without holding any store lock or blocking
+        // Tokio async worker threads.
         let snapshot_id = Uuid::new_v4();
         let precompute_ts = Timestamp::now();
-        let mut snap_hasher = Sha256::new();
-        snap_hasher.update(connection_id.as_bytes());
-        snap_hasher.update(req.snapshot_key.as_bytes());
-        let content_hash = hex::encode(snap_hasher.finalize());
-
-        let precomputed_prev_snapshot_id = precompute_inputs.as_ref().map(|(id, _, _, _)| *id);
-        let precomputed_policy_fingerprint: Vec<(Uuid, u32, String)> = precompute_inputs
+        let mut precomputed_prev_snapshot_id = drift_inputs.as_ref().map(|d| d.prev_snapshot_id);
+        let mut precomputed_policy_fingerprint = drift_inputs
             .as_ref()
-            .map(|(_, _, _, fp)| fp.clone())
+            .map(|d| d.policy_fingerprint.clone())
             .unwrap_or_default();
-        let precomputed_drift: Vec<SchemaChange> =
-            if let Some((prev_snap_id, ref prev_tables, ref owned_policies, _)) = precompute_inputs
-            {
-                let active_policies: Vec<ActivePolicyContext<'_>> = owned_policies
-                    .iter()
-                    .map(|(p, pv)| ActivePolicyContext {
-                        policy: p,
-                        version: pv,
-                    })
-                    .collect();
-                compute_schema_drift(
-                    connection_id,
-                    prev_snap_id,
-                    snapshot_id,
-                    prev_tables,
-                    &new_tables,
-                    &active_policies,
-                    precompute_ts,
-                )
-            } else {
-                Vec::new()
-            };
 
-        // Hook point used by unit tests to inject concurrent mutations (e.g., policy approval)
-        // during the unlocked window before Phase 2 revalidation.
+        #[cfg(test)]
+        let precompute_gate = self
+            .discovery_precompute_blocking_gate
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+
+        let snapshot_key_for_hash = req.snapshot_key.clone();
+        let new_tables_for_precompute = Arc::clone(&new_tables);
+        let column_ids_for_precompute = Arc::clone(&column_ids);
+        let raw_samples_for_precompute = Arc::clone(&raw_table_samples);
+        let approved_labels_for_precompute = approved_sample_labels.clone();
+        let reported_suggestions = req.suggestions;
+
+        let precomputed = tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            if let Some((entered, release)) = precompute_gate {
+                entered.wait();
+                release.wait();
+            }
+
+            let mut snap_hasher = Sha256::new();
+            snap_hasher.update(connection_id.as_bytes());
+            snap_hasher.update(snapshot_key_for_hash.as_bytes());
+            let content_hash = hex::encode(snap_hasher.finalize());
+
+            let drift = compute_drift_from_inputs(
+                connection_id,
+                snapshot_id,
+                drift_inputs.as_ref(),
+                &new_tables_for_precompute,
+                precompute_ts,
+            );
+            let (suggestions, best_suggested_label_map) = build_discovery_suggestions(
+                snapshot_id,
+                &column_ids_for_precompute,
+                reported_suggestions,
+            );
+            let best_suggested_label = Arc::new(best_suggested_label_map);
+            let masked_samples = mask_discovery_table_samples(
+                &raw_samples_for_precompute,
+                &column_ids_for_precompute,
+                &best_suggested_label,
+                &approved_labels_for_precompute,
+            );
+
+            PrecomputedDiscoveryWork {
+                content_hash,
+                drift,
+                suggestions,
+                best_suggested_label,
+                masked_samples,
+            }
+        })
+        .await
+        .map_err(|err| {
+            ServerError::Internal(format!(
+                "discovery completion precompute task failed: {err}"
+            ))
+        })?;
+
+        let mut content_hash = precomputed.content_hash;
+        let mut precomputed_drift = precomputed.drift;
+        let mut prebuilt_suggestions = precomputed.suggestions;
+        let best_suggested_label = precomputed.best_suggested_label;
+        let mut masked_samples = precomputed.masked_samples;
+
+        // Hook point used by unit tests to inject concurrent mutations (e.g., policy approval
+        // or classification changes) during the unlocked window before Phase 2 revalidation.
         after_precompute_hook().await;
 
         // Phase 2: Perform lease verification, idempotency check, revalidation, snapshot +
         // drift + suggestion registration, job completion, and audit enqueue atomically under
-        // a single write lock so a losing worker in a lease-expiry race can never persist
-        // orphaned snapshots, drift records, or suggestions.
-        self.audited_write_optional(|guard| {
-            let connection_id = match guard.validate_discovery_completion(
-                job_id,
-                &req.worker_id,
-                &req.snapshot_key,
-            )? {
-                DiscoveryCompletionValidation::Proceed { connection_id } => connection_id,
-                DiscoveryCompletionValidation::IdempotentRetry(response) => {
-                    return Ok((*response, None));
-                }
-            };
+        // a single write lock. When snapshot, policy, or sample classification inputs change
+        // concurrently, release the write lock and recompute only stale outputs off-lock up to
+        // `MAX_DISCOVERY_PRECOMPUTE_RETRIES` times before falling back to locked recomputation.
+        let mut snapshot_key = req.snapshot_key;
+        let mut database_name = req.database_name;
+        let mut backup_lsn = req.backup_lsn;
+        let worker_id = req.worker_id;
+        let mut attempt = 0usize;
 
-            let now = Timestamp::now();
-            // Revalidate previous snapshot and active approved policy versions before committing.
-            let current_previous_snapshot_id =
-                guard.latest_snapshot_id_for_connection(connection_id);
-            let inputs_unchanged = current_previous_snapshot_id == precomputed_prev_snapshot_id
-                && (current_previous_snapshot_id.is_none()
-                    || guard.active_policy_fingerprint(connection_id)
-                        == precomputed_policy_fingerprint);
-
-            let detected = if inputs_unchanged {
-                let mut changes = precomputed_drift;
-                for change in &mut changes {
-                    change.detected_at = now;
-                }
-                changes
-            } else if let Some(prev_snap_id) = current_previous_snapshot_id {
-                let empty_tables: Vec<CatalogTableDto> = Vec::new();
-                let prev_tables: &[CatalogTableDto] = guard
-                    .catalog_tables
-                    .get(&prev_snap_id)
-                    .map_or(&empty_tables, |t| t.as_slice());
-                let active_policies: Vec<ActivePolicyContext<'_>> = guard
-                    .policies
-                    .values()
-                    .filter(|p| p.connection_id == connection_id && p.archived_at.is_none())
-                    .filter_map(|p| {
-                        guard
-                            .policy_versions
-                            .range((p.id, 0)..=(p.id, u32::MAX))
-                            .rev()
-                            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
-                            .map(|(_, pv)| ActivePolicyContext {
-                                policy: p,
-                                version: pv,
-                            })
-                    })
-                    .collect();
-                compute_schema_drift(
-                    connection_id,
-                    prev_snap_id,
-                    snapshot_id,
-                    prev_tables,
-                    &new_tables,
-                    &active_policies,
-                    now,
-                )
-            } else {
-                Vec::new()
-            };
-
-            let snapshot = SourceSnapshot {
-                id: snapshot_id,
-                connection_id,
-                snapshot_key: req.snapshot_key,
-                database_name: req.database_name,
-                backup_lsn: req.backup_lsn,
-                content_hash: Some(content_hash),
-                discovered_at: now,
-                is_sample: false,
-            };
-            guard.insert_snapshot(snapshot.clone());
-            guard.index_snapshot_catalog(&snapshot, &new_tables);
-            guard.catalog_tables.insert(snapshot.id, new_tables);
-
-            let mut schema_changes_detected = 0u32;
-            let mut breaking_changes_detected = 0u32;
-            for change in detected {
-                schema_changes_detected = schema_changes_detected.saturating_add(1);
-                if change.severity == SchemaChangeSeverity::Breaking {
-                    breaking_changes_detected = breaking_changes_detected.saturating_add(1);
-                }
-                guard.insert_schema_change(change);
-            }
-
-            let mut suggestions_registered = 0u32;
-            let mut best_suggested_label: HashMap<(String, String), (f64, ClassificationLabel)> =
-                HashMap::new();
-            for reported in req.suggestions {
-                let Some(&column_id) =
-                    column_ids.get(&(reported.table_ref.clone(), reported.column_name.clone()))
-                else {
-                    continue;
-                };
-                let score = reported.score.clamp(0.0, 1.0);
-                let sug_key = (reported.table_ref.clone(), reported.column_name.clone());
-                best_suggested_label
-                    .entry(sug_key)
-                    .and_modify(|entry| {
-                        if score > entry.0 {
-                            *entry = (score, reported.suggested_label);
+        loop {
+            let outcome = self
+                .audited_write_optional(|guard| {
+                    let connection_id = match guard.validate_discovery_completion(
+                        job_id,
+                        &worker_id,
+                        &snapshot_key,
+                    )? {
+                        DiscoveryCompletionValidation::Proceed { connection_id } => connection_id,
+                        DiscoveryCompletionValidation::IdempotentRetry(response) => {
+                            return Ok((DiscoveryCommitOutcome::Committed(response), None));
                         }
-                    })
-                    .or_insert((score, reported.suggested_label));
-                let suggestion_id = Uuid::new_v4();
-                let mut hasher = Sha256::new();
-                hasher.update(snapshot.id.as_bytes());
-                hasher.update(column_id.as_bytes());
-                hasher.update(reported.detector.as_bytes());
-                hasher.update(reported.suggested_label.as_str().as_bytes());
-                let evidence_hash = hex::encode(hasher.finalize());
+                    };
 
-                let record = ClassificationSuggestion {
-                    id: suggestion_id,
-                    snapshot_id: snapshot.id,
-                    column_id,
-                    table_ref: reported.table_ref,
-                    column_name: reported.column_name,
-                    suggested_label: reported.suggested_label,
-                    recommended_action: unbak_classify::recommended_v1_action(
-                        reported.suggested_label,
-                    )
-                    .to_owned(),
-                    detector: reported.detector,
-                    score,
-                    match_rate: reported.match_rate.map(|r| r.clamp(0.0, 1.0)),
-                    evidence_hash,
-                    masked_samples: reported.masked_samples,
-                    status: SuggestionStatus::Pending,
-                    approved_classification: None,
-                };
-                guard.insert_suggestion(record, Sensitive::new(Zeroizing::new(Vec::new())));
-                suggestions_registered = suggestions_registered.saturating_add(1);
-            }
+                    let current_previous_snapshot_id =
+                        guard.latest_snapshot_id_for_connection(connection_id);
+                    let drift_unchanged = current_previous_snapshot_id
+                        == precomputed_prev_snapshot_id
+                        && (current_previous_snapshot_id.is_none()
+                            || guard.active_policy_fingerprint(connection_id)
+                                == precomputed_policy_fingerprint);
+                    let sample_labels_unchanged =
+                        approved_sample_labels.iter().all(|&(col_id, expected)| {
+                            guard.latest_classification_label_for_column(col_id) == expected
+                        });
 
-            let per_table_bounded: Vec<crate::models::ReportedTableSampleRows> = req
-                .table_samples
-                .into_iter()
-                .filter_map(|reported_rows| {
-                    crate::models::bound_reported_table_sample_rows(
-                        reported_rows,
-                        crate::models::MAX_PREVIEW_ROWS,
-                        crate::models::MAX_SAMPLE_CELL_BYTES,
-                        crate::models::MAX_TABLE_SAMPLE_BYTES,
-                    )
-                })
-                .collect();
-            let bounded_samples = crate::models::bound_discovery_table_samples(
-                per_table_bounded,
-                crate::models::MAX_DISCOVERY_TABLE_SAMPLES_BYTES,
-            );
-            for mut reported_rows in bounded_samples {
-                if reported_rows.columns.is_empty() || reported_rows.masked_rows.is_empty() {
-                    continue;
-                }
-                let mut col_classifications: BTreeMap<String, ClassificationLabel> =
-                    BTreeMap::new();
-                for col_name in &reported_rows.columns {
-                    let col_key = (reported_rows.table_ref.clone(), col_name.clone());
-                    let approved_label = column_ids
-                        .get(&col_key)
-                        .and_then(|col_id| guard.latest_classification_for_column(*col_id))
-                        .map(|rec| rec.label);
-                    if let Some(label) = approved_label {
-                        col_classifications.insert(col_name.clone(), label);
-                    } else if let Some((_, suggested)) = best_suggested_label.get(&col_key)
-                        && *suggested != ClassificationLabel::Public
+                    if (!drift_unchanged || !sample_labels_unchanged)
+                        && attempt < MAX_DISCOVERY_PRECOMPUTE_RETRIES
                     {
-                        col_classifications.insert(col_name.clone(), *suggested);
+                        let stale_drift = if drift_unchanged {
+                            None
+                        } else {
+                            Some(capture_discovery_drift_inputs(
+                                guard,
+                                connection_id,
+                                current_previous_snapshot_id,
+                            ))
+                        };
+                        let stale_sample_labels = if sample_labels_unchanged {
+                            None
+                        } else {
+                            Some(snapshot_sample_classification_labels(
+                                guard,
+                                &sample_column_ids,
+                            ))
+                        };
+                        return Ok((
+                            DiscoveryCommitOutcome::Retry {
+                                stale_drift,
+                                stale_sample_labels,
+                            },
+                            None,
+                        ));
                     }
+
+                    let now = Timestamp::now();
+                    let detected = if drift_unchanged {
+                        let mut changes = std::mem::take(&mut precomputed_drift);
+                        for change in &mut changes {
+                            change.detected_at = now;
+                        }
+                        changes
+                    } else if let Some(prev_snap_id) = current_previous_snapshot_id {
+                        let empty_tables: Vec<CatalogTableDto> = Vec::new();
+                        let prev_tables: &[CatalogTableDto] = guard
+                            .catalog_tables
+                            .get(&prev_snap_id)
+                            .map_or(&empty_tables, |t| t.as_slice());
+                        let active_policies: Vec<ActivePolicyContext<'_>> = guard
+                            .policies
+                            .values()
+                            .filter(|p| p.connection_id == connection_id && p.archived_at.is_none())
+                            .filter_map(|p| {
+                                guard
+                                    .policy_versions
+                                    .range((p.id, 0)..=(p.id, u32::MAX))
+                                    .rev()
+                                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                                    .map(|(_, pv)| ActivePolicyContext {
+                                        policy: p,
+                                        version: pv,
+                                    })
+                            })
+                            .collect();
+                        compute_schema_drift(
+                            connection_id,
+                            prev_snap_id,
+                            snapshot_id,
+                            prev_tables,
+                            &new_tables,
+                            &active_policies,
+                            now,
+                        )
+                    } else {
+                        Vec::new()
+                    };
+
+                    let final_masked_samples = if sample_labels_unchanged {
+                        std::mem::take(&mut masked_samples)
+                    } else {
+                        let fresh_labels =
+                            snapshot_sample_classification_labels(guard, &sample_column_ids);
+                        mask_discovery_table_samples(
+                            &raw_table_samples,
+                            &column_ids,
+                            &best_suggested_label,
+                            &fresh_labels,
+                        )
+                    };
+
+                    let snapshot = SourceSnapshot {
+                        id: snapshot_id,
+                        connection_id,
+                        snapshot_key: std::mem::take(&mut snapshot_key),
+                        database_name: database_name.take(),
+                        backup_lsn: backup_lsn.take(),
+                        content_hash: Some(std::mem::take(&mut content_hash)),
+                        discovered_at: now,
+                        is_sample: false,
+                    };
+                    guard.insert_snapshot(snapshot.clone());
+                    guard.index_snapshot_catalog(&snapshot, &new_tables);
+                    guard
+                        .catalog_tables
+                        .insert(snapshot.id, Arc::clone(&new_tables));
+
+                    let mut schema_changes_detected = 0u32;
+                    let mut breaking_changes_detected = 0u32;
+                    for change in detected {
+                        schema_changes_detected = schema_changes_detected.saturating_add(1);
+                        if change.severity == SchemaChangeSeverity::Breaking {
+                            breaking_changes_detected = breaking_changes_detected.saturating_add(1);
+                        }
+                        guard.insert_schema_change(change);
+                    }
+
+                    let mut suggestions_registered = 0u32;
+                    for record in std::mem::take(&mut prebuilt_suggestions) {
+                        guard.insert_suggestion(record, Sensitive::new(Zeroizing::new(Vec::new())));
+                        suggestions_registered = suggestions_registered.saturating_add(1);
+                    }
+
+                    for (table_ref, stored_rows) in final_masked_samples {
+                        guard
+                            .table_masked_samples
+                            .insert((snapshot.id, table_ref), stored_rows);
+                    }
+
+                    let (old_exp, created_at, job) =
+                        {
+                            let job = guard.discovery_jobs.get_mut(&job_id).ok_or(
+                                ServerError::NotFound {
+                                    resource: "discovery_job",
+                                    id: job_id.to_string(),
+                                },
+                            )?;
+                            let old_exp = job.lease_expires_at;
+                            let created_at = job.created_at;
+                            job.status = DiscoveryJobStatus::Completed;
+                            job.lease_expires_at = None;
+                            job.snapshot_id = Some(snapshot.id);
+                            job.tables_discovered = tables_discovered;
+                            job.suggestions_registered = suggestions_registered;
+                            job.error_detail = None;
+                            job.finished_at = Some(now);
+                            (old_exp, created_at, job.clone())
+                        };
+                    guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
+
+                    let audit_event = AuditEvent {
+                        actor_id: Some(actor.id()),
+                        actor_role: actor.primary_role_label(),
+                        action: "discovery.complete".to_owned(),
+                        resource_kind: "discovery_job".to_owned(),
+                        resource_id: job.id.to_string(),
+                        metadata: json!({
+                            "connection_id": connection_id,
+                            "snapshot_id": snapshot.id,
+                            "snapshot_key": snapshot.snapshot_key,
+                            "worker_id": worker_id,
+                            "tables_discovered": tables_discovered,
+                            "suggestions_registered": suggestions_registered,
+                            "schema_changes_detected": schema_changes_detected,
+                            "breaking_changes_detected": breaking_changes_detected,
+                        }),
+                    };
+
+                    Ok((
+                        DiscoveryCommitOutcome::Committed(Box::new(CompleteDiscoveryJobResponse {
+                            job,
+                            snapshot,
+                            schema_changes_detected,
+                            breaking_changes_detected,
+                            idempotent_retry: false,
+                        })),
+                        Some(audit_event),
+                    ))
+                })
+                .await?;
+
+            match outcome {
+                DiscoveryCommitOutcome::Committed(resp) => return Ok(*resp),
+                DiscoveryCommitOutcome::Retry {
+                    stale_drift,
+                    stale_sample_labels,
+                } => {
+                    if let Some(ref fresh_drift) = stale_drift {
+                        precomputed_prev_snapshot_id =
+                            fresh_drift.as_ref().map(|d| d.prev_snapshot_id);
+                        precomputed_policy_fingerprint = fresh_drift
+                            .as_ref()
+                            .map(|d| d.policy_fingerprint.clone())
+                            .unwrap_or_default();
+                    }
+                    let labels_for_remask = if let Some(fresh_labels) = stale_sample_labels {
+                        approved_sample_labels = fresh_labels.clone();
+                        Some(fresh_labels)
+                    } else {
+                        None
+                    };
+
+                    let retry_ts = Timestamp::now();
+                    let new_tables_retry = Arc::clone(&new_tables);
+                    let raw_samples_retry = Arc::clone(&raw_table_samples);
+                    let column_ids_retry = Arc::clone(&column_ids);
+                    let best_suggested_retry = Arc::clone(&best_suggested_label);
+
+                    let (recomputed_drift, recomputed_samples) =
+                        tokio::task::spawn_blocking(move || {
+                            let new_drift = stale_drift.map(|fresh_drift| {
+                                compute_drift_from_inputs(
+                                    connection_id,
+                                    snapshot_id,
+                                    fresh_drift.as_ref(),
+                                    &new_tables_retry,
+                                    retry_ts,
+                                )
+                            });
+                            let new_samples = labels_for_remask.map(|fresh_labels| {
+                                mask_discovery_table_samples(
+                                    &raw_samples_retry,
+                                    &column_ids_retry,
+                                    &best_suggested_retry,
+                                    &fresh_labels,
+                                )
+                            });
+                            (new_drift, new_samples)
+                        })
+                        .await
+                        .map_err(|err| {
+                            ServerError::Internal(format!(
+                                "discovery completion retry precompute task failed: {err}"
+                            ))
+                        })?;
+
+                    if let Some(drift) = recomputed_drift {
+                        precomputed_drift = drift;
+                    }
+                    if let Some(samples) = recomputed_samples {
+                        masked_samples = samples;
+                    }
+                    attempt += 1;
                 }
-                crate::preview::mask_table_rows_for_classifications(
-                    &reported_rows.columns,
-                    &mut reported_rows.masked_rows,
-                    &col_classifications,
-                );
-                guard.table_masked_samples.insert(
-                    (snapshot.id, reported_rows.table_ref),
-                    Arc::new(crate::preview::StoredTableSampleRows {
-                        columns: reported_rows.columns,
-                        rows: Sensitive::new(Zeroizing::new(reported_rows.masked_rows)),
-                    }),
-                );
             }
-
-            let (old_exp, created_at, job) = {
-                let job = guard
-                    .discovery_jobs
-                    .get_mut(&job_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "discovery_job",
-                        id: job_id.to_string(),
-                    })?;
-                let old_exp = job.lease_expires_at;
-                let created_at = job.created_at;
-                job.status = DiscoveryJobStatus::Completed;
-                job.lease_expires_at = None;
-                job.snapshot_id = Some(snapshot.id);
-                job.tables_discovered = tables_discovered;
-                job.suggestions_registered = suggestions_registered;
-                job.error_detail = None;
-                job.finished_at = Some(now);
-                (old_exp, created_at, job.clone())
-            };
-            guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
-
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "discovery.complete".to_owned(),
-                resource_kind: "discovery_job".to_owned(),
-                resource_id: job.id.to_string(),
-                metadata: json!({
-                    "connection_id": connection_id,
-                    "snapshot_id": snapshot.id,
-                    "snapshot_key": snapshot.snapshot_key,
-                    "worker_id": req.worker_id,
-                    "tables_discovered": tables_discovered,
-                    "suggestions_registered": suggestions_registered,
-                    "schema_changes_detected": schema_changes_detected,
-                    "breaking_changes_detected": breaking_changes_detected,
-                }),
-            };
-
-            Ok((
-                CompleteDiscoveryJobResponse {
-                    job,
-                    snapshot,
-                    schema_changes_detected,
-                    breaking_changes_detected,
-                    idempotent_retry: false,
-                },
-                Some(audit_event),
-            ))
-        })
-        .await
+        }
     }
 
     fn list_secrets_matching(
@@ -31629,6 +31942,498 @@ mod tests {
                     conn.id
                 )
         ));
+        assert_discovery_indexes_consistent(&store);
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn complete_discovery_job_offloads_precompute_without_holding_store_lock() {
+        let store = Arc::new(InMemoryStore::new());
+        let op = mk_fast_user(&store, "op-offload", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "steward-offload", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "approver-offload", vec![Role::Approver]).await;
+
+        let conn = mk_discovery_connection(&store, &op, "offload-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "offload-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/offload-test".to_owned()),
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "offload-policy".to_owned(),
+                    description: "policy for offload test".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "patients".to_owned(),
+                            mode: TableMode::DeIdentify,
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![PolicyColumnRule {
+                                column: "id".to_owned(),
+                                classification: Some(ClassificationLabel::Public),
+                                action: ColumnAction::Keep,
+                                entity_type: None,
+                                key_name: None,
+                                transform_params: None,
+                                preset_id: None,
+                            }],
+                            rows: vec![],
+                        }],
+                        subsetting: None,
+                    },
+                },
+            )
+            .await
+            .expect("create pv");
+        store
+            .submit_policy_version(&steward, policy.id, pv.version)
+            .await
+            .expect("submit pv");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv");
+        let pipeline = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "offload-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                },
+            )
+            .await
+            .expect("create pipeline");
+        let run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start run");
+        let leased_part = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "hb-worker".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(3600),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease partition")
+            .expect("leased partition");
+
+        // Seed initial snapshot so drift computation runs on the discovery completion.
+        store
+            .register_snapshot(
+                conn.id,
+                "snap-offload-v1.bak".to_owned(),
+                Some("clinical_synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![(Uuid::new_v4(), "id", Some("public"))],
+                )],
+            )
+            .await
+            .expect("register initial snapshot");
+
+        let job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue discovery");
+        let leased = store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "disc-w1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease discovery")
+            .expect("leased discovery");
+        assert_eq!(leased.job.id, job.id);
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        store.set_discovery_precompute_blocking_gate_for_test(Some((
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        )));
+
+        let store_for_task = Arc::clone(&store);
+        let op_for_task = op.clone();
+        let job_id = job.id;
+        let complete_handle = tokio::spawn(async move {
+            store_for_task
+                .complete_discovery_job(
+                    &op_for_task,
+                    job_id,
+                    CompleteDiscoveryJobRequest {
+                        worker_id: "disc-w1".to_owned(),
+                        snapshot_key: "snap-offload-v2.bak".to_owned(),
+                        database_name: Some("clinical_synth".to_owned()),
+                        backup_lsn: Some("lsn-2".to_owned()),
+                        tables: vec![mk_catalog_table(
+                            "dbo",
+                            "patients",
+                            vec![
+                                (Uuid::new_v4(), "id", Some("public")),
+                                (Uuid::new_v4(), "ssn", None),
+                            ],
+                        )],
+                        suggestions: vec![crate::models::ReportedClassificationSuggestion {
+                            table_ref: "dbo.patients".to_owned(),
+                            column_name: "ssn".to_owned(),
+                            suggested_label: ClassificationLabel::PhiDirect,
+                            detector: "pattern".to_owned(),
+                            score: 0.98,
+                            match_rate: Some(1.0),
+                            masked_samples: vec!["***-**-1234".to_owned()],
+                        }],
+                        table_samples: vec![crate::models::ReportedTableSampleRows {
+                            table_ref: "dbo.patients".to_owned(),
+                            columns: vec!["id".to_owned(), "ssn".to_owned()],
+                            masked_rows: vec![vec![
+                                Some("101".to_owned()),
+                                Some("900-00-1234".to_owned()),
+                            ]],
+                        }],
+                    },
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for discovery precompute entry");
+
+        // While drift, hashing, and sample masking run in spawn_blocking, neither read nor
+        // write lock on StoreInner may be held.
+        assert!(
+            store.inner.try_write().is_ok(),
+            "StoreInner lock must not be held during discovery precomputation"
+        );
+        let conns = store
+            .list_connections()
+            .await
+            .expect("concurrent list_connections must succeed during discovery precompute");
+        assert!(conns.iter().any(|c| c.id == conn.id));
+
+        let hb = store
+            .heartbeat_partition(
+                leased_part.id,
+                HeartbeatRequest {
+                    worker_id: "hb-worker".to_owned(),
+                    lease_ttl_secs: Some(3600),
+                    checkpoint: None,
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("concurrent heartbeat_partition must succeed during discovery precompute");
+        assert_eq!(hb.id, leased_part.id);
+
+        store.set_discovery_precompute_blocking_gate_for_test(None);
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release discovery precompute gate");
+
+        let resp = complete_handle
+            .await
+            .expect("join complete_discovery_job")
+            .expect("complete_discovery_job succeeded");
+        assert_eq!(resp.job.tables_discovered, 1);
+        assert_eq!(resp.job.suggestions_registered, 1);
+        assert_eq!(resp.schema_changes_detected, 1);
+        assert_discovery_indexes_consistent(&store);
+        assert_snapshot_and_suggestion_indexes_consistent(&store);
+    }
+
+    #[tokio::test]
+    async fn complete_discovery_job_phase2_concurrent_classification_change_remasks_samples() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-remask", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "steward-remask", vec![Role::DataSteward]).await;
+        let conn = mk_discovery_connection(&store, &op, "phase2-remask-conn").await;
+
+        let col_public_to_phi = Uuid::new_v4();
+        let col_phi_to_public = Uuid::new_v4();
+
+        // Seed an initial snapshot and suggestions so we can review classifications through
+        // the standard MetadataStore API.
+        let initial_job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue initial");
+        store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w-init".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease initial")
+            .expect("leased initial");
+        let initial = store
+            .complete_discovery_job(
+                &op,
+                initial_job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w-init".to_owned(),
+                    snapshot_key: "snap-remask-v1.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![mk_catalog_table(
+                        "dbo",
+                        "patients",
+                        vec![
+                            (col_public_to_phi, "col_a", None),
+                            (col_phi_to_public, "col_b", None),
+                        ],
+                    )],
+                    suggestions: vec![
+                        crate::models::ReportedClassificationSuggestion {
+                            table_ref: "dbo.patients".to_owned(),
+                            column_name: "col_a".to_owned(),
+                            suggested_label: ClassificationLabel::Public,
+                            detector: "pattern".to_owned(),
+                            score: 0.9,
+                            match_rate: Some(1.0),
+                            masked_samples: vec![],
+                        },
+                        crate::models::ReportedClassificationSuggestion {
+                            table_ref: "dbo.patients".to_owned(),
+                            column_name: "col_b".to_owned(),
+                            suggested_label: ClassificationLabel::PhiDirect,
+                            detector: "pattern".to_owned(),
+                            score: 0.9,
+                            match_rate: Some(1.0),
+                            masked_samples: vec![],
+                        },
+                    ],
+                    table_samples: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete initial");
+
+        let suggestions = store
+            .list_classifications(initial.snapshot.id, false)
+            .await
+            .expect("list classifications");
+        let sug_a = suggestions
+            .iter()
+            .find(|s| s.column_id == col_public_to_phi)
+            .expect("suggestion for col_a");
+        let sug_b = suggestions
+            .iter()
+            .find(|s| s.column_id == col_phi_to_public)
+            .expect("suggestion for col_b");
+
+        // Before Phase 1: col_a is approved as Public, col_b is approved as PhiDirect.
+        store
+            .review_classification(
+                &steward,
+                sug_a.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::Public),
+                    rationale: Some("initial public".to_owned()),
+                },
+            )
+            .await
+            .expect("approve col_a as Public");
+        store
+            .review_classification(
+                &steward,
+                sug_b.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::PhiDirect),
+                    rationale: Some("initial phi".to_owned()),
+                },
+            )
+            .await
+            .expect("approve col_b as PhiDirect");
+
+        let job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue v2");
+        store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w-v2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease v2")
+            .expect("leased v2");
+
+        let mut audit_count_after_hook = 0usize;
+        let completed = store
+            .complete_discovery_job_inner(
+                &op,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w-v2".to_owned(),
+                    snapshot_key: "snap-remask-v2.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![mk_catalog_table(
+                        "dbo",
+                        "patients",
+                        vec![
+                            (col_public_to_phi, "col_a", None),
+                            (col_phi_to_public, "col_b", None),
+                        ],
+                    )],
+                    suggestions: Vec::new(),
+                    table_samples: vec![crate::models::ReportedTableSampleRows {
+                        table_ref: "dbo.patients".to_owned(),
+                        columns: vec!["col_a".to_owned(), "col_b".to_owned()],
+                        masked_rows: vec![vec![
+                            Some("900-00-1234".to_owned()),
+                            Some("synth-public-42".to_owned()),
+                        ]],
+                    }],
+                },
+                || async {
+                    // Flip both classifications during the unlocked window:
+                    // col_a: Public -> PhiDirect (must become masked!)
+                    // col_b: PhiDirect -> Public (must be re-masked from raw capped rows to unmasked!)
+                    store
+                        .review_classification(
+                            &steward,
+                            sug_a.id,
+                            ReviewClassificationRequest {
+                                decision: ReviewDecision::Override,
+                                label: Some(ClassificationLabel::PhiDirect),
+                                rationale: Some("concurrently upgraded to PhiDirect".to_owned()),
+                            },
+                        )
+                        .await
+                        .expect("upgrade col_a to PhiDirect");
+                    store
+                        .review_classification(
+                            &steward,
+                            sug_b.id,
+                            ReviewClassificationRequest {
+                                decision: ReviewDecision::Override,
+                                label: Some(ClassificationLabel::Public),
+                                rationale: Some("concurrently downgraded to Public".to_owned()),
+                            },
+                        )
+                        .await
+                        .expect("downgrade col_b to Public");
+                    audit_count_after_hook = store
+                        .list_audit(AuditListParams::default())
+                        .await
+                        .expect("list audit")
+                        .entries
+                        .len();
+                },
+            )
+            .await
+            .expect("complete discovery with classification re-masking");
+
+        let expected_col_a = unbak_classify::SampleMasker::new().mask_value(
+            &Sensitive::new("900-00-1234"),
+            ClassificationLabel::PhiDirect,
+        );
+        {
+            let guard = store.inner.read().expect("read store");
+            let stored = guard
+                .table_masked_samples
+                .get(&(completed.snapshot.id, "dbo.patients".to_owned()))
+                .expect("stored masked samples");
+            let row = &stored.rows.expose_secret()[0];
+            assert_eq!(
+                row[0].as_deref(),
+                Some(expected_col_a.as_str()),
+                "col_a changed Public -> PhiDirect concurrently and must be masked"
+            );
+            assert_ne!(row[0].as_deref(), Some("900-00-1234"));
+            assert_eq!(
+                row[1].as_deref(),
+                Some("synth-public-42"),
+                "col_b changed PhiDirect -> Public concurrently and must be unmasked from raw capped rows"
+            );
+        }
+
+        let audit_count_after_commit = store
+            .list_audit(AuditListParams::default())
+            .await
+            .expect("list audit")
+            .entries
+            .len();
+        assert_eq!(
+            audit_count_after_commit,
+            audit_count_after_hook + 1,
+            "optimistic retry iteration must not emit extra audit events"
+        );
         assert_discovery_indexes_consistent(&store);
         assert_snapshot_and_suggestion_indexes_consistent(&store);
     }
