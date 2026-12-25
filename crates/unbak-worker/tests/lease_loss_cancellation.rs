@@ -144,12 +144,13 @@ impl PartitionLeaseClient for ScriptedLeaseClient {
         })
     }
 
-    async fn complete(
+    async fn complete_with_logs(
         &self,
         partition_row_id: Uuid,
         _worker_id: &str,
         _write_manifest: PartitionWriteManifest,
         _lineage_edges: Vec<ReportedLineageEdge>,
+        _log_entries: Vec<PushPartitionLogItem>,
     ) -> WorkerResult<RunPartition> {
         self.complete_calls.fetch_add(1, Ordering::SeqCst);
         self.completed_ids
@@ -162,13 +163,14 @@ impl PartitionLeaseClient for ScriptedLeaseClient {
         Ok(part)
     }
 
-    async fn fail(
+    async fn fail_with_logs(
         &self,
         partition_row_id: Uuid,
         _worker_id: &str,
         _error_kind: &str,
         _error_detail: &str,
         _retryable: bool,
+        _log_entries: Vec<PushPartitionLogItem>,
     ) -> WorkerResult<RunPartition> {
         self.fail_calls.fetch_add(1, Ordering::SeqCst);
         self.failed_ids.lock().expect("lock").push(partition_row_id);

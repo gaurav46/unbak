@@ -1,11 +1,19 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { PolicyDefinition, PolicyPrivacySummaryRequest } from '../api/types';
 import {
+  formatPrivacySummaryVersionLabel,
   hashPolicyPrivacySummaryRequest,
   projectPolicyDefinitionForPrivacySummary,
 } from './privacySummary';
 
 describe('privacySummary helpers', () => {
+  it('normalizes version labels for saved versions, drafts, and brand-new unversioned policies', () => {
+    expect(formatPrivacySummaryVersionLabel(3, false)).toBe('v3');
+    expect(formatPrivacySummaryVersionLabel(3, true)).toBe('v3-draft');
+    expect(formatPrivacySummaryVersionLabel(0, true)).toBe('draft');
+    expect(formatPrivacySummaryVersionLabel(0, false)).toBe('unversioned');
+  });
+
   it('projects PolicyDefinition to only privacy-relevant fields', () => {
     const fullDef: PolicyDefinition = {
       subsetting: {

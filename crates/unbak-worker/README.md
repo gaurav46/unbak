@@ -33,17 +33,22 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
 - **Multi-table FK-graph subsetting execution (`subset.rs`):** `WorkerRunner::run_policy_plan`
   executes a compiled `CompiledPolicyPlan` in topological wave order while preserving deterministic
   `PartitionId` commit ordering via `WorkerRunner::run_coordinated_pool`. Root and dependent tables
-  pass compact kept-key sets across waves through a memory-bounded, disk-spilling `KeptKeyStore`,
-  while tables configured with `TableMode::Truncate` skip `source.plan` and `source.read` entirely,
-  preparing the sink with the exact compiled Arrow output schema and committing zero rows.
-- **Post-commit SQL script execution (`post_job.rs`, `runner.rs`):** `execute_post_job_scripts`
-  and `WorkerRunner::run_coordinated_pool_with_post_job_scripts` run enabled `PostJobScriptSpec`
-  scripts sequentially immediately after `Sink::commit` succeeds, observing `ctx.cancel()` and each
-  script's `timeout`, and sanitizing SQL errors via `unbak_core::sanitize_sql_error`. A failing
-  script never rolls back committed sink data: `PostJobFailurePolicy::FailRun` (`fail_run`) marks
-  the script `failed`, skips remaining scripts, and sets `PostJobExecutionSummary::failed = true`
-  while preserving `CommitInfo`, whereas `PostJobFailurePolicy::WarnContinue` (`warn_continue`)
-  records a sanitized warning, marks the script `warned`, and continues to subsequent scripts.
+  pass compact kept-key sets across waves through a memory-bounded, disk-spilling `KeptKeyStore`.
+  Tables configured with `TableMode::Truncate` skip `source.plan` and `source.read` entirely,
+  preparing the sink with the exact compiled Arrow output schema and committing zero rows. Tables
+  configured with `TableMode::PreserveDestination` skip `source.plan`, `source.read`,
+  `sink.prepare`, `sink.write`, and `sink.commit` entirely, leaving existing destination rows
+  untouched and emitting a zero-row `TableExecutionReport`.
+- **Post-commit SQL script execution (`post_job.rs`, `subset.rs`):** `execute_post_job_scripts`
+  (`post_job.rs`) runs enabled `PostJobScriptSpec` scripts sequentially immediately after
+  `Sink::commit` succeeds, and `WorkerRunner::run_policy_plan_with_post_job_scripts` (`subset.rs`)
+  runs enabled scripts after all wave commits succeed without rolling back committed tables. Both
+  observe `ctx.cancel()` and each script's `timeout`, and sanitize SQL errors via
+  `unbak_core::sanitize_sql_error`. A failing script never rolls back committed sink data:
+  `PostJobFailurePolicy::FailRun` (`fail_run`) marks the script `failed`, skips remaining scripts,
+  and sets `PostJobExecutionSummary::failed = true` while preserving `CommitInfo`, whereas
+  `PostJobFailurePolicy::WarnContinue` (`warn_continue`) records a sanitized warning, marks the
+  script `warned`, and continues to subsequent scripts.
 - **Confined local `mssql-bak` discovery (`--allowed-backup-dir`, fail-closed):** local `mssql-bak`
   discovery fails closed unless `unbak-worker` is started with `--allowed-backup-dir`
   (`WorkerConfig::allowed_backup_dir`). Before reading, the worker rejects traversal (`..`,

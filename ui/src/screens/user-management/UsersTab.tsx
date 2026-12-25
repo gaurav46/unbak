@@ -9,7 +9,16 @@ import {
   type RefObject,
   type SubmitEvent,
 } from 'react';
-import { ChevronUp, KeyRound, MoreVertical, Pin, Search, UserPlus, Users } from 'lucide-react';
+import {
+  AlertTriangle,
+  ChevronUp,
+  KeyRound,
+  MoreVertical,
+  Pin,
+  Search,
+  UserPlus,
+  Users,
+} from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import {
   useCreateUser,
@@ -168,6 +177,9 @@ export function UsersTab({
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [editingUserId, setEditingUserId] = useState<string | null>(null);
   const [isEditingDirty, setIsEditingDirty] = useState(false);
+  const [lastEditingUser, setLastEditingUser] = useState<UserProfile | null>(null);
+  const [selfDeletedUserId, setSelfDeletedUserId] = useState<string | null>(null);
+  const [cleanDeletedAnnouncement, setCleanDeletedAnnouncement] = useState<string | null>(null);
   const [resetUserId, setResetUserId] = useState<string | null>(null);
   const [pendingAction, setPendingAction] = useState<PendingUserAction | null>(null);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
@@ -205,22 +217,67 @@ export function UsersTab({
     [users, search, statusFilter, roleFilter],
   );
 
-  const editingUser = editingUserId ? (users.find((u) => u.id === editingUserId) ?? null) : null;
-  if (usersQuery.isSuccess && editingUserId && !editingUser) {
+  const liveEditingUser = editingUserId
+    ? (users.find((u) => u.id === editingUserId) ?? null)
+    : null;
+  const isEditingUserDeletedByOtherAdmin = Boolean(
+    usersQuery.isSuccess &&
+    editingUserId &&
+    !liveEditingUser &&
+    isEditingDirty &&
+    lastEditingUser &&
+    lastEditingUser.id === editingUserId &&
+    selfDeletedUserId !== editingUserId,
+  );
+  const editingUser = isEditingUserDeletedByOtherAdmin ? lastEditingUser : liveEditingUser;
+
+  if (!isEditingUserDeletedByOtherAdmin && liveEditingUser && liveEditingUser !== lastEditingUser) {
+    setLastEditingUser(liveEditingUser);
+  }
+  if (!editingUserId && lastEditingUser) {
+    setLastEditingUser(null);
+  }
+  if (selfDeletedUserId && users.every((u) => u.id !== selfDeletedUserId)) {
+    setSelfDeletedUserId(null);
+  }
+  if (
+    usersQuery.isSuccess &&
+    editingUserId &&
+    !liveEditingUser &&
+    !isEditingUserDeletedByOtherAdmin
+  ) {
+    if (
+      selfDeletedUserId !== editingUserId &&
+      lastEditingUser &&
+      lastEditingUser.id === editingUserId
+    ) {
+      const msg = `${lastEditingUser.display_name} (@${lastEditingUser.username}) was deleted by another administrator.`;
+      setFeedback({ kind: 'ok', text: msg });
+      setCleanDeletedAnnouncement(msg);
+    }
     setEditingUserId(null);
     setIsEditingDirty(false);
+    setLastEditingUser(null);
   }
 
   const isEditingHiddenByFilter = Boolean(
-    editingUser && !filteredUsers.some((u) => u.id === editingUser.id),
+    editingUser &&
+    !isEditingUserDeletedByOtherAdmin &&
+    !filteredUsers.some((u) => u.id === editingUser.id),
   );
 
   const displayedUsers = useMemo(() => {
-    if (isEditingHiddenByFilter && editingUser) {
+    if ((isEditingHiddenByFilter || isEditingUserDeletedByOtherAdmin) && editingUser) {
       return [editingUser, ...filteredUsers];
     }
     return filteredUsers;
-  }, [isEditingHiddenByFilter, editingUser, filteredUsers]);
+  }, [isEditingHiddenByFilter, isEditingUserDeletedByOtherAdmin, editingUser, filteredUsers]);
+
+  useEffect(() => {
+    if (cleanDeletedAnnouncement) {
+      announce(cleanDeletedAnnouncement);
+    }
+  }, [cleanDeletedAnnouncement, announce]);
 
   useEffect(() => {
     if (isEditingHiddenByFilter && editingUser && !announcedPinnedRef.current) {
@@ -316,14 +373,20 @@ export function UsersTab({
 
   const handleDeleteUser = async (target: UserProfile) => {
     setFeedback(null);
+    setSelfDeletedUserId(target.id);
     try {
       await deleteUser.mutateAsync(target.id);
       setPendingAction((prev) => (prev?.userId === target.id ? null : prev));
-      if (editingUserId === target.id) setEditingUserId(null);
+      if (editingUserId === target.id) {
+        setEditingUserId(null);
+        setIsEditingDirty(false);
+        setLastEditingUser(null);
+      }
       if (resetUserId === target.id) setResetUserId(null);
       shouldFocusFeedbackRef.current = true;
       setFeedback({ kind: 'ok', text: `Deleted user ${target.username}.` });
     } catch (err) {
+      setSelfDeletedUserId(null);
       setFeedback({ kind: 'err', text: errorMessage(err, 'Failed to delete user.') });
     }
   };
@@ -416,16 +479,32 @@ export function UsersTab({
                     </Select>
                     <Select
                       aria-label="Filter by role"
-                      value={roleFilter}
+                      value={rolesQuery.error || rolesQuery.isLoading ? 'all' : roleFilter}
+                      disabled={Boolean(rolesQuery.error || rolesQuery.isLoading)}
+                      title={
+                        rolesQuery.error
+                          ? 'Role filter is unavailable while roles fail to load'
+                          : rolesQuery.isLoading
+                            ? 'Loading roles…'
+                            : undefined
+                      }
                       onChange={(e) => handleRoleFilterChange(e.target.value)}
-                      className="rounded-lg px-3 py-2 text-sm"
+                      className="rounded-lg px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
                     >
-                      <option value="all">All roles</option>
-                      {roles.map((r) => (
-                        <option key={r.id} value={r.name}>
-                          {r.display_name}
-                        </option>
-                      ))}
+                      <option value="all">
+                        {rolesQuery.error
+                          ? 'Roles unavailable'
+                          : rolesQuery.isLoading
+                            ? 'Loading roles…'
+                            : 'All roles'}
+                      </option>
+                      {!rolesQuery.error &&
+                        !rolesQuery.isLoading &&
+                        roles.map((r) => (
+                          <option key={r.id} value={r.name}>
+                            {r.display_name}
+                          </option>
+                        ))}
                     </Select>
                   </div>
 
@@ -458,6 +537,10 @@ export function UsersTab({
                 <div {...panelProps}>
                   <CreateUserForm
                     roles={roles}
+                    rolesError={rolesQuery.error}
+                    rolesLoading={rolesQuery.isLoading}
+                    rolesFetching={rolesQuery.isFetching}
+                    onRetryRoles={() => void rolesQuery.refetch()}
                     permissions={permissions}
                     callerPermissions={callerPermissions}
                     pqcKeys={pqcKeys}
@@ -488,6 +571,7 @@ export function UsersTab({
             const isSelf = u.id === currentUserId;
             const isSelected = selectedUserId === u.id;
             const isEditing = editingUserId === u.id;
+            const isDeletedCard = isEditing && isEditingUserDeletedByOtherAdmin;
             const isPinned = isEditingHiddenByFilter && isEditing;
             const isResetting = resetUserId === u.id;
             const rowPendingAction = pendingAction?.userId === u.id ? pendingAction : null;
@@ -640,56 +724,58 @@ export function UsersTab({
                               {isEditing ? 'Close editor' : 'Edit access'}
                             </OutlinedButton>
 
-                            <UserRowActionMenu
-                              user={u}
-                              isSelf={isSelf}
-                              activatePending={updateUser.isPending}
-                              triggerRef={(el) => {
-                                if (el) moreTriggerRefs.current.set(u.id, el);
-                                else moreTriggerRefs.current.delete(u.id);
-                              }}
-                              onResetPassword={() => {
-                                guardAction(() => {
-                                  setEditingUserId(null);
-                                  setIsEditingDirty(false);
-                                  setPendingAction(null);
-                                  setResetUserId(u.id);
-                                });
-                              }}
-                              onRevokeSessions={() => {
-                                guardAction(() => {
-                                  setEditingUserId(null);
-                                  setIsEditingDirty(false);
-                                  setResetUserId(null);
-                                  setPendingAction({ userId: u.id, kind: 'revoke_sessions' });
-                                });
-                              }}
-                              onDeactivate={() => {
-                                guardAction(() => {
-                                  setEditingUserId(null);
-                                  setIsEditingDirty(false);
-                                  setResetUserId(null);
-                                  setPendingAction({ userId: u.id, kind: 'deactivate' });
-                                });
-                              }}
-                              onActivate={() => {
-                                guardAction(() => {
-                                  setEditingUserId(null);
-                                  setIsEditingDirty(false);
-                                  setResetUserId(null);
-                                  setPendingAction(null);
-                                  void handleToggleActive(u);
-                                });
-                              }}
-                              onDelete={() => {
-                                guardAction(() => {
-                                  setEditingUserId(null);
-                                  setIsEditingDirty(false);
-                                  setResetUserId(null);
-                                  setPendingAction({ userId: u.id, kind: 'delete' });
-                                });
-                              }}
-                            />
+                            {!isDeletedCard && (
+                              <UserRowActionMenu
+                                user={u}
+                                isSelf={isSelf}
+                                activatePending={updateUser.isPending}
+                                triggerRef={(el) => {
+                                  if (el) moreTriggerRefs.current.set(u.id, el);
+                                  else moreTriggerRefs.current.delete(u.id);
+                                }}
+                                onResetPassword={() => {
+                                  guardAction(() => {
+                                    setEditingUserId(null);
+                                    setIsEditingDirty(false);
+                                    setPendingAction(null);
+                                    setResetUserId(u.id);
+                                  });
+                                }}
+                                onRevokeSessions={() => {
+                                  guardAction(() => {
+                                    setEditingUserId(null);
+                                    setIsEditingDirty(false);
+                                    setResetUserId(null);
+                                    setPendingAction({ userId: u.id, kind: 'revoke_sessions' });
+                                  });
+                                }}
+                                onDeactivate={() => {
+                                  guardAction(() => {
+                                    setEditingUserId(null);
+                                    setIsEditingDirty(false);
+                                    setResetUserId(null);
+                                    setPendingAction({ userId: u.id, kind: 'deactivate' });
+                                  });
+                                }}
+                                onActivate={() => {
+                                  guardAction(() => {
+                                    setEditingUserId(null);
+                                    setIsEditingDirty(false);
+                                    setResetUserId(null);
+                                    setPendingAction(null);
+                                    void handleToggleActive(u);
+                                  });
+                                }}
+                                onDelete={() => {
+                                  guardAction(() => {
+                                    setEditingUserId(null);
+                                    setIsEditingDirty(false);
+                                    setResetUserId(null);
+                                    setPendingAction({ userId: u.id, kind: 'delete' });
+                                  });
+                                }}
+                              />
+                            )}
                           </div>
                         )}
                       </div>
@@ -700,6 +786,18 @@ export function UsersTab({
                             user={u}
                             isSelf={isSelf}
                             roles={roles}
+                            rolesError={rolesQuery.error}
+                            rolesLoading={rolesQuery.isLoading}
+                            rolesFetching={rolesQuery.isFetching}
+                            onRetryRoles={() => void rolesQuery.refetch()}
+                            deletedByOtherAdmin={isDeletedCard}
+                            onDismissDeletedUser={() => {
+                              setEditingUserId(null);
+                              setIsEditingDirty(false);
+                              setLastEditingUser(null);
+                              onRegisterDirtyGuard?.(null);
+                            }}
+                            deletedBannerReturnFocusRef={searchInputRef}
                             permissions={permissions}
                             callerPermissions={callerPermissions}
                             pending={updateUser.isPending}
@@ -1031,6 +1129,10 @@ function UserActionConfirmationBar({
 
 interface CreateUserFormProps {
   roles: readonly RoleRecord[];
+  rolesError: unknown;
+  rolesLoading: boolean;
+  rolesFetching: boolean;
+  onRetryRoles: () => void;
   permissions: readonly PermissionInfo[];
   callerPermissions: readonly Permission[];
   pqcKeys: PqcPublicKeysResponse | undefined;
@@ -1051,6 +1153,10 @@ interface CreateUserFormProps {
 
 function CreateUserForm({
   roles,
+  rolesError,
+  rolesLoading,
+  rolesFetching,
+  onRetryRoles,
   permissions,
   callerPermissions,
   pqcKeys,
@@ -1080,6 +1186,7 @@ function CreateUserForm({
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
   const webCryptoAvailable = isWebCryptoAvailable();
+  const rolesUnavailable = Boolean(rolesError || rolesLoading);
 
   const canApplyDraft = canApplyOverrideDraft(
     callerPermissions,
@@ -1120,7 +1227,7 @@ function CreateUserForm({
 
   const submitCreateUser = async (effectiveOverrides: PermissionOverride[]) => {
     setError(null);
-    if (!webCryptoAvailable) return;
+    if (!webCryptoAvailable || rolesUnavailable) return;
     const nextEffective = computeLocalEffectivePermissions(
       selectedRoles,
       effectiveOverrides,
@@ -1334,49 +1441,66 @@ function CreateUserForm({
         }`}
       >
         <legend className="px-1.5 text-xs font-medium text-slate-700">Assign roles</legend>
-        <div className="flex flex-wrap gap-2 pt-1">
-          {roles.map((r) => {
-            const checked = selectedRoles.includes(r.name);
-            const missing = missingGrantablePermissions(callerPermissions, r.permissions, false);
-            const disabled = !checked && missing.length > 0;
-            const delegated = isDelegatedApproverRole(r, callerPermissions, false);
-            return (
-              <div key={r.id} className="inline-flex items-center gap-1.5">
-                <label
-                  title={
-                    disabled
-                      ? `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
-                      : undefined
-                  }
-                  className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium ${
-                    disabled
-                      ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
-                      : checked
-                        ? 'border-indigo-500 bg-indigo-50 text-indigo-900 cursor-pointer'
-                        : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
-                  }`}
-                >
-                  <Checkbox
-                    checked={checked}
-                    disabled={disabled}
-                    onChange={() => toggleRole(r.name)}
-                  />
-                  <span>{r.display_name}</span>
-                  {!r.built_in && (
-                    <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
-                      Custom
+        {rolesError ? (
+          <QueryErrorBanner
+            error={rolesError}
+            title="Roles could not be loaded."
+            fallback="Retry loading roles to assign roles to this user."
+            onRetry={onRetryRoles}
+            isRetrying={rolesFetching}
+            compact
+            className="mt-1"
+            testId="create-user-roles-error-banner"
+          />
+        ) : rolesLoading ? (
+          <LoadingStatus as="p" className="pt-1 text-xs text-slate-600">
+            Loading roles…
+          </LoadingStatus>
+        ) : (
+          <div className="flex flex-wrap gap-2 pt-1">
+            {roles.map((r) => {
+              const checked = selectedRoles.includes(r.name);
+              const missing = missingGrantablePermissions(callerPermissions, r.permissions, false);
+              const disabled = !checked && missing.length > 0;
+              const delegated = isDelegatedApproverRole(r, callerPermissions, false);
+              return (
+                <div key={r.id} className="inline-flex items-center gap-1.5">
+                  <label
+                    title={
+                      disabled
+                        ? `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                        : undefined
+                    }
+                    className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium ${
+                      disabled
+                        ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                        : checked
+                          ? 'border-indigo-500 bg-indigo-50 text-indigo-900 cursor-pointer'
+                          : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                    }`}
+                  >
+                    <Checkbox
+                      checked={checked}
+                      disabled={disabled}
+                      onChange={() => toggleRole(r.name)}
+                    />
+                    <span>{r.display_name}</span>
+                    {!r.built_in && (
+                      <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
+                        Custom
+                      </span>
+                    )}
+                  </label>
+                  {delegated && (
+                    <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                      Delegated
                     </span>
                   )}
-                </label>
-                {delegated && (
-                  <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
-                    Delegated
-                  </span>
-                )}
-              </div>
-            );
-          })}
-        </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
         <FieldError id="create-user-roles-error" error={fieldErrors.roles} />
       </fieldset>
 
@@ -1436,7 +1560,7 @@ function CreateUserForm({
           tone="primary"
           pending={pending}
           pendingLabel="Creating user…"
-          disabled={!webCryptoAvailable}
+          disabled={!webCryptoAvailable || rolesUnavailable}
           icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
           className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
         >
@@ -1457,6 +1581,13 @@ interface EditUserAccessPanelProps {
   user: UserProfile;
   isSelf: boolean;
   roles: readonly RoleRecord[];
+  rolesError?: unknown;
+  rolesLoading?: boolean;
+  rolesFetching?: boolean;
+  onRetryRoles: () => void;
+  deletedByOtherAdmin?: boolean;
+  onDismissDeletedUser?: () => void;
+  deletedBannerReturnFocusRef?: RefObject<HTMLElement | null>;
   permissions: readonly PermissionInfo[];
   callerPermissions: readonly Permission[];
   pending: boolean;
@@ -1474,6 +1605,13 @@ function EditUserAccessPanel({
   user,
   isSelf,
   roles,
+  rolesError,
+  rolesLoading = false,
+  rolesFetching = false,
+  onRetryRoles,
+  deletedByOtherAdmin = false,
+  onDismissDeletedUser,
+  deletedBannerReturnFocusRef,
   permissions,
   callerPermissions,
   pending,
@@ -1499,6 +1637,14 @@ function EditUserAccessPanel({
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
   const displayNameInputRef = useRef<HTMLInputElement | null>(null);
+  const announce = useLiveAnnounce();
+  const announcedDeletedRef = useRef(false);
+  const armDeletedBannerFocus = useDismissFocusRestore({
+    isVisible: deletedByOtherAdmin,
+    returnFocusRef: deletedBannerReturnFocusRef,
+    restoreOnUnmount: true,
+  });
+  const rolesUnavailable = Boolean(rolesError || rolesLoading);
 
   const isDirty =
     displayName !== baseline.display_name ||
@@ -1507,9 +1653,10 @@ function EditUserAccessPanel({
     overrideDraft.hasPendingDraft;
 
   const serverDiffersFromBaseline =
-    user.display_name !== baseline.display_name ||
-    !sameStringSet(user.roles, baseline.roles) ||
-    !sameOverrides(user.permission_overrides, baseline.permission_overrides);
+    !deletedByOtherAdmin &&
+    (user.display_name !== baseline.display_name ||
+      !sameStringSet(user.roles, baseline.roles) ||
+      !sameOverrides(user.permission_overrides, baseline.permission_overrides));
 
   if (!isDirty && serverDiffersFromBaseline) {
     setBaseline(snapshotUser(user));
@@ -1530,19 +1677,26 @@ function EditUserAccessPanel({
   );
 
   const effectiveMap = useMemo(
-    () => computeLocalEffectivePermissions(selectedRoles, overrides, roles),
-    [selectedRoles, overrides, roles],
+    () =>
+      rolesUnavailable
+        ? new Map<Permission, 'role' | 'grant' | 'deny'>()
+        : computeLocalEffectivePermissions(selectedRoles, overrides, roles),
+    [rolesUnavailable, selectedRoles, overrides, roles],
   );
 
   const newlyGrantedHighRisk = useMemo(
     () =>
-      [...effectiveMap.entries()]
-        .filter(
-          ([perm, src]) =>
-            src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm) && !user.permissions.includes(perm),
-        )
-        .map(([perm]) => perm),
-    [effectiveMap, user.permissions],
+      rolesUnavailable
+        ? []
+        : [...effectiveMap.entries()]
+            .filter(
+              ([perm, src]) =>
+                src !== 'deny' &&
+                HIGH_RISK_PERMISSIONS.has(perm) &&
+                !user.permissions.includes(perm),
+            )
+            .map(([perm]) => perm),
+    [rolesUnavailable, effectiveMap, user.permissions],
   );
   const newlyGrantsApprover = useMemo(
     () =>
@@ -1564,6 +1718,17 @@ function EditUserAccessPanel({
     return () => onDirtyChange?.(false);
   }, [onDirtyChange]);
 
+  useEffect(() => {
+    if (deletedByOtherAdmin && !announcedDeletedRef.current) {
+      announcedDeletedRef.current = true;
+      announce(
+        `User deleted by another admin. ${user.display_name} was deleted while you were editing.`,
+      );
+    } else if (!deletedByOtherAdmin) {
+      announcedDeletedRef.current = false;
+    }
+  }, [deletedByOtherAdmin, announce, user.display_name]);
+
   const reloadLatest = useCallback(() => {
     setBaseline(snapshotUser(user));
     setDisplayName(user.display_name);
@@ -1580,16 +1745,21 @@ function EditUserAccessPanel({
     setBaseline(snapshotUser(user));
   }, [user]);
 
-  const saveDisabledReason =
-    displayName.trim().length === 0
-      ? 'Display name is required before saving.'
-      : selectedRoles.length === 0
-        ? 'User must retain at least one role.'
-        : overrideDraft.hasPendingDraft
-          ? 'Apply or clear the uncommitted permission override before saving.'
-          : newlyGrantedHighRisk.length > 0 && !highRiskConfirmed
-            ? 'Confirm granting new high-risk permissions before saving.'
-            : undefined;
+  const saveDisabledReason = deletedByOtherAdmin
+    ? 'This user was deleted by another administrator and can no longer be saved.'
+    : rolesError
+      ? 'Roles failed to load. Retry loading roles before saving.'
+      : rolesLoading
+        ? 'Wait for roles to finish loading before saving.'
+        : displayName.trim().length === 0
+          ? 'Display name is required before saving.'
+          : selectedRoles.length === 0
+            ? 'User must retain at least one role.'
+            : overrideDraft.hasPendingDraft
+              ? 'Apply or clear the uncommitted permission override before saving.'
+              : newlyGrantedHighRisk.length > 0 && !highRiskConfirmed
+                ? 'Confirm granting new high-risk permissions before saving.'
+                : undefined;
   const canSave = saveDisabledReason === undefined;
 
   const validateEditFields = useCallback(
@@ -1638,6 +1808,21 @@ function EditUserAccessPanel({
 
   const persistUserAccess = useCallback(
     async (effectiveOverrides: PermissionOverride[]) => {
+      if (deletedByOtherAdmin) {
+        const msg = 'This user was deleted by another administrator and can no longer be saved.';
+        setError(msg);
+        throw new Error(msg);
+      }
+      if (rolesError) {
+        const msg = 'Roles failed to load. Retry loading roles before saving.';
+        setError(msg);
+        throw new Error(msg);
+      }
+      if (rolesLoading) {
+        const msg = 'Wait for roles to finish loading before saving.';
+        setError(msg);
+        throw new Error(msg);
+      }
       setError(null);
       const validationError = validateEditFields(effectiveOverrides);
       if (validationError) {
@@ -1649,7 +1834,15 @@ function EditUserAccessPanel({
         permission_overrides: effectiveOverrides,
       });
     },
-    [validateEditFields, displayName, selectedRoles, onSave],
+    [
+      deletedByOtherAdmin,
+      rolesError,
+      rolesLoading,
+      validateEditFields,
+      displayName,
+      selectedRoles,
+      onSave,
+    ],
   );
 
   const discardChanges = useCallback(() => {
@@ -1697,6 +1890,9 @@ function EditUserAccessPanel({
   const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     setError(null);
+    if (deletedByOtherAdmin || rolesUnavailable) {
+      return;
+    }
     if (overrideDraft.hasPendingDraft) {
       setShowPendingOverridePrompt(true);
       return;
@@ -1743,6 +1939,39 @@ function EditUserAccessPanel({
       aria-label={`Edit access for ${user.username}`}
       className="border-t border-slate-200 pt-4 space-y-4"
     >
+      {deletedByOtherAdmin && (
+        <div
+          role="region"
+          aria-label="Deleted user notice"
+          data-testid="user-deleted-banner"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950"
+        >
+          <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
+            <AlertTriangle
+              className="h-4 w-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0"
+              aria-hidden="true"
+            />
+            <p className="leading-relaxed">
+              <strong className="font-semibold">User deleted by another admin</strong> — Another
+              administrator deleted &ldquo;{user.display_name}&rdquo; while you were editing. Your
+              unsaved edits are preserved below for reference, but can no longer be saved to this
+              user.
+            </p>
+          </div>
+          {onDismissDeletedUser && (
+            <OutlinedButton
+              onClick={() => {
+                armDeletedBannerFocus();
+                onDismissDeletedUser();
+              }}
+              className="min-h-8 rounded-full border-amber-400! bg-white! px-3.5 py-1 text-xs font-semibold text-amber-950! hover:bg-amber-100!"
+            >
+              Return to users
+            </OutlinedButton>
+          )}
+        </div>
+      )}
+
       {hasConflict && (
         <ConcurrentUpdateBanner
           testId="user-conflict-banner"
@@ -1786,55 +2015,76 @@ function EditUserAccessPanel({
           }`}
         >
           <legend className="px-1.5 text-xs font-medium text-slate-700">Assigned roles</legend>
-          <div className="flex flex-wrap gap-1.5 pt-1">
-            {roles.map((r) => {
-              const checked = selectedRoles.includes(r.name);
-              const missing = missingGrantablePermissions(callerPermissions, r.permissions, isSelf);
-              const disabled = !checked && missing.length > 0;
-              const delegated = isDelegatedApproverRole(r, callerPermissions, isSelf);
-              return (
-                <div key={r.id} className="inline-flex items-center gap-1">
-                  <label
-                    title={
-                      disabled
-                        ? isSelf
-                          ? `Separation of duties: cannot self-assign ${r.display_name} or unheld permission(s) [${missing.join(', ')}]`
-                          : `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
-                        : undefined
-                    }
-                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
-                      disabled
-                        ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
-                        : checked
-                          ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium cursor-pointer'
-                          : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
-                    }`}
-                  >
-                    <Checkbox
-                      checked={checked}
-                      disabled={disabled}
-                      onChange={() => {
-                        setFieldErrors((prev) =>
-                          prev.roles ? { ...prev, roles: undefined } : prev,
-                        );
-                        setSelectedRoles((prev) =>
-                          prev.includes(r.name)
-                            ? prev.filter((item) => item !== r.name)
-                            : [...prev, r.name],
-                        );
-                      }}
-                    />
-                    <span>{r.display_name}</span>
-                  </label>
-                  {delegated && (
-                    <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
-                      Delegated
-                    </span>
-                  )}
-                </div>
-              );
-            })}
-          </div>
+          {rolesError ? (
+            <QueryErrorBanner
+              error={rolesError}
+              title="Roles could not be loaded."
+              fallback="Retry loading roles to edit role assignments."
+              onRetry={onRetryRoles}
+              isRetrying={rolesFetching}
+              compact
+              className="mt-1"
+              testId="edit-user-roles-error-banner"
+            />
+          ) : rolesLoading ? (
+            <LoadingStatus as="p" className="pt-1 text-xs text-slate-600">
+              Loading roles…
+            </LoadingStatus>
+          ) : (
+            <div className="flex flex-wrap gap-1.5 pt-1">
+              {roles.map((r) => {
+                const checked = selectedRoles.includes(r.name);
+                const missing = missingGrantablePermissions(
+                  callerPermissions,
+                  r.permissions,
+                  isSelf,
+                );
+                const disabled = !checked && missing.length > 0;
+                const delegated = isDelegatedApproverRole(r, callerPermissions, isSelf);
+                return (
+                  <div key={r.id} className="inline-flex items-center gap-1">
+                    <label
+                      title={
+                        disabled
+                          ? isSelf
+                            ? `Separation of duties: cannot self-assign ${r.display_name} or unheld permission(s) [${missing.join(', ')}]`
+                            : `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
+                          : undefined
+                      }
+                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
+                        disabled
+                          ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                          : checked
+                            ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium cursor-pointer'
+                            : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                      }`}
+                    >
+                      <Checkbox
+                        checked={checked}
+                        disabled={disabled}
+                        onChange={() => {
+                          setFieldErrors((prev) =>
+                            prev.roles ? { ...prev, roles: undefined } : prev,
+                          );
+                          setSelectedRoles((prev) =>
+                            prev.includes(r.name)
+                              ? prev.filter((item) => item !== r.name)
+                              : [...prev, r.name],
+                          );
+                        }}
+                      />
+                      <span>{r.display_name}</span>
+                    </label>
+                    {delegated && (
+                      <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                        Delegated
+                      </span>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
           {isSelf && (
             <p className="mt-2 text-[11px] text-slate-600">
               Separation of duties: you cannot assign Approver or grant unheld permissions to your
@@ -1874,56 +2124,68 @@ function EditUserAccessPanel({
       )}
 
       {/* Live Effective Permissions Inspector */}
-      <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-2">
+      <div
+        data-testid="effective-permissions-preview"
+        className="rounded-xl border border-slate-200 bg-white p-3 space-y-2"
+      >
         <div className="text-xs font-semibold text-slate-700">
-          Effective permissions preview (
-          {[...effectiveMap.values()].filter((s) => s !== 'deny').length} granted)
+          {rolesUnavailable
+            ? 'Effective permissions preview'
+            : `Effective permissions preview (${[...effectiveMap.values()].filter((s) => s !== 'deny').length} granted)`}
         </div>
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
-          {grouped.map(([category, items]) => (
-            <div key={category} className="rounded-lg border border-slate-100 bg-slate-50/70 p-2">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1">
-                {category}
-              </div>
-              <ul className="space-y-1">
-                {items.map((item) => {
-                  const source = effectiveMap.get(item.permission);
-                  return (
-                    <li
-                      key={item.permission}
-                      className="flex items-center justify-between gap-2 text-xs"
-                    >
-                      <span
-                        className={`font-mono truncate ${
-                          source && source !== 'deny'
-                            ? 'text-slate-900 font-medium'
-                            : 'text-slate-500'
-                        }`}
+        {rolesUnavailable ? (
+          <p data-testid="effective-permissions-unavailable" className="text-xs text-slate-600">
+            {rolesError
+              ? 'Effective permissions preview is unavailable until roles load.'
+              : 'Loading roles to compute effective permissions preview…'}
+          </p>
+        ) : (
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
+            {grouped.map(([category, items]) => (
+              <div key={category} className="rounded-lg border border-slate-100 bg-slate-50/70 p-2">
+                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1">
+                  {category}
+                </div>
+                <ul className="space-y-1">
+                  {items.map((item) => {
+                    const source = effectiveMap.get(item.permission);
+                    return (
+                      <li
+                        key={item.permission}
+                        className="flex items-center justify-between gap-2 text-xs"
                       >
-                        {item.permission}
-                      </span>
-                      {source === 'role' && (
-                        <span className="shrink-0 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] text-slate-700">
-                          Role
+                        <span
+                          className={`font-mono truncate ${
+                            source && source !== 'deny'
+                              ? 'text-slate-900 font-medium'
+                              : 'text-slate-500'
+                          }`}
+                        >
+                          {item.permission}
                         </span>
-                      )}
-                      {source === 'grant' && (
-                        <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-                          +Grant
-                        </span>
-                      )}
-                      {source === 'deny' && (
-                        <span className="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
-                          −Deny
-                        </span>
-                      )}
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
-          ))}
-        </div>
+                        {source === 'role' && (
+                          <span className="shrink-0 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] text-slate-700">
+                            Role
+                          </span>
+                        )}
+                        {source === 'grant' && (
+                          <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
+                            +Grant
+                          </span>
+                        )}
+                        {source === 'deny' && (
+                          <span className="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
+                            −Deny
+                          </span>
+                        )}
+                      </li>
+                    );
+                  })}
+                </ul>
+              </div>
+            ))}
+          </div>
+        )}
       </div>
 
       <HighRiskConfirmationBanner
@@ -1952,6 +2214,7 @@ function EditUserAccessPanel({
         <ActionButton
           type="submit"
           tone="primary"
+          disabled={deletedByOtherAdmin || rolesUnavailable}
           pending={pending}
           pendingLabel="Saving…"
           className="min-h-9 rounded-full px-4 py-1.5 text-xs font-semibold"

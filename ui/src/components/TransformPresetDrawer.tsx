@@ -1,6 +1,7 @@
 import {
   Fragment,
   memo,
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -15,6 +16,7 @@ import {
   ArrowDown,
   ArrowUp,
   BookmarkPlus,
+  CheckCircle2,
   ChevronDown,
   ChevronLeft,
   ChevronRight,
@@ -50,12 +52,15 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { diffPathRules } from '../lib/policyDiff';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
-import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   actionSupportsKeyName,
+  allowedRegexGroupActions,
   applyRuleActionChange,
   compactRowOverride,
+  compileRustRegexForJs,
   defaultPathRulesForAction,
+  defaultRegexCaptureGroup,
   defaultRegexRules,
   formatNoMatchFallback,
   formatParseErrorFallback,
@@ -153,12 +158,10 @@ function buildRegexBeforeSegments(
   replaceAll: boolean,
 ): RegexPreviewSegment[] {
   for (const rule of rules) {
-    let re: RegExp;
-    try {
-      re = new RegExp(rule.pattern, replaceAll ? 'gd' : 'd');
-    } catch {
-      continue;
-    }
+    const inspection = inspectRegexPattern(rule.pattern);
+    if (!inspection.valid) continue;
+    const re = compileRustRegexForJs(rule.pattern, replaceAll ? 'gd' : 'd');
+    if (!re) continue;
     const matches: RegExpExecArray[] = [];
     if (replaceAll) {
       let m: RegExpExecArray | null;
@@ -181,7 +184,8 @@ function buildRegexBeforeSegments(
         .indices;
       if (!indices) continue;
       for (let gIdx = 0; gIdx < rule.groups.length; gIdx += 1) {
-        const span = indices[gIdx + 1];
+        const captureIdx = inspection.topLevelCaptureIndices[gIdx];
+        const span = captureIdx !== undefined ? indices[captureIdx] : undefined;
         if (!span) continue;
         const [start, end] = span;
         if (start < cursor) continue;
@@ -270,6 +274,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const editable = editableProp && !isTablePreserved;
   const isOverrideMode = Boolean(conditionalOverride);
   const titleId = useId();
+  const dockedAsideRef = useRef<HTMLElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const cancelOverrideButtonRef = useRef<HTMLButtonElement | null>(null);
   const keepEditingButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -284,6 +289,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const keyInputId = useId();
   const linkGroupInputId = useId();
   const linkGroupDatalistId = useId();
+  const pathRuleIdPrefix = useId();
 
   const [draftPredicate, setDraftPredicate] = useState(conditionalOverride?.predicate ?? '');
   const [draftOverride, setDraftOverride] = useState<RowColumnOverrideSpec>(
@@ -459,13 +465,42 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     return () => document.removeEventListener('keydown', handleKeyDown);
   }, [effectiveConfirmingDiscard]);
 
-  const handleRequestClose = () => {
+  const armDockedFocusRestore = useDismissFocusRestore({
+    returnFocusRef,
+    restoreOnUnmount: docked,
+  });
+
+  const handleRequestClose = useCallback(() => {
     if (isOverrideMode && isOverrideDirty) {
       setIsConfirmingDiscard(true);
       return;
     }
+    if (docked) {
+      armDockedFocusRestore();
+    }
     onClose();
-  };
+  }, [isOverrideMode, isOverrideDirty, docked, armDockedFocusRestore, onClose]);
+
+  useEffect(() => {
+    if (!docked || presetFormMode || effectiveConfirmingDelete || effectiveConfirmingDiscard) {
+      return;
+    }
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented) return;
+      const aside = dockedAsideRef.current;
+      if (!aside || !aside.contains(document.activeElement)) return;
+      event.preventDefault();
+      handleRequestClose();
+    };
+    document.addEventListener('keydown', handleKeyDown);
+    return () => document.removeEventListener('keydown', handleKeyDown);
+  }, [
+    docked,
+    presetFormMode,
+    effectiveConfirmingDelete,
+    effectiveConfirmingDiscard,
+    handleRequestClose,
+  ]);
 
   const handleKeepEditing = () => {
     setIsConfirmingDiscard(false);
@@ -474,6 +509,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
   const handleConfirmDiscard = () => {
     setIsConfirmingDiscard(false);
+    if (docked) {
+      armDockedFocusRestore();
+    }
     onClose();
   };
 
@@ -521,14 +559,17 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         ...base,
         transform_params: {
           ...base.transform_params,
-          regex_rules: defaultRegexRules(),
+          regex_rules: defaultRegexRules({
+            environment,
+            classification: base.classification,
+          }),
           replace_all: base.transform_params?.replace_all ?? true,
           on_no_match: base.transform_params?.on_no_match ?? 'null',
         },
       };
     }
     return base;
-  }, [isOverrideMode, columnRule, effectiveRule]);
+  }, [isOverrideMode, columnRule, effectiveRule, environment]);
 
   const previewTableRule: PolicyTableRule = useMemo(() => {
     if (!conditionalOverride) {
@@ -659,7 +700,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     setIsConfirmingDelete(false);
     clearNumericDrafts();
     clearInvalidLinkGroupDraft();
-    applyRulePatch(applyRuleActionChange(effectiveRule, nextAction));
+    applyRulePatch(
+      applyRuleActionChange(effectiveRule, nextAction, {
+        environment,
+        classification: effectiveRule.classification,
+      }),
+    );
   };
 
   const isApplyOverrideDisabled =
@@ -701,6 +747,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       ...(effectiveRule.preset_id ? { preset_id: effectiveRule.preset_id } : {}),
     };
     conditionalOverride.onApply(trimmedPredicate, finalSpec);
+    if (docked) {
+      armDockedFocusRestore();
+    }
     onClose();
   };
 
@@ -898,15 +947,28 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     updateSemiStructuredParams(next);
   };
 
+  const regexColumnClassification = effectiveRule.classification;
+  const regexColumnContext = useMemo(
+    () => ({
+      environment,
+      classification: regexColumnClassification,
+    }),
+    [environment, regexColumnClassification],
+  );
+  const allowedRegexGroupActionSet = useMemo(
+    () => new Set(allowedRegexGroupActions(regexColumnContext)),
+    [regexColumnContext],
+  );
+
   const regexRulesParam = params?.regex_rules;
   const currentRegexRules: RegexRuleParam[] = useMemo(
     () =>
       isRegexMask && regexRulesParam && regexRulesParam.length > 0
         ? regexRulesParam
         : isRegexMask
-          ? defaultRegexRules()
+          ? defaultRegexRules(regexColumnContext)
           : [],
-    [isRegexMask, regexRulesParam],
+    [isRegexMask, regexRulesParam, regexColumnContext],
   );
   const currentReplaceAll = params?.replace_all !== false;
   const currentNoMatchFallback: NoMatchFallback = params?.on_no_match ?? 'null';
@@ -937,12 +999,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       ...currentRegexRules,
       {
         pattern: '([0-9]+)',
-        groups: [
-          {
-            action: 'redact',
-            transform_params: { mask_char: '*', keep_last: 0 },
-          },
-        ],
+        groups: [defaultRegexCaptureGroup(regexColumnContext)],
       },
     ]);
   };
@@ -956,10 +1013,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         nextGroups = Array.from({ length: inspection.captureGroupCount }, (_, gIdx) => {
           const existing = rule.groups[gIdx];
           if (existing) return existing;
-          return {
-            action: 'redact' as const,
-            transform_params: { mask_char: '*', keep_last: 0 },
-          };
+          return defaultRegexCaptureGroup(regexColumnContext);
         });
       }
       return {
@@ -1086,6 +1140,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (docked) {
       return (
         <aside
+          ref={dockedAsideRef}
           data-testid="transform-preset-drawer"
           aria-labelledby={titleId}
           className="flex w-full shrink-0 flex-col self-start rounded-xl border border-slate-200 bg-white shadow-xs lg:w-[340px] lg:max-h-[calc(100vh-12rem)]"
@@ -2069,12 +2124,21 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     )}
                   </div>
 
-                  <div className="space-y-1">
-                    <label className="block text-[11px] font-medium text-slate-700">
-                      {effectiveRule.action === 'json_mask'
+                  <FormField
+                    id={`${pathRuleIdPrefix}-${idx}`}
+                    label={
+                      effectiveRule.action === 'json_mask'
                         ? 'JSONPath expression'
-                        : 'XPath expression'}
+                        : 'XPath expression'
+                    }
+                    labelClassName="text-[11px]"
+                    error={pathSyntaxHint}
+                    errorLive="polite"
+                    className="space-y-1"
+                  >
+                    {(controlProps) => (
                       <TextInput
+                        {...controlProps}
                         disabled={!editable}
                         value={sub.path}
                         placeholder={
@@ -2083,15 +2147,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                             : '/record/patient/ssn'
                         }
                         onChange={(e) => handleUpdatePathRule(idx, { path: e.target.value })}
-                        className="mt-1 w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+                        className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
                       />
-                    </label>
-                    {pathSyntaxHint && (
-                      <p role="alert" className="text-[11px] text-rose-700">
-                        {pathSyntaxHint}
-                      </p>
                     )}
-                  </div>
+                  </FormField>
 
                   <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
                     <label className="block text-[11px] font-medium text-slate-700">
@@ -2338,6 +2397,22 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         {arityError}
                       </p>
                     )}
+                    {inspection.valid && !arityError && (
+                      <p
+                        data-testid={`regex-pattern-capture-summary-${idx}`}
+                        className="flex items-center gap-1.5 text-[11px] text-slate-600"
+                      >
+                        <CheckCircle2
+                          className="h-3.5 w-3.5 shrink-0 text-emerald-700"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {inspection.captureGroupCount} top-level capture{' '}
+                          {inspection.captureGroupCount === 1 ? 'group' : 'groups'} detected
+                          (non-capturing and nested groups preserved).
+                        </span>
+                      </p>
+                    )}
                   </div>
 
                   {/* Capture Groups */}
@@ -2370,11 +2445,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                                   }
                                   className="min-w-0 flex-1 rounded-md bg-white px-2 py-1 text-xs"
                                 >
-                                  {LEAF_COLUMN_ACTIONS.map((leaf) => (
-                                    <option key={leaf} value={leaf}>
-                                      {leaf}
-                                    </option>
-                                  ))}
+                                  {LEAF_COLUMN_ACTIONS.map((leaf) => {
+                                    const disabledOption = !allowedRegexGroupActionSet.has(leaf);
+                                    return (
+                                      <option key={leaf} value={leaf} disabled={disabledOption}>
+                                        {leaf}
+                                        {disabledOption ? ' (blocked in lower-env)' : ''}
+                                      </option>
+                                    );
+                                  })}
                                 </Select>
                               </div>
 

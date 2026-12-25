@@ -4,6 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { TableSubsetEstimate } from '../api/types';
 import type { SubsetGraphPreview, SubsetPreviewRole } from '../lib/subsetGraph';
+import { layoutSubsetGraph } from '../lib/subsetGraphLayout';
 import { setSubsetGraphRenderObserver, SubsetCascadeGraph } from './SubsetCascadeGraph';
 
 const DAG_PREVIEW: SubsetGraphPreview = {
@@ -123,6 +124,11 @@ function formatFlow(est: TableSubsetEstimate): string {
 interface HarnessProps {
   initialPreview?: SubsetGraphPreview;
   initialSelectedTable?: string | null;
+  activeRoleFilter?: SubsetPreviewRole | null;
+  roleFilterLabel?: string;
+  searchQuery?: string;
+  zoom?: number;
+  onClearFilters?: () => void;
   editable?: boolean;
   onSelectTableOverride?: (
     table: string | null,
@@ -134,6 +140,11 @@ interface HarnessProps {
 function GraphHarness({
   initialPreview = DAG_PREVIEW,
   initialSelectedTable = null,
+  activeRoleFilter = null,
+  roleFilterLabel,
+  searchQuery = '',
+  zoom = 1,
+  onClearFilters,
   editable = true,
   onSelectTableOverride,
 }: HarnessProps) {
@@ -146,8 +157,9 @@ function GraphHarness({
       <SubsetCascadeGraph
         preview={preview}
         estimateByTable={ESTIMATES}
-        activeRoleFilter={null}
-        searchQuery=""
+        activeRoleFilter={activeRoleFilter}
+        roleFilterLabel={roleFilterLabel}
+        searchQuery={searchQuery}
         selectedTable={selectedTable}
         onSelectTable={(table) => {
           if (onSelectTableOverride) {
@@ -156,7 +168,8 @@ function GraphHarness({
             setSelectedTable(table);
           }
         }}
-        zoom={1}
+        onClearFilters={onClearFilters}
+        zoom={zoom}
         viewportRef={viewportRef}
         editable={editable}
         onAddCycleBreak={vi.fn()}
@@ -349,6 +362,162 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
     await user.keyboard('{Home}');
     expect(patientsNode).toHaveFocus();
     expect(scrollPatients).toHaveBeenCalledWith({ block: 'nearest', inline: 'nearest' });
+  });
+
+  it('applies search highlight border only to nodes matching both searchQuery and activeRoleFilter', () => {
+    render(<GraphHarness activeRoleFilter="downstream" searchQuery="dbo." />);
+
+    const patientsNode = screen.getByTestId('subset-graph-node-dbo.Patients');
+    const encountersNode = screen.getByTestId('subset-graph-node-dbo.Encounters');
+    const paymentsNode = screen.getByTestId('subset-graph-node-dbo.Payments');
+
+    // dbo.Patients matches "dbo." by name but is excluded by activeRoleFilter="downstream".
+    expect(patientsNode).toHaveAttribute('data-dimmed', 'true');
+    expect(patientsNode).toHaveClass('border-dashed');
+    expect(patientsNode).not.toHaveClass('border-indigo-400');
+
+    // Downstream nodes match both search and role filter and receive the search highlight border.
+    expect(encountersNode).not.toHaveAttribute('data-dimmed');
+    expect(encountersNode).toHaveClass('border-2', 'border-indigo-400');
+    expect(paymentsNode).not.toHaveAttribute('data-dimmed');
+    expect(paymentsNode).toHaveClass('border-2', 'border-indigo-400');
+  });
+
+  it('auto-scrolls to the first filtered match and does not re-scroll when zoom changes', () => {
+    const { rerender } = render(
+      <GraphHarness activeRoleFilter="downstream" searchQuery="" zoom={1} />,
+    );
+
+    const canvas = screen.getByRole('region', { name: 'Foreign-key cascade diagram canvas' });
+    const scrollToSpy = vi.fn();
+    canvas.scrollTo = scrollToSpy;
+    Object.defineProperty(canvas, 'clientWidth', { configurable: true, value: 400 });
+    Object.defineProperty(canvas, 'clientHeight', { configurable: true, value: 300 });
+
+    // Activate search while role filter is active -> scrolls to dbo.Encounters (first downstream match), not dbo.Patients.
+    rerender(<GraphHarness activeRoleFilter="downstream" searchQuery="dbo." zoom={1} />);
+
+    const layout = layoutSubsetGraph(DAG_PREVIEW);
+    const encountersNode = layout.nodesById.get('dbo.Encounters')!;
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenCalledWith({
+      left: Math.max(0, encountersNode.x - 200 + encountersNode.width / 2),
+      top: Math.max(0, encountersNode.y - 150 + encountersNode.height / 2),
+      behavior: 'smooth',
+    });
+
+    // Changing zoom must not trigger search auto-scroll again.
+    scrollToSpy.mockClear();
+    rerender(<GraphHarness activeRoleFilter="downstream" searchQuery="dbo." zoom={1.3} />);
+    rerender(<GraphHarness activeRoleFilter="downstream" searchQuery="dbo." zoom={0.85} />);
+    expect(scrollToSpy).not.toHaveBeenCalled();
+  });
+
+  it('scrolls the canvas viewport to center the target node when clicking Incoming or Outgoing FK links in Table Inspector', async () => {
+    const user = userEvent.setup();
+    render(<GraphHarness initialSelectedTable="dbo.Encounters" zoom={1.2} />);
+
+    const canvas = screen.getByRole('region', { name: 'Foreign-key cascade diagram canvas' });
+    const scrollToSpy = vi.fn();
+    canvas.scrollTo = scrollToSpy;
+    Object.defineProperty(canvas, 'clientWidth', { configurable: true, value: 360 });
+    Object.defineProperty(canvas, 'clientHeight', { configurable: true, value: 240 });
+
+    const layout = layoutSubsetGraph(DAG_PREVIEW);
+    const patientsNode = layout.nodesById.get('dbo.Patients')!;
+    const paymentsNode = layout.nodesById.get('dbo.Payments')!;
+
+    const inspector = screen.getByTestId('subset-table-inspector');
+    await user.click(within(inspector).getByRole('button', { name: /dbo\.Payments/i }));
+
+    expect(scrollToSpy).toHaveBeenCalledTimes(1);
+    expect(scrollToSpy).toHaveBeenLastCalledWith({
+      left: Math.max(0, paymentsNode.x * 1.2 - 180 + (paymentsNode.width * 1.2) / 2),
+      top: Math.max(0, paymentsNode.y * 1.2 - 120 + (paymentsNode.height * 1.2) / 2),
+      behavior: 'smooth',
+    });
+
+    await user.click(within(inspector).getByRole('button', { name: /dbo\.Encounters/i }));
+    await user.click(within(inspector).getByRole('button', { name: /dbo\.Patients/i }));
+
+    expect(scrollToSpy).toHaveBeenCalledTimes(3);
+    expect(scrollToSpy).toHaveBeenLastCalledWith({
+      left: Math.max(0, patientsNode.x * 1.2 - 180 + (patientsNode.width * 1.2) / 2),
+      top: Math.max(0, patientsNode.y * 1.2 - 120 + (patientsNode.height * 1.2) / 2),
+      behavior: 'smooth',
+    });
+  });
+
+  it('renders a centered zero-match empty overlay and filtered matching count in Table Inspector', async () => {
+    const user = userEvent.setup();
+    const onClearFilters = vi.fn();
+
+    render(
+      <GraphHarness
+        activeRoleFilter="downstream"
+        roleFilterLabel="Downstream FK"
+        searchQuery="invoices_v2"
+        onClearFilters={onClearFilters}
+      />,
+    );
+
+    const overlay = screen.getByTestId('subset-graph-empty-overlay');
+    expect(overlay).toHaveTextContent('No tables match the active filter.');
+    expect(overlay).toHaveTextContent('0 Downstream FK tables match "invoices_v2".');
+
+    const inspector = screen.getByTestId('subset-table-inspector');
+    expect(within(inspector).getByTestId('subset-inspector-matching-count')).toHaveTextContent(
+      '0 of 3',
+    );
+
+    await user.click(within(overlay).getByRole('button', { name: 'Clear filters' }));
+    expect(onClearFilters).toHaveBeenCalledTimes(1);
+
+    await user.click(within(inspector).getByRole('button', { name: 'Clear filters' }));
+    expect(onClearFilters).toHaveBeenCalledTimes(2);
+  });
+
+  it('forwards firstCycleBreakBtnRef to the first Cycle Inspector action button in list and selected-edge views', async () => {
+    const user = userEvent.setup();
+    const firstBtnRef: { current: HTMLButtonElement | null } = { current: null };
+
+    function RefHarness() {
+      const viewportRef = useRef<HTMLDivElement | null>(null);
+      return (
+        <SubsetCascadeGraph
+          preview={CYCLE_PREVIEW}
+          estimateByTable={ESTIMATES}
+          activeRoleFilter={null}
+          searchQuery=""
+          selectedTable={null}
+          onSelectTable={vi.fn()}
+          zoom={1}
+          viewportRef={viewportRef}
+          editable={true}
+          firstCycleBreakBtnRef={firstBtnRef}
+          onAddCycleBreak={vi.fn()}
+          onRemoveVirtualFkByName={vi.fn()}
+          roleBadgeClass={roleBadgeClass}
+          roleLabel={roleLabel}
+          formatTableRowFlow={formatFlow}
+          formatTableByteFlow={formatFlow}
+        />
+      );
+    }
+
+    render(<RefHarness />);
+    const inspector = screen.getByTestId('subset-table-inspector');
+    const firstPhysicalBtn = within(inspector).getByRole('button', {
+      name: /Break physical edge \(fk_users_account\)/i,
+    });
+    expect(firstBtnRef.current).toBe(firstPhysicalBtn);
+
+    // Selecting the virtual edge moves firstCycleBreakBtnRef to the selected edge's action button.
+    await user.click(screen.getByRole('button', { name: 'Virtual · vfk_accounts_owner' }));
+    const virtualActionBtn = within(inspector).getByRole('button', {
+      name: /Remove virtual FK \(vfk_accounts_owner\)/i,
+    });
+    expect(firstBtnRef.current).toBe(virtualActionBtn);
   });
 });
 

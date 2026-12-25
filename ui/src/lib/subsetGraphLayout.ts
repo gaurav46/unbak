@@ -3,6 +3,7 @@ import type {
   SubsetEdgeOrigin,
   SubsetGraphPreview,
   SubsetPreviewEdge,
+  SubsetPreviewRole,
   SubsetPreviewStep,
 } from './subsetGraph';
 
@@ -357,6 +358,35 @@ export function layoutSubsetGraph(preview: SubsetGraphPreview): DagGraphLayout {
     incomingByTable,
     outgoingByTable,
   };
+}
+
+function matchesDagNodeFilter(
+  node: DagLayoutNode,
+  activeRoleFilter: SubsetPreviewRole | null,
+  normalizedSearch: string,
+): boolean {
+  if (activeRoleFilter !== null && node.step.role !== activeRoleFilter) {
+    return false;
+  }
+  if (normalizedSearch.length > 0 && !node.id.toLowerCase().includes(normalizedSearch)) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Filter laid-out DAG nodes using both the active role filter and normalized
+ * search query while preserving barycenter-sorted `dagLayout.nodes` order.
+ */
+export function filterDagNodes(
+  nodes: readonly DagLayoutNode[],
+  activeRoleFilter: SubsetPreviewRole | null,
+  normalizedSearch: string,
+): DagLayoutNode[] {
+  if (activeRoleFilter === null && normalizedSearch.length === 0) {
+    return [...nodes];
+  }
+  return nodes.filter((node) => matchesDagNodeFilter(node, activeRoleFilter, normalizedSearch));
 }
 
 /**
