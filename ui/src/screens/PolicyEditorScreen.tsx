@@ -39,7 +39,7 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
-import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -127,7 +127,6 @@ import { TablePreviewPanel } from '../components/TablePreviewPanel';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { VirtualizedList, type VirtualizedListHandle } from '../components/VirtualizedList';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import {
   formatPrivacyReportCsv,
@@ -3941,8 +3940,8 @@ function PolicyVersionEditor({
                           onClick={() => setTableModeFilter(option.value)}
                           className={`rounded-full border px-2.5 py-0.5 text-[11px] transition-colors cursor-pointer ${
                             active
-                              ? 'border-indigo-200 bg-indigo-100 font-semibold text-indigo-900'
-                              : 'border-transparent bg-slate-100 font-medium text-slate-700 hover:bg-slate-200/70'
+                              ? 'border-indigo-600 bg-indigo-100 font-semibold text-indigo-900'
+                              : 'border-outline bg-white font-medium text-slate-700 hover:bg-slate-50'
                           }`}
                         >
                           {option.label}

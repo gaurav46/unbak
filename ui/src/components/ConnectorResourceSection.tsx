@@ -523,7 +523,7 @@ export function ConnectorResourceSection<
                     onClick={toggleGuideVisibility}
                     aria-expanded={isGuideVisible}
                     aria-controls={isGuideVisible ? controlledGuideId : undefined}
-                    className="inline-flex items-center gap-1.5 rounded-full border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 hover:text-slate-900 focus-ring-visible transition-colors whitespace-nowrap shrink-0"
+                    className="inline-flex items-center gap-1.5 rounded-full border border-outline bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-100 hover:text-slate-900 focus-ring-visible transition-colors whitespace-nowrap shrink-0"
                   >
                     <BookOpen className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />
                     <span>{isGuideVisible ? 'Hide Guide' : 'Show Guide'}</span>
