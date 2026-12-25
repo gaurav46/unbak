@@ -581,139 +581,28 @@ fn execute_row_aligned_preview(
     let mut column_results = Vec::with_capacity(target_columns.len());
 
     for col_rule in target_columns {
-        let catalog_col = ctx.catalog_columns.get(&col_rule.column);
-        let raw_logical_type = catalog_col
-            .map(|c| c.logical_type.as_str())
-            .unwrap_or("utf8");
-        let (logical_type, type_warning) = parse_logical_type(raw_logical_type);
-
-        let catalog_label = ctx.catalog_classifications.get(&col_rule.column).copied();
-        let effective_classification = if ctx.environment == PolicyEnvironment::LowerEnv {
-            catalog_label.or(col_rule.classification)
-        } else {
-            col_rule.classification.or(catalog_label)
-        };
-
-        let mut warnings = Vec::new();
-        if let Some(w) = type_warning {
-            warnings.push(w);
-        }
-        if let Some(reason) = catalog_col.and_then(|c| c.unsupported_reason.as_ref()) {
-            warnings.push(format!("Source column type is unsupported: {reason}"));
-        }
-        if ctx.environment == PolicyEnvironment::LowerEnv
-            && let (Some(supplied), Some(expected)) = (col_rule.classification, catalog_label)
-            && supplied != expected
-        {
-            warnings.push(format!(
-                "lower-env classification `{}` conflicts with reviewed catalog classification `{}`",
-                supplied.as_str(),
-                expected.as_str()
-            ));
-        }
-
-        let explicit_override: Option<&RowColumnOverride> = req
-            .row_rule_index
-            .and_then(|idx| table_rule.rows.get(idx))
-            .and_then(|rr| rr.column_overrides.get(&col_rule.column));
-
-        let (base_key_name, used_fallback_key) = effective_key_name_for_action(col_rule);
-        if used_fallback_key && explicit_override.is_none() {
-            warnings.push(format!(
-                "Action `{}` on `{table_ref}.{}` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`",
-                col_rule.action.as_str(),
-                col_rule.column,
-            ));
-        }
-        let entity_type = resolve_entity_type(col_rule, table_rule);
-        let compiler_rule = to_policy_column_rule(
-            col_rule,
-            &logical_type,
-            &entity_type,
-            base_key_name.as_deref(),
-        );
-
-        let (header_action, header_key_name, header_rule) = if let Some(ov) = explicit_override {
-            let (ov_key_name, ov_used_fallback) =
-                effective_key_name_for_parts(ov.action(), ov.key_name(), ov.transform_params());
-            if ov_used_fallback {
-                warnings.push(format!(
-                    "Conditional override `{}` on `{table_ref}.{}` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`",
-                    ov.action().as_str(),
-                    col_rule.column,
-                ));
-            }
-            let ov_rule = to_policy_rule_from_parts(
-                ov.action(),
-                ov.transform_params(),
-                &col_rule.column,
-                &logical_type,
-                &entity_type,
-                ov_key_name.as_deref(),
-            );
-            (ov.action(), ov_key_name, ov_rule)
-        } else {
-            (
-                col_rule.action,
-                base_key_name.clone(),
-                compiler_rule.clone(),
-            )
-        };
+        let mut resolved =
+            resolve_preview_column(ctx, table_rule, table_ref, col_rule, req.row_rule_index);
 
         if full_table_compile_ok {
-            prepared_compiler.append_row_rule_warnings(&col_rule.column, &mut warnings);
+            prepared_compiler.append_row_rule_warnings(&col_rule.column, &mut resolved.warnings);
         } else {
-            prepared_compiler.collect_warnings_for_column(&col_rule.column, &mut warnings);
+            prepared_compiler.collect_warnings_for_column(&col_rule.column, &mut resolved.warnings);
         }
 
-        if let ColumnRule::Fake {
-            link_group: Some(ref group),
-            ..
-        } = header_rule
-        {
-            for sibling in &table_rule.columns {
-                if sibling.column == col_rule.column || sibling.action != ColumnAction::Fake {
-                    continue;
-                }
-                let sibling_group = sibling
-                    .transform_params
-                    .as_ref()
-                    .and_then(|p| p.link_group.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                if sibling_group != Some(group.as_str()) {
-                    continue;
-                }
-                let (sibling_key, _) = effective_key_name_for_action(sibling);
-                if sibling_key != header_key_name {
-                    warnings.push(format!(
-                        "Link group `{group}` has mismatched `key_name` with sibling column `{}`",
-                        sibling.column
-                    ));
-                    break;
-                }
-                let sibling_entity = resolve_entity_type(sibling, table_rule);
-                if sibling_entity != entity_type {
-                    warnings.push(format!(
-                        "Link group `{group}` has mismatched `entity_type` with sibling column `{}`",
-                        sibling.column
-                    ));
-                    break;
-                }
-            }
-        }
+        append_link_group_warnings(table_rule, &col_rule.column, &mut resolved);
 
         // Gather raw optional cell inputs for this column across all filtered rows.
         let col_idx_opt = source_col_index.get(col_rule.column.as_str()).copied();
         let fallback_synth: Vec<String> = if col_idx_opt.is_none() {
-            match header_action {
+            match resolved.action {
                 ColumnAction::JsonMask => synthesize_json_preview_samples(),
                 ColumnAction::XmlMask => synthesize_xml_preview_samples(),
                 ColumnAction::RegexMask => synthesize_regex_preview_samples(),
                 _ => synthesize_preview_samples(
                     &col_rule.column,
-                    &logical_type,
-                    effective_classification,
+                    &resolved.logical_type,
+                    resolved.effective_classification,
                 ),
             }
         } else {
@@ -759,8 +648,8 @@ fn execute_row_aligned_preview(
                         ov.action(),
                         ov.transform_params(),
                         &col_rule.column,
-                        &logical_type,
-                        &entity_type,
+                        &resolved.logical_type,
+                        &resolved.entity_type,
                         ov_key_name.as_deref(),
                     );
                     let one_input = [val.clone()];
@@ -771,19 +660,19 @@ fn execute_row_aligned_preview(
                         ctx.policy_id,
                         table_ref,
                         &col_rule.column,
-                        &logical_type,
-                        &entity_type,
+                        &resolved.logical_type,
+                        &resolved.entity_type,
                         &ov_rule,
                         ov_key_name.as_deref(),
                         &one_input,
                         &one_ek,
-                        &mut warnings,
+                        &mut resolved.warnings,
                     )?;
                     if let Some(pair) = pairs.into_iter().next() {
                         cell_outputs[r] = pair.output;
                     }
                 }
-            } else if header_action == ColumnAction::Drop {
+            } else if resolved.action == ColumnAction::Drop {
                 cell_dropped[r] = true;
             } else if let Some(ref val) = raw_opt_inputs[r] {
                 base_row_positions.push(r);
@@ -801,13 +690,13 @@ fn execute_row_aligned_preview(
                 ctx.policy_id,
                 table_ref,
                 &col_rule.column,
-                &logical_type,
-                &entity_type,
-                &header_rule,
-                header_key_name.as_deref(),
+                &resolved.logical_type,
+                &resolved.entity_type,
+                &resolved.rule,
+                resolved.key_name.as_deref(),
                 &base_inputs,
                 &base_entity_keys,
-                &mut warnings,
+                &mut resolved.warnings,
             )?;
             for (pos, pair) in base_row_positions.into_iter().zip(pairs) {
                 cell_outputs[pos] = pair.output;
@@ -836,7 +725,7 @@ fn execute_row_aligned_preview(
         let col_sample_source = if ctx.table_rows.is_some() && col_idx_opt.is_some() {
             sample_source
         } else if !matches!(
-            header_action,
+            resolved.action,
             ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask
         ) {
             ctx.column_samples
@@ -849,14 +738,14 @@ fn execute_row_aligned_preview(
 
         column_results.push(ColumnPreviewResult {
             column: col_rule.column.clone(),
-            action: header_action,
-            classification: effective_classification,
-            logical_type: raw_logical_type.to_owned(),
-            key_name: header_key_name,
+            action: resolved.action,
+            classification: resolved.effective_classification,
+            logical_type: resolved.raw_logical_type.to_owned(),
+            key_name: resolved.key_name,
             sample_source: col_sample_source,
             samples: col_samples,
-            dropped: header_action == ColumnAction::Drop,
-            warnings,
+            dropped: resolved.action == ColumnAction::Drop,
+            warnings: resolved.warnings,
         });
     }
 
@@ -1091,13 +980,24 @@ fn build_nullable_typed_array(values: &[Option<&str>], logical_type: &LogicalTyp
     }
 }
 
-fn preview_single_column(
-    ctx: &PolicyPreviewContext,
+struct ResolvedPreviewColumn<'a> {
+    raw_logical_type: &'a str,
+    logical_type: LogicalType,
+    effective_classification: Option<ClassificationLabel>,
+    entity_type: EntityType,
+    action: ColumnAction,
+    key_name: Option<String>,
+    rule: ColumnRule,
+    warnings: Vec<String>,
+}
+
+fn resolve_preview_column<'a>(
+    ctx: &'a PolicyPreviewContext,
     table_rule: &PolicyTableRule,
     table_ref: &str,
     col_rule: &PolicyColumnRule,
     row_rule_index: Option<usize>,
-) -> Result<ColumnPreviewResult> {
+) -> ResolvedPreviewColumn<'a> {
     let catalog_col = ctx.catalog_columns.get(&col_rule.column);
     let raw_logical_type = catalog_col
         .map(|c| c.logical_type.as_str())
@@ -1145,14 +1045,8 @@ fn preview_single_column(
         ));
     }
     let entity_type = resolve_entity_type(col_rule, table_rule);
-    let compiler_rule = to_policy_column_rule(
-        col_rule,
-        &logical_type,
-        &entity_type,
-        base_key_name.as_deref(),
-    );
 
-    let (effective_action, effective_key_name, effective_rule) = if let Some(ov) = active_override {
+    let (action, key_name, rule) = if let Some(ov) = active_override {
         let (ov_key_name, ov_used_fallback) =
             effective_key_name_for_parts(ov.action(), ov.key_name(), ov.transform_params());
         if ov_used_fallback {
@@ -1172,49 +1066,86 @@ fn preview_single_column(
         );
         (ov.action(), ov_key_name, ov_rule)
     } else {
-        (col_rule.action, base_key_name, compiler_rule.clone())
+        let compiler_rule = to_policy_column_rule(
+            col_rule,
+            &logical_type,
+            &entity_type,
+            base_key_name.as_deref(),
+        );
+        (col_rule.action, base_key_name, compiler_rule)
     };
+
+    ResolvedPreviewColumn {
+        raw_logical_type,
+        logical_type,
+        effective_classification,
+        entity_type,
+        action,
+        key_name,
+        rule,
+        warnings,
+    }
+}
+
+fn append_link_group_warnings(
+    table_rule: &PolicyTableRule,
+    column_name: &str,
+    resolved: &mut ResolvedPreviewColumn<'_>,
+) {
+    let ColumnRule::Fake {
+        link_group: Some(ref group),
+        ..
+    } = resolved.rule
+    else {
+        return;
+    };
+
+    for sibling in &table_rule.columns {
+        if sibling.column == column_name || sibling.action != ColumnAction::Fake {
+            continue;
+        }
+        let sibling_group = sibling
+            .transform_params
+            .as_ref()
+            .and_then(|p| p.link_group.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if sibling_group != Some(group.as_str()) {
+            continue;
+        }
+        let (sibling_key, _) = effective_key_name_for_action(sibling);
+        if sibling_key != resolved.key_name {
+            resolved.warnings.push(format!(
+                "Link group `{group}` has mismatched `key_name` with sibling column `{}`",
+                sibling.column
+            ));
+            break;
+        }
+        let sibling_entity = resolve_entity_type(sibling, table_rule);
+        if sibling_entity != resolved.entity_type {
+            resolved.warnings.push(format!(
+                "Link group `{group}` has mismatched `entity_type` with sibling column `{}`",
+                sibling.column
+            ));
+            break;
+        }
+    }
+}
+
+fn preview_single_column(
+    ctx: &PolicyPreviewContext,
+    table_rule: &PolicyTableRule,
+    table_ref: &str,
+    col_rule: &PolicyColumnRule,
+    row_rule_index: Option<usize>,
+) -> Result<ColumnPreviewResult> {
+    let mut resolved = resolve_preview_column(ctx, table_rule, table_ref, col_rule, row_rule_index);
 
     // Run PolicyCompiler::compile_preview to surface real compiler validation warnings.
     let prepared_compiler = PreparedTableCompilerInput::new(ctx, table_rule, row_rule_index);
-    prepared_compiler.collect_warnings_for_column(&col_rule.column, &mut warnings);
+    prepared_compiler.collect_warnings_for_column(&col_rule.column, &mut resolved.warnings);
 
-    if let ColumnRule::Fake {
-        link_group: Some(ref group),
-        ..
-    } = effective_rule
-    {
-        for sibling in &table_rule.columns {
-            if sibling.column == col_rule.column || sibling.action != ColumnAction::Fake {
-                continue;
-            }
-            let sibling_group = sibling
-                .transform_params
-                .as_ref()
-                .and_then(|p| p.link_group.as_deref())
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            if sibling_group != Some(group.as_str()) {
-                continue;
-            }
-            let (sibling_key, _) = effective_key_name_for_action(sibling);
-            if sibling_key != effective_key_name {
-                warnings.push(format!(
-                    "Link group `{group}` has mismatched `key_name` with sibling column `{}`",
-                    sibling.column
-                ));
-                break;
-            }
-            let sibling_entity = resolve_entity_type(sibling, table_rule);
-            if sibling_entity != entity_type {
-                warnings.push(format!(
-                    "Link group `{group}` has mismatched `entity_type` with sibling column `{}`",
-                    sibling.column
-                ));
-                break;
-            }
-        }
-    }
+    append_link_group_warnings(table_rule, &col_rule.column, &mut resolved);
 
     let (sample_source, raw_inputs) = match ctx.column_samples.get(&col_rule.column) {
         Some(cached) if !cached.values.expose_secret().is_empty() => (
@@ -1229,20 +1160,20 @@ fn preview_single_column(
         ),
         _ => (
             PreviewSampleSource::Synthetic,
-            match effective_action {
+            match resolved.action {
                 ColumnAction::JsonMask => synthesize_json_preview_samples(),
                 ColumnAction::XmlMask => synthesize_xml_preview_samples(),
                 ColumnAction::RegexMask => synthesize_regex_preview_samples(),
                 _ => synthesize_preview_samples(
                     &col_rule.column,
-                    &logical_type,
-                    effective_classification,
+                    &resolved.logical_type,
+                    resolved.effective_classification,
                 ),
             },
         ),
     };
 
-    let samples = if effective_action == ColumnAction::Drop {
+    let samples = if resolved.action == ColumnAction::Drop {
         raw_inputs
             .into_iter()
             .map(|input| PreviewSamplePair {
@@ -1255,25 +1186,25 @@ fn preview_single_column(
             ctx.policy_id,
             table_ref,
             &col_rule.column,
-            &logical_type,
-            &entity_type,
-            &effective_rule,
-            effective_key_name.as_deref(),
+            &resolved.logical_type,
+            &resolved.entity_type,
+            &resolved.rule,
+            resolved.key_name.as_deref(),
             &raw_inputs,
-            &mut warnings,
+            &mut resolved.warnings,
         )?
     };
 
     Ok(ColumnPreviewResult {
         column: col_rule.column.clone(),
-        action: effective_action,
-        classification: effective_classification,
-        logical_type: raw_logical_type.to_owned(),
-        key_name: effective_key_name,
+        action: resolved.action,
+        classification: resolved.effective_classification,
+        logical_type: resolved.raw_logical_type.to_owned(),
+        key_name: resolved.key_name,
         sample_source,
         samples,
-        dropped: effective_action == ColumnAction::Drop,
-        warnings,
+        dropped: resolved.action == ColumnAction::Drop,
+        warnings: resolved.warnings,
     })
 }
 
@@ -4602,5 +4533,429 @@ mod tests {
                 col.column
             );
         }
+    }
+
+    fn assert_single_and_row_aligned_column_parity(
+        single_ctx: &PolicyPreviewContext,
+        row_aligned_ctx: &PolicyPreviewContext,
+        req: &PolicyPreviewRequest,
+    ) -> ColumnPreviewResult {
+        assert!(
+            req.column.is_some(),
+            "parity helper expects single-column request"
+        );
+        assert!(
+            single_ctx.table_rows.is_none(),
+            "single_ctx must route through preview_single_column"
+        );
+        assert!(
+            row_aligned_ctx
+                .table_rows
+                .as_ref()
+                .is_some_and(|t| !t.rows.expose_secret().is_empty()),
+            "row_aligned_ctx must route through execute_row_aligned_preview"
+        );
+
+        let single_resp =
+            execute_policy_preview(req, single_ctx).expect("single-column preview succeeds");
+        let row_aligned_resp =
+            execute_policy_preview(req, row_aligned_ctx).expect("row-aligned preview succeeds");
+
+        assert_eq!(single_resp.columns.len(), 1);
+        assert_eq!(row_aligned_resp.columns.len(), 1);
+        let single_col = &single_resp.columns[0];
+        let row_col = &row_aligned_resp.columns[0];
+
+        assert_eq!(single_col.column, row_col.column);
+        assert_eq!(single_col.action, row_col.action);
+        assert_eq!(single_col.classification, row_col.classification);
+        assert_eq!(single_col.logical_type, row_col.logical_type);
+        assert_eq!(single_col.key_name, row_col.key_name);
+        assert_eq!(single_col.dropped, row_col.dropped);
+        assert_eq!(
+            single_col.warnings, row_col.warnings,
+            "single-column and row-aligned warnings must match in content and order"
+        );
+
+        single_col.clone()
+    }
+
+    fn with_table_rows_for_column(
+        mut ctx: PolicyPreviewContext,
+        column: &str,
+        values: &[&str],
+    ) -> PolicyPreviewContext {
+        ctx.table_rows = Some(TableCachedRows {
+            source: PreviewSampleSource::CatalogMasked,
+            columns: vec![column.to_owned()],
+            rows: Sensitive::new(Zeroizing::new(
+                values.iter().map(|v| vec![Some((*v).to_owned())]).collect(),
+            )),
+        });
+        ctx
+    }
+
+    #[test]
+    fn single_and_row_aligned_preview_match_classification_conflict_and_fallback_key() {
+        let single_ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let row_aligned_ctx = with_table_rows_for_column(
+            sample_context(PolicyEnvironment::LowerEnv),
+            "mrn",
+            &["MRN-****-4821", "MRN-****-1094", "MRN-****-7732"],
+        );
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: single_ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "mrn".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Tokenize,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("mrn".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let col = assert_single_and_row_aligned_column_parity(&single_ctx, &row_aligned_ctx, &req);
+        assert_eq!(col.classification, Some(ClassificationLabel::PhiDirect));
+        assert_eq!(col.key_name.as_deref(), Some(DEFAULT_PREVIEW_KEY_NAME));
+        assert_eq!(
+            col.warnings,
+            vec![
+                "lower-env classification `public` conflicts with reviewed catalog classification `phi.direct`".to_owned(),
+                format!(
+                    "Action `tokenize` on `dbo.Patients.mrn` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn single_and_row_aligned_preview_match_override_key_warnings_and_explicit_key() {
+        use crate::models::{PolicyRowRule, RowColumnOverride, RowColumnOverrideSpec};
+
+        let single_ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let row_aligned_ctx = with_table_rows_for_column(
+            sample_context(PolicyEnvironment::LowerEnv),
+            "mrn",
+            &["MRN-****-4821", "MRN-****-1094", "MRN-****-7732"],
+        );
+
+        let base_col = PolicyColumnRule {
+            column: "mrn".to_owned(),
+            classification: Some(ClassificationLabel::PhiDirect),
+            action: ColumnAction::Tokenize,
+            entity_type: None,
+            key_name: None,
+            transform_params: None,
+            preset_id: None,
+        };
+
+        // Row rule 0: override with no key_name emits conditional override fallback warning
+        // (and suppresses the base-action fallback warning).
+        // Row rule 1: override with explicit key_name emits no fallback warning.
+        let table_rule = PolicyTableRule {
+            mode: crate::models::TableMode::DeIdentify,
+            schema_name: "dbo".to_owned(),
+            table_name: "Patients".to_owned(),
+            entity_type: Some("patient".to_owned()),
+            entity_key_column: None,
+            columns: vec![base_col],
+            rows: vec![
+                PolicyRowRule {
+                    exclude_when: None,
+                    when: Some("mrn = 'MRN-****-4821'".to_owned()),
+                    column_overrides: BTreeMap::from([(
+                        "mrn".to_owned(),
+                        RowColumnOverride::from(RowColumnOverrideSpec {
+                            action: ColumnAction::Tokenize,
+                            key_name: None,
+                            transform_params: None,
+                            preset_id: None,
+                        }),
+                    )]),
+                },
+                PolicyRowRule {
+                    exclude_when: None,
+                    when: Some("mrn = 'MRN-****-4821'".to_owned()),
+                    column_overrides: BTreeMap::from([(
+                        "mrn".to_owned(),
+                        RowColumnOverride::from(RowColumnOverrideSpec {
+                            action: ColumnAction::Tokenize,
+                            key_name: Some("override-mrn-key".to_owned()),
+                            transform_params: None,
+                            preset_id: None,
+                        }),
+                    )]),
+                },
+            ],
+        };
+
+        let fallback_override_req = PolicyPreviewRequest {
+            snapshot_id: single_ctx.snapshot_id,
+            table_rule: table_rule.clone(),
+            column: Some("mrn".to_owned()),
+            row_rule_index: Some(0),
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        let fallback_col = assert_single_and_row_aligned_column_parity(
+            &single_ctx,
+            &row_aligned_ctx,
+            &fallback_override_req,
+        );
+        assert_eq!(
+            fallback_col.key_name.as_deref(),
+            Some(DEFAULT_PREVIEW_KEY_NAME)
+        );
+        assert_eq!(
+            fallback_col.warnings,
+            vec![format!(
+                "Conditional override `tokenize` on `dbo.Patients.mrn` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`"
+            )]
+        );
+
+        let explicit_override_req = PolicyPreviewRequest {
+            snapshot_id: single_ctx.snapshot_id,
+            table_rule,
+            column: Some("mrn".to_owned()),
+            row_rule_index: Some(1),
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        let explicit_col = assert_single_and_row_aligned_column_parity(
+            &single_ctx,
+            &row_aligned_ctx,
+            &explicit_override_req,
+        );
+        assert_eq!(explicit_col.key_name.as_deref(), Some("override-mrn-key"));
+        assert!(
+            explicit_col.warnings.is_empty(),
+            "unexpected warnings: {:?}",
+            explicit_col.warnings
+        );
+    }
+
+    #[test]
+    fn single_and_row_aligned_preview_match_link_group_mismatches_and_warning_order() {
+        let make_link_group_ctx = || {
+            let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+            // Add cached samples for date_of_birth so single-column path is taken.
+            ctx.column_samples.insert(
+                "date_of_birth".to_owned(),
+                ColumnCachedSamples {
+                    source: PreviewSampleSource::CatalogMasked,
+                    values: Sensitive::new(Zeroizing::new(vec!["1985-04-12".to_owned()])),
+                },
+            );
+            for (name, ordinal) in [("first_name", 4), ("last_name", 5), ("middle_name", 6)] {
+                ctx.catalog_columns.insert(
+                    name.to_owned(),
+                    CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal,
+                        name: name.to_owned(),
+                        native_type: "varchar(50)".to_owned(),
+                        logical_type: "utf8".to_owned(),
+                        nullable: false,
+                        is_primary_key: false,
+                        unsupported_reason: None,
+                        classification_label: Some("phi.direct".to_owned()),
+                        description: None,
+                    },
+                );
+                ctx.catalog_classifications
+                    .insert(name.to_owned(), ClassificationLabel::PhiDirect);
+            }
+            ctx.column_samples.insert(
+                "first_name".to_owned(),
+                ColumnCachedSamples {
+                    source: PreviewSampleSource::CatalogMasked,
+                    values: Sensitive::new(Zeroizing::new(vec!["Alice".to_owned()])),
+                },
+            );
+            ctx
+        };
+
+        let single_ctx = make_link_group_ctx();
+        let row_aligned_dob_ctx =
+            with_table_rows_for_column(make_link_group_ctx(), "date_of_birth", &["1985-04-12"]);
+        let row_aligned_name_ctx =
+            with_table_rows_for_column(make_link_group_ctx(), "first_name", &["Alice"]);
+
+        // 1. Setup warnings (lower-env conflict + fallback key) -> compiler warning (Fake FirstName
+        //    on date32) -> link_group key_name mismatch (breaking on first mismatched sibling).
+        let key_mismatch_req = PolicyPreviewRequest {
+            snapshot_id: single_ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "date_of_birth".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Fake,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: Some(TransformParams {
+                            kind: Some(FakeKind::FirstName),
+                            link_group: Some("person".to_owned()),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "last_name".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Fake,
+                        entity_type: None,
+                        key_name: Some("sibling-key-1".to_owned()),
+                        transform_params: Some(TransformParams {
+                            kind: Some(FakeKind::LastName),
+                            link_group: Some("person".to_owned()),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "middle_name".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Fake,
+                        entity_type: None,
+                        key_name: Some("sibling-key-2".to_owned()),
+                        transform_params: Some(TransformParams {
+                            kind: Some(FakeKind::FirstName),
+                            link_group: Some("person".to_owned()),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: Some("date_of_birth".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let key_mismatch_col = assert_single_and_row_aligned_column_parity(
+            &single_ctx,
+            &row_aligned_dob_ctx,
+            &key_mismatch_req,
+        );
+        assert_eq!(
+            key_mismatch_col.warnings[0],
+            "lower-env classification `public` conflicts with reviewed catalog classification `phi.quasi`"
+        );
+        assert_eq!(
+            key_mismatch_col.warnings[1],
+            format!(
+                "Action `fake` on `dbo.Patients.date_of_birth` has no `key_name`; previewing with ephemeral fallback key `{DEFAULT_PREVIEW_KEY_NAME}`"
+            )
+        );
+        let link_group_warning =
+            "Link group `person` has mismatched `key_name` with sibling column `last_name`";
+        let link_idx = key_mismatch_col
+            .warnings
+            .iter()
+            .position(|w| w == link_group_warning)
+            .expect("expected link_group key_name mismatch warning");
+        assert!(
+            link_idx > 2,
+            "link_group warning should appear after setup and compiler warnings: {:?}",
+            key_mismatch_col.warnings
+        );
+        assert!(
+            !key_mismatch_col
+                .warnings
+                .iter()
+                .any(|w| w.contains("middle_name")),
+            "link_group check should break on first mismatched sibling: {:?}",
+            key_mismatch_col.warnings
+        );
+
+        // 2. link_group entity_type mismatch (matching key_name, differing entity_type).
+        //    Without `entity_key_column`, the compiler emits an entity-binding warning first,
+        //    confirming compiler warnings precede `link_group` mismatch warnings on both paths.
+        let entity_mismatch_req = PolicyPreviewRequest {
+            snapshot_id: single_ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "first_name".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Fake,
+                        entity_type: Some("patient".to_owned()),
+                        key_name: Some("shared-fake-key".to_owned()),
+                        transform_params: Some(TransformParams {
+                            kind: Some(FakeKind::FirstName),
+                            link_group: Some("person".to_owned()),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                    },
+                    PolicyColumnRule {
+                        column: "last_name".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Fake,
+                        entity_type: Some("provider".to_owned()),
+                        key_name: Some("shared-fake-key".to_owned()),
+                        transform_params: Some(TransformParams {
+                            kind: Some(FakeKind::LastName),
+                            link_group: Some("person".to_owned()),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: Some("first_name".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let entity_mismatch_col = assert_single_and_row_aligned_column_parity(
+            &single_ctx,
+            &row_aligned_name_ctx,
+            &entity_mismatch_req,
+        );
+        assert_eq!(
+            entity_mismatch_col.warnings,
+            vec![
+                "column `first_name` in table `dbo.Patients` requires an entity binding for `patient`"
+                    .to_owned(),
+                "Link group `person` has mismatched `entity_type` with sibling column `last_name`"
+                    .to_owned(),
+            ]
+        );
     }
 }
