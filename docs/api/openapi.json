@@ -12,6 +12,29 @@
         ],
         "type": "object"
       },
+      "AcceptInvitationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "password": {
+            "format": "password",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pqc_encrypted_password": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PqcEncryptedEnvelope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ActiveSessionSummary": {
         "properties": {
           "client_ip": {
@@ -1028,6 +1051,21 @@
         ],
         "type": "object"
       },
+      "ClearPipelineRequest": {
+        "properties": {
+          "selected_tables": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": [
+              "array",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ClonePipelineRequest": {
         "properties": {
           "connection_id": {
@@ -1089,6 +1127,14 @@
           "sink_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "tag_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
           },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
@@ -1167,7 +1213,11 @@
           "json_mask",
           "xml_mask",
           "character_scramble",
-          "regex_mask"
+          "regex_mask",
+          "noise",
+          "constant",
+          "categorical",
+          "custom_categorical"
         ],
         "type": "string"
       },
@@ -1278,6 +1328,12 @@
           },
           "logical_type": {
             "type": "string"
+          },
+          "policy_comment": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "recommended_action": {
             "anyOf": [
@@ -1628,6 +1684,49 @@
           "rows_out",
           "report_hash",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "ConfirmPasswordResetRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "password": {
+            "format": "password",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pqc_encrypted_password": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PqcEncryptedEnvelope"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ConfirmPasswordResetResponse": {
+        "properties": {
+          "reset": {
+            "type": "boolean"
+          },
+          "revoked_sessions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reset",
+          "username",
+          "revoked_sessions"
         ],
         "type": "object"
       },
@@ -2020,6 +2119,14 @@
             "format": "uuid",
             "type": "string"
           },
+          "tag_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
           }
@@ -2031,6 +2138,24 @@
           "policy_id",
           "policy_version",
           "target_mode"
+        ],
+        "type": "object"
+      },
+      "CreatePipelineTagRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "color": {
+            "$ref": "#/components/schemas/PipelineTagColor"
+          },
+          "name": {
+            "maxLength": 40,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "color"
         ],
         "type": "object"
       },
@@ -2215,10 +2340,84 @@
         ],
         "type": "object"
       },
+      "CreateUserInvitationRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "email": {
+            "format": "email",
+            "type": "string"
+          },
+          "expires_in_hours": {
+            "maximum": 168,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "permission_overrides": {
+            "items": {
+              "$ref": "#/components/schemas/PermissionOverride"
+            },
+            "type": "array"
+          },
+          "roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "email",
+          "username",
+          "display_name",
+          "roles"
+        ],
+        "type": "object"
+      },
+      "CreateUserInvitationResponse": {
+        "properties": {
+          "invitation": {
+            "$ref": "#/components/schemas/UserInvitation"
+          },
+          "invite_path": {
+            "type": "string"
+          },
+          "invite_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "smtp_configured": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "invitation",
+          "invite_path",
+          "smtp_configured"
+        ],
+        "type": "object"
+      },
       "CreateUserRequest": {
         "properties": {
           "display_name": {
             "type": "string"
+          },
+          "email": {
+            "format": "email",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "password": {
             "format": "password",
@@ -2257,6 +2456,25 @@
           "username",
           "display_name",
           "roles"
+        ],
+        "type": "object"
+      },
+      "CustomCategoryValue": {
+        "additionalProperties": false,
+        "properties": {
+          "value": {
+            "type": "string"
+          },
+          "weight": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "value"
         ],
         "type": "object"
       },
@@ -2320,6 +2538,22 @@
         },
         "required": [
           "pipeline_id",
+          "deleted"
+        ],
+        "type": "object"
+      },
+      "DeletePipelineTagResponse": {
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          },
+          "tag_id": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "tag_id",
           "deleted"
         ],
         "type": "object"
@@ -2622,6 +2856,88 @@
         ],
         "type": "string"
       },
+      "DriftPreviewRow": {
+        "properties": {
+          "change_kind": {
+            "$ref": "#/components/schemas/SchemaChangeKind"
+          },
+          "classification": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ClassificationLabel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "column_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "default_action": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ColumnAction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "editable": {
+            "type": "boolean"
+          },
+          "existing_rule": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/PolicyColumnRule"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "forbidden_actions": {
+            "items": {
+              "$ref": "#/components/schemas/ColumnAction"
+            },
+            "type": "array"
+          },
+          "schema_change_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "schema_name": {
+            "type": "string"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "type_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "schema_change_id",
+          "schema_name",
+          "table_name",
+          "column_name",
+          "type_hint",
+          "change_kind",
+          "classification",
+          "default_action",
+          "forbidden_actions",
+          "existing_rule",
+          "editable"
+        ],
+        "type": "object"
+      },
       "DryRunResponse": {
         "properties": {
           "caveats": {
@@ -2791,7 +3107,14 @@
           "address",
           "mrn",
           "city",
-          "company"
+          "company",
+          "ssn",
+          "credit_card",
+          "ip_address",
+          "uuid",
+          "state",
+          "zip",
+          "country"
         ],
         "type": "string"
       },
@@ -2896,6 +3219,23 @@
           "worker_id"
         ],
         "type": "object"
+      },
+      "InvitationDeliveryStatus": {
+        "enum": [
+          "email_sent",
+          "manual_link",
+          "email_failed"
+        ],
+        "type": "string"
+      },
+      "InvitationStatus": {
+        "enum": [
+          "pending",
+          "redeemed",
+          "revoked",
+          "expired"
+        ],
+        "type": "string"
       },
       "KeyMetadataResponse": {
         "properties": {
@@ -3226,6 +3566,29 @@
         ],
         "type": "object"
       },
+      "ListUserInvitationsResponse": {
+        "properties": {
+          "default_expiry_hours": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "invitations": {
+            "items": {
+              "$ref": "#/components/schemas/UserInvitation"
+            },
+            "type": "array"
+          },
+          "smtp_configured": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "invitations",
+          "smtp_configured",
+          "default_expiry_hours"
+        ],
+        "type": "object"
+      },
       "LogicalTypeParam": {
         "oneOf": [
           {
@@ -3391,6 +3754,13 @@
           "redact",
           "fail_run",
           "keep"
+        ],
+        "type": "string"
+      },
+      "NoiseMode": {
+        "enum": [
+          "additive",
+          "multiplicative"
         ],
         "type": "string"
       },
@@ -3620,6 +3990,17 @@
           "rows_out",
           "bytes_written",
           "artifact_ids"
+        ],
+        "type": "object"
+      },
+      "PasswordResetStatusResponse": {
+        "properties": {
+          "smtp_configured": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "smtp_configured"
         ],
         "type": "object"
       },
@@ -3920,6 +4301,12 @@
             "format": "uuid",
             "type": "string"
           },
+          "tags": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineTag"
+            },
+            "type": "array"
+          },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
           }
@@ -3945,6 +4332,7 @@
           "retry_max_delay_secs",
           "retry_backoff_multiplier",
           "destination_namespace_mode",
+          "tags",
           "created_by",
           "created_at"
         ],
@@ -4109,6 +4497,49 @@
         ],
         "type": "object"
       },
+      "PipelineTag": {
+        "properties": {
+          "color": {
+            "$ref": "#/components/schemas/PipelineTagColor"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "created_by": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "name": {
+            "maxLength": 40,
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "color",
+          "created_by",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "PipelineTagColor": {
+        "enum": [
+          "blue",
+          "purple",
+          "emerald",
+          "amber",
+          "rose",
+          "slate"
+        ],
+        "type": "string"
+      },
       "PlannedReadMode": {
         "enum": [
           "streaming",
@@ -4222,6 +4653,13 @@
           },
           "column": {
             "type": "string"
+          },
+          "comment": {
+            "maxLength": 500,
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "entity_type": {
             "type": [
@@ -5395,6 +5833,62 @@
         ],
         "type": "string"
       },
+      "PreviewSchemaChangesForDraftRequest": {
+        "properties": {
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "schema_change_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "minItems": 1,
+            "type": "array"
+          }
+        },
+        "required": [
+          "policy_id",
+          "schema_change_ids"
+        ],
+        "type": "object"
+      },
+      "PreviewSchemaChangesForDraftResponse": {
+        "properties": {
+          "base_version": {
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "environment": {
+            "$ref": "#/components/schemas/PolicyEnvironment"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_name": {
+            "type": "string"
+          },
+          "rows": {
+            "items": {
+              "$ref": "#/components/schemas/DriftPreviewRow"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "policy_id",
+          "policy_name",
+          "environment",
+          "base_version",
+          "rows"
+        ],
+        "type": "object"
+      },
       "PrivacyStatus": {
         "enum": [
           "at_risk",
@@ -6153,6 +6647,37 @@
         ],
         "type": "object"
       },
+      "RequestPasswordResetRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "identifier": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "identifier"
+        ],
+        "type": "object"
+      },
+      "RequestPasswordResetResponse": {
+        "properties": {
+          "accepted": {
+            "type": "boolean"
+          },
+          "message": {
+            "type": "string"
+          },
+          "smtp_configured": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "accepted",
+          "smtp_configured",
+          "message"
+        ],
+        "type": "object"
+      },
       "ResetPasswordRequest": {
         "properties": {
           "password": {
@@ -6304,6 +6829,17 @@
         "required": [
           "user_id",
           "revoked_count"
+        ],
+        "type": "object"
+      },
+      "RevokeUserInvitationResponse": {
+        "properties": {
+          "invitation": {
+            "$ref": "#/components/schemas/UserInvitation"
+          }
+        },
+        "required": [
+          "invitation"
         ],
         "type": "object"
       },
@@ -6475,6 +7011,9 @@
           "bytes_written": {
             "minimum": 0,
             "type": "integer"
+          },
+          "clear_only": {
+            "type": "boolean"
           },
           "commit_id": {
             "type": [
@@ -7303,6 +7842,13 @@
         ],
         "type": "object"
       },
+      "SmtpTestMode": {
+        "enum": [
+          "connection_check",
+          "test_email"
+        ],
+        "type": "string"
+      },
       "SmtpTlsMode": {
         "enum": [
           "starttls",
@@ -7647,6 +8193,111 @@
         ],
         "type": "object"
       },
+      "TestNotificationChannelDraftRequest": {
+        "properties": {
+          "channel_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "events": {
+            "default": [],
+            "items": {
+              "$ref": "#/components/schemas/RealtimeEventKind"
+            },
+            "type": "array"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/NotificationChannelKind"
+          },
+          "name": {
+            "default": "",
+            "type": "string"
+          },
+          "recipients": {
+            "default": [],
+            "items": {
+              "format": "email",
+              "type": "string"
+            },
+            "maxItems": 20,
+            "type": "array"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "url": {
+            "default": "",
+            "format": "uri",
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "TestNotificationChannelDraftResponse": {
+        "properties": {
+          "channel_kind": {
+            "$ref": "#/components/schemas/NotificationChannelKind"
+          },
+          "error_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "event_kind": {
+            "$ref": "#/components/schemas/RealtimeEventKind"
+          },
+          "http_status": {
+            "maximum": 599,
+            "minimum": 100,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "latency_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "request_payload_preview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "response_body_snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/NotificationDeliveryStatus"
+          },
+          "tested_at": {
+            "format": "date-time",
+            "type": "string"
+          }
+        },
+        "required": [
+          "status",
+          "channel_kind",
+          "event_kind",
+          "latency_ms",
+          "tested_at"
+        ],
+        "type": "object"
+      },
       "TestSinkRequest": {
         "properties": {
           "config": {},
@@ -7682,6 +8333,103 @@
         },
         "required": [
           "kind"
+        ],
+        "type": "object"
+      },
+      "TestWorkspaceSmtpSettingsRequest": {
+        "properties": {
+          "from_address": {
+            "format": "email",
+            "type": "string"
+          },
+          "host": {
+            "type": "string"
+          },
+          "port": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "secret_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "test_recipient": {
+            "format": "email",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tls_mode": {
+            "$ref": "#/components/schemas/SmtpTlsMode"
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "host",
+          "port",
+          "tls_mode",
+          "from_address"
+        ],
+        "type": "object"
+      },
+      "TestWorkspaceSmtpSettingsResponse": {
+        "properties": {
+          "authenticated": {
+            "type": "boolean"
+          },
+          "detail": {
+            "type": "string"
+          },
+          "latency_ms": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/SmtpTestMode"
+          },
+          "response_snippet": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "smtp_status": {
+            "maximum": 599,
+            "minimum": 100,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "status": {
+            "$ref": "#/components/schemas/NotificationDeliveryStatus"
+          },
+          "tested_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "tls_mode": {
+            "$ref": "#/components/schemas/SmtpTlsMode"
+          }
+        },
+        "required": [
+          "status",
+          "mode",
+          "tls_mode",
+          "authenticated",
+          "latency_ms",
+          "detail",
+          "tested_at"
         ],
         "type": "object"
       },
@@ -7738,6 +8486,20 @@
               "null"
             ]
           },
+          "max": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_categories": {
+            "maximum": 100000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "max_days": {
             "maximum": 65535,
             "minimum": 1,
@@ -7746,10 +8508,26 @@
               "null"
             ]
           },
+          "min": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "mode": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/GeneralizeMode"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "noise_mode": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NoiseMode"
               },
               {
                 "type": "null"
@@ -7797,6 +8575,12 @@
               "null"
             ]
           },
+          "preserve_nulls": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
           "regex_rules": {
             "oneOf": [
               {
@@ -7818,10 +8602,38 @@
               "null"
             ]
           },
+          "scale": {
+            "exclusiveMinimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "target_type": {
             "oneOf": [
               {
                 "$ref": "#/components/schemas/LogicalTypeParam"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "values": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CustomCategoryValue"
+                },
+                "maxItems": 1024,
+                "minItems": 1,
+                "type": "array"
               },
               {
                 "type": "null"
@@ -8178,6 +8990,14 @@
             "format": "uuid",
             "type": "string"
           },
+          "tag_ids": {
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
           "target_mode": {
             "$ref": "#/components/schemas/TargetMode"
           }
@@ -8242,6 +9062,20 @@
               "string",
               "null"
             ]
+          }
+        },
+        "type": "object"
+      },
+      "UpdatePipelineTagRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "color": {
+            "$ref": "#/components/schemas/PipelineTagColor"
+          },
+          "name": {
+            "maxLength": 40,
+            "minLength": 1,
+            "type": "string"
           }
         },
         "type": "object"
@@ -8451,6 +9285,12 @@
               "null"
             ]
           },
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "permission_overrides": {
             "items": {
               "$ref": "#/components/schemas/PermissionOverride"
@@ -8542,6 +9382,99 @@
         ],
         "type": "object"
       },
+      "UserInvitation": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "delivery_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "delivery_status": {
+            "$ref": "#/components/schemas/InvitationDeliveryStatus"
+          },
+          "display_name": {
+            "type": "string"
+          },
+          "email": {
+            "format": "email",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "invited_by_user_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "invited_by_username": {
+            "type": "string"
+          },
+          "last_sent_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "permission_overrides": {
+            "items": {
+              "$ref": "#/components/schemas/PermissionOverride"
+            },
+            "type": "array"
+          },
+          "redeemed_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "status": {
+            "$ref": "#/components/schemas/InvitationStatus"
+          },
+          "username": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "email",
+          "username",
+          "display_name",
+          "roles",
+          "permission_overrides",
+          "status",
+          "delivery_status",
+          "invited_by_user_id",
+          "invited_by_username",
+          "created_at",
+          "expires_at"
+        ],
+        "type": "object"
+      },
       "UserProfile": {
         "properties": {
           "active": {
@@ -8557,6 +9490,13 @@
           },
           "display_name": {
             "type": "string"
+          },
+          "email": {
+            "format": "email",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "id": {
             "format": "uuid",
@@ -8594,6 +9534,80 @@
           "active",
           "active_sessions",
           "created_at"
+        ],
+        "type": "object"
+      },
+      "ValidateInvitationResponse": {
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "email": {
+            "format": "email",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "invitation_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "invited_by_username": {
+            "type": "string"
+          },
+          "roles": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "username": {
+            "type": "string"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid",
+          "invitation_id",
+          "email",
+          "username",
+          "display_name",
+          "roles",
+          "expires_at",
+          "invited_by_username"
+        ],
+        "type": "object"
+      },
+      "ValidatePasswordResetResponse": {
+        "properties": {
+          "display_name": {
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "reset_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          },
+          "valid": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "valid",
+          "reset_id",
+          "username",
+          "display_name",
+          "expires_at"
         ],
         "type": "object"
       },
@@ -9793,6 +10807,342 @@
           }
         ],
         "summary": "Return current authenticated user profile, assigned roles, and effective permissions",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/password-reset/request": {
+      "post": {
+        "operationId": "requestPasswordReset",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RequestPasswordResetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RequestPasswordResetResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Request a 1-hour self-service password reset email via workspace SMTP",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/password-reset/status": {
+      "get": {
+        "operationId": "getPasswordResetStatus",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PasswordResetStatusResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Check whether workspace SMTP relay is active for self-service password recovery",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/password-reset/{token}": {
+      "get": {
+        "operationId": "validatePasswordReset",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidatePasswordResetResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Validate a public self-service password reset token",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/auth/password-reset/{token}/confirm": {
+      "post": {
+        "operationId": "confirmPasswordReset",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmPasswordResetRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ConfirmPasswordResetResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Redeem a single-use password reset token with a new password (ML-KEM-768 or TLS) and revoke active sessions",
         "tags": [
           "auth"
         ]
@@ -12289,6 +13639,184 @@
         ]
       }
     },
+    "/api/invitations/{token}": {
+      "get": {
+        "operationId": "validateUserInvitation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ValidateInvitationResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Validate a public invitation token before self-service account activation",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
+    "/api/invitations/{token}/accept": {
+      "post": {
+        "operationId": "acceptUserInvitation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "token",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AcceptInvitationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LoginResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "summary": "Redeem a single-use invitation token with a user-chosen password (ML-KEM-768 or TLS) and sign in",
+        "tags": [
+          "auth"
+        ]
+      }
+    },
     "/api/keys": {
       "get": {
         "operationId": "listKeys",
@@ -13053,6 +14581,105 @@
         ]
       }
     },
+    "/api/notifications/channels/test": {
+      "post": {
+        "operationId": "testNotificationChannelDraft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestNotificationChannelDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestNotificationChannelDraftResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many concurrent outbound test requests in flight; retry shortly"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Send a synchronous SSRF-checked test alert to a draft Slack, generic HTTPS, or email channel without persisting the channel or writing to notification_deliveries (notifications:manage; keys:manage to bind or redirect a webhook_signing secret)",
+        "tags": [
+          "notifications"
+        ]
+      }
+    },
     "/api/notifications/channels/{id}": {
       "delete": {
         "operationId": "deleteNotificationChannel",
@@ -13785,6 +15412,105 @@
         ]
       }
     },
+    "/api/notifications/smtp/test": {
+      "post": {
+        "operationId": "testWorkspaceSmtpSettings",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestWorkspaceSmtpSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestWorkspaceSmtpSettingsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many concurrent outbound test requests in flight; retry shortly"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Test a draft or saved workspace SMTP relay configuration via STARTTLS/TLS handshake and optional test email without persisting settings (notifications:manage; keys:manage to attach/change or redirect a bound smtp_credential secret)",
+        "tags": [
+          "notifications"
+        ]
+      }
+    },
     "/api/onboarding/sample-dataset": {
       "delete": {
         "operationId": "deleteSampleDataset",
@@ -14109,6 +15835,363 @@
         ]
       }
     },
+    "/api/pipeline-tags": {
+      "get": {
+        "operationId": "listPipelineTags",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/PipelineTag"
+                  },
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List workspace-managed pipeline tags sorted by name (catalog:read)",
+        "tags": [
+          "pipelines"
+        ]
+      },
+      "post": {
+        "operationId": "createPipelineTag",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreatePipelineTagRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineTag"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a workspace-managed color-coded pipeline tag (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipeline-tags/{id}": {
+      "delete": {
+        "operationId": "deletePipelineTag",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DeletePipelineTagResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Delete a workspace-managed pipeline tag and remove it from all pipelines (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      },
+      "patch": {
+        "operationId": "updatePipelineTag",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdatePipelineTagRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PipelineTag"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Rename or recolor a workspace-managed pipeline tag (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
     "/api/pipelines": {
       "get": {
         "operationId": "listPipelines",
@@ -14129,6 +16212,15 @@
             "required": false,
             "schema": {
               "$ref": "#/components/schemas/PipelineScheduleStatus"
+            }
+          },
+          {
+            "description": "Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags)",
+            "in": "query",
+            "name": "tag_ids",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
         ],
@@ -14205,7 +16297,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List configured pipelines with optional name substring and schedule status filters",
+        "summary": "List configured pipelines with optional name substring, schedule status, and tag filters",
         "tags": [
           "pipelines"
         ]
@@ -14582,6 +16674,106 @@
         "summary": "Update an idle pipeline (pipelines:manage; 409 Conflict if an active run exists)",
         "tags": [
           "pipelines"
+        ]
+      }
+    },
+    "/api/pipelines/{id}/clear": {
+      "post": {
+        "operationId": "clearPipeline",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ClearPipelineRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Run"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Queue a clear-only run that truncates destination tables for a pipeline or selected tables without reading source data (runs:execute)",
+        "tags": [
+          "runs"
         ]
       }
     },
@@ -18608,6 +20800,105 @@
         ]
       }
     },
+    "/api/schema-changes/preview-draft": {
+      "post": {
+        "operationId": "previewSchemaChangesForDraft",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewSchemaChangesForDraftRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PreviewSchemaChangesForDraftResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Empty schema_change_ids, resolved schema change, or mixed source connections"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Compute authoritative read-only drift preview rows (resolved classification, recommended default action, lower-env forbidden actions, and existing base policy rule) for a target policy without mutating state (policies:author)",
+        "tags": [
+          "catalog"
+        ]
+      }
+    },
     "/api/schema-changes/{id}/resolve": {
       "post": {
         "operationId": "resolveSchemaChange",
@@ -20129,6 +22420,352 @@
           }
         ],
         "summary": "Create a new local user with ML-KEM-768 protected password (users:manage)",
+        "tags": [
+          "users"
+        ]
+      }
+    },
+    "/api/users/invitations": {
+      "get": {
+        "operationId": "listUserInvitations",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ListUserInvitationsResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "List workspace user invitations with delivery status and expiry (never returns raw tokens; users:manage)",
+        "tags": [
+          "users"
+        ]
+      },
+      "post": {
+        "operationId": "createUserInvitation",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateUserInvitationRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateUserInvitationResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Create a time-limited email invitation, send via workspace SMTP when configured, and return a one-time activation link (users:manage)",
+        "tags": [
+          "users"
+        ]
+      }
+    },
+    "/api/users/invitations/{id}/resend": {
+      "post": {
+        "operationId": "resendUserInvitation",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateUserInvitationResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Rotate a pending or expired invitation token, re-attempt SMTP delivery, and return a one-time activation link (users:manage)",
+        "tags": [
+          "users"
+        ]
+      }
+    },
+    "/api/users/invitations/{id}/revoke": {
+      "post": {
+        "operationId": "revokeUserInvitation",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RevokeUserInvitationResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Revoke an open user invitation so it can no longer be redeemed (users:manage)",
         "tags": [
           "users"
         ]

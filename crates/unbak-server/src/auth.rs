@@ -746,6 +746,7 @@ mod tests {
             id: Uuid::new_v4(),
             username: "empty_roles".to_owned(),
             display_name: "Empty".to_owned(),
+            email: None,
             roles: vec![],
             permissions: vec![Permission::CatalogRead],
             permission_overrides: vec![],
@@ -1018,6 +1019,7 @@ mod tests {
                 viewer.id,
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: Some(false),
                     roles: None,
                     permission_overrides: None,
@@ -1138,6 +1140,7 @@ mod tests {
                 viewer.id,
                 UpdateUserRequest {
                     display_name: None,
+                    email: None,
                     active: Some(false),
                     roles: None,
                     permission_overrides: None,

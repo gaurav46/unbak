@@ -8,14 +8,18 @@ import {
 } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
+  CheckCircle2,
   ChevronRight,
   KeyRound,
   Loader2,
   LogIn,
+  Mail,
   RefreshCw,
   Shield,
 } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
+import { usePasswordResetStatus, useRequestPasswordReset } from '../api/hooks';
 import { usePqcKeys } from '../api/pqcKeys';
 import {
   ActionButton,
@@ -65,7 +69,15 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   const [error, setError] = useState<string | null>(null);
   const [retryingError, setRetryingError] = useState<unknown>(null);
   const [securityDetailsOpen, setSecurityDetailsOpen] = useState(false);
+  const [forgotPasswordOpen, setForgotPasswordOpen] = useState(false);
+  const [resetIdentifier, setResetIdentifier] = useState('');
+  const [resetFieldError, setResetFieldError] = useState<string | undefined>(undefined);
+  const [resetSubmitError, setResetSubmitError] = useState<string | null>(null);
+  const [resetConfirmation, setResetConfirmation] = useState<string | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
+
+  const resetStatusQuery = usePasswordResetStatus(forgotPasswordOpen);
+  const requestPasswordReset = useRequestPasswordReset();
 
   const getDraftSnapshot = useCallback(
     () => (isInvoluntaryExpiry ? getUserPolicyDraftSummary(lastSignedInUserId) : ''),
@@ -151,6 +163,26 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
           setRetryingError(null);
         }
       }
+    }
+  };
+
+  const handlePasswordResetSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const trimmed = resetIdentifier.trim();
+    if (!trimmed) {
+      setResetFieldError('Enter your username or email address.');
+      setResetSubmitError(null);
+      focusFieldById('forgot-password-identifier');
+      return;
+    }
+    setResetFieldError(undefined);
+    setResetSubmitError(null);
+    setResetConfirmation(null);
+    try {
+      const resp = await requestPasswordReset.mutateAsync({ identifier: trimmed });
+      setResetConfirmation(resp.message);
+    } catch (err) {
+      setResetSubmitError(errorMessage(err, 'Unable to submit password reset request.'));
     }
   };
 
@@ -283,64 +315,182 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
           </section>
         )}
 
-        <form
-          noValidate
-          onSubmit={(e) => void handleSubmit(e)}
-          aria-label="Sign in"
-          className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
-        >
-          <FormField id="login-username" label="Username" error={fieldErrors.username}>
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                autoComplete="username"
-                required
-                value={username}
-                onChange={(e) => {
-                  setUsername(e.target.value);
-                  if (fieldErrors.username) {
-                    setFieldErrors((prev) => ({ ...prev, username: undefined }));
-                  }
-                }}
-                className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
-              />
-            )}
-          </FormField>
-          <FormField id="login-password" label="Password" error={fieldErrors.password}>
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                ref={passwordInputRef}
-                type="password"
-                autoComplete="current-password"
-                required
-                value={password}
-                onChange={(e) => {
-                  setPassword(e.target.value);
-                  if (fieldErrors.password) {
-                    setFieldErrors((prev) => ({ ...prev, password: undefined }));
-                  }
-                }}
-                className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
-              />
-            )}
-          </FormField>
-
-          <FormErrorSummary error={error} />
-
-          <ActionButton
-            type="submit"
-            tone="primary"
-            pending={pending}
-            pendingLabel="Signing in…"
-            disabled={!canSubmit}
-            icon={<LogIn className="h-4 w-4" aria-hidden="true" />}
-            className="w-full rounded-full px-3 py-2 text-sm font-semibold"
+        {forgotPasswordOpen ? (
+          <section
+            aria-label="Reset password"
+            className="rounded-xl border border-outline bg-white p-6 space-y-4"
           >
-            Sign in
-          </ActionButton>
-        </form>
+            <div className="space-y-1">
+              <h2 className="text-base font-semibold text-slate-900">Reset your password</h2>
+              <p className="text-xs text-slate-600">
+                Request a one-time password reset link sent via your workspace SMTP relay.
+              </p>
+            </div>
+
+            {resetStatusQuery.isLoading ? (
+              <div className="flex items-center gap-2 text-xs text-slate-600 py-2">
+                <Loader2 className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
+                <span>Checking workspace email configuration…</span>
+              </div>
+            ) : resetStatusQuery.data && !resetStatusQuery.data.smtp_configured ? (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 space-y-1.5">
+                <div className="font-semibold text-amber-950">
+                  Self-service email reset is not enabled
+                </div>
+                <p className="leading-relaxed">
+                  Workspace SMTP delivery is not configured yet. Ask a workspace administrator to
+                  reset your password from <span className="font-semibold">Users &amp; Access</span>
+                  .
+                </p>
+              </div>
+            ) : (
+              <form
+                noValidate
+                onSubmit={(e) => void handlePasswordResetSubmit(e)}
+                aria-label="Request password reset"
+                className="space-y-4"
+              >
+                <FormField
+                  id="forgot-password-identifier"
+                  label="Username or email"
+                  error={resetFieldError}
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      type="text"
+                      autoComplete="username"
+                      required
+                      placeholder="username or name@company.com"
+                      value={resetIdentifier}
+                      onChange={(e) => {
+                        setResetIdentifier(e.target.value);
+                        if (resetFieldError) setResetFieldError(undefined);
+                      }}
+                      className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+                    />
+                  )}
+                </FormField>
+
+                <FormErrorSummary error={resetSubmitError} />
+
+                {resetConfirmation && (
+                  <div
+                    role="status"
+                    aria-live="polite"
+                    className="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900"
+                  >
+                    <CheckCircle2
+                      className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
+                      aria-hidden="true"
+                    />
+                    <span>{resetConfirmation}</span>
+                  </div>
+                )}
+
+                <ActionButton
+                  type="submit"
+                  tone="primary"
+                  pending={requestPasswordReset.isPending}
+                  pendingLabel="Sending reset link…"
+                  icon={<Mail className="h-4 w-4" aria-hidden="true" />}
+                  className="w-full rounded-full px-3 py-2 text-sm font-semibold"
+                >
+                  Send reset link
+                </ActionButton>
+              </form>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setForgotPasswordOpen(false);
+                setResetFieldError(undefined);
+                setResetSubmitError(null);
+                setResetConfirmation(null);
+              }}
+              className="focus-ring-visible inline-flex items-center gap-1.5 rounded-md px-1.5 py-1 text-xs font-medium text-indigo-700 hover:text-indigo-900"
+            >
+              <ArrowLeft className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Back to sign in</span>
+            </button>
+          </section>
+        ) : (
+          <form
+            noValidate
+            onSubmit={(e) => void handleSubmit(e)}
+            aria-label="Sign in"
+            className="rounded-xl border border-slate-200 bg-white p-6 space-y-4"
+          >
+            <FormField id="login-username" label="Username" error={fieldErrors.username}>
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  autoComplete="username"
+                  required
+                  value={username}
+                  onChange={(e) => {
+                    setUsername(e.target.value);
+                    if (fieldErrors.username) {
+                      setFieldErrors((prev) => ({ ...prev, username: undefined }));
+                    }
+                  }}
+                  className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+                />
+              )}
+            </FormField>
+            <FormField id="login-password" label="Password" error={fieldErrors.password}>
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  ref={passwordInputRef}
+                  type="password"
+                  autoComplete="current-password"
+                  required
+                  value={password}
+                  onChange={(e) => {
+                    setPassword(e.target.value);
+                    if (fieldErrors.password) {
+                      setFieldErrors((prev) => ({ ...prev, password: undefined }));
+                    }
+                  }}
+                  className="mt-1 w-full rounded-md px-3 py-2.5 text-sm"
+                />
+              )}
+            </FormField>
+
+            <FormErrorSummary error={error} />
+
+            <ActionButton
+              type="submit"
+              tone="primary"
+              pending={pending}
+              pendingLabel="Signing in…"
+              disabled={!canSubmit}
+              icon={<LogIn className="h-4 w-4" aria-hidden="true" />}
+              className="w-full rounded-full px-3 py-2 text-sm font-semibold"
+            >
+              Sign in
+            </ActionButton>
+
+            <div className="flex justify-center pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  setForgotPasswordOpen(true);
+                  setResetIdentifier(username.trim());
+                  setResetConfirmation(null);
+                  setResetSubmitError(null);
+                  setResetFieldError(undefined);
+                }}
+                className="focus-ring-visible rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:underline"
+              >
+                Forgot password?
+              </button>
+            </div>
+          </form>
+        )}
 
         {MOCK_LOGIN_HINT && (
           <p className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-600">
