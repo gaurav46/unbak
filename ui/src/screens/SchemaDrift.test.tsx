@@ -1266,10 +1266,10 @@ describe('Schema drift ledger UI', () => {
     );
 
     const pronounsSelect = within(dialog).getByLabelText(
-      /transform for dbo\.patients\.preferred_pronouns/i,
+      /^default transform for dbo\.patients\.preferred_pronouns$/i,
     );
     const telehealthSelect = within(dialog).getByLabelText(
-      /transform for dbo\.encounters\.telehealth_url/i,
+      /^default transform for dbo\.encounters\.telehealth_url$/i,
     );
     expect(pronounsSelect).toHaveValue('drop');
     expect(telehealthSelect).toHaveValue('drop');
@@ -1332,5 +1332,51 @@ describe('Schema drift ledger UI', () => {
     await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
     expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /apply to draft/i })).not.toBeInTheDocument();
+  });
+
+  it('renders a keyboard-focusable ScrollableRegion body and prefixes transform select labels with visible label text', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('zip_code')).toBeInTheDocument();
+
+    // Select both a type_changed row (Transform action) and a column_added row (Default transform).
+    await user.click(screen.getByLabelText(/select dbo\.patients zip_code/i));
+    await user.click(screen.getByLabelText(/select dbo\.patients preferred_pronouns/i));
+
+    const bulkBar = screen.getByTestId('bulk-triage-bar');
+    await user.click(
+      within(bulkBar).getByRole('button', {
+        name: /^apply to draft policy \(2\)$/i,
+      }),
+    );
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const heading = within(dialog).getByRole('heading', { name: /apply drift to draft policy/i });
+    expect(heading.id).toBeTruthy();
+
+    // Initial focus must stay on the close button in the header slot, not the scrollable body.
+    const closeBtn = within(dialog).getByRole('button', { name: /close drawer/i });
+    await waitFor(() => {
+      expect(closeBtn).toHaveFocus();
+    });
+
+    // Drawer body must use ScrollableRegion (role="region", tabIndex="0", aria-labelledby=heading.id).
+    const scrollRegion = within(dialog).getByRole('region', {
+      name: /apply drift to draft policy/i,
+    });
+    expect(scrollRegion).toHaveAttribute('tabindex', '0');
+    expect(scrollRegion).toHaveAttribute('aria-labelledby', heading.id);
+
+    // Accessible names for editable transform selects must start with their visible label text.
+    const zipSelect = within(scrollRegion).getByRole('combobox', {
+      name: /^transform action for dbo\.patients\.zip_code$/i,
+    });
+    const pronounsSelect = within(scrollRegion).getByRole('combobox', {
+      name: /^default transform for dbo\.patients\.preferred_pronouns$/i,
+    });
+    expect(zipSelect).toBeInTheDocument();
+    expect(pronounsSelect).toBeInTheDocument();
   });
 });
