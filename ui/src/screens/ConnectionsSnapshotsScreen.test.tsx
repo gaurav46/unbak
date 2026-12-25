@@ -6539,4 +6539,54 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(screen.queryByTestId('remove-sample-dataset-dialog')).not.toBeInTheDocument();
     });
   });
+
+  it('surfaces inline keysQuery error with Retry in SecretPicker and recovers to Select options', async () => {
+    const user = userEvent.setup();
+    let failKeys = true;
+
+    server.use(
+      http.get(`${API_BASE}/keys`, () => {
+        if (failKeys) {
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'Key catalog temporarily unavailable' } },
+            { status: 400 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000077',
+            name: 'prod-conn-cred',
+            purpose: 'connection_credential',
+            version: 2,
+            created_at: '2026-01-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const connectionsSection = await screen.findByRole('region', { name: /source connections/i });
+    await user.click(
+      await within(connectionsSection).findByRole('button', {
+        name: /edit clinical-backups-s3/i,
+      }),
+    );
+
+    const form = await within(connectionsSection).findByRole('form', {
+      name: /edit source connection/i,
+    });
+    const alert = await within(form).findByRole('alert');
+    expect(alert).toHaveTextContent(/could not load secrets/i);
+    expect(alert).toHaveTextContent(/key catalog temporarily unavailable/i);
+
+    failKeys = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(within(form).queryByRole('alert')).not.toBeInTheDocument();
+    });
+    const secretSelect = within(form).getByLabelText('Secret Key');
+    expect(
+      within(secretSelect).getByRole('option', { name: /prod-conn-cred/i }),
+    ).toBeInTheDocument();
+  });
 });

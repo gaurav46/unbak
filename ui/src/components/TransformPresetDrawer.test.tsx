@@ -366,7 +366,7 @@ describe('TransformPresetDrawer', () => {
     const actionSelect = screen.getByRole('combobox', { name: 'Action' });
     expect(actionSelect).not.toHaveAttribute('aria-label');
 
-    const keySelect = screen.getByRole('combobox', { name: 'Key name' });
+    const keySelect = await screen.findByRole('combobox', { name: 'Key name' });
     expect(keySelect).not.toHaveAttribute('aria-label');
 
     const fpeCheckbox = screen.getByRole('checkbox', { name: 'Format-preserving (Feistel FPE)' });
@@ -4710,4 +4710,55 @@ describe('TransformPresetDrawer', () => {
       expect(options.every((opt) => !opt.textContent?.includes('blocked in lower-env'))).toBe(true);
     },
   );
+
+  it('surfaces inline keysQuery error with Retry and manual fallback while preserving existing key_name', async () => {
+    const user = userEvent.setup();
+    let failKeys = true;
+
+    server.use(
+      http.get(`${API_BASE}/keys`, () => {
+        if (failKeys) {
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'Tokenization key store unavailable' } },
+            { status: 400 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8013-000000000055',
+            name: 'patient-token-key',
+            purpose: 'tokenization',
+            version: 1,
+            created_at: '2026-01-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderDrawer({
+      column: 'mrn',
+      action: 'tokenize',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+    });
+
+    const dialog = screen.getByRole('dialog');
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent(/could not load tokenization keys/i);
+    expect(alert).toHaveTextContent(/tokenization key store unavailable/i);
+
+    const keyInput = within(dialog).getByLabelText(/^key name$/i);
+    expect(keyInput.tagName).toBe('INPUT');
+    expect(keyInput).toHaveValue('patient-token-key');
+
+    failKeys = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    });
+    const keySelect = within(dialog).getByLabelText(/^key name$/i);
+    expect(keySelect.tagName).toBe('SELECT');
+    expect(keySelect).toHaveValue('patient-token-key');
+  });
 });

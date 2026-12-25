@@ -31,6 +31,7 @@ import {
   TextInput,
 } from './FormControls';
 import { StepStatusIndicator } from './StepStatusIndicator';
+import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { hasPemCertificateBlock } from '../lib/pemValidation';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
@@ -884,6 +885,7 @@ function SecretKeyField({
   canReadKeys,
   canManageKeys,
   keys,
+  keysQueryStatus,
   allowedPurposes = ALL_CONNECTOR_SECRET_PURPOSES,
   onCreateSecret,
   label = 'Secret Key',
@@ -898,6 +900,7 @@ function SecretKeyField({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   allowedPurposes?: readonly string[];
   onCreateSecret?: () => void;
   label?: string;
@@ -927,9 +930,30 @@ function SecretKeyField({
         <label htmlFor={id} className="block text-xs font-medium text-slate-700">
           {label}
         </label>
-        <div className="mt-1 flex items-center gap-2">
-          <Select
+        <div className="mt-1 flex items-start gap-2">
+          <QueryBackedSelect
             id={id}
+            isLoading={keysQueryStatus?.isLoading}
+            error={keysQueryStatus?.error}
+            isFetching={keysQueryStatus?.isFetching}
+            onRetry={keysQueryStatus?.onRetry}
+            loadingLabel="Loading secrets…"
+            errorTitle="Could not load secrets"
+            stateClassName="flex-1 min-w-0"
+            fallbackContent={
+              value.trim() !== '' ? (
+                <TextInput
+                  id={id}
+                  type="text"
+                  invalid={Boolean(error)}
+                  aria-describedby={describedBy}
+                  value={value}
+                  onChange={(e) => onChange(e.target.value)}
+                  placeholder="e.g. 00000000-0000-4000-8013-000000000001"
+                  className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              ) : undefined
+            }
             invalid={Boolean(error)}
             aria-describedby={describedBy}
             value={value}
@@ -952,7 +976,7 @@ function SecretKeyField({
               </option>
             )}
             {hasUnknownSelectedKey && <option value={value}>{value}</option>}
-          </Select>
+          </QueryBackedSelect>
           {onCreateSecret && (
             <OutlinedButton
               disabled={!canManageKeys}
@@ -1025,6 +1049,7 @@ function SshTunnelSection({
   canReadKeys,
   canManageKeys,
   keys,
+  keysQueryStatus,
   onCreateSshTunnelSecret,
 }: {
   idPrefix: string;
@@ -1034,6 +1059,7 @@ function SshTunnelSection({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSshTunnelSecret?: () => void;
 }) {
   const isEnabled = value.sshTunnelMethod !== 'none';
@@ -1185,6 +1211,7 @@ function SshTunnelSection({
             canReadKeys={canReadKeys}
             canManageKeys={canManageKeys}
             keys={keys}
+            keysQueryStatus={keysQueryStatus}
             allowedPurposes={['ssh_tunnel_credential']}
             onCreateSecret={onCreateSshTunnelSecret}
             label="SSH Tunnel Secret"
@@ -1273,6 +1300,7 @@ function PostgresTlsPanel({
   canReadKeys,
   canManageKeys,
   keys,
+  keysQueryStatus,
   onChangeCaCertificate,
   onChangeTlsClientSecretId,
   onCreateTlsSecret,
@@ -1286,6 +1314,7 @@ function PostgresTlsPanel({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onChangeCaCertificate: (next: string) => void;
   onChangeTlsClientSecretId: (next: string) => void;
   onCreateTlsSecret?: () => void;
@@ -1394,9 +1423,30 @@ function PostgresTlsPanel({
                 <label htmlFor={tlsSecretId} className="block text-xs font-medium text-slate-700">
                   TLS Client Certificate Secret
                 </label>
-                <div className="mt-1 flex items-center gap-2">
-                  <Select
+                <div className="mt-1 flex items-start gap-2">
+                  <QueryBackedSelect
                     id={tlsSecretId}
+                    isLoading={keysQueryStatus?.isLoading}
+                    error={keysQueryStatus?.error}
+                    isFetching={keysQueryStatus?.isFetching}
+                    onRetry={keysQueryStatus?.onRetry}
+                    loadingLabel="Loading TLS certificate secrets…"
+                    errorTitle="Could not load TLS certificate secrets"
+                    stateClassName="flex-1 min-w-0"
+                    fallbackContent={
+                      tlsClientSecretId.trim() !== '' ? (
+                        <TextInput
+                          id={tlsSecretId}
+                          type="text"
+                          invalid={Boolean(tlsClientSecretIdError)}
+                          aria-describedby={tlsSelectDescribedBy}
+                          value={tlsClientSecretId}
+                          onChange={(e) => onChangeTlsClientSecretId(e.target.value)}
+                          placeholder="e.g. 00000000-0000-4000-8013-000000000002"
+                          className="w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                        />
+                      ) : undefined
+                    }
                     invalid={Boolean(tlsClientSecretIdError)}
                     aria-describedby={tlsSelectDescribedBy}
                     value={tlsClientSecretId}
@@ -1419,7 +1469,7 @@ function PostgresTlsPanel({
                     {hasUnknownSelectedTlsKey && (
                       <option value={tlsClientSecretId}>{tlsClientSecretId}</option>
                     )}
-                  </Select>
+                  </QueryBackedSelect>
                   {onCreateTlsSecret && (
                     <OutlinedButton
                       disabled={!canManageKeys}
@@ -1500,6 +1550,7 @@ function ConnectorTailFields(props: {
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
 }) {
@@ -1614,6 +1665,7 @@ export function ConnectionStructuredFields({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
   onCreateTlsSecret?: () => void;
@@ -1810,6 +1862,7 @@ export function ConnectionStructuredFields({
               canReadKeys={tailKeyProps.canReadKeys}
               canManageKeys={tailKeyProps.canManageKeys}
               keys={tailKeyProps.keys}
+              keysQueryStatus={tailKeyProps.keysQueryStatus}
               onChangeCaCertificate={(caCertificate) => onChange({ ...value, caCertificate })}
               onChangeTlsClientSecretId={(tlsClientSecretId) =>
                 onChange({ ...value, tlsClientSecretId })
@@ -1879,6 +1932,7 @@ export function SinkStructuredFields({
   canReadKeys: boolean;
   canManageKeys: boolean;
   keys: readonly SecretRef[];
+  keysQueryStatus?: PickerQueryStatus;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
 }) {

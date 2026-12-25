@@ -4561,4 +4561,57 @@ describe('PolicyEditorScreen', () => {
       expect(within(previewPanel).getAllByText('mrn').length).toBeGreaterThan(0);
     });
   });
+
+  it('surfaces inline presetsQuery error with Retry in the bulk toolbar and TransformPresetDrawer', async () => {
+    const user = userEvent.setup();
+    let failPresets = true;
+
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => {
+        if (failPresets) {
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'Presets registry unavailable' } },
+            { status: 400 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: 'preset-phi-redact',
+            name: 'PHI Redact (keep last 4)',
+            description: 'Keep last 4 characters',
+            action: 'redact',
+            transform_params: { keep_last: 4 },
+            built_in: true,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: /policy editor/i });
+
+    const bulkBar = await screen.findByRole('region', { name: /bulk column actions/i });
+    const bulkAlert = await within(bulkBar).findByRole('alert');
+    expect(bulkAlert).toHaveTextContent(/could not load presets/i);
+    expect(bulkAlert).toHaveTextContent(/presets registry unavailable/i);
+
+    // Opening TransformPresetDrawer also shows the inline preset error with Retry.
+    const grid = screen.getByTestId('policy-column-grid');
+    await user.click(within(grid).getByRole('button', { name: /configure parameters for mrn/i }));
+    const drawer = screen.getByRole('dialog');
+    const drawerAlert = await within(drawer).findByRole('alert');
+    expect(drawerAlert).toHaveTextContent(/could not load transform presets/i);
+
+    failPresets = false;
+    await user.click(within(drawerAlert).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(within(drawer).queryByRole('alert')).not.toBeInTheDocument();
+    });
+    const presetSelect = within(drawer).getByLabelText(/workspace preset/i);
+    expect(
+      within(presetSelect).getByRole('option', { name: 'PHI Redact (keep last 4)' }),
+    ).toBeInTheDocument();
+  });
 });
