@@ -3415,6 +3415,14 @@ fn build_warehouse_marker_key(prefix: &str, marker_name: &str) -> String {
     }
 }
 
+fn has_dot_path_segment(prefix: &str) -> bool {
+    prefix.split('/').any(|seg| seg == "." || seg == "..")
+}
+
+fn is_valid_azure_account_name(account: &str) -> bool {
+    (3..=24).contains(&account.len()) && account.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
 async fn probe_gcs_iceberg_warehouse_write(
     rest: &str,
     custom_endpoint: Option<&str>,
@@ -3434,6 +3442,14 @@ async fn probe_gcs_iceberg_warehouse_write(
             );
         }
     };
+    if has_dot_path_segment(prefix) {
+        return fatal_step(
+            "Warehouse Write Access",
+            started,
+            "Object-store URI prefix must not contain `.` or `..` path segments.".to_owned(),
+            Some("Use a normalized `gs://<bucket>/<prefix>` path.".to_owned()),
+        );
+    }
     let base_url = custom_endpoint
         .unwrap_or("https://storage.googleapis.com")
         .trim_end_matches('/');
@@ -3556,15 +3572,36 @@ async fn probe_azure_iceberg_warehouse_write(
             );
         }
     };
+    if has_dot_path_segment(prefix) {
+        return fatal_step(
+            "Warehouse Write Access",
+            started,
+            "Object-store URI prefix must not contain `.` or `..` path segments.".to_owned(),
+            Some("Use a normalized `az://<container>/<prefix>` path.".to_owned()),
+        );
+    }
     let account = config
         .get("account_name")
         .and_then(serde_json::Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("storageaccount");
+    if custom_endpoint.is_none() && !is_valid_azure_account_name(account) {
+        return fatal_step(
+            "Warehouse Write Access",
+            started,
+            "Invalid Azure storage account name.".to_owned(),
+            Some("Provide a valid 3-24 character alphanumeric Azure `account_name`.".to_owned()),
+        );
+    }
     let base_url = custom_endpoint
         .map(|e| e.trim_end_matches('/').to_owned())
-        .unwrap_or_else(|| format!("https://{account}.blob.core.windows.net"));
+        .unwrap_or_else(|| {
+            format!(
+                "https://{}.blob.core.windows.net",
+                account.to_ascii_lowercase()
+            )
+        });
     let obj_key = build_warehouse_marker_key(prefix, marker_name);
     let encoded_key = url_encode_path_segments(&obj_key);
     let sas_trimmed = creds
@@ -3572,12 +3609,24 @@ async fn probe_azure_iceberg_warehouse_write(
         .map(|s| s.trim_start_matches('?'))
         .filter(|s| !s.is_empty());
 
-    let url_cap = base_url.len()
-        + 1
-        + container.len()
-        + 1
-        + encoded_key.len()
-        + sas_trimmed.map_or(0, |s| 1 + s.len());
+    let Some(url_cap) = base_url
+        .len()
+        .checked_add(1)
+        .and_then(|n| n.checked_add(container.len()))
+        .and_then(|n| n.checked_add(1))
+        .and_then(|n| n.checked_add(encoded_key.len()))
+        .and_then(|n| {
+            let sas_len = sas_trimmed.map_or(Ok(0usize), |s| s.len().checked_add(1).ok_or(()));
+            sas_len.ok().and_then(|extra| n.checked_add(extra))
+        })
+    else {
+        return fatal_step(
+            "Warehouse Write Access",
+            started,
+            "Azure Blob endpoint URL exceeds maximum length.".to_owned(),
+            None,
+        );
+    };
     let mut full_url = Zeroizing::new(String::with_capacity(url_cap));
     full_url.push_str(&base_url);
     full_url.push('/');

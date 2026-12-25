@@ -2571,3 +2571,58 @@ async fn azure_iceberg_warehouse_probe_verifies_upload_delete_sas_and_unknown_sc
         unknown_resp.steps[3]
     );
 }
+
+#[tokio::test]
+async fn iceberg_warehouse_probe_rejects_invalid_azure_account_and_dot_segments() {
+    let runtime = WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 4);
+
+    for bad_account in ["attacker.com#", "user@evil.com", "foo.bar", "ab"] {
+        let lease = make_lease(
+            ProbeJobTargetKind::Sink,
+            "iceberg",
+            json!({"account_name": bad_account}),
+            Some("az://synth-container/warehouse".to_owned()),
+            None,
+            None,
+        );
+        let resp = execute_probe_job("worker-az-bad-acct", &lease, &runtime).await;
+        assert!(!resp.ok, "expected rejection for account `{bad_account}`");
+        assert_eq!(resp.status, ProbeStepStatus::Fatal);
+        assert_eq!(resp.steps[3].name, "Warehouse Write Access");
+        assert_eq!(resp.steps[3].status, ProbeStepStatus::Fatal);
+        assert!(
+            resp.steps[3]
+                .message
+                .contains("Invalid Azure storage account name"),
+            "unexpected message for `{bad_account}`: {:?}",
+            resp.steps[3]
+        );
+    }
+
+    for bad_uri in [
+        "gs://synth-gcs-bucket/warehouse/../escape",
+        "az://synth-container/warehouse/../escape",
+        "az://synth-container/./nested",
+    ] {
+        let lease = make_lease(
+            ProbeJobTargetKind::Sink,
+            "iceberg",
+            json!({"account_name": "synthacct", "endpoint": "http://127.0.0.1:1"}),
+            Some(bad_uri.to_owned()),
+            None,
+            None,
+        );
+        let resp = execute_probe_job("worker-ice-dot-seg", &lease, &runtime).await;
+        assert!(!resp.ok, "expected rejection for URI `{bad_uri}`");
+        assert_eq!(resp.status, ProbeStepStatus::Fatal);
+        assert_eq!(resp.steps[3].name, "Warehouse Write Access");
+        assert_eq!(resp.steps[3].status, ProbeStepStatus::Fatal);
+        assert!(
+            resp.steps[3]
+                .message
+                .contains("must not contain `.` or `..` path segments"),
+            "unexpected message for `{bad_uri}`: {:?}",
+            resp.steps[3]
+        );
+    }
+}
