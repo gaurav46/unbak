@@ -428,10 +428,10 @@ def prune_main_caches(
     fetcher: JsonFetcher = _default_fetch_json,
     deleter: CacheDeleter = _default_delete_request,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
-) -> tuple[PrunePlan, list[int], list[str]]:
+) -> tuple[PrunePlan, list[int], list[str], list[str]]:
     """Query main caches, plan pruning, and execute deletions unless dry_run is True.
 
-    Returns ``(plan, deleted_ids, warnings)``.
+    Returns ``(plan, deleted_ids, warnings, errors)``.
     """
     if not REPO_RE.match(repo):
         raise ValueError(f"invalid repository {repo!r}")
@@ -451,6 +451,7 @@ def prune_main_caches(
     )
 
     warnings: list[str] = []
+    errors: list[str] = []
     resolved_cutoff = buildkit_cutoff
     if resolved_cutoff is None and any(is_buildkit_index_key(e.key) for e in entries if e.ref == ref):
         try:
@@ -479,7 +480,7 @@ def prune_main_caches(
 
     deleted_ids: list[int] = []
     if dry_run:
-        return plan, deleted_ids, warnings
+        return plan, deleted_ids, warnings, errors
 
     base = api_url.rstrip("/")
     for entry in plan.delete:
@@ -491,13 +492,13 @@ def prune_main_caches(
             if exc.code == 404:
                 warnings.append(f"Cache id={entry.id} ({entry.key}) already deleted (HTTP 404).")
             else:
-                warnings.append(
+                errors.append(
                     f"Failed to delete cache id={entry.id} ({entry.key}): HTTP {exc.code}."
                 )
         except (urllib.error.URLError, TimeoutError) as exc:
-            warnings.append(f"Failed to delete cache id={entry.id} ({entry.key}): {exc}.")
+            errors.append(f"Failed to delete cache id={entry.id} ({entry.key}): {exc}.")
 
-    return plan, deleted_ids, warnings
+    return plan, deleted_ids, warnings, errors
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -569,7 +570,7 @@ def main(
             return 1
 
     try:
-        plan, deleted_ids, warnings = prune_main_caches(
+        plan, deleted_ids, warnings, errors = prune_main_caches(
             repo=repo,
             token=token,
             api_url=api_url,
@@ -587,12 +588,14 @@ def main(
 
     for warning in warnings:
         print(f"::warning::{warning}")
+    for error in errors:
+        print(f"::error::{error}")
 
     mode = "DRY RUN" if dry_run else "PRUNE"
     print(
         f"[{mode}] ref={args.ref} keep={len(plan.keep)} ({_format_mib(plan.keep_bytes)}) "
         f"planned_delete={len(plan.delete)} ({_format_mib(plan.delete_bytes)}) "
-        f"deleted={len(deleted_ids)}"
+        f"deleted={len(deleted_ids)} failed={len(errors)}"
     )
     for entry in plan.delete:
         verb = "would delete" if dry_run else "delete"
@@ -601,7 +604,7 @@ def main(
             f"size={_format_mib(entry.size_in_bytes)} "
             f"created={entry.created_at.isoformat()} accessed={entry.last_accessed_at.isoformat()}"
         )
-    return 0
+    return 1 if errors else 0
 
 
 if __name__ == "__main__":
