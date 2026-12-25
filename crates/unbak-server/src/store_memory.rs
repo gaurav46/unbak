@@ -7725,7 +7725,7 @@ struct PrecomputedDiscoveryWork {
     drift: Vec<SchemaChange>,
     suggestions: Vec<ClassificationSuggestion>,
     best_suggested_label: Arc<BestSuggestedLabels>,
-    masked_samples: Vec<(String, StoredTableSampleRows)>,
+    masked_samples: Vec<(String, Arc<crate::preview::StoredTableSampleRows>)>,
 }
 
 enum DiscoveryCommitOutcome {
@@ -7869,7 +7869,7 @@ fn mask_discovery_table_samples(
     column_ids: &HashMap<(String, String), Uuid>,
     best_suggested_label: &BestSuggestedLabels,
     approved_sample_labels: &[(Uuid, Option<ClassificationLabel>)],
-) -> Vec<(String, StoredTableSampleRows)> {
+) -> Vec<(String, Arc<crate::preview::StoredTableSampleRows>)> {
     let mut out = Vec::with_capacity(raw_samples.len());
     for sample in raw_samples {
         let mut capped = sample.rows.clone();
@@ -7897,10 +7897,10 @@ fn mask_discovery_table_samples(
         );
         out.push((
             sample.table_ref.clone(),
-            StoredTableSampleRows {
+            Arc::new(crate::preview::StoredTableSampleRows {
                 columns: sample.columns.clone(),
                 rows: Sensitive::new(Zeroizing::new(capped)),
-            },
+            }),
         ));
     }
     out
