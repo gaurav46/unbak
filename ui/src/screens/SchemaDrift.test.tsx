@@ -1495,7 +1495,7 @@ describe('Schema drift ledger UI', () => {
       expect(stageBtn).toBeEnabled();
     });
     expect(
-      within(dialog).getByLabelText(/transform for dbo\.patients\.zip_code/i),
+      within(dialog).getByLabelText(/^transform action for dbo\.patients\.zip_code$/i),
     ).toBeInTheDocument();
   });
 

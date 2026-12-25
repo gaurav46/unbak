@@ -6376,8 +6376,8 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
 
     renderAppAs('casey.admin', 'connections');
-    const sampleBar = await screen.findByTestId('sample-dataset-bar');
-    await user.click(within(sampleBar).getByRole('button', { name: /remove sample data/i }));
+    const onboarding = await screen.findByRole('region', { name: /getting started/i });
+    await user.click(within(onboarding).getByRole('button', { name: /remove sample data/i }));
 
     const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
     expect(dialog).toHaveTextContent(/checking dependent policies and pipelines/i);
