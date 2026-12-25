@@ -130,7 +130,7 @@ function GuideSnippetBlock({ snippet }: { snippet: GuideSnippet }) {
           type="button"
           onClick={() => void copy(snippet.code, snippet.id)}
           aria-label={isCopied ? `Copied ${snippet.label}` : snippet.copyAriaLabel}
-          className="inline-flex items-center gap-1 rounded-md border border-slate-300 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 focus-ring-visible transition-colors"
+          className="inline-flex items-center gap-1 rounded-md border border-outline bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-100 focus-ring-visible transition-colors"
         >
           {isCopied ? (
             <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
@@ -320,7 +320,7 @@ export function ConnectorSetupGuidePanel({
                 className={`rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors focus-ring-visible ${
                   isSelected
                     ? 'bg-indigo-600 text-white'
-                    : 'border border-slate-300 bg-white text-slate-700 hover:border-indigo-400 hover:text-indigo-800'
+                    : 'border border-outline bg-white text-slate-700 hover:border-indigo-400 hover:text-indigo-800'
                 }`}
               >
                 {section.pillLabel}

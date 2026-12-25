@@ -113,6 +113,7 @@ describe('ConnectorSetupGuidePanel', () => {
 
     // Keyboard activation of jump pill selects Permissions section
     const permissionsPill = within(guide).getByRole('button', { name: /^permissions$/i });
+    expect(permissionsPill).toHaveClass('border-outline');
     permissionsPill.focus();
     await user.keyboard('{Enter}');
     expect(onSelectSection).toHaveBeenCalledWith('permissions');
@@ -141,6 +142,7 @@ describe('ConnectorSetupGuidePanel', () => {
     const copySqlBtn = within(guide).getByRole('button', {
       name: /copy postgresql read-only sql grants/i,
     });
+    expect(copySqlBtn).toHaveClass('border-outline');
     await user.click(copySqlBtn);
     expect(writeText).toHaveBeenCalledWith(
       'GRANT USAGE ON SCHEMA public TO unbak_ro;\nGRANT SELECT ON ALL TABLES IN SCHEMA public TO unbak_ro;',
@@ -219,6 +221,7 @@ describe('ConnectorSetupGuidePanel', () => {
     // Hide Guide collapses the panel and persists in localStorage
     const hideBtn = within(sourcesSection).getByRole('button', { name: /hide guide/i });
     expect(hideBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(hideBtn).toHaveClass('border-outline');
     await user.click(hideBtn);
 
     expect(
