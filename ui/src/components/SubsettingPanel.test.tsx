@@ -2740,15 +2740,25 @@ describe('SubsettingPanel', () => {
     fireEvent.blur(firstSelect);
     expect(targetsSection.querySelectorAll('option')).toHaveLength(targetCount);
 
-    // Table view virtualizes <tbody> rows while preserving semantic <table> and 8 <th scope="col">.
+    // Table view virtualizes <tbody> rows while preserving semantic <table>, 8 <th scope="col">,
+    // and accurate aria-rowcount / aria-rowindex metadata across unmounted rows.
     const preview = screen.getByTestId('fk-cascade-preview');
     await user.click(within(preview).getByRole('button', { name: 'Table' }));
     const table = within(preview).getByRole('table');
+    expect(table).toHaveAttribute('aria-rowcount', String(tableCount + 1));
+    expect(table.querySelector('thead tr')).toHaveAttribute('aria-rowindex', '1');
     expect(within(table).getAllByRole('columnheader')).toHaveLength(8);
     const renderedBodyRows = table.querySelectorAll('tbody tr:not([aria-hidden="true"])');
     expect(renderedBodyRows.length).toBeGreaterThan(0);
     expect(renderedBodyRows.length).toBeLessThan(60);
-    expect(table.querySelectorAll('tbody tr[aria-hidden="true"]').length).toBeGreaterThan(0);
+    renderedBodyRows.forEach((row, index) => {
+      expect(row).toHaveAttribute('aria-rowindex', String(index + 2));
+    });
+    const spacerRows = table.querySelectorAll('tbody tr[aria-hidden="true"]');
+    expect(spacerRows.length).toBeGreaterThan(0);
+    spacerRows.forEach((spacer) => {
+      expect(spacer).not.toHaveAttribute('aria-rowindex');
+    });
   });
 
   it('preserves invalid target option and field error on initial render when lazy select mode is active', () => {
@@ -2901,5 +2911,66 @@ describe('SubsettingPanel', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('updates aria-rowcount and aria-rowindex across column sorting and filtered empty state in Table view', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'aria-rowindex-seed',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    await user.click(within(preview).getByRole('button', { name: 'Table' }));
+
+    const table = within(preview).getByRole('table');
+    expect(table).toHaveAttribute('aria-rowcount', String(TABLES.length + 1));
+    expect(table.querySelector('thead tr')).toHaveAttribute('aria-rowindex', '1');
+
+    // Sort by Table ascending and verify row names and 1-based aria-rowindex values.
+    const tableSortBtn = within(table).getByRole('button', { name: /^Table$/i });
+    await user.click(tableSortBtn);
+    const ascRows = Array.from(table.querySelectorAll('tbody tr:not([aria-hidden="true"])'));
+    expect(ascRows).toHaveLength(TABLES.length);
+    const ascTableRefs = ascRows.map((row) => row.querySelector('td')?.textContent);
+    ascRows.forEach((row, index) => {
+      expect(row).toHaveAttribute('aria-rowindex', String(index + 2));
+    });
+
+    // Toggle to descending sort and verify reversed order with updated aria-rowindex values.
+    await user.click(tableSortBtn);
+    const descRows = Array.from(table.querySelectorAll('tbody tr:not([aria-hidden="true"])'));
+    expect(descRows).toHaveLength(TABLES.length);
+    const descTableRefs = descRows.map((row) => row.querySelector('td')?.textContent);
+    expect(descTableRefs).toEqual([...ascTableRefs].reverse());
+    descRows.forEach((row, index) => {
+      expect(row).toHaveAttribute('aria-rowindex', String(index + 2));
+    });
+
+    // Filter to a non-matching query and verify empty-state aria-rowcount="2" and aria-rowindex="2".
+    const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+    await user.type(searchInput, 'NoSuchTableMatches');
+    const emptyCell = await within(table).findByText('No tables match the active filter.');
+    expect(table).toHaveAttribute('aria-rowcount', '2');
+    expect(table.querySelector('thead tr')).toHaveAttribute('aria-rowindex', '1');
+    expect(emptyCell.closest('tr')).toHaveAttribute('aria-rowindex', '2');
   });
 });
