@@ -470,6 +470,7 @@ cd fuzz && cargo +nightly fuzz run --target x86_64-unknown-linux-gnu mssql_xpres
 Manual benchmarks live in `crates/<crate>/benches/` as zero-dependency `[[bench]]` targets (`harness = false`) so they stay separate from `#[ignore]` Docker and factory integration tests:
 
 ```bash
+cargo bench -p source-mssql-bak --bench columnstore_bitpack_decode
 cargo bench -p source-mssql-bak --bench columnstore_rle_decode
 cargo bench -p source-mssql-bak --bench container_index
 cargo bench -p source-mssql-bak --bench decode_throughput
@@ -495,6 +496,8 @@ cargo bench -p unbak-server --bench notification_routing_contention
 cargo bench -p unbak-server --bench openapi_latency
 cargo bench -p unbak-server --bench retry_failed_partitions_latency
 cargo bench -p unbak-server --bench run_logs_contention
+cargo bench -p unbak-server --bench run_planning_secret_lookup
+cargo bench -p unbak-server --bench complete_discovery_contention
 cargo bench -p unbak-server --bench complete_partition_contention
 cargo bench -p unbak-worker --bench deid_pipeline_overlap
 cargo bench -p unbak-worker --bench discovery_table_concurrency

@@ -24,6 +24,7 @@ use crate::error::{DeidError, Result};
 #[cfg(test)]
 use crate::fake::FakeSeedLookupStats;
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey};
+use crate::path_automaton::PathAutomatonScratch;
 use crate::tokenize::FpeScratch;
 
 /// Ephemeral per-batch scratch buffers reused across all rows and leaves of a composite string
@@ -34,6 +35,7 @@ pub(crate) struct SemiStructuredScratch {
     pub(crate) scramble: ScrambleScratch,
     pub(crate) out_buf: String,
     pub(crate) serialize_buf: String,
+    pub(crate) path_automaton: PathAutomatonScratch,
 }
 
 /// Borrowed per-row transformation context passed to leaf scalar masking helpers inside composite

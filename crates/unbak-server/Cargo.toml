@@ -92,3 +92,11 @@ harness = false
 [[bench]]
 name = "apply_schema_changes_latency"
 harness = false
+
+[[bench]]
+name = "run_planning_secret_lookup"
+harness = false
+
+[[bench]]
+name = "complete_discovery_contention"
+harness = false
