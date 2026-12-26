@@ -792,7 +792,7 @@ export function InviteUserForm({
                 false,
               );
               const ungrantable = missingPerms.length > 0;
-              const checked = selectedRoles.includes(role.name);
+              const checked = rbac.selectedRoles.includes(role.name);
               const delegatedApprover = isDelegatedApproverRole(role, callerPermissions, false);
               const checkboxId = `invite-role-${role.id}`;
               return (
