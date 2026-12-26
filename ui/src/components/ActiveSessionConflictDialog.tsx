@@ -54,7 +54,7 @@ export function ActiveSessionConflictDialog({
       describedBy={descriptionId}
       initialFocusRef={stayButtonRef}
       restoreFocusRef={shouldRestoreFocusRef}
-      className="relative w-full max-w-[460px] rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
+      className="relative max-h-[calc(100dvh-2rem)] w-full max-w-[460px] overflow-y-auto rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl"
     >
       <div className="flex items-start justify-between gap-3">
         <div className="flex items-center gap-3">
@@ -77,8 +77,8 @@ export function ActiveSessionConflictDialog({
 
       <p id={descriptionId} className="mt-3.5 text-sm leading-relaxed text-slate-600">
         You are currently signed in as{' '}
-        <span className="font-semibold text-slate-800">@{username}</span>. Opening this {linkPhrase}{' '}
-        requires signing out of your active session first.
+        <span className="font-semibold text-slate-800 wrap-anywhere">@{username}</span>. Opening
+        this {linkPhrase} requires signing out of your active session first.
       </p>
 
       <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-3.5">
