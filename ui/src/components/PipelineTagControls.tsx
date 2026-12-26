@@ -546,6 +546,7 @@ export function ManagePipelineTagsModal({
   const [editName, setEditName] = useState('');
   const [editColor, setEditColor] = useState<PipelineTagColor>('blue');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingTagId, setDeletingTagId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const titleId = useId();
   const newNameRef = useRef<HTMLInputElement | null>(null);
@@ -556,10 +557,20 @@ export function ManagePipelineTagsModal({
     fallbackToMainContent: false,
   });
 
+  const deletingTagPresent =
+    open && deletingTagId !== null && tags.some((tag) => tag.id === deletingTagId);
+  if (deletingTagId !== null && !deletingTagPresent) {
+    setDeletingTagId(null);
+    if (confirmDeleteId === deletingTagId) {
+      setConfirmDeleteId(null);
+    }
+  }
+
   const handleClose = () => {
     focusHandoff.cancelFocus();
     setEditingId(null);
     setConfirmDeleteId(null);
+    setDeletingTagId(null);
     setError(null);
     onClose();
   };
@@ -590,6 +601,7 @@ export function ManagePipelineTagsModal({
   };
 
   const handleStartEdit = (tag: PipelineTag) => {
+    if (deletingTagId !== null) return;
     setError(null);
     setConfirmDeleteId(null);
     setEditingId(tag.id);
@@ -622,14 +634,18 @@ export function ManagePipelineTagsModal({
   };
 
   const handleConfirmDelete = (tagId: string, index: number) => {
+    if (deletingTagId !== null || deleteTag.isPending) return;
     setError(null);
+    setDeletingTagId(tagId);
     armRemovalFocus(index);
     deleteTag.mutate(tagId, {
       onSuccess: () => {
-        setConfirmDeleteId(null);
         if (editingId === tagId) setEditingId(null);
       },
-      onError: (err) => setError(errorMessage(err)),
+      onError: (err) => {
+        setDeletingTagId(null);
+        setError(errorMessage(err));
+      },
     });
   };
 
@@ -727,6 +743,7 @@ export function ManagePipelineTagsModal({
               const count = usageCounts.get(tag.id) ?? 0;
               const isEditing = editingId === tag.id;
               const isConfirmingDelete = confirmDeleteId === tag.id;
+              const isDeleting = deletingTagId === tag.id || deleteTag.isPending;
               const editBtnHandoffRef = focusHandoff.register(`edit-btn:${tag.id}`);
               const itemRemovalRef = getItemRef(index);
               return (
@@ -796,7 +813,7 @@ export function ManagePipelineTagsModal({
                           </span>
                           <OutlinedButton
                             ref={focusHandoff.register(`delete-cancel:${tag.id}`)}
-                            disabled={deleteTag.isPending}
+                            disabled={isDeleting}
                             onClick={() => {
                               setConfirmDeleteId(null);
                               focusHandoff.requestFocus([`delete-btn:${tag.id}`]);
@@ -808,7 +825,7 @@ export function ManagePipelineTagsModal({
                           <ActionButton
                             type="button"
                             tone="danger"
-                            pending={deleteTag.isPending}
+                            pending={isDeleting}
                             pendingLabel="Deleting…"
                             onClick={() => handleConfirmDelete(tag.id, index)}
                             size="sm"
@@ -835,6 +852,7 @@ export function ManagePipelineTagsModal({
                             tone="danger"
                             aria-label={`Delete tag ${tag.name}`}
                             onClick={() => {
+                              if (deletingTagId !== null) return;
                               setEditingId(null);
                               setConfirmDeleteId(tag.id);
                               focusHandoff.requestFocus([`delete-cancel:${tag.id}`]);

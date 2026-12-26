@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, renderHook, screen, within } from '@testing-library/react';
+import { render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { useState, type ReactNode } from 'react';
@@ -8,6 +8,7 @@ import type { PipelineTag } from '../api/types';
 import { server } from '../mocks/server';
 import {
   InlinePipelineTagPicker,
+  ManagePipelineTagsModal,
   MAX_TAGS_PER_PIPELINE,
   PipelineTagSelector,
   useReconciledPipelineTagIds,
@@ -287,5 +288,112 @@ describe('InlinePipelineTagPicker', () => {
         name: /create .staging-v2./i,
       }),
     ).toBeEnabled();
+  });
+});
+
+describe('ManagePipelineTagsModal', () => {
+  it('keeps the confirmation row pending after DELETE succeeds until the tag leaves props, then focuses the surviving tag Edit button', async () => {
+    const user = userEvent.setup();
+    const tag1 = makeTag(1);
+    const tag2 = makeTag(2);
+    let deleteResolved = false;
+
+    server.use(
+      http.delete('*/api/pipeline-tags/:id', ({ params }) => {
+        deleteResolved = true;
+        return HttpResponse.json({ tag_id: String(params.id), deleted: true });
+      }),
+    );
+
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={client}>
+        <ManagePipelineTagsModal
+          open={true}
+          tags={[tag1, tag2]}
+          usageCounts={new Map()}
+          onClose={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    const modal = screen.getByTestId('manage-pipeline-tags-modal');
+    await user.click(within(modal).getByRole('button', { name: 'Delete tag tag-1' }));
+    const confirmDeleteBtn = within(modal).getByRole('button', { name: /^delete$/i });
+    await user.click(confirmDeleteBtn);
+
+    await waitFor(() => {
+      expect(deleteResolved).toBe(true);
+    });
+
+    // Wait past at least one animation frame while `tags` still contains `tag-1` (simulating a
+    // delayed `invalidateQueries(['pipeline-tags'])` refetch under CI load).
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    // Confirmation row stays mounted in pending `Deleting…` state with focus preserved on it
+    // instead of unmounting and letting ModalDialog recover focus to `New tag name`.
+    const deletingBtn = within(modal).getByRole('button', { name: /deleting/i });
+    expect(deletingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(deletingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(within(modal).getByRole('button', { name: /^cancel$/i })).toBeDisabled();
+    expect(document.activeElement).toBe(deletingBtn);
+
+    // Once the refetched list drops `tag-1`, the row unmounts in the same commit that decrements
+    // `tags.length`, so `useListRemovalFocus` moves focus to the surviving tag's Edit button.
+    rerender(
+      <QueryClientProvider client={client}>
+        <ManagePipelineTagsModal
+          open={true}
+          tags={[tag2]}
+          usageCounts={new Map()}
+          onClose={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(document.activeElement).toBe(
+        within(modal).getByRole('button', { name: 'Edit tag tag-2' }),
+      );
+    });
+  });
+
+  it('clears deleting pending state and shows an error when DELETE fails', async () => {
+    const user = userEvent.setup();
+    const tag1 = makeTag(1);
+
+    server.use(
+      http.delete('*/api/pipeline-tags/:id', () =>
+        HttpResponse.json(
+          { error: { code: 'internal_error', message: 'cannot delete tag' } },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    renderWithQueryClient(
+      <ManagePipelineTagsModal
+        open={true}
+        tags={[tag1]}
+        usageCounts={new Map()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const modal = screen.getByTestId('manage-pipeline-tags-modal');
+    await user.click(within(modal).getByRole('button', { name: 'Delete tag tag-1' }));
+    await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
+
+    await waitFor(() => {
+      expect(within(modal).getByRole('alert')).toHaveTextContent(/cannot delete tag/i);
+    });
+
+    const retryDeleteBtn = within(modal).getByRole('button', { name: /^delete$/i });
+    expect(retryDeleteBtn).not.toHaveAttribute('aria-busy', 'true');
+    expect(retryDeleteBtn).not.toHaveAttribute('aria-disabled', 'true');
+    expect(within(modal).getByRole('button', { name: /^cancel$/i })).toBeEnabled();
   });
 });
