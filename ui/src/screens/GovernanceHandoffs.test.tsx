@@ -153,10 +153,18 @@ describe('Governance stage handoffs', () => {
 
     renderAppAs('riley.operator', 'connections');
     const onboardingAfter = await screen.findByRole('region', { name: /next step/i });
-    const step3CatalogBtn = within(onboardingAfter).getByRole('button', {
+    expect(
+      within(onboardingAfter).queryByRole('button', { name: /^open catalog$/i }),
+    ).not.toBeInTheDocument();
+    expect(within(onboardingAfter).getByRole('note')).toHaveTextContent(
+      /requires data steward or admin role to review classification suggestions/i,
+    );
+
+    const stageBarAfter = screen.getByTestId('stage-handoff-bar');
+    const stageCatalogBtn = within(stageBarAfter).getByRole('button', {
       name: /^open catalog$/i,
     });
-    await user.click(step3CatalogBtn);
+    await user.click(stageCatalogBtn);
 
     expect(
       await screen.findByRole('heading', { level: 1, name: /catalog explorer/i }),
