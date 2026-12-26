@@ -213,13 +213,23 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await page.getByRole('link', { name: /policy editor/i }).click();
     await expect(page.getByRole('heading', { name: 'Lower-Env Clinical De-ID' })).toBeVisible();
 
-    // Lower-env refuses `keep` on a `phi.direct` column (`mrn`).
-    await page.getByLabel('Action for mrn').selectOption('keep');
-    await page.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
-    await expect(page.getByRole('alert')).toContainText(/phi\.direct/i);
+    // Lower-env disables forbidden actions inline on `phi.direct` columns (`mrn`).
+    const mrnAction = page.getByLabel('Action for mrn');
+    for (const action of ['keep', 'generalize', 'cast', 'noise', 'categorical']) {
+      await expect(mrnAction.locator(`option[value="${action}"]`)).toBeDisabled();
+    }
 
-    // Restore valid action `tokenize`, add a row rule, save draft v4, and submit for approval.
-    await page.getByLabel('Action for mrn').selectOption('tokenize');
+    // Allowing an unclassified column (`first_name`, defaulting to `keep`) and classifying it as
+    // `phi.direct` flags the forbidden action inline, still surfaces server validation on save,
+    // and can be resolved in one click.
+    await page.getByRole('checkbox', { name: /allow column first_name/i }).click();
+    await page.getByLabel('Classification for first_name').selectOption('phi.direct');
+    await page.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
+    await expect(page.getByTestId('policy-status-alert')).toContainText(/phi\.direct/i);
+    await page.getByRole('button', { name: 'Use tokenize' }).click();
+
+    // Configure `mrn` parameters, add a row rule, save draft v4, and submit for approval.
+    await expect(mrnAction).toHaveValue('tokenize');
     await page.getByRole('button', { name: /configure parameters for mrn/i }).click();
     const mrnDrawer = page.getByRole('dialog', { name: /transform & preset/i });
     await mrnDrawer.getByLabel(/^key name$/i).fill('patient-token-key');

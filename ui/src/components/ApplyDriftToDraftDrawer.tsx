@@ -41,6 +41,7 @@ const DRIFT_TRANSFORM_ACTIONS: readonly ColumnAction[] = [
   'date_shift',
   'generalize',
   'cast',
+  'noise',
   'categorical',
   'null',
   'keep',

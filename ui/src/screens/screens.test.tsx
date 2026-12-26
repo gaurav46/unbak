@@ -88,9 +88,11 @@ describe('Policy Editor', () => {
     );
 
     await user.selectOptions(screen.getByLabelText(/classification for first_name/i), 'phi.direct');
-    await user.selectOptions(screen.getByLabelText(/action for first_name/i), 'keep');
+    expect(screen.getByLabelText(/action for first_name/i)).toHaveValue('keep');
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
-    expect(await screen.findByRole('alert')).toHaveTextContent(/forbids `keep` on phi\.direct/i);
+    expect(await screen.findByTestId('policy-status-alert')).toHaveTextContent(
+      /forbids `keep` on phi\.direct/i,
+    );
 
     await user.selectOptions(screen.getByLabelText(/action for first_name/i), 'redact');
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
