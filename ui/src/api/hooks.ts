@@ -25,6 +25,7 @@ import type {
   ClassificationLabel,
   ClassificationRecord,
   ClonePipelineRequest,
+  ImportPipelineRequest,
   ClonePolicyRequest,
   ConfirmPasswordResetRequest,
   CreateApiTokenRequest,
@@ -1421,6 +1422,27 @@ export function useClonePipeline() {
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
       void queryClient.invalidateQueries({
         queryKey: ['sinks', cloned.sink_id, 'policy-tables'],
+      });
+    },
+  });
+}
+
+export function useExportPipeline() {
+  return useMutation({
+    mutationFn: (pipelineId: string) =>
+      apiCall('get', '/pipelines/{id}/export', { path: { id: pipelineId } }),
+  });
+}
+
+export function useImportPipeline() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: ImportPipelineRequest) => apiCall('post', '/pipelines/import', { body }),
+    onSuccess: (imported) => {
+      void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+      void queryClient.invalidateQueries({ queryKey: ['pipeline-timeline', imported.id] });
+      void queryClient.invalidateQueries({
+        queryKey: ['sinks', imported.sink_id, 'policy-tables'],
       });
     },
   });

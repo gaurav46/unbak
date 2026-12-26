@@ -42,6 +42,8 @@ import type {
   ClassificationLabel,
   ClassificationRulePackRecord,
   ClonePipelineRequest,
+  ImportPipelineRequest,
+  PipelineExport,
   ClonePolicyRequest,
   ColumnAction,
   ColumnPreviewResult,
@@ -8443,6 +8445,277 @@ export const handlers: HttpHandler[] = [
 
     return { updated, skipped, errors };
   }),
+  route('get', '/pipelines/{id}/export', async ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const id = params.id ?? '';
+    const pipe = state.pipelines.find((p) => p.id === id);
+    if (!pipe) throw notFound('pipeline', id);
+    const conn = state.connections.find((c) => c.id === pipe.connection_id);
+    const sink = state.sinks.find((s) => s.id === pipe.sink_id);
+    const pol = state.policies.find((p) => p.id === pipe.policy_id);
+    const exported: PipelineExport = {
+      export_version: '1',
+      pipeline: {
+        name: pipe.name,
+        connection_id: pipe.connection_id,
+        sink_id: pipe.sink_id,
+        policy_id: pipe.policy_id,
+        policy_version: pipe.policy_version,
+        target_mode: pipe.target_mode,
+        drift_policy: pipe.drift_policy,
+        pre_run_freshness_check_enabled: pipe.pre_run_freshness_check_enabled,
+        pre_run_freshness_limit_secs: pipe.pre_run_freshness_limit_secs,
+        schedule_cron: pipe.schedule_cron ?? null,
+        schedule_timezone: pipe.schedule_timezone ?? null,
+        schedule_enabled: pipe.schedule_enabled,
+        failure_warning_count: pipe.failure_warning_count ?? null,
+        failure_warning_window_hours: pipe.failure_warning_window_hours,
+        failure_auto_disable_count: pipe.failure_auto_disable_count ?? null,
+        failure_auto_disable_window_hours: pipe.failure_auto_disable_window_hours,
+        post_job_scripts: (pipe.post_job_scripts ?? []).map((s) => ({
+          name: s.name,
+          sql: s.sql,
+          enabled: s.enabled,
+          timeout_secs: s.timeout_secs,
+          on_failure: s.on_failure,
+        })),
+        retry_max_attempts: pipe.retry_max_attempts,
+        retry_initial_delay_secs: pipe.retry_initial_delay_secs,
+        retry_max_delay_secs: pipe.retry_max_delay_secs,
+        retry_backoff_multiplier: pipe.retry_backoff_multiplier,
+        destination_namespace_mode: pipe.destination_namespace_mode,
+        destination_namespace_format: pipe.destination_namespace_format ?? null,
+        destination_table_prefix: pipe.destination_table_prefix ?? null,
+        tag_ids: (pipe.tags ?? []).map((t) => t.id),
+      },
+      references: {
+        connection_name: conn?.name ?? null,
+        sink_name: sink?.name ?? null,
+        policy_name: pol?.name ?? null,
+        tags: (pipe.tags ?? []).map((t) => ({ id: t.id, name: t.name, color: t.color })),
+      },
+    };
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline.export',
+      resource_kind: 'pipeline',
+      resource_id: pipe.id,
+      metadata: {
+        export_version: exported.export_version,
+        name: exported.pipeline.name,
+      },
+    });
+    return exported;
+  }),
+  route(
+    'post',
+    '/pipelines/import',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'pipelines:manage');
+      const body = await jsonBody<ImportPipelineRequest>(request);
+      if (!body || typeof body !== 'object' || !body.export || typeof body.export !== 'object') {
+        throw badRequest('pipeline import payload must include an export object');
+      }
+      if (body.export.export_version !== '1') {
+        throw badRequest('export_version: unsupported pipeline export version (expected "1")');
+      }
+      const mode = body.mode ?? 'create';
+      if (mode === 'create' && body.target_pipeline_id) {
+        throw badRequest('target_pipeline_id: must be omitted when mode is `create`');
+      }
+      if (mode === 'update' && !body.target_pipeline_id) {
+        throw badRequest('target_pipeline_id: required when mode is `update`');
+      }
+
+      const cfg = body.export.pipeline;
+      if (!cfg || typeof cfg !== 'object') {
+        throw badRequest('export.pipeline: missing required pipeline configuration');
+      }
+      const overrides = body.overrides ?? {};
+      const nextName = (overrides.name ?? cfg.name ?? '').trim();
+      if (!nextName) {
+        throw validation('name: pipeline name must be non-empty');
+      }
+
+      const existing =
+        mode === 'update'
+          ? state.pipelines.find((p) => p.id === body.target_pipeline_id)
+          : undefined;
+      if (mode === 'update' && !existing) {
+        throw notFound('pipeline', body.target_pipeline_id ?? '');
+      }
+      if (
+        existing &&
+        state.runs.some(
+          (r) =>
+            r.pipeline_id === existing.id &&
+            (r.status === 'planned' ||
+              r.status === 'running' ||
+              r.status === 'committing' ||
+              r.status === 'post_job'),
+        )
+      ) {
+        throw conflict(`pipeline \`${existing.name}\` cannot be updated while a run is active`);
+      }
+      if (state.pipelines.some((p) => p.id !== existing?.id && p.name === nextName)) {
+        throw conflict(`pipeline \`${nextName}\` already exists`);
+      }
+
+      const connectionId = overrides.connection_id ?? cfg.connection_id;
+      const sinkId = overrides.sink_id ?? cfg.sink_id;
+      const policyId = overrides.policy_id ?? cfg.policy_id;
+      const policyVersion = overrides.policy_version ?? cfg.policy_version;
+      const targetMode = cfg.target_mode;
+      const driftPolicy = cfg.drift_policy;
+
+      if (!state.connections.some((c) => c.id === connectionId)) {
+        throw notFound('connection', connectionId);
+      }
+      if (!state.sinks.some((s) => s.id === sinkId)) {
+        throw notFound('sink', sinkId);
+      }
+      const policy = findPolicy(policyId);
+      if (policy.archived_at) {
+        throw conflict(`archived policy \`${policy.name}\` cannot be bound to a pipeline`);
+      }
+      const pv = findVersion(policyId, policyVersion);
+      if (pv.state !== 'approved') {
+        throw validation(
+          `pipeline requires an approved policy version (v${pv.version} is ${pv.state})`,
+        );
+      }
+      if (connectionId !== policy.connection_id) {
+        throw validation(
+          `pipeline connection_id \`${connectionId}\` does not match policy \`${policy.id}\` connection_id \`${policy.connection_id}\``,
+        );
+      }
+      if (sinkId !== policy.sink_id) {
+        throw validation(
+          `pipeline sink_id \`${sinkId}\` does not match policy \`${policy.id}\` sink_id \`${policy.sink_id}\``,
+        );
+      }
+      if (targetMode !== policy.target_mode) {
+        throw validation(
+          `pipeline target_mode \`${targetMode}\` does not match policy \`${policy.id}\` target_mode \`${policy.target_mode}\``,
+        );
+      }
+
+      let rawCron = cfg.schedule_cron?.trim() || null;
+      const rawTz = rawCron ? cfg.schedule_timezone?.trim() || null : null;
+      if (rawTz && !isValidTimeZone(rawTz)) {
+        throw badRequest(`invalid IANA timezone \`${rawTz}\``);
+      }
+      let nextRunAt: string | null = null;
+      const activateSchedule = Boolean(body.activate_schedule);
+      if (rawCron) {
+        const validated = validateCronExpression(rawCron, new Date(), rawTz);
+        if (!validated.valid) throw badRequest(validated.error);
+        rawCron = validated.normalized;
+        if (activateSchedule) {
+          nextRunAt = validated.nextRunIso;
+        }
+      } else if (activateSchedule) {
+        throw badRequest('cannot activate schedule when schedule_cron is not set');
+      }
+
+      const requestedTagIds = overrides.tag_ids ?? cfg.tag_ids ?? [];
+      const resolvedTags = requestedTagIds.map((tagId) => {
+        const tag = state.pipelineTags.find((t) => t.id === tagId);
+        if (!tag) throw notFound('pipeline_tag', tagId);
+        return { ...tag };
+      });
+
+      const nowIso = new Date().toISOString();
+      const postJobScripts = (cfg.post_job_scripts ?? []).map((s) => ({
+        id: s.id ?? crypto.randomUUID(),
+        name: s.name,
+        sql: s.sql,
+        enabled: s.enabled ?? true,
+        timeout_secs: s.timeout_secs ?? 60,
+        on_failure: s.on_failure ?? 'fail_run',
+      }));
+
+      const nextPipe: Pipeline = {
+        id: existing ? existing.id : crypto.randomUUID(),
+        name: nextName,
+        connection_id: connectionId,
+        sink_id: sinkId,
+        policy_id: policyId,
+        policy_version: policyVersion,
+        target_mode: targetMode,
+        drift_policy: driftPolicy,
+        pre_run_freshness_check_enabled: cfg.pre_run_freshness_check_enabled ?? false,
+        pre_run_freshness_limit_secs: cfg.pre_run_freshness_limit_secs ?? 900,
+        pending_freshness_discovery_job_id: null,
+        pending_freshness_scheduled_for: null,
+        pending_freshness_snapshot_at: null,
+        schedule_cron: rawCron,
+        schedule_timezone: rawTz,
+        schedule_enabled: activateSchedule,
+        next_run_at: nextRunAt,
+        last_scheduled_at: existing?.last_scheduled_at ?? null,
+        consecutive_failures: existing?.consecutive_failures ?? 0,
+        first_failure_at: existing?.first_failure_at ?? null,
+        failure_warning_sent_at: existing?.failure_warning_sent_at ?? null,
+        auto_disabled_at: activateSchedule || !rawCron ? null : (existing?.auto_disabled_at ?? null),
+        auto_disable_reason:
+          activateSchedule || !rawCron ? null : (existing?.auto_disable_reason ?? null),
+        failure_warning_count:
+          cfg.failure_warning_count === undefined ? 2 : cfg.failure_warning_count,
+        failure_warning_window_hours: cfg.failure_warning_window_hours ?? 96,
+        failure_auto_disable_count:
+          cfg.failure_auto_disable_count === undefined ? 5 : cfg.failure_auto_disable_count,
+        failure_auto_disable_window_hours: cfg.failure_auto_disable_window_hours ?? 168,
+        post_job_scripts: postJobScripts,
+        retry_max_attempts: cfg.retry_max_attempts ?? 5,
+        retry_initial_delay_secs: cfg.retry_initial_delay_secs ?? 10,
+        retry_max_delay_secs: cfg.retry_max_delay_secs ?? 300,
+        retry_backoff_multiplier: cfg.retry_backoff_multiplier ?? 2.0,
+        destination_namespace_mode: cfg.destination_namespace_mode ?? 'destination_defined',
+        destination_namespace_format: cfg.destination_namespace_format ?? null,
+        destination_table_prefix: cfg.destination_table_prefix ?? null,
+        tags: resolvedTags,
+        created_by: existing?.created_by ?? caller.id,
+        created_at: existing?.created_at ?? nowIso,
+      };
+
+      if (existing) {
+        const idx = state.pipelines.findIndex((p) => p.id === existing.id);
+        if (idx !== -1) state.pipelines[idx] = nextPipe;
+      } else {
+        state.pipelines.push(nextPipe);
+      }
+
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'pipeline.import',
+        resource_kind: 'pipeline',
+        resource_id: nextPipe.id,
+        metadata: {
+          mode,
+          export_version: body.export.export_version,
+          name: nextPipe.name,
+          policy_id: nextPipe.policy_id,
+          policy_version: nextPipe.policy_version,
+          schedule_enabled: nextPipe.schedule_enabled,
+        },
+      });
+      emitMockEvent(caller, {
+        kind: mode === 'create' ? 'pipeline_created' : 'pipeline_updated',
+        resourceKind: 'pipeline',
+        resourceId: nextPipe.id,
+        summary:
+          mode === 'create'
+            ? `${caller.username} imported pipeline "${nextPipe.name}"`
+            : `${caller.username} updated pipeline "${nextPipe.name}" via JSON import`,
+        severity: mode === 'create' ? 'success' : 'info',
+      });
+      return nextPipe;
+    },
+    { status: 201 },
+  ),
   route(
     'post',
     '/pipelines/{id}/clone',

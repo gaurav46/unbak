@@ -1284,6 +1284,61 @@ fn build_paths() -> Value {
             )
         }),
     );
+    let mut import_pipeline_op = op(
+        "importPipeline",
+        "pipelines",
+        "Import a versioned pipeline JSON bundle (v1) to create a new pipeline or update an existing pipeline; schedules stay paused unless activate_schedule is true (pipelines:manage)",
+        true,
+        json!([]),
+        Some(req_body("ImportPipelineRequest")),
+        "201",
+        ref_schema("Pipeline"),
+    );
+    if let Some(responses) = import_pipeline_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "200".to_owned(),
+            json!({
+                "description": "Existing pipeline updated via JSON import",
+                "content": { "application/json": { "schema": ref_schema("Pipeline") } }
+            }),
+        );
+        responses.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Unsupported export_version, unknown schema fields, invalid mode/target_pipeline_id, or invalid cron schedule",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+        responses.insert(
+            "422".to_owned(),
+            json!({
+                "description": "Unapproved policy version, invalid failure thresholds, invalid retry settings, or invalid post-job SQL",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
+    add(
+        "/api/pipelines/import",
+        json!({ "post": import_pipeline_op }),
+    );
+    add(
+        "/api/pipelines/{id}/export",
+        json!({
+            "get": op(
+                "exportPipeline",
+                "pipelines",
+                "Export a pipeline's portable configuration as a versioned v1 JSON bundle with human-readable reference names (catalog:read)",
+                true,
+                json!([id_param.clone()]),
+                None,
+                "200",
+                ref_schema("PipelineExport")
+            )
+        }),
+    );
     let mut clone_pipeline_op = op(
         "clonePipeline",
         "pipelines",
@@ -5304,6 +5359,122 @@ fn build_schemas() -> Value {
             "properties": {
                 "pipeline_id": { "type": "string", "format": "uuid" },
                 "deleted": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "PipelineExportTagRef",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "name", "color"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "color": ref_schema("PipelineTagColor")
+            }
+        }),
+    );
+    add(
+        "PipelineExportReferences",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "connection_name": { "type": ["string", "null"] },
+                "sink_name": { "type": ["string", "null"] },
+                "policy_name": { "type": ["string", "null"] },
+                "tags": { "type": "array", "items": ref_schema("PipelineExportTagRef") }
+            }
+        }),
+    );
+    let mut pipeline_export_config_props = serde_json::Map::new();
+    insert_pipeline_core_properties(&mut pipeline_export_config_props);
+    insert_pipeline_failure_threshold_properties(&mut pipeline_export_config_props);
+    insert_pipeline_retry_properties(&mut pipeline_export_config_props);
+    insert_properties(
+        &mut pipeline_export_config_props,
+        [
+            ("schedule_enabled", json!({ "type": "boolean" })),
+            (
+                "post_job_scripts",
+                json!({ "type": "array", "items": ref_schema("PostJobScriptInput") }),
+            ),
+            (
+                "tag_ids",
+                json!({
+                    "type": "array",
+                    "items": { "type": "string", "format": "uuid" },
+                    "maxItems": 10
+                }),
+            ),
+        ],
+    );
+    add(
+        "PipelineExportConfig",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "name",
+                "connection_id",
+                "sink_id",
+                "policy_id",
+                "policy_version",
+                "target_mode",
+                "drift_policy"
+            ],
+            "properties": Value::Object(pipeline_export_config_props)
+        }),
+    );
+    add(
+        "PipelineExport",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["export_version", "pipeline"],
+            "properties": {
+                "export_version": { "type": "string", "enum": ["1"] },
+                "pipeline": ref_schema("PipelineExportConfig"),
+                "references": ref_schema("PipelineExportReferences")
+            }
+        }),
+    );
+    add(
+        "PipelineImportMode",
+        json!({ "type": "string", "enum": ["create", "update"] }),
+    );
+    add(
+        "ImportPipelineOverrides",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "name": { "type": ["string", "null"] },
+                "connection_id": { "type": ["string", "null"], "format": "uuid" },
+                "sink_id": { "type": ["string", "null"], "format": "uuid" },
+                "policy_id": { "type": ["string", "null"], "format": "uuid" },
+                "policy_version": { "type": ["integer", "null"], "minimum": 1 },
+                "tag_ids": {
+                    "type": ["array", "null"],
+                    "items": { "type": "string", "format": "uuid" },
+                    "maxItems": 10
+                }
+            }
+        }),
+    );
+    add(
+        "ImportPipelineRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["export"],
+            "properties": {
+                "mode": ref_schema("PipelineImportMode"),
+                "target_pipeline_id": { "type": ["string", "null"], "format": "uuid" },
+                "export": ref_schema("PipelineExport"),
+                "overrides": { "anyOf": [ref_schema("ImportPipelineOverrides"), { "type": "null" }] },
+                "activate_schedule": { "type": "boolean" }
             }
         }),
     );

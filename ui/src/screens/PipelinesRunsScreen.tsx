@@ -41,6 +41,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { ApiClientError, apiCall, errorMessage } from '../api/client';
@@ -67,6 +68,7 @@ import {
   useCreatePipeline,
   useDeletePipeline,
   useDryRunPipeline,
+  useExportPipeline,
   usePipelineSyncSummary,
   usePipelines,
   usePipelineTags,
@@ -110,6 +112,7 @@ import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { DestinationNamingSection } from '../components/DestinationNamingSection';
 import { EmptyState } from '../components/EmptyState';
+import { ImportPipelineModal } from '../components/ImportPipelineModal';
 import {
   ActionButton,
   ClearableTextInput,
@@ -368,6 +371,9 @@ export function PipelinesRunsScreen({
     () => new Set(),
   );
   const [cloneSource, setCloneSource] = useState<Pipeline | null>(null);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [exportingPipelineId, setExportingPipelineId] = useState<string | null>(null);
+  const exportPipeline = useExportPipeline();
   const [runOptionsTarget, setRunOptionsTarget] = useState<{
     pipeline: Pipeline;
     initialSelectedTables?: readonly string[];
@@ -1130,6 +1136,18 @@ export function PipelinesRunsScreen({
                     onClear={() => setSelectedTagIds([])}
                     onOpenManage={() => setManageTagsOpen(true)}
                   />
+                  <OutlinedButton
+                    disabled={!canCreate}
+                    disabledReason="Importing pipelines requires the Operator or Admin role."
+                    onClick={() => {
+                      setActionError(null);
+                      setImportModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    Import JSON
+                  </OutlinedButton>
                   <ActionButton
                     {...triggerProps}
                     disabled={!canCreate}
@@ -1624,6 +1642,39 @@ export function PipelinesRunsScreen({
                               </div>
                             </div>
                             <div className="flex items-center gap-1.5 shrink-0">
+                              <OutlinedButton
+                                disabled={!canReadCatalog || exportingPipelineId === pipe.id}
+                                disabledReason="Exporting pipeline JSON requires catalog read access."
+                                onClick={() => {
+                                  setActionError(null);
+                                  setExportingPipelineId(pipe.id);
+                                  exportPipeline.mutate(pipe.id, {
+                                    onSuccess: (exported) => {
+                                      const slug =
+                                        pipe.name
+                                          .replace(/[^a-zA-Z0-9._-]+/g, '-')
+                                          .replace(/^-+|-+$/g, '') || 'pipeline';
+                                      triggerBlobDownload(
+                                        `${JSON.stringify(exported, null, 2)}\n`,
+                                        `${slug}.json`,
+                                        'application/json;charset=utf-8',
+                                      );
+                                      announce(`Exported pipeline "${pipe.name}" to ${slug}.json.`);
+                                    },
+                                    onError: (err) => {
+                                      setActionError(errorMessage(err));
+                                    },
+                                    onSettled: () => {
+                                      setExportingPipelineId((cur) => (cur === pipe.id ? null : cur));
+                                    },
+                                  });
+                                }}
+                                aria-label={`Export JSON for ${pipe.name}`}
+                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium"
+                              >
+                                <Download className="h-3 w-3" aria-hidden="true" />
+                                {exportingPipelineId === pipe.id ? 'Exporting…' : 'Export JSON'}
+                              </OutlinedButton>
                               <OutlinedButton
                                 disabled={!canCreate}
                                 disabledReason="Cloning pipelines requires the Operator or Admin role."
@@ -2336,6 +2387,22 @@ export function PipelinesRunsScreen({
         onCloned={(created) => {
           setCloneSource(null);
           announce(`Cloned pipeline "${created.name}".`);
+        }}
+      />
+
+      <ImportPipelineModal
+        key={importModalOpen ? 'import-open' : 'import-closed'}
+        open={importModalOpen}
+        pipelines={pipelines}
+        workspaceTags={workspaceTags}
+        onClose={() => setImportModalOpen(false)}
+        onImported={(imported, mode) => {
+          setImportModalOpen(false);
+          announce(
+            mode === 'create'
+              ? `Imported pipeline "${imported.name}".`
+              : `Updated pipeline "${imported.name}" from JSON import.`,
+          );
         }}
       />
 

@@ -50,13 +50,14 @@ use crate::models::{
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
     FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
     FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    InvitationDeliveryStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest,
-    LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
-    LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
-    NotificationChannelKind, NotificationDelivery, Permission, PermissionOverride, Pipeline,
-    PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory,
-    PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
-    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
+    ImportPipelineRequest, InvitationDeliveryStatus, LeaseDiscoveryJobRequest,
+    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
+    LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse, LogoutOtherSessionsResponse,
+    LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery, Permission,
+    PermissionOverride, Pipeline, PipelineExport, PipelineScheduleStatus,
+    PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse,
+    Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
+    PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
@@ -2668,6 +2669,17 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         pipeline_id: Uuid,
         req: UpdatePipelineRequest,
+    ) -> Result<Pipeline>;
+
+    /// Export a pipeline's portable configuration as a versioned JSON bundle.
+    async fn export_pipeline(&self, pipeline_id: Uuid) -> Result<PipelineExport>;
+
+    /// Import a versioned pipeline JSON bundle to create or update a pipeline atomically
+    /// and append an audit entry.
+    async fn import_pipeline(
+        &self,
+        actor: &AuthUser,
+        req: ImportPipelineRequest,
     ) -> Result<Pipeline>;
 
     /// Delete an idle pipeline while preserving historical runs, compliance reports, and lineage.
