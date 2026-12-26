@@ -1,4 +1,4 @@
-//! Benchmark measuring spilled `KeptKeyStore::contains_batch` throughput and wall-clock runtime
+//! Benchmark measuring spilled `KeptKeyStore::contains_digests` throughput and wall-clock runtime
 //! across 1 and 4 concurrent worker threads.
 //!
 //! Run with:
@@ -13,20 +13,21 @@ use std::time::Instant;
 
 use unbak_core::TableId;
 use unbak_policy::KeySetId;
-use unbak_worker::KeptKeyStore;
+use unbak_worker::{KeptKeyStore, KeyDigest};
 
 const PARENT_KEY_COUNT: usize = 16_384;
 const SPILL_BUDGET_BYTES: usize = 32 * 1024; // 32 KiB -> 1024 digests/chunk (~16 chunks)
 const LOOKUP_BATCH_SIZE: usize = 256;
 const TOTAL_LOOKUP_BATCHES: usize = 64;
 
-fn build_lookup_batches() -> Vec<Vec<Option<Vec<u8>>>> {
+fn build_lookup_batches(store: &KeptKeyStore) -> Vec<Vec<Option<KeyDigest>>> {
     let mut batches = Vec::with_capacity(TOTAL_LOOKUP_BATCHES);
     for b in 0..TOTAL_LOOKUP_BATCHES {
         let mut batch = Vec::with_capacity(LOOKUP_BATCH_SIZE);
         for i in 0..LOOKUP_BATCH_SIZE {
             let idx = (b * LOOKUP_BATCH_SIZE + i) % (PARENT_KEY_COUNT * 2);
-            batch.push(Some(format!("PK-{idx:08}").into_bytes()));
+            let key = format!("PK-{idx:08}");
+            batch.push(Some(store.hash_key(key.as_bytes())));
         }
         batches.push(batch);
     }
@@ -36,7 +37,7 @@ fn build_lookup_batches() -> Vec<Vec<Option<Vec<u8>>>> {
 fn run_concurrent_lookups(
     store: &Arc<KeptKeyStore>,
     key_set: &KeySetId,
-    batches: &Arc<Vec<Vec<Option<Vec<u8>>>>>,
+    batches: &Arc<Vec<Vec<Option<KeyDigest>>>>,
     worker_count: usize,
 ) -> (f64, usize) {
     let barrier = Arc::new(Barrier::new(worker_count));
@@ -56,8 +57,8 @@ fn run_concurrent_lookups(
                     continue;
                 }
                 let hits = store
-                    .contains_batch(&key_set, batch)
-                    .expect("contains_batch");
+                    .contains_digests(&key_set, batch)
+                    .expect("contains_digests");
                 matched_count += hits.into_iter().filter(|&b| b).count();
             }
             matched_count
@@ -82,12 +83,13 @@ fn main() {
     let keys: Vec<Vec<u8>> = (0..PARENT_KEY_COUNT)
         .map(|i| format!("PK-{i:08}").into_bytes())
         .collect();
+    let store_digests: Vec<KeyDigest> = keys.iter().map(|key| store.hash_key(key)).collect();
     store
-        .insert_batch(&key_set, keys.clone())
-        .expect("insert_batch");
+        .insert_digests(&key_set, store_digests)
+        .expect("insert_digests");
     let spills = store.spill_count();
 
-    let batches = Arc::new(build_lookup_batches());
+    let batches = Arc::new(build_lookup_batches(&store));
     let total_lookups = TOTAL_LOOKUP_BATCHES * LOOKUP_BATCH_SIZE;
 
     let (unsealed_1w, unsealed_hits_1w) = run_concurrent_lookups(&store, &key_set, &batches, 1);
@@ -125,8 +127,10 @@ fn main() {
         source_table: TableId::new("dbo", "bench_pressure_parents"),
         columns: vec!["id".to_owned()],
     };
+    let evicted_digests: Vec<KeyDigest> =
+        keys.iter().map(|key| evicted_store.hash_key(key)).collect();
     evicted_store
-        .insert_batch(&evicted_ks, keys)
+        .insert_digests(&evicted_ks, evicted_digests)
         .expect("insert evicted_ks");
     assert_eq!(
         evicted_store.spill_count(),
@@ -136,21 +140,22 @@ fn main() {
     evicted_store
         .seal_key_set(&evicted_ks)
         .expect("seal evicted_ks");
-    let pressure_keys: Vec<Vec<u8>> = (0..64)
-        .map(|i| format!("PRESSURE-{i:08}").into_bytes())
+    let pressure_digests: Vec<KeyDigest> = (0..64)
+        .map(|i| evicted_store.hash_key(format!("PRESSURE-{i:08}").as_bytes()))
         .collect();
     evicted_store
-        .insert_batch(&pressure_ks, pressure_keys)
+        .insert_digests(&pressure_ks, pressure_digests)
         .expect("insert pressure_ks");
     assert!(
         evicted_store.spill_count() > 0,
         "pressure insert must evict sealed in-memory bucket to disk"
     );
 
+    let evicted_batches = Arc::new(build_lookup_batches(&evicted_store));
     let (evicted_1w, evicted_hits_1w) =
-        run_concurrent_lookups(&evicted_store, &evicted_ks, &batches, 1);
+        run_concurrent_lookups(&evicted_store, &evicted_ks, &evicted_batches, 1);
     let (evicted_4w, evicted_hits_4w) =
-        run_concurrent_lookups(&evicted_store, &evicted_ks, &batches, 4);
+        run_concurrent_lookups(&evicted_store, &evicted_ks, &evicted_batches, 4);
     assert_eq!(
         evicted_hits_1w, evicted_hits_4w,
         "evicted-sealed 1w and 4w match counts must be identical"
