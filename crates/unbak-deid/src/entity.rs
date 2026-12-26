@@ -112,6 +112,47 @@ impl fmt::Debug for EntityLinkMap {
     }
 }
 
+/// Conservative per-entry `HashMap` bucket overhead on 64-bit targets: each slot holds
+/// `(ZeroizingKey, Zeroizing<String>)` (48 B) plus a 1 B control byte, which right after a
+/// power-of-2 growth (~0.5 load factor) costs ~98–112 B/entry.
+const ENTITY_LINK_ENTRY_OVERHEAD_BYTES: usize = 112;
+
+/// Fixed `HashMap` header overhead (`RandomState` + table metadata).
+const ENTITY_LINK_MAP_BASE_BYTES: usize =
+    std::mem::size_of::<HashMap<ZeroizingKey, Zeroizing<String>>>();
+
+/// Upper bound on speculative pre-allocation from an iterator's `size_hint().0` before entries
+/// are actually yielded and budgeted.
+const MAX_INITIAL_LINK_CAPACITY: usize = 4_096;
+
+/// Maximum unbudgeted bytes accumulated before acquiring an incremental [`BudgetPermit`].
+const ENTITY_LINK_BUDGET_CHUNK_BYTES: usize = 64 * 1024;
+
+async fn acquire_or_grow_permit(
+    permit: Option<BudgetPermit>,
+    delta_bytes: usize,
+    budget: &ByteBudget,
+) -> Result<BudgetPermit> {
+    match permit {
+        None => Ok(budget.acquire(delta_bytes).await?),
+        Some(mut existing) => {
+            if delta_bytes == 0 {
+                return Ok(existing);
+            }
+            if let Some(extra) = budget.try_acquire(delta_bytes)? {
+                existing.merge(extra)?;
+                Ok(existing)
+            } else {
+                // Release the partial permit before awaiting the combined total so concurrent
+                // builders cannot deadlock on ByteBudget's FIFO semaphore.
+                let combined = existing.bytes().saturating_add(delta_bytes);
+                drop(existing);
+                Ok(budget.acquire(combined).await?)
+            }
+        }
+    }
+}
+
 impl EntityLinkMap {
     /// Create an empty link map.
     #[must_use]
@@ -122,6 +163,10 @@ impl EntityLinkMap {
     /// Build an [`EntityLinkMap`] while accounting for its heap footprint against `budget`
     /// (plan §3.4, ADR 0008).
     ///
+    /// Caps speculative `HashMap` pre-allocation from `size_hint().0` and enforces `budget`
+    /// incrementally before inserting entries so untrusted or oversized iterators cannot trigger
+    /// pre-budget OOM.
+    ///
     /// # Errors
     /// Returns [`DeidError::Core`] if the byte budget is exceeded or closed.
     pub async fn from_pairs_with_budget<I>(pairs: I, budget: &ByteBudget) -> Result<Self>
@@ -129,26 +174,55 @@ impl EntityLinkMap {
         I: IntoIterator<Item = (String, String)>,
     {
         let pairs_iter = pairs.into_iter();
-        let mut map = HashMap::with_capacity(pairs_iter.size_hint().0);
-        let mut total_bytes: usize = 0;
+        let max_entries_in_budget = budget.capacity().saturating_sub(ENTITY_LINK_MAP_BASE_BYTES)
+            / ENTITY_LINK_ENTRY_OVERHEAD_BYTES;
+        let initial_cap = pairs_iter
+            .size_hint()
+            .0
+            .min(max_entries_in_budget)
+            .min(MAX_INITIAL_LINK_CAPACITY);
+        let mut map = HashMap::with_capacity(initial_cap);
+        let mut permit: Option<BudgetPermit> = None;
+        let mut pending_bytes: usize = 0;
 
         for (member_key, patient_key) in pairs_iter {
-            // Account for string bytes plus per-entry HashMap overhead.
-            let entry_bytes = member_key
-                .len()
+            let accounted_bytes = permit.as_ref().map_or(0, BudgetPermit::bytes);
+            let base_bytes = if accounted_bytes == 0 && pending_bytes == 0 {
+                ENTITY_LINK_MAP_BASE_BYTES
+            } else {
+                0
+            };
+            // Account for string bytes plus conservative post-growth HashMap slot overhead.
+            let entry_bytes = base_bytes
+                .saturating_add(member_key.len())
                 .saturating_add(patient_key.len())
-                .saturating_add(64);
-            total_bytes = total_bytes.saturating_add(entry_bytes);
+                .saturating_add(ENTITY_LINK_ENTRY_OVERHEAD_BYTES);
+            let next_pending = pending_bytes.saturating_add(entry_bytes);
+            let next_total = accounted_bytes.saturating_add(next_pending);
+
+            if next_total > budget.capacity() {
+                return Err(DeidError::Core(unbak_core::Error::BudgetExceeded {
+                    requested: next_total,
+                    capacity: budget.capacity(),
+                }));
+            }
+
+            pending_bytes = next_pending;
+            if pending_bytes >= ENTITY_LINK_BUDGET_CHUNK_BYTES {
+                permit = Some(acquire_or_grow_permit(permit.take(), pending_bytes, budget).await?);
+                pending_bytes = 0;
+            }
+
             map.insert(
                 ZeroizingKey(Zeroizing::new(member_key)),
                 Zeroizing::new(patient_key),
             );
         }
 
-        let permit = budget.acquire(total_bytes).await?;
+        let final_permit = acquire_or_grow_permit(permit, pending_bytes, budget).await?;
         Ok(Self {
             member_to_patient: map,
-            budget_permit: Some(Arc::new(permit)),
+            budget_permit: Some(Arc::new(final_permit)),
         })
     }
 
@@ -867,5 +941,101 @@ mod tests {
         assert!(dbg.contains("RedactedKeyArena"));
         assert!(dbg.contains("rows: 4"));
         assert!(!dbg.contains("CANARY-KEY-98765"));
+    }
+
+    #[tokio::test]
+    async fn entity_link_map_budget_caps_inflated_size_hint_and_enforces_incrementally() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct InflatedHintIter {
+            remaining: usize,
+            pulled: Arc<AtomicUsize>,
+        }
+
+        impl Iterator for InflatedHintIter {
+            type Item = (String, String);
+
+            fn next(&mut self) -> Option<Self::Item> {
+                if self.remaining == 0 {
+                    return None;
+                }
+                self.remaining -= 1;
+                let idx = self.pulled.fetch_add(1, Ordering::Relaxed);
+                Some((format!("M-{idx:06}"), format!("P-{idx:06}")))
+            }
+
+            fn size_hint(&self) -> (usize, Option<usize>) {
+                (usize::MAX, None)
+            }
+        }
+
+        // 1. Inflated size_hint().0 must not cause pre-budget OOM.
+        let budget = ByteBudget::new(4 * 1024).expect("budget");
+        let pulled = Arc::new(AtomicUsize::new(0));
+        let map = EntityLinkMap::from_pairs_with_budget(
+            InflatedHintIter {
+                remaining: 2,
+                pulled: Arc::clone(&pulled),
+            },
+            &budget,
+        )
+        .await
+        .expect("build with inflated size_hint");
+        assert_eq!(map.len(), 2);
+        assert_eq!(pulled.load(Ordering::Relaxed), 2);
+        let expected_two =
+            ENTITY_LINK_MAP_BASE_BYTES + 2 * (8 + 8 + ENTITY_LINK_ENTRY_OVERHEAD_BYTES);
+        assert_eq!(budget.stats().in_use, expected_two);
+        drop(map);
+        assert_eq!(budget.stats().in_use, 0);
+
+        // 2. Oversized iterator fails closed early without consuming unbounded items.
+        let small_budget = ByteBudget::new(1024).expect("small budget");
+        let pulled_small = Arc::new(AtomicUsize::new(0));
+        let err = EntityLinkMap::from_pairs_with_budget(
+            InflatedHintIter {
+                remaining: 10_000,
+                pulled: Arc::clone(&pulled_small),
+            },
+            &small_budget,
+        )
+        .await;
+        assert!(matches!(
+            err,
+            Err(DeidError::Core(unbak_core::Error::BudgetExceeded { .. }))
+        ));
+        assert!(pulled_small.load(Ordering::Relaxed) < 16);
+        assert_eq!(small_budget.stats().in_use, 0);
+
+        // 3. Multi-chunk (> 64 KiB) build acquires incrementally and releases cleanly on drop.
+        let chunk_budget = ByteBudget::new(256 * 1024).expect("chunk budget");
+        let pulled_multi = Arc::new(AtomicUsize::new(0));
+        let multi = EntityLinkMap::from_pairs_with_budget(
+            InflatedHintIter {
+                remaining: 1_000,
+                pulled: Arc::clone(&pulled_multi),
+            },
+            &chunk_budget,
+        )
+        .await
+        .expect("multi-chunk build");
+        assert_eq!(multi.len(), 1_000);
+        assert_eq!(
+            multi.resolve_for_date_shift(&EntityType::Member, "M-000999"),
+            (&EntityType::Patient, "P-000999")
+        );
+        let expected_multi =
+            ENTITY_LINK_MAP_BASE_BYTES + 1_000 * (8 + 8 + ENTITY_LINK_ENTRY_OVERHEAD_BYTES);
+        assert_eq!(chunk_budget.stats().in_use, expected_multi);
+        drop(multi);
+        assert_eq!(chunk_budget.stats().in_use, 0);
+
+        // 4. Empty iterator succeeds even under a zero-capacity budget.
+        let zero_budget = ByteBudget::new(0).expect("zero budget");
+        let empty = EntityLinkMap::from_pairs_with_budget(std::iter::empty(), &zero_budget)
+            .await
+            .expect("empty map under zero budget");
+        assert!(empty.is_empty());
+        assert_eq!(zero_budget.stats().in_use, 0);
     }
 }

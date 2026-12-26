@@ -112,7 +112,7 @@ fn entity_link_map_and_extract_entity_keys_all_types() {
     let mut links = EntityLinkMap::new();
     assert!(links.is_empty());
     assert_eq!(links.len(), 0);
-    // Insert multiple entries to exercise ZeroizingKey Ord / PartialOrd / PartialEq.
+    // Insert multiple entries to exercise ZeroizingKey Hash / Eq / PartialEq.
     links.insert_member_to_patient("m-200", "p-200");
     links.insert_member_to_patient("m-100", "p-100");
     links.insert_member_to_patient("m-300", "p-300");
