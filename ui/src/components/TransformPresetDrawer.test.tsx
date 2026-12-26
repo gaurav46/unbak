@@ -5498,4 +5498,205 @@ describe('TransformPresetDrawer', () => {
       }),
     );
   });
+
+  it('shows inline consistent_with notice, strips consistent_with on preset save, and keeps column binding', async () => {
+    const user = userEvent.setup();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const capturedBodies: Record<string, unknown>[] = [];
+
+    server.use(
+      http.post(`${API_BASE}/transform-presets`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-0000-0000-000000000991',
+            name: body.name,
+            description: body.description ?? '',
+            action: body.action,
+            key_name: body.key_name ?? null,
+            transform_params: body.transform_params ?? null,
+            built_in: false,
+            created_by: session.user.id,
+            updated_by: session.user.id,
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    const patches: Partial<PolicyColumnRule>[] = [];
+    let latestRule: PolicyColumnRule = {
+      column: 'birth_date',
+      action: 'date_shift',
+      classification: 'phi.direct',
+      transform_params: { max_days: 60, consistent_with: 'account_id' },
+    };
+
+    function SaveConsistentHarness() {
+      const [colRule, setColRule] = useState<PolicyColumnRule>(latestRule);
+      return (
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={{
+                  schema_name: 'clinical',
+                  table_name: 'patients',
+                  columns: [colRule],
+                  rows: [],
+                }}
+                columnRule={colRule}
+                catalogColumns={[
+                  { name: 'account_id', dataType: 'Utf8' },
+                  { name: 'birth_date', dataType: 'Date32' },
+                ]}
+                presets={SAMPLE_PRESETS}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={(patch) => {
+                  patches.push(patch);
+                  setColRule((prev) => {
+                    const next = { ...prev, ...patch };
+                    latestRule = next;
+                    return next;
+                  });
+                }}
+                onClose={vi.fn()}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>
+      );
+    }
+
+    render(<SaveConsistentHarness />);
+    const dialog = screen.getByRole('dialog');
+
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const form = within(dialog).getByTestId('preset-save-form');
+    const notice = within(form).getByTestId('preset-consistent-with-notice');
+    expect(notice).toHaveTextContent(/account_id/i);
+    expect(notice).toHaveTextContent(/will not be saved in this workspace preset/i);
+    expect(notice).toHaveTextContent(/this column rule keeps its binding/i);
+
+    await user.type(within(form).getByLabelText(/preset name/i), 'Clinical DOB Shift 60d');
+    await user.click(within(form).getByRole('button', { name: /create preset/i }));
+
+    await waitFor(() => {
+      expect(capturedBodies).toHaveLength(1);
+    });
+    const capturedBody = capturedBodies[0]!;
+    expect(capturedBody).toMatchObject({
+      name: 'Clinical DOB Shift 60d',
+      action: 'date_shift',
+      transform_params: { max_days: 60 },
+    });
+    expect(
+      (capturedBody.transform_params as Record<string, unknown> | undefined)?.consistent_with,
+    ).toBeUndefined();
+    // Active column rule retains its consistent_with binding.
+    expect(latestRule.transform_params?.consistent_with).toBe('account_id');
+    expect(patches.at(-1)?.preset_id).toBe('00000000-0000-0000-0000-000000000991');
+  });
+
+  it('never copies legacy consistent_with when applying a preset and preserves compatible target bindings', async () => {
+    const user = userEvent.setup();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const legacyPreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000992',
+      name: 'Legacy DOB Shift',
+      description: 'Pre-fix preset with stale binding',
+      action: 'date_shift',
+      key_name: null,
+      transform_params: { max_days: 45, consistent_with: 'foreign_account_id' },
+      built_in: false,
+      created_by: session.user.id,
+      updated_by: session.user.id,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+    const redactPreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000993',
+      name: 'Last 4 Redact',
+      description: 'Keep last 4',
+      action: 'redact',
+      key_name: null,
+      transform_params: { mask_char: '*', keep_last: 4 },
+      built_in: false,
+      created_by: session.user.id,
+      updated_by: session.user.id,
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    const updates: Partial<PolicyColumnRule>[] = [];
+    function ApplyLegacyHarness() {
+      const [colRule, setColRule] = useState<PolicyColumnRule>({
+        column: 'birth_date',
+        action: 'date_shift',
+        classification: 'phi.direct',
+        transform_params: { max_days: 90, consistent_with: 'member_id' },
+      });
+      return (
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={{
+                  schema_name: 'clinical',
+                  table_name: 'members',
+                  columns: [colRule],
+                  rows: [],
+                }}
+                columnRule={colRule}
+                catalogColumns={[
+                  { name: 'member_id', dataType: 'Utf8' },
+                  { name: 'birth_date', dataType: 'Date32' },
+                ]}
+                presets={[legacyPreset, redactPreset]}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={(patch) => {
+                  updates.push(patch);
+                  setColRule((prev) => ({ ...prev, ...patch }));
+                }}
+                onClose={vi.fn()}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>
+      );
+    }
+
+    render(<ApplyLegacyHarness />);
+    const dialog = screen.getByRole('dialog');
+    const presetSelect = within(dialog).getByLabelText(/workspace preset/i);
+
+    // Applying legacy date_shift preset preserves target column's `member_id` and ignores `foreign_account_id`.
+    await user.selectOptions(presetSelect, legacyPreset.id);
+    expect(updates.at(-1)?.transform_params).toEqual({
+      max_days: 45,
+      consistent_with: 'member_id',
+    });
+
+    // Applying incompatible redact preset clears `consistent_with`.
+    await user.selectOptions(presetSelect, redactPreset.id);
+    expect(updates.at(-1)?.transform_params).toEqual({
+      mask_char: '*',
+      keep_last: 4,
+    });
+  });
 });

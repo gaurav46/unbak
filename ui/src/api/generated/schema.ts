@@ -2662,6 +2662,7 @@ export interface components {
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
+            schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
             /** Format: uuid */
             sink_id?: string;
             tag_ids?: string[];
@@ -4802,6 +4803,7 @@ export interface components {
             retry_max_delay_secs?: number;
             schedule_cron?: string | null;
             schedule_timezone?: string | null;
+            schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
             /** Format: uuid */
             sink_id?: string;
             tag_ids?: string[];
@@ -15618,7 +15620,12 @@ export interface operations {
     };
     listTransformPresetUsage: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Whether to include detailed TransformPresetOccurrence entries for each preset (default true). Pass false to return summary counts with empty occurrences arrays. */
+                include_occurrences?: boolean;
+                /** @description Optional transform preset UUID filter to return usage for a single preset. */
+                preset_id?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;

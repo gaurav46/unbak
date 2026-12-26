@@ -25,9 +25,12 @@ import {
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
 import {
   actionSupportsKeyName,
+  applyPresetTransformParams,
   compileRustRegexForJs,
+  getConsistentWithFromParams,
   inspectRegexPattern,
   normalizeRowOverride,
+  stripConsistentWithFromParams,
 } from '../lib/transformParams';
 import type {
   AcceptInvitationRequest,
@@ -82,6 +85,7 @@ import type {
   PipelineHealthRunOutcome,
   PipelineHealthStatus,
   PipelineScheduleEntry,
+  PipelineScheduleEntryInput,
   PipelineScheduleStatus,
   WorkspacePipelineHealthSummaryResponse,
   PipelineSyncRunPoint,
@@ -2136,6 +2140,93 @@ async function decide(
   return {
     approval: enrichMockApprovalRecord(approval),
     policy_version: enrichMockPolicyVersion(pv),
+  };
+}
+
+function resolveMockScheduleEntries(
+  inputs: readonly PipelineScheduleEntryInput[],
+  existing: readonly PipelineScheduleEntry[],
+  forceNewIds = false,
+): PipelineScheduleEntry[] {
+  if (inputs.length > 10) {
+    throw validation('at most 10 schedule configurations are allowed per pipeline');
+  }
+  const existingById = new Map(existing.map((entry) => [entry.id, entry]));
+  const seenPairs = new Set<string>();
+  const resolved: PipelineScheduleEntry[] = [];
+  for (const input of inputs) {
+    const rawTz = input.timezone;
+    let entryTz: string | null = null;
+    if (rawTz !== null && rawTz !== undefined && rawTz.trim() !== '') {
+      const trimmedTz = rawTz.trim();
+      if (!isValidTimeZone(trimmedTz)) {
+        throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+      }
+      entryTz = trimmedTz;
+    }
+    const validated = validateCronExpression(input.cron ?? '', new Date(), entryTz);
+    if (!validated.valid) {
+      throw badRequest(validated.error);
+    }
+    const pairKey = `${validated.normalized}|${entryTz ?? 'UTC'}`;
+    if (seenPairs.has(pairKey)) {
+      throw validation(
+        `duplicate schedule configuration: \`${validated.normalized}\` (${entryTz ?? 'UTC'}) already exists on this pipeline`,
+      );
+    }
+    seenPairs.add(pairKey);
+    const trimmedLabel = input.label?.trim() ? input.label.trim() : null;
+    if (trimmedLabel && trimmedLabel.length > 120) {
+      throw validation('schedule label must be at most 120 characters');
+    }
+    const prev = !forceNewIds && input.id ? existingById.get(input.id) : undefined;
+    const enabled = Boolean(input.enabled);
+    resolved.push({
+      id: forceNewIds
+        ? nextMockId(MOCK_ID_KIND.pipeline)
+        : (prev?.id ?? nextMockId(MOCK_ID_KIND.pipeline)),
+      label: trimmedLabel,
+      cron: validated.normalized,
+      timezone: entryTz,
+      enabled,
+      next_run_at: enabled ? validated.nextRunIso : null,
+      last_scheduled_at: forceNewIds ? null : (prev?.last_scheduled_at ?? null),
+    });
+  }
+  return resolved;
+}
+
+function projectMockSchedules(schedules: readonly PipelineScheduleEntry[]): {
+  schedule_cron: string | null;
+  schedule_timezone: string | null;
+  schedule_enabled: boolean;
+  next_run_at: string | null;
+} {
+  if (schedules.length === 0) {
+    return {
+      schedule_cron: null,
+      schedule_timezone: null,
+      schedule_enabled: false,
+      next_run_at: null,
+    };
+  }
+  const enabledEntries = schedules
+    .filter((entry) => entry.enabled && entry.next_run_at !== null)
+    .sort((a, b) => (a.next_run_at ?? '').localeCompare(b.next_run_at ?? ''));
+  const primary = enabledEntries[0] ?? schedules[0];
+  if (!primary) {
+    return {
+      schedule_cron: null,
+      schedule_timezone: null,
+      schedule_enabled: false,
+      next_run_at: null,
+    };
+  }
+  return {
+    schedule_cron: primary.cron,
+    schedule_timezone: primary.timezone ?? null,
+    schedule_enabled: enabledEntries.length > 0,
+    next_run_at: enabledEntries[0]?.next_run_at ?? null,
   };
 }
 
@@ -7580,13 +7671,26 @@ export const handlers: HttpHandler[] = [
       transform_params: p.transform_params ? { ...p.transform_params } : null,
     }));
   }),
-  route('get', '/transform-presets/usage', ({ caller }) => {
+  route('get', '/transform-presets/usage', ({ url, caller }) => {
     requirePermission(caller, 'catalog:read');
+    const rawIncludeOccurrences = url.searchParams.get('include_occurrences');
+    if (
+      rawIncludeOccurrences !== null &&
+      rawIncludeOccurrences !== 'true' &&
+      rawIncludeOccurrences !== 'false'
+    ) {
+      throw validation('include_occurrences must be a boolean');
+    }
+    const includeOccurrences = rawIncludeOccurrences !== 'false';
+    const filterPresetId = url.searchParams.get('preset_id')?.trim() || null;
+
     const normalizeKey = (value: string | null | undefined) => value?.trim() || null;
     const paramsEqual = (
       a: TransformParams | null | undefined,
       b: TransformParams | null | undefined,
-    ) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
+    ) =>
+      JSON.stringify(stripConsistentWithFromParams(a) ?? null) ===
+      JSON.stringify(stripConsistentWithFromParams(b) ?? null);
     const configMatches = (
       preset: {
         action: ColumnAction;
@@ -7619,7 +7723,11 @@ export const handlers: HttpHandler[] = [
         } => Boolean(entry),
       );
 
-    return state.transformPresets.map((preset): TransformPresetUsage => {
+    const targetPresets = filterPresetId
+      ? state.transformPresets.filter((preset) => preset.id === filterPresetId)
+      : state.transformPresets;
+
+    return targetPresets.map((preset): TransformPresetUsage => {
       const occurrences: TransformPresetOccurrence[] = [];
       for (const { policy, latest } of latestByPolicy) {
         for (const table of latest.definition.tables) {
@@ -7669,12 +7777,22 @@ export const handlers: HttpHandler[] = [
       const baseline_count = occurrences.filter((o) => !o.is_override).length;
       const override_count = occurrences.filter((o) => o.is_override).length;
       const affected_policy_count = new Set(occurrences.map((o) => o.policy_id)).size;
+      if (includeOccurrences) {
+        occurrences.sort((a, b) => {
+          const nameCmp = a.policy_name.toLowerCase().localeCompare(b.policy_name.toLowerCase());
+          if (nameCmp !== 0) return nameCmp;
+          if (a.schema !== b.schema) return a.schema.localeCompare(b.schema);
+          if (a.table !== b.table) return a.table.localeCompare(b.table);
+          if (a.column !== b.column) return a.column.localeCompare(b.column);
+          return Number(a.is_row_override) - Number(b.is_row_override);
+        });
+      }
       return {
         preset_id: preset.id,
         baseline_count,
         override_count,
         affected_policy_count,
-        occurrences,
+        occurrences: includeOccurrences ? occurrences : [],
       };
     });
   }),
@@ -7743,6 +7861,22 @@ export const handlers: HttpHandler[] = [
       }
       const description = item.description?.trim() ?? '';
       const keyName = item.key_name?.trim() || null;
+      if (
+        getConsistentWithFromParams(item.transform_params) !== null ||
+        item.transform_params?.consistent_with !== undefined
+      ) {
+        errorCount += 1;
+        results.push({
+          index,
+          original_name: rawName,
+          status: 'error',
+          final_name: null,
+          preset_id: null,
+          error:
+            'workspace transform presets cannot store table-scoped `consistent_with` column bindings',
+        });
+        continue;
+      }
       const paramProblem = validateTransformParams(
         item.action,
         null,
@@ -7870,6 +8004,12 @@ export const handlers: HttpHandler[] = [
     const paramsEqual = (
       a: TransformParams | null | undefined,
       b: TransformParams | null | undefined,
+    ) =>
+      JSON.stringify(stripConsistentWithFromParams(a) ?? null) ===
+      JSON.stringify(stripConsistentWithFromParams(b) ?? null);
+    const exactParamsEqual = (
+      a: TransformParams | null | undefined,
+      b: TransformParams | null | undefined,
     ) => JSON.stringify(a ?? null) === JSON.stringify(b ?? null);
     const configMatches = (
       cfg: {
@@ -7905,12 +8045,15 @@ export const handlers: HttpHandler[] = [
       for (const table of nextDef.tables) {
         for (const col of table.columns) {
           if (col.preset_id !== preset.id) continue;
-          const alreadyMatches = configMatches(
-            preset,
-            col.action,
-            col.key_name,
+          const nextParams = applyPresetTransformParams(
+            preset.action,
+            preset.transform_params,
             col.transform_params,
           );
+          const alreadyMatches =
+            col.action === preset.action &&
+            normalizeKey(col.key_name) === normalizeKey(preset.key_name) &&
+            exactParamsEqual(col.transform_params, nextParams);
           if (alreadyMatches) continue;
           const matchesPrev = prevConfigs.some((prev) =>
             configMatches(prev, col.action, col.key_name, col.transform_params),
@@ -7920,19 +8063,22 @@ export const handlers: HttpHandler[] = [
           }
           col.action = preset.action;
           col.key_name = preset.key_name ?? null;
-          col.transform_params = preset.transform_params ? { ...preset.transform_params } : null;
+          col.transform_params = nextParams;
           updatedCols += 1;
         }
         for (const row of table.rows ?? []) {
           for (const [colName, rawOv] of Object.entries(row.column_overrides ?? {})) {
             const ov = normalizeRowOverride(rawOv);
             if (ov.preset_id !== preset.id) continue;
-            const alreadyMatches = configMatches(
-              preset,
-              ov.action,
-              ov.key_name,
+            const nextParams = applyPresetTransformParams(
+              preset.action,
+              preset.transform_params,
               ov.transform_params,
             );
+            const alreadyMatches =
+              ov.action === preset.action &&
+              normalizeKey(ov.key_name) === normalizeKey(preset.key_name) &&
+              exactParamsEqual(ov.transform_params, nextParams);
             if (alreadyMatches) continue;
             const matchesPrev = prevConfigs.some((prev) =>
               configMatches(prev, ov.action, ov.key_name, ov.transform_params),
@@ -7945,7 +8091,7 @@ export const handlers: HttpHandler[] = [
               [colName]: {
                 action: preset.action,
                 key_name: preset.key_name ?? null,
-                transform_params: preset.transform_params ? { ...preset.transform_params } : null,
+                transform_params: nextParams,
                 preset_id: preset.id,
               },
             };
@@ -8059,6 +8205,14 @@ export const handlers: HttpHandler[] = [
         throw validation('transform preset description exceeds 512 characters');
       }
       const keyName = body.key_name?.trim() || null;
+      if (
+        getConsistentWithFromParams(body.transform_params) !== null ||
+        body.transform_params?.consistent_with !== undefined
+      ) {
+        throw validation(
+          'workspace transform presets cannot store table-scoped `consistent_with` column bindings',
+        );
+      }
       const paramProblem = validateTransformParams(
         body.action,
         null,
@@ -8135,8 +8289,16 @@ export const handlers: HttpHandler[] = [
         ? body.transform_params
           ? { ...body.transform_params }
           : null
-        : (existing.transform_params ?? null);
+        : stripConsistentWithFromParams(existing.transform_params);
 
+    if (
+      getConsistentWithFromParams(nextParams) !== null ||
+      nextParams?.consistent_with !== undefined
+    ) {
+      throw validation(
+        'workspace transform presets cannot store table-scoped `consistent_with` column bindings',
+      );
+    }
     const paramProblem = validateTransformParams(
       nextAction,
       null,
@@ -9512,42 +9674,98 @@ export const handlers: HttpHandler[] = [
         );
       }
 
-      let nextCron = source.schedule_cron;
-      let nextTimezone = source.schedule_timezone ?? null;
-      if (Object.hasOwn(body, 'schedule_timezone')) {
-        const rawTz = body.schedule_timezone;
-        if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
-          nextTimezone = null;
-        } else {
-          const trimmedTz = rawTz.trim();
-          if (!isValidTimeZone(trimmedTz)) {
-            throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
-          }
-          nextTimezone = trimmedTz;
-        }
-      }
-      if (Object.hasOwn(body, 'schedule_cron')) {
-        const raw = body.schedule_cron;
-        if (raw === null || raw === undefined || raw.trim() === '') {
-          nextCron = null;
-          nextTimezone = null;
-        } else {
-          const validated = validateCronExpression(raw, new Date(), nextTimezone);
-          if (!validated.valid) throw badRequest(validated.error);
-          nextCron = validated.normalized;
-        }
-      }
-
       const desiredEnabled = body.schedule_enabled ?? false;
-      if (desiredEnabled && !nextCron) {
-        throw badRequest('cannot enable schedule without a cron expression');
+      let clonedSchedules: PipelineScheduleEntry[];
+      if (Array.isArray(body.schedules)) {
+        if (body.schedules.length === 0 && desiredEnabled) {
+          throw badRequest('cannot enable schedule without a cron expression');
+        }
+        const anyInputEnabled = body.schedules.some((input) => Boolean(input.enabled));
+        clonedSchedules = resolveMockScheduleEntries(
+          body.schedules.map((input) => ({
+            ...input,
+            id: undefined,
+            enabled: desiredEnabled ? (anyInputEnabled ? Boolean(input.enabled) : true) : false,
+          })),
+          [],
+          true,
+        );
+      } else if (
+        !Object.hasOwn(body, 'schedule_cron') &&
+        !Object.hasOwn(body, 'schedule_timezone') &&
+        (source.schedules?.length ?? 0) > 0
+      ) {
+        clonedSchedules = (source.schedules ?? []).map((entry) => {
+          let entryNextRunAt: string | null = null;
+          if (desiredEnabled) {
+            const validated = validateCronExpression(
+              entry.cron,
+              new Date(),
+              entry.timezone ?? null,
+            );
+            if (!validated.valid) throw badRequest(validated.error);
+            entryNextRunAt = validated.nextRunIso;
+          }
+          return {
+            id: nextMockId(MOCK_ID_KIND.pipeline),
+            label: entry.label ?? null,
+            cron: entry.cron,
+            timezone: entry.timezone ?? null,
+            enabled: desiredEnabled,
+            next_run_at: entryNextRunAt,
+            last_scheduled_at: null,
+          };
+        });
+      } else {
+        let nextCron = source.schedule_cron;
+        let nextTimezone = source.schedule_timezone ?? null;
+        if (Object.hasOwn(body, 'schedule_timezone')) {
+          const rawTz = body.schedule_timezone;
+          if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
+            nextTimezone = null;
+          } else {
+            const trimmedTz = rawTz.trim();
+            if (!isValidTimeZone(trimmedTz)) {
+              throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+            }
+            nextTimezone = trimmedTz;
+          }
+        }
+        if (Object.hasOwn(body, 'schedule_cron')) {
+          const raw = body.schedule_cron;
+          if (raw === null || raw === undefined || raw.trim() === '') {
+            nextCron = null;
+            nextTimezone = null;
+          } else {
+            const validated = validateCronExpression(raw, new Date(), nextTimezone);
+            if (!validated.valid) throw badRequest(validated.error);
+            nextCron = validated.normalized;
+          }
+        }
+        if (desiredEnabled && !nextCron) {
+          throw badRequest('cannot enable schedule without a cron expression');
+        }
+        let nextRunAt: string | null = null;
+        if (desiredEnabled && nextCron) {
+          const validated = validateCronExpression(nextCron, new Date(), nextTimezone);
+          if (!validated.valid) throw badRequest(validated.error);
+          nextRunAt = validated.nextRunIso;
+        }
+        clonedSchedules = nextCron
+          ? [
+              {
+                id: nextMockId(MOCK_ID_KIND.pipeline),
+                label: null,
+                cron: nextCron,
+                timezone: nextTimezone,
+                enabled: desiredEnabled,
+                next_run_at: nextRunAt,
+                last_scheduled_at: null,
+              },
+            ]
+          : [];
       }
-      let nextRunAt: string | null = null;
-      if (desiredEnabled && nextCron) {
-        const validated = validateCronExpression(nextCron, new Date(), nextTimezone);
-        if (!validated.valid) throw badRequest(validated.error);
-        nextRunAt = validated.nextRunIso;
-      }
+      const projectedCloneSchedule = projectMockSchedules(clonedSchedules);
 
       const preRunFreshnessLimitSecs =
         body.pre_run_freshness_limit_secs ?? source.pre_run_freshness_limit_secs;
@@ -9604,24 +9822,12 @@ export const handlers: HttpHandler[] = [
         pending_freshness_discovery_job_id: null,
         pending_freshness_scheduled_for: null,
         pending_freshness_snapshot_at: null,
-        schedule_cron: nextCron,
-        schedule_timezone: nextCron ? nextTimezone : null,
-        schedule_enabled: desiredEnabled,
-        next_run_at: nextRunAt,
+        schedule_cron: projectedCloneSchedule.schedule_cron,
+        schedule_timezone: projectedCloneSchedule.schedule_timezone,
+        schedule_enabled: projectedCloneSchedule.schedule_enabled,
+        next_run_at: projectedCloneSchedule.next_run_at,
         last_scheduled_at: null,
-        schedules: nextCron
-          ? [
-              {
-                id: nextMockId(MOCK_ID_KIND.pipeline),
-                label: null,
-                cron: nextCron,
-                timezone: nextTimezone,
-                enabled: desiredEnabled,
-                next_run_at: nextRunAt,
-                last_scheduled_at: null,
-              },
-            ]
-          : [],
+        schedules: clonedSchedules,
         consecutive_failures: 0,
         first_failure_at: null,
         failure_warning_sent_at: null,
@@ -9878,54 +10084,124 @@ export const handlers: HttpHandler[] = [
     ) {
       throw validation('pre_run_freshness_limit_secs must be between 60 and 86400');
     }
+    let nextSchedules: PipelineScheduleEntry[] | null = null;
     let nextScheduleCron = existing.schedule_cron;
     let nextScheduleTimezone = existing.schedule_timezone ?? null;
     let nextScheduleEnabled = existing.schedule_enabled;
     let nextRunAt = existing.next_run_at;
-    let tzProvided = false;
-    if (Object.hasOwn(body, 'schedule_timezone')) {
-      tzProvided = true;
-      const rawTz = body.schedule_timezone;
-      if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
-        nextScheduleTimezone = null;
-      } else {
-        const trimmedTz = rawTz.trim();
-        if (!isValidTimeZone(trimmedTz)) {
-          throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+    const hasSchedulesArray = Array.isArray(body.schedules);
+    const hasScalarScheduleFields =
+      Object.hasOwn(body, 'schedule_cron') || Object.hasOwn(body, 'schedule_timezone');
+    if (hasSchedulesArray) {
+      nextSchedules = resolveMockScheduleEntries(body.schedules ?? [], existing.schedules ?? []);
+      const projected = projectMockSchedules(nextSchedules);
+      nextScheduleCron = projected.schedule_cron;
+      nextScheduleTimezone = projected.schedule_timezone;
+      nextScheduleEnabled = projected.schedule_enabled;
+      nextRunAt = projected.next_run_at;
+    } else if (hasScalarScheduleFields) {
+      let tzProvided = false;
+      if (Object.hasOwn(body, 'schedule_timezone')) {
+        tzProvided = true;
+        const rawTz = body.schedule_timezone;
+        if (rawTz === null || rawTz === undefined || rawTz.trim() === '') {
+          nextScheduleTimezone = null;
+        } else {
+          const trimmedTz = rawTz.trim();
+          if (!isValidTimeZone(trimmedTz)) {
+            throw badRequest(`invalid IANA timezone \`${trimmedTz}\``);
+          }
+          nextScheduleTimezone = trimmedTz;
         }
-        nextScheduleTimezone = trimmedTz;
       }
-    }
-    if (body.schedule_cron !== undefined) {
-      const trimmedCron = body.schedule_cron?.trim() ?? '';
-      if (!trimmedCron) {
-        nextScheduleCron = null;
-        nextScheduleTimezone = null;
-        nextScheduleEnabled = false;
-        nextRunAt = null;
-      } else {
-        const validated = validateCronExpression(trimmedCron, new Date(), nextScheduleTimezone);
-        if (!validated.valid) {
-          throw badRequest(validated.error);
+      if (body.schedule_cron !== undefined) {
+        const trimmedCron = body.schedule_cron?.trim() ?? '';
+        if (!trimmedCron) {
+          nextScheduleCron = null;
+          nextScheduleTimezone = null;
+          nextScheduleEnabled = false;
+          nextRunAt = null;
+        } else {
+          const validated = validateCronExpression(trimmedCron, new Date(), nextScheduleTimezone);
+          if (!validated.valid) {
+            throw badRequest(validated.error);
+          }
+          nextScheduleCron = validated.normalized;
+          nextScheduleEnabled = existing.schedule_cron === null ? true : existing.schedule_enabled;
+          nextRunAt = nextScheduleEnabled ? validated.nextRunIso : null;
         }
-        nextScheduleCron = validated.normalized;
-        nextScheduleEnabled = existing.schedule_cron === null ? true : existing.schedule_enabled;
-        nextRunAt = nextScheduleEnabled ? validated.nextRunIso : null;
+      } else if (tzProvided) {
+        if (!nextScheduleCron) {
+          nextScheduleTimezone = null;
+        } else if (nextScheduleEnabled) {
+          const validated = validateCronExpression(
+            nextScheduleCron,
+            new Date(),
+            nextScheduleTimezone,
+          );
+          if (!validated.valid) {
+            throw badRequest(validated.error);
+          }
+          nextRunAt = validated.nextRunIso;
+        }
       }
-    } else if (tzProvided) {
+
+      const existingEntries = existing.schedules ?? [];
+      let resolvedScalarSchedules: PipelineScheduleEntry[];
       if (!nextScheduleCron) {
-        nextScheduleTimezone = null;
-      } else if (nextScheduleEnabled) {
-        const validated = validateCronExpression(
-          nextScheduleCron,
-          new Date(),
-          nextScheduleTimezone,
-        );
-        if (!validated.valid) {
-          throw badRequest(validated.error);
+        resolvedScalarSchedules = [];
+      } else if (existingEntries.length > 1) {
+        const projected = projectMockSchedules(existingEntries);
+        const samePair =
+          nextScheduleCron === projected.schedule_cron &&
+          (nextScheduleTimezone ?? 'UTC') === (projected.schedule_timezone ?? 'UTC') &&
+          nextScheduleEnabled === projected.schedule_enabled;
+        if (samePair) {
+          resolvedScalarSchedules = existingEntries.map((entry) => ({ ...entry }));
+        } else {
+          const scalarCron = nextScheduleCron;
+          const updatedEntries = existingEntries.map((entry, idx) =>
+            idx === 0
+              ? {
+                  ...entry,
+                  cron: scalarCron,
+                  timezone: nextScheduleTimezone,
+                  enabled: nextScheduleEnabled,
+                  next_run_at: nextRunAt,
+                }
+              : { ...entry },
+          );
+          const seenPairs = new Set<string>();
+          for (const entry of updatedEntries) {
+            const pairKey = `${entry.cron}|${entry.timezone ?? 'UTC'}`;
+            if (seenPairs.has(pairKey)) {
+              throw validation(
+                `duplicate schedule configuration: \`${entry.cron}\` (${entry.timezone ?? 'UTC'}) already exists on this pipeline`,
+              );
+            }
+            seenPairs.add(pairKey);
+          }
+          resolvedScalarSchedules = updatedEntries;
         }
-        nextRunAt = validated.nextRunIso;
+      } else {
+        resolvedScalarSchedules = [
+          {
+            id: existingEntries[0]?.id ?? nextMockId(MOCK_ID_KIND.pipeline),
+            label: existingEntries[0]?.label ?? null,
+            cron: nextScheduleCron,
+            timezone: nextScheduleTimezone,
+            enabled: nextScheduleEnabled,
+            next_run_at: nextRunAt,
+            last_scheduled_at: existingEntries[0]?.last_scheduled_at ?? null,
+          },
+        ];
       }
+      nextSchedules = resolvedScalarSchedules;
+      const projected = projectMockSchedules(resolvedScalarSchedules);
+      nextScheduleCron = projected.schedule_cron;
+      nextScheduleTimezone = projected.schedule_timezone;
+      nextScheduleEnabled = projected.schedule_enabled;
+      nextRunAt = projected.next_run_at;
     }
 
     if (!state.connections.some((c) => c.id === nextConnectionId)) {
@@ -10023,20 +10299,8 @@ export const handlers: HttpHandler[] = [
     existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
     existing.next_run_at = nextRunAt;
-    if (Object.hasOwn(body, 'schedule_cron') || Object.hasOwn(body, 'schedule_timezone')) {
-      existing.schedules = nextScheduleCron
-        ? [
-            {
-              id: existing.schedules?.[0]?.id ?? nextMockId(MOCK_ID_KIND.pipeline),
-              label: existing.schedules?.[0]?.label ?? null,
-              cron: nextScheduleCron,
-              timezone: nextScheduleTimezone,
-              enabled: nextScheduleEnabled,
-              next_run_at: nextRunAt,
-              last_scheduled_at: existing.schedules?.[0]?.last_scheduled_at ?? null,
-            },
-          ]
-        : [];
+    if (nextSchedules !== null) {
+      existing.schedules = nextSchedules;
     }
     if (body.post_job_scripts !== undefined) {
       existing.post_job_scripts = normalizeMockPostJobScripts(body.post_job_scripts);
@@ -10168,7 +10432,7 @@ export const handlers: HttpHandler[] = [
         const trimmedLabel = input.label?.trim() ? input.label.trim() : null;
         const prev = input.id ? existingById.get(input.id) : undefined;
         resolved.push({
-          id: prev?.id ?? input.id ?? nextMockId(MOCK_ID_KIND.pipeline),
+          id: prev?.id ?? nextMockId(MOCK_ID_KIND.pipeline),
           label: trimmedLabel,
           cron: validated.normalized,
           timezone: entryTz,

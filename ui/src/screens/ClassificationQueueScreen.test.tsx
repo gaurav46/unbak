@@ -2547,4 +2547,629 @@ describe('ClassificationQueueScreen', () => {
     });
     expect(emptyBtn).toBeDisabled();
   });
+
+  it('auto-selects the new snapshot UUID on scan completion, clears queued notice, and resets queue selection', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000001';
+    const oldSnapId = '00000000-0000-4000-8004-000000000001';
+    const newSnapId = '00000000-0000-4000-8004-000000000099';
+    const jobId = '00000000-0000-4000-8013-000000000901';
+    let jobStatus: 'none' | 'pending' | 'completed' = 'none';
+
+    const oldSuggestions = makeSyntheticSuggestions(1).map((item) => ({
+      ...item,
+      id: 'sug-old-1',
+      snapshot_id: oldSnapId,
+      table_ref: 'dbo.LegacyPatients',
+      column_name: 'legacy_ssn',
+    }));
+    const newSuggestions = makeSyntheticSuggestions(1).map((item) => ({
+      ...item,
+      id: 'sug-new-1',
+      snapshot_id: newSnapId,
+      table_ref: 'dbo.Patients',
+      column_name: 'fresh_mrn',
+    }));
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => {
+        const list = [
+          {
+            id: oldSnapId,
+            connection_id: connId,
+            snapshot_key: 'snap-old',
+            database_name: 'EHR_Prod',
+            backup_lsn: '00000024:000001a8:0001',
+            content_hash: 'sha256:old',
+            discovered_at: '2026-12-25T09:00:00Z',
+          },
+        ];
+        if (jobStatus === 'completed') {
+          list.unshift({
+            id: newSnapId,
+            connection_id: connId,
+            snapshot_key: 'snap-new',
+            database_name: 'EHR_Prod',
+            backup_lsn: '00000024:000001a8:0002',
+            content_hash: 'sha256:new',
+            discovered_at: '2026-12-25T10:05:00Z',
+          });
+        }
+        return HttpResponse.json(list);
+      }),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, ({ params }) =>
+        HttpResponse.json(params.id === newSnapId ? newSuggestions : oldSuggestions),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) => {
+        if (jobStatus === 'none') return HttpResponse.json([]);
+        return HttpResponse.json([
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: jobStatus,
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: jobStatus === 'completed' ? 'worker-sync-1' : null,
+            lease_expires_at: null,
+            snapshot_id: jobStatus === 'completed' ? newSnapId : null,
+            tables_discovered: jobStatus === 'completed' ? 3 : 0,
+            suggestions_registered: jobStatus === 'completed' ? 1 : 0,
+            error_detail: null,
+            created_at: new Date().toISOString(),
+            started_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+            finished_at: jobStatus === 'completed' ? new Date().toISOString() : null,
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/connections/:id/discover`, ({ params }) => {
+        jobStatus = 'pending';
+        return HttpResponse.json(
+          {
+            id: jobId,
+            connection_id: String(params.id),
+            status: 'pending',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: new Date().toISOString(),
+            started_at: null,
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'classifications');
+
+    expect(await screen.findByText('dbo.LegacyPatients.legacy_ssn')).toBeInTheDocument();
+
+    // Select a suggestion so we can verify completion resets selection state.
+    await user.click(screen.getByRole('button', { name: /toggle select all \(0\)/i }));
+    expect(screen.getByRole('button', { name: /toggle select all \(1\)/i })).toBeInTheDocument();
+
+    const rescanBtn = screen.getByRole('button', { name: /re-scan sensitivity/i });
+    await user.click(rescanBtn);
+    expect(await screen.findByTestId('queue-rescan-status-region')).toHaveTextContent(
+      /sensitivity re-scan queued/i,
+    );
+    expect(await screen.findByTestId('queue-discovery-status-strip')).toHaveTextContent(
+      /discovery scan queued/i,
+    );
+
+    // Complete scan with a brand-new snapshot UUID.
+    jobStatus = 'completed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000901',
+          seq: 9901,
+          occurred_at: new Date().toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000006',
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          resource_kind: 'discovery_job',
+          resource_id: jobId,
+          parent_id: connId,
+          summary: 'Sensitivity re-scan completed',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    // Newly completed snapshot is auto-selected and its suggestions load.
+    expect(await screen.findByText('dbo.Patients.fresh_mrn')).toBeInTheDocument();
+    expect(screen.getByLabelText(/^snapshot$/i)).toHaveValue(newSnapId);
+    expect(screen.getByTestId('queue-rescan-status-region')).toHaveTextContent('');
+    expect(screen.getByRole('button', { name: /toggle select all \(0\)/i })).toBeInTheDocument();
+    expect(screen.getByTestId('queue-discovery-status-strip')).toHaveTextContent(
+      /last scan completed by worker-sync-1/i,
+    );
+  });
+
+  it('does not overwrite selection when switching connections before an earlier scan finishes', async () => {
+    const user = userEvent.setup();
+    const conn1Id = '00000000-0000-4000-8002-000000000001';
+    const conn2Id = '00000000-0000-4000-8002-000000000002';
+    const snap1Old = '00000000-0000-4000-8004-000000000001';
+    const snap1New = '00000000-0000-4000-8004-000000000091';
+    const snap2 = '00000000-0000-4000-8004-000000000002';
+    const job1Id = '00000000-0000-4000-8013-000000000902';
+    let job1Status: 'none' | 'pending' | 'completed' = 'none';
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: conn1Id,
+            name: 'prod-ehr-bak',
+            kind: 'mssql_bak',
+            is_sample: false,
+            latest_snapshot_id: snap1Old,
+            created_at: '2026-12-01T00:00:00Z',
+          },
+          {
+            id: conn2Id,
+            name: 'claims-pg',
+            kind: 'postgres',
+            is_sample: false,
+            latest_snapshot_id: snap2,
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/snapshots`, ({ params }) => {
+        if (params.id === conn2Id) {
+          return HttpResponse.json([
+            {
+              id: snap2,
+              connection_id: conn2Id,
+              snapshot_key: 'claims-snap-1',
+              database_name: 'ClaimsDB',
+              discovered_at: '2026-12-25T09:00:00Z',
+            },
+          ]);
+        }
+        return HttpResponse.json([
+          ...(job1Status === 'completed'
+            ? [
+                {
+                  id: snap1New,
+                  connection_id: conn1Id,
+                  snapshot_key: 'ehr-snap-new',
+                  database_name: 'EHR_Prod',
+                  discovered_at: '2026-12-25T10:10:00Z',
+                },
+              ]
+            : []),
+          {
+            id: snap1Old,
+            connection_id: conn1Id,
+            snapshot_key: 'ehr-snap-old',
+            database_name: 'EHR_Prod',
+            discovered_at: '2026-12-25T09:00:00Z',
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, ({ params }) =>
+        HttpResponse.json(
+          makeSyntheticSuggestions(1).map((item) => ({
+            ...item,
+            id: `sug-${String(params.id)}`,
+            snapshot_id: String(params.id),
+            table_ref: params.id === snap2 ? 'dbo.Claims' : 'dbo.Patients',
+            column_name: params.id === snap2 ? 'claim_code' : 'patient_ssn',
+          })),
+        ),
+      ),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) => {
+        if (params.id !== conn1Id || job1Status === 'none') return HttpResponse.json([]);
+        return HttpResponse.json([
+          {
+            id: job1Id,
+            connection_id: conn1Id,
+            status: job1Status,
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: job1Status === 'completed' ? 'worker-1' : null,
+            lease_expires_at: null,
+            snapshot_id: job1Status === 'completed' ? snap1New : null,
+            tables_discovered: job1Status === 'completed' ? 2 : 0,
+            suggestions_registered: job1Status === 'completed' ? 1 : 0,
+            error_detail: null,
+            created_at: new Date().toISOString(),
+            started_at: null,
+            finished_at: job1Status === 'completed' ? new Date().toISOString() : null,
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/connections/:id/discover`, ({ params }) => {
+        job1Status = 'pending';
+        return HttpResponse.json(
+          {
+            id: job1Id,
+            connection_id: String(params.id),
+            status: 'pending',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: new Date().toISOString(),
+            started_at: null,
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'classifications');
+    expect(await screen.findByText('dbo.Patients.patient_ssn')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /re-scan sensitivity/i }));
+    await waitFor(() => expect(job1Status).toBe('pending'));
+
+    // Switch to connection 2 mid-scan.
+    await user.selectOptions(screen.getByLabelText(/^connection$/i), conn2Id);
+    expect(await screen.findByText('dbo.Claims.claim_code')).toBeInTheDocument();
+
+    // Complete connection 1's scan while viewing connection 2.
+    job1Status = 'completed';
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000902',
+          seq: 9902,
+          occurred_at: new Date().toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000006',
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          resource_kind: 'discovery_job',
+          resource_id: job1Id,
+          parent_id: conn1Id,
+          summary: 'Sensitivity re-scan completed',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    // Connection 2 and its snapshot remain selected.
+    await waitFor(() => {
+      expect(screen.getByLabelText(/^connection$/i)).toHaveValue(conn2Id);
+      expect(screen.getByLabelText(/^snapshot$/i)).toHaveValue(snap2);
+    });
+    expect(screen.getByText('dbo.Claims.claim_code')).toBeInTheDocument();
+  });
+
+  it('shows failed, stalled, leased, and cancelled discovery status strips with Retry Scan and Cancel Scan', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000001';
+    const job1Id = '00000000-0000-4000-8013-000000000910';
+    const job2Id = '00000000-0000-4000-8013-000000000911';
+    let currentJob: {
+      id: string;
+      status: 'failed' | 'leased' | 'cancelled' | 'pending';
+      lease_owner: string | null;
+      error_detail: string | null;
+      created_at: string;
+    } = {
+      id: job1Id,
+      status: 'failed',
+      lease_owner: 'worker-1',
+      error_detail: 'Worker lost connection to prod-ehr-bak while sampling dbo.Patients.',
+      created_at: '2026-12-25T10:00:00Z',
+    };
+    let discoverCalls = 0;
+    let cancelCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
+        HttpResponse.json([
+          {
+            id: currentJob.id,
+            connection_id: String(params.id),
+            status: currentJob.status,
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: currentJob.lease_owner,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: currentJob.error_detail,
+            created_at: currentJob.created_at,
+            started_at: currentJob.status === 'leased' ? new Date().toISOString() : null,
+            finished_at:
+              currentJob.status === 'failed' || currentJob.status === 'cancelled'
+                ? new Date().toISOString()
+                : null,
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/connections/:id/discover`, ({ params }) => {
+        discoverCalls += 1;
+        currentJob = {
+          id: job2Id,
+          status: 'leased',
+          lease_owner: 'worker-east-2',
+          error_detail: null,
+          created_at: new Date().toISOString(),
+        };
+        return HttpResponse.json(
+          {
+            id: job2Id,
+            connection_id: String(params.id),
+            status: 'leased',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: 'worker-east-2',
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: currentJob.created_at,
+            started_at: currentJob.created_at,
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+      http.post(`${API_BASE}/connections/:id/discovery-jobs/:jobId/cancel`, ({ params }) => {
+        cancelCalls += 1;
+        currentJob = {
+          id: String(params.jobId),
+          status: 'cancelled',
+          lease_owner: null,
+          error_detail: null,
+          created_at: currentJob.created_at,
+        };
+        return HttpResponse.json({
+          id: String(params.jobId),
+          connection_id: connId,
+          status: 'cancelled',
+          trigger_source: 'manual',
+          requested_by: '00000000-0000-4000-8001-000000000006',
+          lease_owner: null,
+          lease_expires_at: null,
+          snapshot_id: null,
+          tables_discovered: 0,
+          suggestions_registered: 0,
+          error_detail: null,
+          created_at: currentJob.created_at,
+          started_at: null,
+          finished_at: new Date().toISOString(),
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'classifications');
+
+    // 1. Failed status strip with error_detail and Retry Scan.
+    const strip = await screen.findByTestId('queue-discovery-status-strip');
+    expect(strip).toHaveTextContent(/discovery scan failed:/i);
+    expect(strip).toHaveTextContent(
+      /worker lost connection to prod-ehr-bak while sampling dbo\.patients\./i,
+    );
+    const retryBtn = within(strip).getByRole('button', { name: /retry scan/i });
+    await user.click(retryBtn);
+
+    await waitFor(() => expect(discoverCalls).toBe(1));
+
+    // 2. Active leased status strip with worker lease owner and Cancel Scan.
+    await waitFor(() => {
+      expect(screen.getByTestId('queue-discovery-status-strip')).toHaveTextContent(
+        /scanning source via worker-east-2/i,
+      );
+    });
+    const cancelBtn = within(screen.getByTestId('queue-discovery-status-strip')).getByRole(
+      'button',
+      { name: /cancel scan/i },
+    );
+    await user.click(cancelBtn);
+    await waitFor(() => expect(cancelCalls).toBe(1));
+
+    // 3. Cancelled status strip with Scan Again.
+    await waitFor(() => {
+      expect(screen.getByTestId('queue-discovery-status-strip')).toHaveTextContent(
+        /discovery scan cancelled\./i,
+      );
+    });
+    expect(
+      within(screen.getByTestId('queue-discovery-status-strip')).getByRole('button', {
+        name: /scan again/i,
+      }),
+    ).toBeEnabled();
+
+    // 4. Stalled pending job (> 15s old) shows amber unbak-worker timeout warning with Cancel Scan.
+    currentJob = {
+      id: '00000000-0000-4000-8013-000000000912',
+      status: 'pending',
+      lease_owner: null,
+      error_detail: null,
+      created_at: new Date(Date.now() - 25_000).toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000912',
+          seq: 9912,
+          occurred_at: new Date().toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000006',
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          resource_kind: 'discovery_job',
+          resource_id: currentJob.id,
+          parent_id: connId,
+          summary: 'Discovery scan queued',
+          affected_user_ids: null,
+          severity: 'info',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('queue-discovery-status-strip')).toHaveTextContent(
+        /no active unbak-worker has picked up this scan yet/i,
+      );
+    });
+    expect(
+      within(screen.getByTestId('queue-discovery-status-strip')).getByRole('button', {
+        name: /cancel scan/i,
+      }),
+    ).toBeEnabled();
+  });
+
+  it('surfaces discoveryJobsQuery errors in an inline alert with Retry recovery', async () => {
+    const user = userEvent.setup();
+    let shouldFail = true;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => {
+        if (shouldFail) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'discovery job queue unreachable' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'classifications');
+
+    const errorAlert = await screen.findByTestId('queue-discovery-error-alert');
+    expect(errorAlert).toHaveAttribute('role', 'alert');
+    expect(errorAlert).toHaveTextContent(/unable to check discovery scan status:/i);
+    expect(errorAlert).toHaveTextContent(/discovery job queue unreachable/i);
+
+    shouldFail = false;
+    await user.click(within(errorAlert).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('queue-discovery-error-alert')).not.toBeInTheDocument();
+    });
+  });
+
+  it('shows Custom Rules re-scan confirmations alongside an active pack toggle error', async () => {
+    const user = userEvent.setup();
+    let discoverCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => HttpResponse.json([])),
+      http.patch(`${API_BASE}/classification-rules/:id`, async ({ params, request }) => {
+        const body = (await request.json()) as { name?: string };
+        if (!body.name) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'rule store temporarily locked' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json({
+          id: String(params.id),
+          name: 'regional-billing-codes',
+          description: 'Updated billing codes',
+          built_in: false,
+          enabled: true,
+          version: 2,
+          rules: [
+            {
+              name: 'billing_code',
+              column_name_pattern: 'billing_code',
+              label: 'pii',
+              confidence: 0.9,
+              rationale: 'Billing code identifier',
+            },
+          ],
+          created_at: '2026-12-01T00:00:00Z',
+          updated_at: '2026-12-25T10:00:00Z',
+        });
+      }),
+      http.post(`${API_BASE}/connections/:id/discover`, ({ params }) => {
+        discoverCalls += 1;
+        return HttpResponse.json(
+          {
+            id: `00000000-0000-4000-8013-99000000000${discoverCalls}`,
+            connection_id: String(params.id),
+            status: 'completed',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000006',
+            lease_owner: 'worker-local-1',
+            lease_expires_at: null,
+            snapshot_id: '00000000-0000-4000-8004-000000000001',
+            tables_discovered: 4,
+            suggestions_registered: 5,
+            error_detail: null,
+            created_at: new Date().toISOString(),
+            started_at: new Date().toISOString(),
+            finished_at: new Date().toISOString(),
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'classifications');
+
+    await user.click(await screen.findByRole('tab', { name: /custom rules/i }));
+    await screen.findByRole('heading', { name: /custom sensitivity rule packs/i });
+
+    // Trigger a pack toggle error on clinical-custom-ids.
+    const clinicalSwitch = await screen.findByRole('switch', {
+      name: /enable clinical-custom-ids/i,
+    });
+    await user.click(clinicalSwitch);
+
+    const packErrorBanner = await screen.findByTestId('rule-packs-error-region');
+    expect(packErrorBanner).toHaveTextContent(
+      /failed to update clinical-custom-ids: rule store temporarily locked/i,
+    );
+
+    // 1. Trigger header Re-scan Sensitivity while pack toggle error is still active.
+    const headerRescanBtn = screen.getByRole('button', { name: /re-scan sensitivity/i });
+    await waitFor(() => expect(headerRescanBtn).toBeEnabled());
+    await user.click(headerRescanBtn);
+
+    await waitFor(() => expect(discoverCalls).toBe(1));
+    expect(screen.getByTestId('rule-packs-status-region')).toHaveTextContent(
+      /sensitivity re-scan queued/i,
+    );
+    expect(screen.getByTestId('rule-packs-error-region')).toHaveTextContent(
+      /failed to update clinical-custom-ids: rule store temporarily locked/i,
+    );
+
+    // 2. Edit regional-billing-codes with Save & Re-scan while pack toggle error persists.
+    await user.click(screen.getByRole('button', { name: /edit regional-billing-codes/i }));
+    const editDrawer = await screen.findByRole('dialog', { name: /edit rule pack/i });
+    await user.click(await within(editDrawer).findByRole('button', { name: /save & re-scan/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /edit rule pack/i })).not.toBeInTheDocument();
+    });
+    await waitFor(() => expect(discoverCalls).toBe(2));
+    await waitFor(() => {
+      expect(screen.getByTestId('rule-packs-status-region')).toHaveTextContent(
+        /saved custom rule pack regional-billing-codes and queued sensitivity re-scan/i,
+      );
+    });
+    expect(screen.getByTestId('rule-packs-error-region')).toHaveTextContent(
+      /failed to update clinical-custom-ids: rule store temporarily locked/i,
+    );
+  });
 });

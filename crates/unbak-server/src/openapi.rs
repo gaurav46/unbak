@@ -911,7 +911,22 @@ fn build_paths() -> Value {
                 "policies",
                 "Compute baseline and override occurrence counts per preset across active policies (catalog:read)",
                 true,
-                json!([]),
+                json!([
+                    {
+                        "name": "include_occurrences",
+                        "in": "query",
+                        "required": false,
+                        "description": "Whether to include detailed TransformPresetOccurrence entries for each preset (default true). Pass false to return summary counts with empty occurrences arrays.",
+                        "schema": { "type": "boolean", "default": true }
+                    },
+                    {
+                        "name": "preset_id",
+                        "in": "query",
+                        "required": false,
+                        "description": "Optional transform preset UUID filter to return usage for a single preset.",
+                        "schema": { "type": "string", "format": "uuid" }
+                    }
+                ]),
                 None,
                 "200",
                 json!({ "type": "array", "items": ref_schema("TransformPresetUsage") })
@@ -5697,11 +5712,23 @@ fn build_schemas() -> Value {
             "properties": pipeline_mutation_properties()
         }),
     );
+    let mut update_pipeline_props = match pipeline_mutation_properties() {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    update_pipeline_props.insert(
+        "schedules".to_owned(),
+        json!({
+            "type": "array",
+            "items": ref_schema("PipelineScheduleEntryInput"),
+            "maxItems": 10
+        }),
+    );
     add(
         "UpdatePipelineRequest",
         json!({
             "type": "object",
-            "properties": pipeline_mutation_properties()
+            "properties": Value::Object(update_pipeline_props)
         }),
     );
     add(
@@ -5936,6 +5963,14 @@ fn build_schemas() -> Value {
     let mut clone_pipeline_props = serde_json::Map::new();
     insert_pipeline_core_properties(&mut clone_pipeline_props);
     clone_pipeline_props.insert("schedule_enabled".to_owned(), json!({ "type": "boolean" }));
+    clone_pipeline_props.insert(
+        "schedules".to_owned(),
+        json!({
+            "type": "array",
+            "items": ref_schema("PipelineScheduleEntryInput"),
+            "maxItems": 10
+        }),
+    );
     clone_pipeline_props.insert(
         "tag_ids".to_owned(),
         json!({

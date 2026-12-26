@@ -1124,6 +1124,13 @@
               "null"
             ]
           },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineScheduleEntryInput"
+            },
+            "maxItems": 10,
+            "type": "array"
+          },
           "sink_id": {
             "format": "uuid",
             "type": "string"
@@ -10355,6 +10362,13 @@
               "string",
               "null"
             ]
+          },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineScheduleEntryInput"
+            },
+            "maxItems": 10,
+            "type": "array"
           },
           "sink_id": {
             "format": "uuid",
@@ -24300,6 +24314,28 @@
     "/api/transform-presets/usage": {
       "get": {
         "operationId": "listTransformPresetUsage",
+        "parameters": [
+          {
+            "description": "Whether to include detailed TransformPresetOccurrence entries for each preset (default true). Pass false to return summary counts with empty occurrences arrays.",
+            "in": "query",
+            "name": "include_occurrences",
+            "required": false,
+            "schema": {
+              "default": true,
+              "type": "boolean"
+            }
+          },
+          {
+            "description": "Optional transform preset UUID filter to return usage for a single preset.",
+            "in": "query",
+            "name": "preset_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "content": {

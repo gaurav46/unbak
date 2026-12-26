@@ -3237,12 +3237,27 @@ async fn delete_transform_preset(
     Ok(Json(deleted))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct TransformPresetUsageQuery {
+    include_occurrences: Option<bool>,
+    preset_id: Option<Uuid>,
+}
+
 async fn list_transform_preset_usage(
     user: AuthUser,
     State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<TransformPresetUsageQuery>,
 ) -> Result<Json<Vec<TransformPresetUsage>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_transform_preset_usage().await?))
+    Ok(Json(
+        state
+            .store
+            .list_transform_preset_usage(crate::store::TransformPresetUsageParams {
+                include_occurrences: query.include_occurrences,
+                preset_id: query.preset_id,
+            })
+            .await?,
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -148,8 +148,9 @@ use crate::store::{
     MetadataStore, NewUser, NotificationRoutingSnapshot, NotificationRoutingSubscription,
     PasswordChangeRevocations, PipelineListParams, PipelineTimelineParams, RunListParams,
     RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SecretTargetBinding,
-    SessionClientMetadata, WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS,
-    WORKER_STALE_THRESHOLD_SECS, allowed_credential_secret_purposes_for_target,
+    SessionClientMetadata, TransformPresetUsageParams, WORKER_EVICTION_TTL_SECS,
+    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
+    allowed_credential_secret_purposes_for_target, apply_preset_params_preserving_consistent_with,
     builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
     connector_supports_ssh_tunnel, extract_secret_target_binding, extract_tls_client_secret_id,
     forbidden_actions_for_column, format_schema_drift_warning, has_full_admin_permissions,
@@ -160,10 +161,10 @@ use crate::store::{
     is_selectable_connector_secret_purpose, is_server_generated_secret_purpose,
     parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
     render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
-    sanitize_text_bounded_bytes, summarize_user_agent, target_endpoint_changed,
-    transform_preset_config_matches, validate_api_token_request, validate_api_token_scopes,
-    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
-    validate_email_address, validate_notification_channel_name,
+    sanitize_text_bounded_bytes, strip_consistent_with_from_params, summarize_user_agent,
+    target_endpoint_changed, transform_preset_config_matches, validate_api_token_request,
+    validate_api_token_scopes, validate_connection_config, validate_custom_rule_pack,
+    validate_custom_transform_preset, validate_email_address, validate_notification_channel_name,
     validate_notification_custom_headers, validate_notification_email_recipients,
     validate_notification_environments, validate_notification_events,
     validate_notification_payload_properties, validate_notification_pipeline_ids,
@@ -781,6 +782,33 @@ fn distinct_policy_definition_key_names(definition: &PolicyDefinition) -> HashSe
         .flat_map(|t| t.columns.iter())
         .filter_map(|c| c.key_name.as_deref())
         .collect()
+}
+
+fn distinct_policy_definition_preset_ids(definition: &PolicyDefinition) -> Vec<Uuid> {
+    let mut seen = HashSet::new();
+    for table in &definition.tables {
+        for col in &table.columns {
+            if let Some(preset_id) = col.preset_id {
+                seen.insert(preset_id);
+            }
+        }
+        for row_rule in &table.rows {
+            for override_val in row_rule.column_overrides.values() {
+                if let RowColumnOverride::Detailed(spec) = override_val
+                    && let Some(preset_id) = spec.preset_id
+                {
+                    seen.insert(preset_id);
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
 }
 
 fn policy_versions_referencing_key_name(guard: &StoreInner, key_name: &str) -> Vec<SecretUsageRef> {
@@ -2916,6 +2944,8 @@ struct StoreInner {
     policy_version_key_by_id: HashMap<Uuid, (Uuid, u32)>,
     policy_version_targets: HashMap<Uuid, PolicyTargetIndex>,
     policies_by_key_name: HashMap<String, BTreeMap<Uuid, usize>>,
+    active_policies_by_preset: HashMap<Uuid, BTreeSet<Uuid>>,
+    indexed_presets_by_policy: HashMap<Uuid, Vec<Uuid>>,
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
     pipelines: BTreeMap<Uuid, Pipeline>,
     pipeline_tags: BTreeMap<Uuid, PipelineTag>,
@@ -3275,6 +3305,8 @@ impl StoreInner {
             policy_version_key_by_id: HashMap::new(),
             policy_version_targets: HashMap::new(),
             policies_by_key_name: HashMap::new(),
+            active_policies_by_preset: HashMap::new(),
+            indexed_presets_by_policy: HashMap::new(),
             approvals: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             pipeline_tags: BTreeMap::new(),
@@ -4228,6 +4260,53 @@ impl StoreInner {
         self.secrets.get(id)
     }
 
+    fn sync_policy_preset_index(&mut self, policy_id: Uuid) {
+        if let Some(previous_presets) = self.indexed_presets_by_policy.remove(&policy_id) {
+            for preset_id in previous_presets {
+                if let Some(policies) = self.active_policies_by_preset.get_mut(&preset_id) {
+                    policies.remove(&policy_id);
+                    if policies.is_empty() {
+                        self.active_policies_by_preset.remove(&preset_id);
+                    }
+                }
+            }
+        }
+
+        let Some(policy) = self.policies.get(&policy_id) else {
+            return;
+        };
+        if policy.archived_at.is_some() || policy.latest_version == 0 {
+            return;
+        }
+        let Some(pv) = self
+            .policy_versions
+            .get(&(policy_id, policy.latest_version))
+        else {
+            return;
+        };
+        let preset_ids = distinct_policy_definition_preset_ids(&pv.definition);
+        if preset_ids.is_empty() {
+            return;
+        }
+        for &preset_id in &preset_ids {
+            self.active_policies_by_preset
+                .entry(preset_id)
+                .or_default()
+                .insert(policy_id);
+        }
+        self.indexed_presets_by_policy.insert(policy_id, preset_ids);
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn rebuild_transform_preset_usage_index(&mut self) {
+        self.active_policies_by_preset.clear();
+        self.indexed_presets_by_policy.clear();
+        let policy_ids: Vec<Uuid> = self.policies.keys().copied().collect();
+        for policy_id in policy_ids {
+            self.sync_policy_preset_index(policy_id);
+        }
+    }
+
     fn insert_policy_version(&mut self, pv: PolicyVersion) {
         let target_index = PolicyTargetIndex::from_definition(&pv.definition);
         self.insert_policy_version_with_target_index(pv, target_index);
@@ -4249,6 +4328,7 @@ impl StoreInner {
         }
         self.policy_version_key_by_id.insert(pv_id, key);
         self.policy_version_targets.insert(pv_id, target_index);
+        self.sync_policy_preset_index(policy_id);
     }
 
     fn remove_policy_version(&mut self, key: (Uuid, u32)) -> Option<PolicyVersion> {
@@ -4256,6 +4336,7 @@ impl StoreInner {
         self.policy_version_key_by_id.remove(&prev.id);
         self.policy_version_targets.remove(&prev.id);
         self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
+        self.sync_policy_preset_index(prev.policy_id);
         Some(prev)
     }
 
@@ -9049,14 +9130,25 @@ fn rewrite_definition_for_preset_propagation(
             if col.preset_id != Some(preset.id) {
                 continue;
             }
-            let already_matches = transform_preset_config_matches(
-                col.action,
-                col.key_name.as_deref(),
-                col.transform_params.as_ref(),
+            let next_params = apply_preset_params_preserving_consistent_with(
                 preset.action,
-                preset.key_name.as_deref(),
                 preset.transform_params.as_ref(),
+                col.transform_params.as_ref(),
             );
+            let normalized_col_key = col
+                .key_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let normalized_preset_key = preset
+                .key_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let normalized_col_params = col.transform_params.as_ref().filter(|p| !p.is_empty());
+            let already_matches = col.action == preset.action
+                && normalized_col_key == normalized_preset_key
+                && normalized_col_params == next_params.as_ref();
             if already_matches {
                 continue;
             }
@@ -9069,7 +9161,7 @@ fn rewrite_definition_for_preset_propagation(
             {
                 col.action = preset.action;
                 col.key_name.clone_from(&preset.key_name);
-                col.transform_params.clone_from(&preset.transform_params);
+                col.transform_params = next_params;
                 updated_columns += 1;
             }
         }
@@ -9081,14 +9173,26 @@ fn rewrite_definition_for_preset_propagation(
                 if spec.preset_id != Some(preset.id) {
                     continue;
                 }
-                let already_matches = transform_preset_config_matches(
-                    spec.action,
-                    spec.key_name.as_deref(),
-                    spec.transform_params.as_ref(),
+                let next_params = apply_preset_params_preserving_consistent_with(
                     preset.action,
-                    preset.key_name.as_deref(),
                     preset.transform_params.as_ref(),
+                    spec.transform_params.as_ref(),
                 );
+                let normalized_spec_key = spec
+                    .key_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let normalized_preset_key = preset
+                    .key_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let normalized_spec_params =
+                    spec.transform_params.as_ref().filter(|p| !p.is_empty());
+                let already_matches = spec.action == preset.action
+                    && normalized_spec_key == normalized_preset_key
+                    && normalized_spec_params == next_params.as_ref();
                 if already_matches {
                     continue;
                 }
@@ -9101,7 +9205,7 @@ fn rewrite_definition_for_preset_propagation(
                 {
                     spec.action = preset.action;
                     spec.key_name.clone_from(&preset.key_name);
-                    spec.transform_params.clone_from(&preset.transform_params);
+                    spec.transform_params = next_params;
                     updated_columns += 1;
                 }
             }
@@ -9350,6 +9454,7 @@ fn commit_precomputed_preset_propagation(
                 policy.latest_version = prepared.next_version;
                 policy.latest_version_state = Some(PolicyVersionState::Draft);
             }
+            guard.sync_policy_preset_index(prepared.policy_id);
             drafts_created += 1;
             PropagatePolicyDraftOutcome::CreatedDraft
         };
@@ -11172,6 +11277,7 @@ impl MetadataStore for InMemoryStore {
                         }
                     }
                     guard.policies.remove(&policy_id);
+                    guard.sync_policy_preset_index(policy_id);
                 }
             }
 
@@ -14058,7 +14164,7 @@ impl MetadataStore for InMemoryStore {
             let next_params = match req.transform_params {
                 Some(p) if p.is_empty() => None,
                 Some(p) => Some(p),
-                None => existing.transform_params,
+                None => strip_consistent_with_from_params(existing.transform_params.as_ref()),
             };
 
             validate_custom_transform_preset(
@@ -14172,139 +14278,164 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
-    async fn list_transform_preset_usage(&self) -> Result<Vec<TransformPresetUsage>> {
-        let guard = self.read()?;
-        let mut presets = builtin_transform_presets();
-        let mut custom: Vec<TransformPresetRecord> =
-            guard.custom_transform_presets.values().cloned().collect();
-        custom.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        presets.extend(custom);
-
-        let presets_by_id: BTreeMap<Uuid, &TransformPresetRecord> =
-            presets.iter().map(|p| (p.id, p)).collect();
-        let mut occurrences_by_preset: BTreeMap<Uuid, Vec<TransformPresetOccurrence>> =
-            presets.iter().map(|p| (p.id, Vec::new())).collect();
-
-        for policy in guard.policies.values() {
-            if policy.archived_at.is_some() || policy.latest_version == 0 {
-                continue;
-            }
-            let Some(pv) = guard
-                .policy_versions
-                .get(&(policy.id, policy.latest_version))
-            else {
-                continue;
-            };
-            for table in &pv.definition.tables {
-                for col in &table.columns {
-                    let Some(preset_id) = col.preset_id else {
-                        continue;
-                    };
-                    let Some(preset) = presets_by_id.get(&preset_id) else {
-                        continue;
-                    };
-                    let is_baseline = transform_preset_config_matches(
-                        col.action,
-                        col.key_name.as_deref(),
-                        col.transform_params.as_ref(),
-                        preset.action,
-                        preset.key_name.as_deref(),
-                        preset.transform_params.as_ref(),
-                    );
-                    if let Some(list) = occurrences_by_preset.get_mut(&preset_id) {
-                        list.push(TransformPresetOccurrence {
-                            policy_id: policy.id,
-                            policy_name: policy.name.clone(),
-                            policy_version: pv.version,
-                            policy_version_state: pv.state,
-                            schema: table.schema_name.clone(),
-                            table: table.table_name.clone(),
-                            column: col.column.clone(),
-                            is_row_override: false,
-                            row_rule_when: None,
-                            is_override: !is_baseline,
-                            action: col.action,
-                            key_name: col.key_name.clone(),
-                            transform_params: col.transform_params.clone(),
-                        });
-                    }
+    async fn list_transform_preset_usage(
+        &self,
+        params: TransformPresetUsageParams,
+    ) -> Result<Vec<TransformPresetUsage>> {
+        let include_occurrences = params.include_occurrences.unwrap_or(true);
+        let mut results = {
+            let guard = self.read()?;
+            let presets: Vec<TransformPresetRecord> = if let Some(target_id) = params.preset_id {
+                if let Some(builtin) = builtin_transform_presets()
+                    .into_iter()
+                    .find(|p| p.id == target_id)
+                {
+                    vec![builtin]
+                } else if let Some(custom) = guard.custom_transform_presets.get(&target_id) {
+                    vec![custom.clone()]
+                } else {
+                    return Ok(Vec::new());
                 }
-                for row_rule in &table.rows {
-                    for (col_name, override_val) in &row_rule.column_overrides {
-                        let RowColumnOverride::Detailed(spec) = override_val else {
+            } else {
+                let mut presets = builtin_transform_presets();
+                let mut custom: Vec<TransformPresetRecord> =
+                    guard.custom_transform_presets.values().cloned().collect();
+                custom.sort_by(|a, b| {
+                    cmp_ascii_case_insensitive(&a.name, &b.name).then_with(|| a.id.cmp(&b.id))
+                });
+                presets.extend(custom);
+                presets
+            };
+
+            let mut results = Vec::with_capacity(presets.len());
+            for preset in &presets {
+                let mut baseline_count = 0usize;
+                let mut override_count = 0usize;
+                let mut affected_policy_count = 0usize;
+                let mut occurrences = Vec::new();
+
+                if let Some(policy_ids) = guard.active_policies_by_preset.get(&preset.id) {
+                    for &policy_id in policy_ids {
+                        let Some(policy) = guard.policies.get(&policy_id) else {
                             continue;
                         };
-                        let Some(preset_id) = spec.preset_id else {
+                        if policy.archived_at.is_some() || policy.latest_version == 0 {
+                            continue;
+                        }
+                        let Some(pv) = guard
+                            .policy_versions
+                            .get(&(policy.id, policy.latest_version))
+                        else {
                             continue;
                         };
-                        let Some(preset) = presets_by_id.get(&preset_id) else {
-                            continue;
-                        };
-                        let is_baseline = transform_preset_config_matches(
-                            spec.action,
-                            spec.key_name.as_deref(),
-                            spec.transform_params.as_ref(),
-                            preset.action,
-                            preset.key_name.as_deref(),
-                            preset.transform_params.as_ref(),
-                        );
-                        if let Some(list) = occurrences_by_preset.get_mut(&preset_id) {
-                            list.push(TransformPresetOccurrence {
-                                policy_id: policy.id,
-                                policy_name: policy.name.clone(),
-                                policy_version: pv.version,
-                                policy_version_state: pv.state,
-                                schema: table.schema_name.clone(),
-                                table: table.table_name.clone(),
-                                column: col_name.clone(),
-                                is_row_override: true,
-                                row_rule_when: row_rule.when.clone(),
-                                is_override: !is_baseline,
-                                action: spec.action,
-                                key_name: spec.key_name.clone(),
-                                transform_params: spec.transform_params.clone(),
-                            });
+
+                        let mut policy_matched = false;
+                        for table in &pv.definition.tables {
+                            for col in &table.columns {
+                                if col.preset_id != Some(preset.id) {
+                                    continue;
+                                }
+                                policy_matched = true;
+                                let is_baseline = transform_preset_config_matches(
+                                    col.action,
+                                    col.key_name.as_deref(),
+                                    col.transform_params.as_ref(),
+                                    preset.action,
+                                    preset.key_name.as_deref(),
+                                    preset.transform_params.as_ref(),
+                                );
+                                if is_baseline {
+                                    baseline_count += 1;
+                                } else {
+                                    override_count += 1;
+                                }
+                                if include_occurrences {
+                                    occurrences.push(TransformPresetOccurrence {
+                                        policy_id: policy.id,
+                                        policy_name: policy.name.clone(),
+                                        policy_version: pv.version,
+                                        policy_version_state: pv.state,
+                                        schema: table.schema_name.clone(),
+                                        table: table.table_name.clone(),
+                                        column: col.column.clone(),
+                                        is_row_override: false,
+                                        row_rule_when: None,
+                                        is_override: !is_baseline,
+                                        action: col.action,
+                                        key_name: col.key_name.clone(),
+                                        transform_params: col.transform_params.clone(),
+                                    });
+                                }
+                            }
+                            for row_rule in &table.rows {
+                                for (col_name, override_val) in &row_rule.column_overrides {
+                                    let RowColumnOverride::Detailed(spec) = override_val else {
+                                        continue;
+                                    };
+                                    if spec.preset_id != Some(preset.id) {
+                                        continue;
+                                    }
+                                    policy_matched = true;
+                                    let is_baseline = transform_preset_config_matches(
+                                        spec.action,
+                                        spec.key_name.as_deref(),
+                                        spec.transform_params.as_ref(),
+                                        preset.action,
+                                        preset.key_name.as_deref(),
+                                        preset.transform_params.as_ref(),
+                                    );
+                                    if is_baseline {
+                                        baseline_count += 1;
+                                    } else {
+                                        override_count += 1;
+                                    }
+                                    if include_occurrences {
+                                        occurrences.push(TransformPresetOccurrence {
+                                            policy_id: policy.id,
+                                            policy_name: policy.name.clone(),
+                                            policy_version: pv.version,
+                                            policy_version_state: pv.state,
+                                            schema: table.schema_name.clone(),
+                                            table: table.table_name.clone(),
+                                            column: col_name.clone(),
+                                            is_row_override: true,
+                                            row_rule_when: row_rule.when.clone(),
+                                            is_override: !is_baseline,
+                                            action: spec.action,
+                                            key_name: spec.key_name.clone(),
+                                            transform_params: spec.transform_params.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if policy_matched {
+                            affected_policy_count += 1;
                         }
                     }
                 }
-            }
-        }
 
-        let mut results = Vec::with_capacity(presets.len());
-        for preset in presets {
-            let mut occs = occurrences_by_preset.remove(&preset.id).unwrap_or_default();
-            occs.sort_by(|a, b| {
-                a.policy_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.policy_name.to_ascii_lowercase())
-                    .then_with(|| a.schema.cmp(&b.schema))
-                    .then_with(|| a.table.cmp(&b.table))
-                    .then_with(|| a.column.cmp(&b.column))
-                    .then_with(|| a.is_row_override.cmp(&b.is_row_override))
-            });
-            let mut baseline_count = 0usize;
-            let mut override_count = 0usize;
-            let mut policy_ids = BTreeSet::new();
-            for occ in &occs {
-                policy_ids.insert(occ.policy_id);
-                if occ.is_override {
-                    override_count += 1;
-                } else {
-                    baseline_count += 1;
-                }
+                results.push(TransformPresetUsage {
+                    preset_id: preset.id,
+                    baseline_count,
+                    override_count,
+                    affected_policy_count,
+                    occurrences,
+                });
             }
-            results.push(TransformPresetUsage {
-                preset_id: preset.id,
-                baseline_count,
-                override_count,
-                affected_policy_count: policy_ids.len(),
-                occurrences: occs,
-            });
+            results
+        };
+
+        if include_occurrences {
+            for usage in &mut results {
+                usage.occurrences.sort_by(|a, b| {
+                    cmp_ascii_case_insensitive(&a.policy_name, &b.policy_name)
+                        .then_with(|| a.schema.cmp(&b.schema))
+                        .then_with(|| a.table.cmp(&b.table))
+                        .then_with(|| a.column.cmp(&b.column))
+                        .then_with(|| a.is_row_override.cmp(&b.is_row_override))
+                });
+            }
         }
         Ok(results)
     }
@@ -14892,6 +15023,7 @@ impl MetadataStore for InMemoryStore {
                 archived_by: None,
             };
             guard.policies.insert(cloned.id, cloned.clone());
+            guard.sync_policy_preset_index(cloned.id);
 
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -14965,6 +15097,7 @@ impl MetadataStore for InMemoryStore {
                 ..existing
             };
             guard.policies.insert(policy_id, archived.clone());
+            guard.sync_policy_preset_index(policy_id);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -15010,6 +15143,7 @@ impl MetadataStore for InMemoryStore {
                     ..existing
                 };
                 guard.policies.insert(policy_id, restored.clone());
+                guard.sync_policy_preset_index(policy_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -16435,8 +16569,17 @@ impl MetadataStore for InMemoryStore {
                 "pipeline name must be non-empty".to_owned(),
             ));
         }
-        let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron)?;
-        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
+        let incoming_schedules = req.schedules;
+        let parsed_incoming_cron = if incoming_schedules.is_some() {
+            None
+        } else {
+            parse_incoming_schedule_cron(req.schedule_cron)?
+        };
+        let parsed_incoming_tz = if incoming_schedules.is_some() {
+            None
+        } else {
+            parse_incoming_schedule_timezone(req.schedule_timezone)?
+        };
         let now = Timestamp::now();
         self.audited_write(|guard| {
             let source =
@@ -16528,7 +16671,33 @@ impl MetadataStore for InMemoryStore {
 
             // Default schedule_enabled to false on clones unless explicitly enabled.
             let clone_enabled = req.schedule_enabled.unwrap_or(false);
-            let cloned_schedules = if parsed_incoming_cron.is_none()
+            let cloned_schedules = if let Some(ref inputs) = incoming_schedules {
+                if inputs.is_empty() && clone_enabled {
+                    return Err(ServerError::BadRequest(
+                        "cannot enable schedule without a cron expression".to_owned(),
+                    ));
+                }
+                let any_input_enabled = inputs.iter().any(|input| input.enabled);
+                let normalized_inputs: Vec<PipelineScheduleEntryInput> = inputs
+                    .iter()
+                    .map(|input| PipelineScheduleEntryInput {
+                        id: None,
+                        label: input.label.clone(),
+                        cron: input.cron.clone(),
+                        timezone: input.timezone.clone(),
+                        enabled: if clone_enabled {
+                            if any_input_enabled {
+                                input.enabled
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        },
+                    })
+                    .collect();
+                validate_and_resolve_schedule_entries(&normalized_inputs, &[], now)?
+            } else if parsed_incoming_cron.is_none()
                 && parsed_incoming_tz.is_none()
                 && !source.schedules.is_empty()
             {
@@ -16665,8 +16834,17 @@ impl MetadataStore for InMemoryStore {
         pipeline_id: Uuid,
         req: UpdatePipelineRequest,
     ) -> Result<Pipeline> {
-        let parsed_incoming_cron = parse_incoming_schedule_cron(req.schedule_cron)?;
-        let parsed_incoming_tz = parse_incoming_schedule_timezone(req.schedule_timezone)?;
+        let incoming_schedules = req.schedules;
+        let parsed_incoming_cron = if incoming_schedules.is_some() {
+            None
+        } else {
+            parse_incoming_schedule_cron(req.schedule_cron)?
+        };
+        let parsed_incoming_tz = if incoming_schedules.is_some() {
+            None
+        } else {
+            parse_incoming_schedule_timezone(req.schedule_timezone)?
+        };
 
         let now = Timestamp::now();
         let (updated, script_audit_events) = self
@@ -16723,14 +16901,24 @@ impl MetadataStore for InMemoryStore {
                 validate_pre_run_freshness_limit_secs(next_pre_run_freshness_limit_secs)?;
                 let schedule_fields_updated =
                     parsed_incoming_cron.is_some() || parsed_incoming_tz.is_some();
-                let resolved_schedule = resolve_pipeline_schedule(
-                    Some(&existing),
-                    parsed_incoming_cron,
-                    parsed_incoming_tz,
-                    ScheduleEnablePolicy::InheritOrOverride(None),
-                    false,
-                    now,
-                )?;
+                let resolved_schedule = if incoming_schedules.is_some() || !schedule_fields_updated
+                {
+                    ResolvedSchedule {
+                        cron: existing.schedule_cron.clone(),
+                        timezone: existing.schedule_timezone.clone(),
+                        enabled: existing.schedule_enabled,
+                        next_run_at: existing.next_run_at,
+                    }
+                } else {
+                    resolve_pipeline_schedule(
+                        Some(&existing),
+                        parsed_incoming_cron,
+                        parsed_incoming_tz,
+                        ScheduleEnablePolicy::InheritOrOverride(None),
+                        false,
+                        now,
+                    )?
+                };
 
                 guard.validate_pipeline_write_bindings(
                     next_connection_id,
@@ -16827,20 +17015,38 @@ impl MetadataStore for InMemoryStore {
                     None => (None, existing.tags.clone()),
                 };
 
-                let cleared_to_manual = resolved_schedule.cron.is_none();
-                let clear_pending_freshness = cleared_to_manual
-                    || !resolved_schedule.enabled
-                    || !next_pre_run_freshness_check_enabled;
-                let next_schedules = if !schedule_fields_updated {
-                    existing.schedules.clone()
-                } else {
-                    apply_scalar_schedule_update(
-                        &existing.schedules,
-                        &resolved_schedule,
-                        cleared_to_manual,
-                        existing.last_scheduled_at,
-                    )?
-                };
+                let (next_schedules, cleared_to_manual, clear_pending_freshness) =
+                    if let Some(ref inputs) = incoming_schedules {
+                        let entries = validate_and_resolve_schedule_entries(
+                            inputs,
+                            &existing.schedules,
+                            now,
+                        )?;
+                        let cleared = entries.is_empty();
+                        let any_enabled = entries.iter().any(|entry| entry.enabled);
+                        let clear_freshness =
+                            cleared || !any_enabled || !next_pre_run_freshness_check_enabled;
+                        (entries, cleared, clear_freshness)
+                    } else if !schedule_fields_updated {
+                        let cleared =
+                            existing.schedules.is_empty() && existing.schedule_cron.is_none();
+                        let clear_freshness = cleared
+                            || !existing.schedule_enabled
+                            || !next_pre_run_freshness_check_enabled;
+                        (existing.schedules.clone(), cleared, clear_freshness)
+                    } else {
+                        let cleared = resolved_schedule.cron.is_none();
+                        let entries = apply_scalar_schedule_update(
+                            &existing.schedules,
+                            &resolved_schedule,
+                            cleared,
+                            existing.last_scheduled_at,
+                        )?;
+                        let any_enabled = entries.iter().any(|entry| entry.enabled);
+                        let clear_freshness =
+                            cleared || !any_enabled || !next_pre_run_freshness_check_enabled;
+                        (entries, cleared, clear_freshness)
+                    };
                 let mut updated = Pipeline {
                     id: existing.id,
                     name: next_name,
@@ -24703,7 +24909,14 @@ fn validate_and_resolve_schedule_entries(
                         "duplicate schedule configuration id `{existing_id}`"
                     )));
                 }
-                existing_id
+                if existing_by_id.contains_key(&existing_id) {
+                    existing_id
+                } else {
+                    // Never persist caller-supplied schedule UUIDs that do not belong to this pipeline.
+                    let fresh = Uuid::new_v4();
+                    seen_ids.insert(fresh);
+                    fresh
+                }
             }
             None => {
                 let fresh = Uuid::new_v4();
@@ -24750,6 +24963,20 @@ fn apply_scalar_schedule_update(
         return Ok(Vec::new());
     }
     let cron = resolved.cron.clone().unwrap_or_default();
+    if existing_schedules.len() > 1 {
+        let projected = existing_schedules
+            .iter()
+            .filter(|entry| entry.enabled && entry.next_run_at.is_some())
+            .min_by_key(|entry| entry.next_run_at)
+            .or_else(|| existing_schedules.first());
+        if let Some(projected) = projected
+            && normalized_schedule_pair_key(&cron, resolved.timezone.as_deref())
+                == normalized_schedule_pair_key(&projected.cron, projected.timezone.as_deref())
+            && resolved.enabled == projected.enabled
+        {
+            return Ok(existing_schedules.to_vec());
+        }
+    }
     let mut entries = existing_schedules.to_vec();
     if let Some(primary) = entries.first_mut() {
         primary.cron = cron;
@@ -38748,6 +38975,417 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_policies_by_preset_index_tracks_policy_lifecycle_and_hydration() {
+        use crate::models::{
+            ClonePolicyRequest, CreatePolicyRequest, CreatePolicyVersionRequest,
+            CreateTransformPresetRequest, PolicyColumnRule, PolicyDefinition, PolicyRowRule,
+            PolicyTableRule, PropagateTransformPresetRequest, RowColumnOverride,
+            RowColumnOverrideSpec, TableMode, UpdateTransformPresetRequest,
+        };
+
+        let store = InMemoryStore::new();
+        let steward = mk_user(&store, "preset-idx-steward", vec![Role::DataSteward]).await;
+        let op = mk_user(&store, "preset-idx-op", vec![Role::Operator]).await;
+        let admin = mk_user(&store, "preset-idx-admin", vec![Role::Admin]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "preset-idx-src".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("conn");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "preset-idx-dst".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: None,
+                },
+            )
+            .await
+            .expect("sink");
+
+        let preset_a = store
+            .create_transform_preset(
+                &steward,
+                CreateTransformPresetRequest {
+                    name: "Idx Preset A".to_owned(),
+                    description: "Preset A".to_owned(),
+                    action: ColumnAction::Redact,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        mask_char: Some("*".to_owned()),
+                        keep_last: Some(2),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("preset A");
+        let preset_b = store
+            .create_transform_preset(
+                &steward,
+                CreateTransformPresetRequest {
+                    name: "Idx Preset B".to_owned(),
+                    description: "Preset B".to_owned(),
+                    action: ColumnAction::Redact,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        mask_char: Some("#".to_owned()),
+                        keep_last: Some(4),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("preset B");
+
+        // 1. Policy creation (latest_version == 0) does not populate preset index.
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "Preset Index Policy".to_owned(),
+                    description: "test".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("policy");
+        {
+            let guard = store.read().expect("read lock");
+            assert!(!guard.active_policies_by_preset.contains_key(&preset_a.id));
+            assert!(!guard.active_policies_by_preset.contains_key(&preset_b.id));
+        }
+
+        // 2. Draft v1 referencing preset A (column) and preset B (row override) indexes both.
+        let mut row_overrides = BTreeMap::new();
+        row_overrides.insert(
+            "phone".to_owned(),
+            RowColumnOverride::Detailed(Box::new(RowColumnOverrideSpec {
+                action: ColumnAction::Redact,
+                key_name: None,
+                transform_params: Some(TransformParams {
+                    mask_char: Some("#".to_owned()),
+                    keep_last: Some(4),
+                    ..Default::default()
+                }),
+                preset_id: Some(preset_b.id),
+            })),
+        );
+        store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        subsetting: None,
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "users".to_owned(),
+                            mode: TableMode::DeIdentify,
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![PolicyColumnRule {
+                                column: "phone".to_owned(),
+                                classification: Some(ClassificationLabel::Public),
+                                action: ColumnAction::Redact,
+                                entity_type: None,
+                                key_name: None,
+                                transform_params: Some(TransformParams {
+                                    mask_char: Some("*".to_owned()),
+                                    keep_last: Some(2),
+                                    ..Default::default()
+                                }),
+                                preset_id: Some(preset_a.id),
+                                comment: None,
+                            }],
+                            rows: vec![PolicyRowRule {
+                                exclude_when: None,
+                                when: Some("tier = 'vip'".to_owned()),
+                                column_overrides: row_overrides,
+                            }],
+                        }],
+                    },
+                },
+            )
+            .await
+            .expect("v1");
+        {
+            let guard = store.read().expect("read lock");
+            assert!(
+                guard
+                    .active_policies_by_preset
+                    .get(&preset_a.id)
+                    .is_some_and(|s| s.contains(&policy.id))
+            );
+            assert!(
+                guard
+                    .active_policies_by_preset
+                    .get(&preset_b.id)
+                    .is_some_and(|s| s.contains(&policy.id))
+            );
+        }
+
+        // 3. New draft v2 dropping preset B prunes preset B from the index.
+        let v2 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        subsetting: None,
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "users".to_owned(),
+                            mode: TableMode::DeIdentify,
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![PolicyColumnRule {
+                                column: "phone".to_owned(),
+                                classification: Some(ClassificationLabel::Public),
+                                action: ColumnAction::Redact,
+                                entity_type: None,
+                                key_name: None,
+                                transform_params: Some(TransformParams {
+                                    mask_char: Some("*".to_owned()),
+                                    keep_last: Some(2),
+                                    ..Default::default()
+                                }),
+                                preset_id: Some(preset_a.id),
+                                comment: None,
+                            }],
+                            rows: Vec::new(),
+                        }],
+                    },
+                },
+            )
+            .await
+            .expect("v2");
+        {
+            let guard = store.read().expect("read lock");
+            assert!(
+                guard
+                    .active_policies_by_preset
+                    .get(&preset_a.id)
+                    .is_some_and(|s| s.contains(&policy.id))
+            );
+            assert!(!guard.active_policies_by_preset.contains_key(&preset_b.id));
+        }
+
+        // 4. Submit v2 and propagate updated preset A -> creates draft v3 and keeps index synced.
+        store
+            .submit_policy_version(&steward, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .update_transform_preset(
+                &steward,
+                preset_a.id,
+                UpdateTransformPresetRequest {
+                    name: None,
+                    description: None,
+                    action: None,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        mask_char: Some("X".to_owned()),
+                        keep_last: Some(3),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("update preset A");
+        let prop = store
+            .propagate_transform_preset(
+                &steward,
+                preset_a.id,
+                PropagateTransformPresetRequest {
+                    policy_ids: vec![policy.id],
+                    include_overrides: true,
+                },
+            )
+            .await
+            .expect("propagate preset A");
+        assert_eq!(prop.drafts_created, 1);
+        let usage_after_prop = store
+            .list_transform_preset_usage(TransformPresetUsageParams {
+                include_occurrences: Some(false),
+                preset_id: Some(preset_a.id),
+            })
+            .await
+            .expect("usage after prop");
+        assert_eq!(usage_after_prop[0].baseline_count, 1);
+        assert_eq!(usage_after_prop[0].override_count, 0);
+        assert_eq!(usage_after_prop[0].affected_policy_count, 1);
+
+        // 5. Cloning with copy_rules indexes the cloned policy immediately.
+        let cloned = store
+            .clone_policy(
+                &steward,
+                policy.id,
+                ClonePolicyRequest {
+                    name: "Cloned Preset Policy".to_owned(),
+                    description: None,
+                    sink_id: None,
+                    environment: None,
+                    target_mode: None,
+                    source_version: None,
+                    copy_rules: true,
+                },
+            )
+            .await
+            .expect("clone policy");
+        {
+            let guard = store.read().expect("read lock");
+            let indexed = guard
+                .active_policies_by_preset
+                .get(&preset_a.id)
+                .expect("preset A indexed");
+            assert!(indexed.contains(&policy.id));
+            assert!(indexed.contains(&cloned.id));
+        }
+
+        // 6. Archiving removes policy from index; restoring adds it back.
+        store
+            .archive_policy(&steward, policy.id)
+            .await
+            .expect("archive");
+        {
+            let guard = store.read().expect("read lock");
+            let indexed = guard
+                .active_policies_by_preset
+                .get(&preset_a.id)
+                .expect("cloned still indexed");
+            assert!(!indexed.contains(&policy.id));
+            assert!(indexed.contains(&cloned.id));
+        }
+        store
+            .restore_policy(&steward, policy.id)
+            .await
+            .expect("restore");
+        {
+            let guard = store.read().expect("read lock");
+            let indexed = guard
+                .active_policies_by_preset
+                .get(&preset_a.id)
+                .expect("restored indexed");
+            assert!(indexed.contains(&policy.id));
+            assert!(indexed.contains(&cloned.id));
+        }
+
+        // 7. Removing latest version removes policy from index.
+        {
+            let mut guard = store.write().expect("write lock");
+            let latest = guard
+                .policies
+                .get(&cloned.id)
+                .expect("cloned")
+                .latest_version;
+            assert!(guard.remove_policy_version((cloned.id, latest)).is_some());
+            let indexed = guard
+                .active_policies_by_preset
+                .get(&preset_a.id)
+                .expect("original still indexed");
+            assert!(!indexed.contains(&cloned.id));
+            assert!(indexed.contains(&policy.id));
+
+            // 8. Hydration rebuild restores exact index from raw policies + policy_versions.
+            guard.active_policies_by_preset.clear();
+            guard.indexed_presets_by_policy.clear();
+            guard.rebuild_transform_preset_usage_index();
+            let rebuilt = guard
+                .active_policies_by_preset
+                .get(&preset_a.id)
+                .expect("rebuilt index");
+            assert_eq!(rebuilt.len(), 1);
+            assert!(rebuilt.contains(&policy.id));
+        }
+
+        // 9. Policy deletion via delete_sample_dataset cleans up index entries.
+        store
+            .seed_sample_dataset(Some(&admin))
+            .await
+            .expect("seed sample dataset");
+        let sample_policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "Sample Bound Preset Policy".to_owned(),
+                    description: "bound to sample dataset".to_owned(),
+                    connection_id: SAMPLE_CONNECTION_ID,
+                    sink_id: SAMPLE_SINK_ID,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("sample policy");
+        store
+            .create_policy_version(
+                &steward,
+                sample_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        subsetting: None,
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "sample_tbl".to_owned(),
+                            mode: TableMode::DeIdentify,
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![PolicyColumnRule {
+                                column: "col_a".to_owned(),
+                                classification: Some(ClassificationLabel::Public),
+                                action: ColumnAction::Redact,
+                                entity_type: None,
+                                key_name: None,
+                                transform_params: None,
+                                preset_id: Some(preset_b.id),
+                                comment: None,
+                            }],
+                            rows: Vec::new(),
+                        }],
+                    },
+                },
+            )
+            .await
+            .expect("sample policy v1");
+        {
+            let guard = store.read().expect("read lock");
+            assert!(
+                guard
+                    .active_policies_by_preset
+                    .get(&preset_b.id)
+                    .is_some_and(|s| s.contains(&sample_policy.id))
+            );
+        }
+        store
+            .delete_sample_dataset(&admin, true)
+            .await
+            .expect("delete sample dataset");
+        {
+            let guard = store.read().expect("read lock");
+            assert!(!guard.policies.contains_key(&sample_policy.id));
+            assert!(!guard.active_policies_by_preset.contains_key(&preset_b.id));
+        }
+    }
+
+    #[tokio::test]
     async fn indexed_secret_usage_outperforms_full_policy_version_scan_across_mutations() {
         use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule, TableMode};
         use std::time::Instant;
@@ -42213,6 +42851,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
@@ -42310,6 +42949,7 @@ mod tests {
                     pre_run_freshness_limit_secs: None,
                     schedule_cron: None,
                     schedule_timezone: None,
+                    schedules: None,
                     post_job_scripts: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -47639,6 +48279,7 @@ mod tests {
                     pre_run_freshness_limit_secs: Some(120),
                     schedule_cron: Some(Some("*/15 * * * *".to_owned())),
                     schedule_timezone: Some(Some("America/New_York".to_owned())),
+                    schedules: None,
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
@@ -53601,5 +54242,375 @@ mod tests {
                 "policy_a must remain untouched when policy_b was archived concurrently"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn multi_schedule_update_and_clone_preserve_entries_and_harden_scalar_noop() {
+        let store = InMemoryStore::new();
+        let (op, base_pipeline) =
+            setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let pipeline = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "claims-warehouse-sync".to_owned(),
+                    connection_id: base_pipeline.connection_id,
+                    sink_id: base_pipeline.sink_id,
+                    policy_id: base_pipeline.policy_id,
+                    policy_version: base_pipeline.policy_version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: Some(true),
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: Some("0 0 * * 0".to_owned()),
+                    schedule_timezone: Some("UTC".to_owned()),
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("create pipeline");
+
+        // Configure two schedules where schedules[1] (hourly) runs earlier than schedules[0] (weekly).
+        let multi = store
+            .update_pipeline_schedule(
+                &op,
+                pipeline.id,
+                UpdatePipelineScheduleRequest {
+                    schedules: Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Weekly Full Sync".to_owned()),
+                            cron: "0 0 * * 0".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Hourly Incremental".to_owned()),
+                            cron: "0 * * * *".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                    ]),
+                    ..UpdatePipelineScheduleRequest::default()
+                },
+            )
+            .await
+            .expect("configure two schedules");
+        assert_eq!(multi.schedules.len(), 2);
+        let weekly_id = multi.schedules[0].id;
+        let hourly_id = multi.schedules[1].id;
+        // Projected scalar fields come from the earliest enabled schedule (min_by_key preserves order on ties, e.g. Sat 23:xx UTC).
+        let expected_multi = multi
+            .schedules
+            .iter()
+            .filter(|s| s.enabled && s.next_run_at.is_some())
+            .min_by_key(|s| s.next_run_at)
+            .expect("earliest enabled schedule");
+        assert_eq!(
+            multi.schedule_cron.as_deref(),
+            Some(expected_multi.cron.as_str())
+        );
+        assert_eq!(multi.next_run_at, expected_multi.next_run_at);
+
+        // 1. Renaming with schedules and scalar fields omitted preserves both entries, IDs, and labels.
+        let renamed = store
+            .update_pipeline(
+                &op,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    name: Some("claims-warehouse-sync-v2".to_owned()),
+                    ..UpdatePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("rename without schedule fields");
+        assert_eq!(renamed.name, "claims-warehouse-sync-v2");
+        assert_eq!(renamed.schedules.len(), 2);
+        assert_eq!(renamed.schedules[0].id, weekly_id);
+        assert_eq!(
+            renamed.schedules[0].label.as_deref(),
+            Some("Weekly Full Sync")
+        );
+        assert_eq!(renamed.schedules[1].id, hourly_id);
+        assert_eq!(
+            renamed.schedules[1].label.as_deref(),
+            Some("Hourly Incremental")
+        );
+
+        // 2. Legacy scalar PATCH echoing the projected (cron, timezone) is a no-op (no 422 duplicate).
+        let legacy_echo = store
+            .update_pipeline(
+                &op,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    name: Some("claims-warehouse-sync-v3".to_owned()),
+                    schedule_cron: Some(renamed.schedule_cron.clone()),
+                    schedule_timezone: Some(renamed.schedule_timezone.clone()),
+                    ..UpdatePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("legacy scalar echo must not 422");
+        assert_eq!(legacy_echo.name, "claims-warehouse-sync-v3");
+        assert_eq!(legacy_echo.schedules.len(), 2);
+        assert_eq!(legacy_echo.schedules[0].id, weekly_id);
+        assert_eq!(legacy_echo.schedules[0].cron, "0 0 * * 0");
+        assert_eq!(legacy_echo.schedules[1].id, hourly_id);
+        assert_eq!(legacy_echo.schedules[1].cron, "0 * * * *");
+
+        // 3. Updating schedules array atomically via update_pipeline adds/edits entries and updates projections.
+        let edited = store
+            .update_pipeline(
+                &op,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    schedules: Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: Some(weekly_id),
+                            label: Some("Weekly Full Sync".to_owned()),
+                            cron: "0 0 * * 0".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: false,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: Some(hourly_id),
+                            label: Some("Hourly Incremental".to_owned()),
+                            cron: "0 * * * *".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Quarter-Hourly Burst".to_owned()),
+                            cron: "*/15 * * * *".to_owned(),
+                            timezone: Some("America/New_York".to_owned()),
+                            enabled: true,
+                        },
+                    ]),
+                    ..UpdatePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("atomic schedules update");
+        assert_eq!(edited.schedules.len(), 3);
+        assert!(!edited.schedules[0].enabled);
+        assert_eq!(
+            edited.schedules[2].label.as_deref(),
+            Some("Quarter-Hourly Burst")
+        );
+        // At :45-:59 past the hour, `0 * * * *` (UTC) and `*/15 * * * *` (America/New_York) share the
+        // exact same next_run_at (top of next hour), so min_by_key keeps the earlier entry (index 1).
+        let expected_edited = edited
+            .schedules
+            .iter()
+            .filter(|s| s.enabled && s.next_run_at.is_some())
+            .min_by_key(|s| s.next_run_at)
+            .expect("earliest enabled edited schedule");
+        assert_eq!(
+            edited.schedule_cron.as_deref(),
+            Some(expected_edited.cron.as_str())
+        );
+        assert_eq!(edited.next_run_at, expected_edited.next_run_at);
+        if edited.schedules[2].next_run_at < edited.schedules[1].next_run_at {
+            assert_eq!(edited.schedule_cron.as_deref(), Some("*/15 * * * *"));
+        }
+
+        // Caller-supplied schedule ID not belonging to this pipeline is replaced with a fresh UUID.
+        let foreign_id = Uuid::new_v4();
+        let replaced_id = store
+            .update_pipeline(
+                &op,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    schedules: Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: Some(weekly_id),
+                            label: Some("Weekly Full Sync".to_owned()),
+                            cron: "0 0 * * 0".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: false,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: Some(hourly_id),
+                            label: Some("Hourly Incremental".to_owned()),
+                            cron: "0 * * * *".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: Some(foreign_id),
+                            label: Some("Quarter-Hourly Burst".to_owned()),
+                            cron: "*/15 * * * *".to_owned(),
+                            timezone: Some("America/New_York".to_owned()),
+                            enabled: true,
+                        },
+                    ]),
+                    ..UpdatePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("foreign schedule id stripped");
+        assert_eq!(replaced_id.schedules[0].id, weekly_id);
+        assert_eq!(replaced_id.schedules[1].id, hourly_id);
+        assert_ne!(replaced_id.schedules[2].id, foreign_id);
+
+        // Duplicate (cron, timezone) in UpdatePipelineRequest.schedules returns Validation (422).
+        let dup_err = store
+            .update_pipeline(
+                &op,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    schedules: Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("A".to_owned()),
+                            cron: "0 * * * *".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("B".to_owned()),
+                            cron: "0 * * * *".to_owned(),
+                            timezone: None,
+                            enabled: false,
+                        },
+                    ]),
+                    ..UpdatePipelineRequest::default()
+                },
+            )
+            .await;
+        assert!(matches!(dup_err, Err(ServerError::Validation(_))));
+
+        // 4. Default clone (schedules omitted) preserves all source schedules and labels, paused by default.
+        let default_clone = store
+            .clone_pipeline(
+                &op,
+                pipeline.id,
+                ClonePipelineRequest {
+                    name: "claims-staging-default".to_owned(),
+                    ..ClonePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("default multi-schedule clone");
+        assert_eq!(default_clone.schedules.len(), 3);
+        assert_ne!(default_clone.schedules[0].id, weekly_id);
+        assert_ne!(default_clone.schedules[1].id, hourly_id);
+        assert_eq!(
+            default_clone.schedules[0].label.as_deref(),
+            Some("Weekly Full Sync")
+        );
+        assert_eq!(
+            default_clone.schedules[2].timezone.as_deref(),
+            Some("America/New_York")
+        );
+        assert!(default_clone.schedules.iter().all(|s| !s.enabled));
+        assert!(!default_clone.schedule_enabled);
+
+        // 5. Clone with explicit schedules override assigns fresh UUIDs and defaults to paused.
+        let override_clone = store
+            .clone_pipeline(
+                &op,
+                pipeline.id,
+                ClonePipelineRequest {
+                    name: "claims-staging-override".to_owned(),
+                    schedules: Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: Some(weekly_id),
+                            label: Some("Staging Weekly".to_owned()),
+                            cron: "0 3 * * 0".to_owned(),
+                            timezone: Some("Europe/London".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Staging Daily".to_owned()),
+                            cron: "0 4 * * *".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                    ]),
+                    ..ClonePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("clone with schedules override");
+        assert_eq!(override_clone.schedules.len(), 2);
+        assert_ne!(override_clone.schedules[0].id, weekly_id);
+        assert_eq!(
+            override_clone.schedules[0].label.as_deref(),
+            Some("Staging Weekly")
+        );
+        assert_eq!(
+            override_clone.schedules[0].timezone.as_deref(),
+            Some("Europe/London")
+        );
+        assert!(override_clone.schedules.iter().all(|s| !s.enabled));
+        assert!(!override_clone.schedule_enabled);
+
+        // 6. Clone with explicit schedules override and schedule_enabled: Some(true) activates enabled entries.
+        let active_clone = store
+            .clone_pipeline(
+                &op,
+                pipeline.id,
+                ClonePipelineRequest {
+                    name: "claims-staging-active".to_owned(),
+                    schedule_enabled: Some(true),
+                    schedules: Some(vec![
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Active Hourly".to_owned()),
+                            cron: "0 * * * *".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: true,
+                        },
+                        PipelineScheduleEntryInput {
+                            id: None,
+                            label: Some("Paused Weekly".to_owned()),
+                            cron: "0 0 * * 0".to_owned(),
+                            timezone: Some("UTC".to_owned()),
+                            enabled: false,
+                        },
+                    ]),
+                    ..ClonePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("active clone with schedules override");
+        assert_eq!(active_clone.schedules.len(), 2);
+        assert!(active_clone.schedules[0].enabled);
+        assert!(active_clone.schedules[0].next_run_at.is_some());
+        assert!(!active_clone.schedules[1].enabled);
+        assert!(active_clone.schedules[1].next_run_at.is_none());
+        assert!(active_clone.schedule_enabled);
+        assert_eq!(active_clone.schedule_cron.as_deref(), Some("0 * * * *"));
+
+        // 7. Clearing all schedules via UpdatePipelineRequest { schedules: Some(vec![]) } sets manual mode.
+        let cleared = store
+            .update_pipeline(
+                &op,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    schedules: Some(Vec::new()),
+                    ..UpdatePipelineRequest::default()
+                },
+            )
+            .await
+            .expect("clear schedules");
+        assert!(cleared.schedules.is_empty());
+        assert!(cleared.schedule_cron.is_none());
+        assert!(!cleared.schedule_enabled);
+        assert!(cleared.next_run_at.is_none());
     }
 }
