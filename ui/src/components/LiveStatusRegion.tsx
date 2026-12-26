@@ -1,5 +1,5 @@
 import { type ReactNode, type Ref, type RefObject } from 'react';
-import { AlertCircle, AlertTriangle, CheckCircle2, Info } from 'lucide-react';
+import { CircleCheck, CircleExclamationPoint, Info, TriangleExclamationPoint } from 'lucide-react';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 export { restoreFocusOrFallback } from '../lib/useDismissFocusRestore';
@@ -85,15 +85,15 @@ const BANNER_STYLES: Record<
 function ToneIcon({ tone }: { tone: LiveStatusTone }) {
   const iconClass = `h-4 w-4 shrink-0 ${BANNER_STYLES[tone].icon}`;
   if (tone === 'error') {
-    return <AlertCircle className={iconClass} aria-hidden="true" />;
+    return <CircleExclamationPoint className={iconClass} aria-hidden="true" />;
   }
   if (tone === 'warning') {
-    return <AlertTriangle className={iconClass} aria-hidden="true" />;
+    return <TriangleExclamationPoint className={iconClass} aria-hidden="true" />;
   }
   if (tone === 'info') {
     return <Info className={iconClass} aria-hidden="true" />;
   }
-  return <CheckCircle2 className={iconClass} aria-hidden="true" />;
+  return <CircleCheck className={iconClass} aria-hidden="true" />;
 }
 
 /**

@@ -1,21 +1,21 @@
 import {
-  AlertTriangle,
   Bell,
-  CheckSquare,
   ChevronDown,
+  CirclePlay,
   Database,
-  FileCheck2,
+  FileCheckCorner,
   FolderTree,
-  History,
   KeyRound,
   Lock,
   LogOut,
   Menu,
-  PlayCircle,
+  RotateCcwClock,
   Server,
   Settings2,
   Shield,
   SlidersHorizontal,
+  SquareCheckBig,
+  TriangleExclamationPoint,
   UserCog,
   X,
 } from 'lucide-react';
@@ -83,15 +83,15 @@ interface NavItem {
 const NAV_ICONS: Record<Exclude<ScreenId, 'account'>, typeof Database> = {
   connections: Database,
   catalog: FolderTree,
-  classifications: CheckSquare,
+  classifications: SquareCheckBig,
   policies: SlidersHorizontal,
   presets: Settings2,
-  approvals: FileCheck2,
-  pipelines: PlayCircle,
+  approvals: FileCheckCorner,
+  pipelines: CirclePlay,
   keys: KeyRound,
   users: UserCog,
   alerts: Bell,
-  security: History,
+  security: RotateCcwClock,
   system: Server,
 };
 
@@ -771,7 +771,10 @@ export function AppShell({
               className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900 print:hidden"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+                <TriangleExclamationPoint
+                  className="h-4 w-4 shrink-0 text-amber-600"
+                  aria-hidden="true"
+                />
                 <p className="leading-snug">
                   <strong className="font-semibold text-amber-950">Temporary storage mode:</strong>{' '}
                   connections, policies, and keys clear when the server restarts.

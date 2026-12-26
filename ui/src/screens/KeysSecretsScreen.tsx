@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
-  AlertTriangle,
   ArrowUpRight,
   Check,
   Copy,
@@ -10,8 +9,9 @@ import {
   Plus,
   RefreshCw,
   Search,
-  ShieldAlert,
-  Trash2,
+  ShieldExclamationPoint,
+  Trash,
+  TriangleExclamationPoint,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useDeleteKey, useKeyMetadata, useKeys, useRotateKey } from '../api/hooks';
@@ -543,7 +543,10 @@ export function KeysSecretsScreen({
           className="rounded-xl border border-slate-200 bg-white p-6 shadow-xs"
         >
           <div className="flex items-start gap-3">
-            <ShieldAlert className="h-5 w-5 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+            <ShieldExclamationPoint
+              className="h-5 w-5 text-amber-700 shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
             <div className="space-y-1">
               <Heading level="section" id="keys-denied-heading">
                 Key Metadata Access Restricted
@@ -910,7 +913,7 @@ export function KeysSecretsScreen({
                                   size="sm"
                                   className="border-rose-200! text-rose-700! hover:bg-rose-50! whitespace-nowrap"
                                 >
-                                  <Trash2 className="h-3 w-3" aria-hidden="true" />
+                                  <Trash className="h-3 w-3" aria-hidden="true" />
                                   Delete
                                 </OutlinedButton>
                               </div>
@@ -984,7 +987,7 @@ export function KeysSecretsScreen({
                       role="alert"
                       className="flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900"
                     >
-                      <AlertTriangle
+                      <TriangleExclamationPoint
                         className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
                         aria-hidden="true"
                       />
@@ -1127,7 +1130,7 @@ export function KeysSecretsScreen({
                           id="rotate-kek-same-caution"
                           className="mt-1.5 flex items-start gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-xs text-amber-900"
                         >
-                          <AlertTriangle
+                          <TriangleExclamationPoint
                             className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                             aria-hidden="true"
                           />
@@ -1224,7 +1227,7 @@ export function KeysSecretsScreen({
                       role="alert"
                       className="flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900"
                     >
-                      <AlertTriangle
+                      <TriangleExclamationPoint
                         className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
                         aria-hidden="true"
                       />
@@ -1238,7 +1241,7 @@ export function KeysSecretsScreen({
                     </div>
                   ) : (deletingSecret.used_by ?? []).length > 0 ? (
                     <div className="flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900">
-                      <AlertTriangle
+                      <TriangleExclamationPoint
                         className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
                         aria-hidden="true"
                       />

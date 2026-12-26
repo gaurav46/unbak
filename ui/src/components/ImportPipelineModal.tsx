@@ -1,11 +1,11 @@
 import {
-  AlertCircle,
-  AlertTriangle,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  CircleCheck,
+  CircleExclamationPoint,
   ClipboardPaste,
-  FileJson,
+  FileBraces,
+  TriangleExclamationPoint,
   Upload,
   X,
 } from 'lucide-react';
@@ -494,7 +494,7 @@ function ImportPipelineModalBody({
         <div className="rounded-lg border border-outline bg-slate-50/80 p-3.5 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div role="status" aria-live="polite" className="flex items-center gap-2 min-w-0">
-              <FileJson className="h-4 w-4 shrink-0 text-indigo-700" aria-hidden="true" />
+              <FileBraces className="h-4 w-4 shrink-0 text-indigo-700" aria-hidden="true" />
               <span className="truncate font-mono text-xs font-semibold text-slate-900">
                 {sourceFileName ?? `${bundle.pipeline.name}.json`}
               </span>
@@ -645,17 +645,23 @@ function ImportPipelineModalBody({
             >
               {hasLookupError ? (
                 <>
-                  <AlertCircle className="h-3.5 w-3.5 text-rose-700" aria-hidden="true" />
+                  <CircleExclamationPoint
+                    className="h-3.5 w-3.5 text-rose-700"
+                    aria-hidden="true"
+                  />
                   Lookup error
                 </>
               ) : allReferencesResolved ? (
                 <>
-                  <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                  <CircleCheck className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
                   All references resolved
                 </>
               ) : (
                 <>
-                  <AlertCircle className="h-3.5 w-3.5 text-amber-700" aria-hidden="true" />
+                  <CircleExclamationPoint
+                    className="h-3.5 w-3.5 text-amber-700"
+                    aria-hidden="true"
+                  />
                   {isAnyLookupLoading
                     ? 'Loading target bindings…'
                     : 'Select missing target bindings'}
@@ -974,7 +980,10 @@ function ImportPipelineModalBody({
             data-testid="import-skipped-tags-notice"
             className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-900"
           >
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+            <TriangleExclamationPoint
+              className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+              aria-hidden="true"
+            />
             <p className="wrap-break-word">
               {tagResolution.skippedNames.length === 1
                 ? '1 exported tag not found in this workspace will be skipped: '

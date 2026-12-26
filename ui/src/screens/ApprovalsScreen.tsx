@@ -1,18 +1,18 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
-  AlertCircle,
   Check,
-  CheckCircle2,
   ChevronRight,
+  CircleCheck,
+  CircleExclamationPoint,
+  CircleX,
   Copy,
   ExternalLink,
   GitCompare,
-  Link2,
+  LinkHorizontal,
   Search,
-  ShieldAlert,
   ShieldCheck,
-  XCircle,
+  ShieldExclamationPoint,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
@@ -850,7 +850,7 @@ const ApprovalCard = memo(function ApprovalCard({
               </>
             ) : (
               <>
-                <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <LinkHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 Copy link
               </>
             )}
@@ -874,7 +874,10 @@ const ApprovalCard = memo(function ApprovalCard({
             variant="compact"
             icon={
               blockReason ? (
-                <ShieldAlert className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                <ShieldExclamationPoint
+                  className="h-4 w-4 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
               ) : undefined
             }
             testId={
@@ -1993,7 +1996,7 @@ function ApprovalDecisionForm({
               role="alert"
               className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700"
             >
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <CircleExclamationPoint className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>{commentError}</span>
             </div>
           )}
@@ -2006,7 +2009,7 @@ function ApprovalDecisionForm({
                 setConfirmingDecision(next ? 'approve' : null);
               }}
               triggerLabel={`Approve Policy v${versionNumber}`}
-              triggerIcon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
+              triggerIcon={<CircleCheck className="h-3.5 w-3.5" aria-hidden="true" />}
               triggerDisabled={
                 !canDecide ||
                 confirmingDecision === 'reject' ||
@@ -2023,7 +2026,7 @@ function ApprovalDecisionForm({
               cancelClassName="inline-flex min-h-9 items-center justify-center rounded-full border border-outline bg-white px-4 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
               confirmSummary={
                 <div className="flex items-center gap-2.5 min-w-0 text-xs text-emerald-950">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                  <CircleCheck className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
                   <p className="min-w-0">
                     <strong className="font-semibold">Permanent audit decision</strong>{' '}
                     <span className="text-emerald-900">
@@ -2052,7 +2055,7 @@ function ApprovalDecisionForm({
                 setConfirmingDecision(next ? 'reject' : null);
               }}
               triggerLabel={`Reject Policy v${versionNumber}`}
-              triggerIcon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+              triggerIcon={<CircleX className="h-3.5 w-3.5" aria-hidden="true" />}
               triggerDisabled={
                 !canDecide ||
                 confirmingDecision === 'approve' ||
@@ -2069,7 +2072,10 @@ function ApprovalDecisionForm({
               cancelClassName="inline-flex min-h-9 items-center justify-center rounded-full border border-outline bg-white px-4 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
               confirmSummary={
                 <div className="flex items-center gap-2.5 min-w-0 text-xs text-rose-950">
-                  <AlertCircle className="h-4 w-4 text-rose-700 shrink-0" aria-hidden="true" />
+                  <CircleExclamationPoint
+                    className="h-4 w-4 text-rose-700 shrink-0"
+                    aria-hidden="true"
+                  />
                   <p className="min-w-0">
                     <strong className="font-semibold">Permanent audit decision</strong>{' '}
                     <span className="text-rose-900">

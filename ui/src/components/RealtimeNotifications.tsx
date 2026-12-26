@@ -1,17 +1,17 @@
 import { useEffect, useRef, useState } from 'react';
 import {
-  AlertCircle,
-  AlertTriangle,
   ArrowUpRight,
   Bell,
   Check,
   CheckCheck,
-  CheckCircle2,
+  CircleCheck,
+  CircleExclamationPoint,
   Info,
   Radio,
   RefreshCw,
   Settings2,
-  Trash2,
+  Trash,
+  TriangleExclamationPoint,
   WifiOff,
   X,
 } from 'lucide-react';
@@ -128,7 +128,7 @@ function emptyStateContent(state: RealtimeConnectionState): {
         description:
           'Live updates are connected, but some views or permissions failed to refresh. Refresh now without signing out.',
         iconWrapperClass: 'border-amber-200 bg-amber-50 text-amber-600',
-        Icon: AlertTriangle,
+        Icon: TriangleExclamationPoint,
       };
     case 'connecting':
     case 'reconnecting':
@@ -144,7 +144,7 @@ function emptyStateContent(state: RealtimeConnectionState): {
         description:
           'REST actions still work, but real-time updates were rejected. Check your server allowed origins or reverse-proxy Host header.',
         iconWrapperClass: 'border-rose-200 bg-rose-50 text-rose-600',
-        Icon: AlertCircle,
+        Icon: CircleExclamationPoint,
       };
     case 'disconnected':
       return {
@@ -169,14 +169,14 @@ function severityStyles(severity: EventSeverity): {
         border: 'border-emerald-200',
         bg: 'bg-emerald-50',
         text: 'text-emerald-900',
-        Icon: CheckCircle2,
+        Icon: CircleCheck,
       };
     case 'warning':
       return {
         border: 'border-amber-300',
         bg: 'bg-amber-50',
         text: 'text-amber-900',
-        Icon: AlertTriangle,
+        Icon: TriangleExclamationPoint,
       };
     default:
       return {
@@ -371,7 +371,7 @@ export function RealtimeHeaderControls({
         ) : isSyncing ? (
           <RefreshCw className="h-3.5 w-3.5 animate-spin text-indigo-600" aria-hidden="true" />
         ) : isSyncFailed ? (
-          <AlertTriangle className="h-3.5 w-3.5 text-amber-600" aria-hidden="true" />
+          <TriangleExclamationPoint className="h-3.5 w-3.5 text-amber-600" aria-hidden="true" />
         ) : (
           <WifiOff
             className={`h-3.5 w-3.5 ${isBlocked ? 'text-rose-600' : ''}`}
@@ -482,7 +482,7 @@ export function RealtimeHeaderControls({
                     aria-label="Clear live activity"
                     className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
                   >
-                    <Trash2 className="h-4 w-4" aria-hidden="true" />
+                    <Trash className="h-4 w-4" aria-hidden="true" />
                   </button>
                 </>
               )}
@@ -567,7 +567,7 @@ export function RealtimeHeaderControls({
                 {isSyncFailed && (
                   <div className="flex items-start justify-between gap-3 bg-amber-50/80 px-4 py-3 text-xs">
                     <div className="flex items-start gap-2 min-w-0">
-                      <AlertTriangle
+                      <TriangleExclamationPoint
                         className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
                         aria-hidden="true"
                       />
@@ -592,7 +592,7 @@ export function RealtimeHeaderControls({
                 {isBlocked && (
                   <div className="flex items-start justify-between gap-3 bg-rose-50/70 px-4 py-3 text-xs">
                     <div className="flex items-start gap-2 min-w-0">
-                      <AlertCircle
+                      <CircleExclamationPoint
                         className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
                         aria-hidden="true"
                       />

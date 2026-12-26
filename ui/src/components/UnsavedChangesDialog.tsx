@@ -1,5 +1,5 @@
 import { useId, useRef, type ReactNode } from 'react';
-import { AlertTriangle, Save } from 'lucide-react';
+import { Save, TriangleExclamationPoint } from 'lucide-react';
 import { OutlinedButton, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
@@ -66,7 +66,7 @@ export function UnsavedChangesDialog({
     >
       <div className="flex items-start gap-3">
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-amber-100 text-amber-900">
-          <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+          <TriangleExclamationPoint className="h-5 w-5" aria-hidden="true" />
         </span>
         <div className="min-w-0 space-y-1">
           <Heading level="dialog" id={titleId}>
