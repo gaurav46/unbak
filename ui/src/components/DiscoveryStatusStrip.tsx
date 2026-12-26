@@ -40,6 +40,7 @@ interface DiscoveryStatusStripProps {
   keepEmptyStatusRegion?: boolean;
   bannerSpacingClassName?: string;
   subSecondLabel?: string;
+  stripRef?: RefObject<HTMLDivElement | null>;
 }
 
 export function DiscoveryStatusStrip({
@@ -59,6 +60,7 @@ export function DiscoveryStatusStrip({
   keepEmptyStatusRegion = false,
   bannerSpacingClassName = 'px-3.5 py-2',
   subSecondLabel = 'just now',
+  stripRef,
 }: DiscoveryStatusStripProps) {
   const isFailed = job.status === 'failed';
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -283,7 +285,14 @@ export function DiscoveryStatusStrip({
   );
 
   return (
-    <div data-testid={testId} onFocus={handleStripFocus} onBlur={handleStripBlur}>
+    <div
+      ref={stripRef}
+      tabIndex={stripRef ? -1 : undefined}
+      data-testid={testId}
+      className={stripRef ? 'rounded-lg focus-ring-visible' : undefined}
+      onFocus={handleStripFocus}
+      onBlur={handleStripBlur}
+    >
       {(statusMessage || keepEmptyStatusRegion) && (
         <div className={statusClassName}>
           <div

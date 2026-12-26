@@ -31,6 +31,7 @@ import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/g
 import type { AppRoute, CatalogView } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import type { ScreenId } from '../lib/screenMeta';
+import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useLiveClock } from '../lib/useLiveClock';
 import { CatalogColumnPanel } from './CatalogColumnPanel';
 import { CatalogSchemaSidebar, computeUnsupportedCountByTableId } from './CatalogSchemaSidebar';
@@ -113,6 +114,8 @@ export function CatalogExplorerScreen({
   const loadedJobIdsRef = useRef<Set<string>>(new Set());
   const activeConnectionIdRef = useRef<string | null>(selection.connectionId);
   const refreshButtonRef = useRef<HTMLButtonElement | null>(null);
+  const refreshButtonFocusedRef = useRef(false);
+  const statusStripRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     activeConnectionIdRef.current = selection.connectionId;
@@ -277,6 +280,31 @@ export function CatalogExplorerScreen({
     trackedScan?.action === 'cancel';
   const showDiscoveryQueryError =
     Boolean(discoveryConnectionId) && Boolean(discoveryJobsQuery.error);
+
+  const armTriggerErrorFocusRestore = useDismissFocusRestore({
+    isVisible: showTriggerError,
+    returnFocusRef: refreshButtonRef,
+  });
+  const armDiscoveryErrorFocusRestore = useDismissFocusRestore({
+    isVisible: showDiscoveryQueryError,
+    returnFocusRef: refreshButtonRef,
+  });
+
+  const isQueuedNoWorker = pendingTimedOut && !triggerDiscovery.isPending;
+  const prevQueuedNoWorkerRef = useRef(isQueuedNoWorker);
+  useEffect(() => {
+    const wasQueued = prevQueuedNoWorkerRef.current;
+    prevQueuedNoWorkerRef.current = isQueuedNoWorker;
+    if (!wasQueued && isQueuedNoWorker && refreshButtonFocusedRef.current) {
+      refreshButtonFocusedRef.current = false;
+      const active = document.activeElement;
+      const activeIsDisabledRefresh =
+        active === refreshButtonRef.current && Boolean(refreshButtonRef.current?.disabled);
+      if (active === null || active === document.body || activeIsDisabledRefresh) {
+        restoreFocusOrFallback(statusStripRef);
+      }
+    }
+  }, [isQueuedNoWorker]);
 
   const emptyContext: CatalogEmptyContext = useMemo(() => {
     if (
@@ -483,7 +511,7 @@ export function CatalogExplorerScreen({
             <div className="rounded-xl border border-slate-200 bg-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-4 shadow-xs">
               <div className="flex min-w-0 max-w-full flex-wrap items-center gap-3">
                 <SnapshotPicker idPrefix="catalog" value={selection} onChange={onChangeSelection} />
-                {pendingTimedOut && !triggerDiscovery.isPending ? (
+                {isQueuedNoWorker ? (
                   <ActionButton
                     ref={refreshButtonRef}
                     tone="outlined"
@@ -500,7 +528,16 @@ export function CatalogExplorerScreen({
                     disabled={!canRefreshSchema}
                     disabledReason={refreshDisabledReason}
                     pending={isActiveJob || triggerDiscovery.isPending}
+                    preserveFocusWhenPending
                     pendingLabel="Refreshing…"
+                    onFocus={() => {
+                      refreshButtonFocusedRef.current = true;
+                    }}
+                    onBlur={(event) => {
+                      if (!event.currentTarget.disabled) {
+                        refreshButtonFocusedRef.current = false;
+                      }
+                    }}
                     onClick={handleRefreshSchema}
                     icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                     className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
@@ -545,8 +582,12 @@ export function CatalogExplorerScreen({
                   <ActionButton
                     tone="outlined-danger"
                     pending={triggerDiscovery.isPending}
+                    preserveFocusWhenPending
                     pendingLabel="Retrying…"
-                    onClick={handleRefreshSchema}
+                    onClick={() => {
+                      armTriggerErrorFocusRestore();
+                      handleRefreshSchema();
+                    }}
                     icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
                     className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
                   >
@@ -577,8 +618,12 @@ export function CatalogExplorerScreen({
                 <ActionButton
                   tone="outlined-danger"
                   pending={discoveryJobsQuery.isFetching}
+                  preserveFocusWhenPending
                   pendingLabel="Retrying…"
-                  onClick={() => void discoveryJobsQuery.refetch()}
+                  onClick={() => {
+                    armDiscoveryErrorFocusRestore();
+                    void discoveryJobsQuery.refetch();
+                  }}
                   icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
                   className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
                 >
@@ -598,6 +643,7 @@ export function CatalogExplorerScreen({
                   onRetry={handleRefreshSchema}
                   onCancel={handleCancelScan}
                   primaryFocusRef={refreshButtonRef}
+                  stripRef={statusStripRef}
                   testId="catalog-discovery-status-strip"
                   showCompletedIcon
                   subSecondLabel="Just now"
