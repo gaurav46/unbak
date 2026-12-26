@@ -169,7 +169,7 @@ use crate::store::{
     validate_notification_environments, validate_notification_events,
     validate_notification_payload_properties, validate_notification_pipeline_ids,
     validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug,
+    validate_policy_definition_with_lookup, validate_role_slug,
     validate_rule_pack_preset_references, validate_smtp_host, validate_smtp_port,
     validate_smtp_username, validate_username,
 };
@@ -6675,6 +6675,17 @@ impl StoreInner {
             .map(|(_, label)| *label)
     }
 
+    fn validate_policy_definition(
+        &self,
+        connection_id: Uuid,
+        environment: PolicyEnvironment,
+        definition: &PolicyDefinition,
+    ) -> Result<()> {
+        validate_policy_definition_with_lookup(environment, definition, |schema, table, column| {
+            self.latest_classification_for_column_name(connection_id, schema, table, column)
+        })
+    }
+
     fn resolve_draft_target_policy(&self, policy_id: Uuid) -> Result<DraftTargetPolicy> {
         let policy = self.policies.get(&policy_id).ok_or(ServerError::NotFound {
             resource: "policy",
@@ -9255,28 +9266,20 @@ fn precompute_preset_propagation(
             continue;
         }
 
-        match target.environment {
-            PolicyEnvironment::ProdAnalytics => {
-                validate_policy_definition(target.environment, &next_def)?;
-            }
-            PolicyEnvironment::LowerEnv => {
-                let conn_classifications = snapshot
+        validate_policy_definition_with_lookup(
+            target.environment,
+            &next_def,
+            |schema, table, column| {
+                snapshot
                     .lower_env_classifications
-                    .get(&target.connection_id);
-                validate_policy_definition_with_lookup(
-                    target.environment,
-                    &next_def,
-                    |schema, table, column| {
-                        conn_classifications
-                            .and_then(|schemas| schemas.get(schema))
-                            .and_then(|tables| tables.get(table))
-                            .and_then(|columns| columns.get(column))
-                            .copied()
-                            .flatten()
-                    },
-                )?;
-            }
-        }
+                    .get(&target.connection_id)
+                    .and_then(|schemas| schemas.get(schema))
+                    .and_then(|tables| tables.get(table))
+                    .and_then(|columns| columns.get(column))
+                    .copied()
+                    .flatten()
+            },
+        )?;
 
         let definition_hash = hash_policy_definition(&next_def)?;
         let target_index = PolicyTargetIndex::from_definition(&next_def);
@@ -13403,25 +13406,7 @@ impl MetadataStore for InMemoryStore {
                 .map(IndexedDraftTable::into_table_rule)
                 .collect();
 
-            match environment {
-                PolicyEnvironment::ProdAnalytics => {
-                    validate_policy_definition(environment, &definition)?;
-                }
-                PolicyEnvironment::LowerEnv => {
-                    validate_policy_definition_with_lookup(
-                        environment,
-                        &definition,
-                        |schema, table, column| {
-                            guard.latest_classification_for_column_name(
-                                policy_connection_id,
-                                schema,
-                                table,
-                                column,
-                            )
-                        },
-                    )?;
-                }
-            }
+            guard.validate_policy_definition(policy_connection_id, environment, &definition)?;
 
             let definition_hash = hash_policy_definition(&definition)?;
             let policy = guard
@@ -14954,25 +14939,11 @@ impl MetadataStore for InMemoryStore {
                             },
                         )?;
                         let def = pv.definition.clone();
-                        match target_environment {
-                            PolicyEnvironment::ProdAnalytics => {
-                                validate_policy_definition(target_environment, &def)?;
-                            }
-                            PolicyEnvironment::LowerEnv => {
-                                validate_policy_definition_with_lookup(
-                                    target_environment,
-                                    &def,
-                                    |schema, table, column| {
-                                        guard.latest_classification_for_column_name(
-                                            source.connection_id,
-                                            schema,
-                                            table,
-                                            column,
-                                        )
-                                    },
-                                )?;
-                            }
-                        }
+                        guard.validate_policy_definition(
+                            source.connection_id,
+                            target_environment,
+                            &def,
+                        )?;
                         let definition_hash = hash_policy_definition(&def)?;
                         Some((ver, def, definition_hash))
                     }
@@ -15180,25 +15151,7 @@ impl MetadataStore for InMemoryStore {
                     (policy.connection_id, policy.environment)
                 };
 
-                match environment {
-                    PolicyEnvironment::ProdAnalytics => {
-                        validate_policy_definition(environment, &req.definition)?;
-                    }
-                    PolicyEnvironment::LowerEnv => {
-                        validate_policy_definition_with_lookup(
-                            environment,
-                            &req.definition,
-                            |schema, table, column| {
-                                guard.latest_classification_for_column_name(
-                                    connection_id,
-                                    schema,
-                                    table,
-                                    column,
-                                )
-                            },
-                        )?;
-                    }
-                }
+                guard.validate_policy_definition(connection_id, environment, &req.definition)?;
                 let definition_hash = hash_policy_definition(&req.definition)?;
 
                 let policy = guard
@@ -15336,25 +15289,7 @@ impl MetadataStore for InMemoryStore {
                     }
 
                     // Re-validate governance rules right before approval against latest catalog classifications.
-                    match environment {
-                        PolicyEnvironment::ProdAnalytics => {
-                            validate_policy_definition(environment, &pv.definition)?;
-                        }
-                        PolicyEnvironment::LowerEnv => {
-                            validate_policy_definition_with_lookup(
-                                environment,
-                                &pv.definition,
-                                |schema, table, column| {
-                                    guard.latest_classification_for_column_name(
-                                        connection_id,
-                                        schema,
-                                        table,
-                                        column,
-                                    )
-                                },
-                            )?;
-                        }
-                    }
+                    guard.validate_policy_definition(connection_id, environment, &pv.definition)?;
 
                     pv.author_id
                 };
