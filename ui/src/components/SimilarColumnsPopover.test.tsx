@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { RowSimilarityInfo } from '../lib/columnSimilarity';
@@ -190,6 +190,45 @@ describe('SimilarColumnsPopover', () => {
     await user.click(closeBtn);
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(badge).toHaveFocus();
+  });
+
+  it('preserves popover on inner list scroll and dismisses on outer container or window scroll', async () => {
+    const user = userEvent.setup();
+
+    render(
+      <div data-testid="outer-scroll-container">
+        <SimilarColumnsPopover
+          similarity={SAMPLE_SIMILARITY}
+          ariaLabelName="public.patients.email"
+          onFilterSimilarColumns={vi.fn()}
+        />
+      </div>,
+    );
+
+    const badge = screen.getByRole('button', {
+      name: /2 similar columns for public\.patients\.email/i,
+    });
+    await user.click(badge);
+
+    const dialog = screen.getByRole('dialog');
+    const memberList = within(dialog).getByRole('region', {
+      name: /2 similar columns across 2 tables/i,
+    });
+    expect(memberList).toHaveAttribute('tabindex', '0');
+
+    // Scrolling inside the popover list does not dismiss the popover.
+    fireEvent.scroll(memberList);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+
+    // Scrolling an outer container dismisses the popover.
+    fireEvent.scroll(screen.getByTestId('outer-scroll-container'));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    // Reopen and verify window scroll also dismisses the popover.
+    await user.click(badge);
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    fireEvent.scroll(window);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 
   it('renders nothing when similarColumns is empty', () => {

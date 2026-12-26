@@ -228,10 +228,27 @@ export function SimilarColumnsPopover({
       close(false);
     };
 
+    const handleWindowScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && popoverRef.current?.contains(target)) {
+        return;
+      }
+      if (
+        scrollEl &&
+        target === scrollEl &&
+        scrollEl.scrollTop === initialScrollTop &&
+        scrollEl.scrollLeft === initialScrollLeft
+      ) {
+        return;
+      }
+      close(false);
+    };
+
     document.addEventListener('keydown', handleKeyDown);
     document.addEventListener('pointerdown', handlePointerDown);
     document.addEventListener('focusin', handleFocusIn);
     window.addEventListener('resize', handleResize, { passive: true });
+    window.addEventListener('scroll', handleWindowScroll, { capture: true, passive: true });
     scrollEl?.addEventListener('scroll', handleContainerScroll, { passive: true });
 
     return () => {
@@ -239,6 +256,7 @@ export function SimilarColumnsPopover({
       document.removeEventListener('pointerdown', handlePointerDown);
       document.removeEventListener('focusin', handleFocusIn);
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('scroll', handleWindowScroll, true);
       scrollEl?.removeEventListener('scroll', handleContainerScroll);
     };
   }, [isOpen, close, scrollContainerRef]);
@@ -287,7 +305,7 @@ export function SimilarColumnsPopover({
             <ScrollableRegion
               axis="y"
               ariaLabelledBy={headingId}
-              className="max-h-56 divide-y divide-slate-100 rounded-lg border border-slate-200"
+              className="max-h-56 divide-y divide-slate-100 rounded-lg border border-slate-200 focus-visible:outline-2 focus-visible:outline-sky-600"
             >
               {similarity.similarColumns.map((member) => {
                 const actionBadge = formatMemberAction(member);
