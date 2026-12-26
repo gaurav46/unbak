@@ -140,6 +140,8 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       return targets;
     }
     case 'schema_drift_detected':
+    case 'schema_drift_breaking':
+    case 'schema_drift_non_breaking':
       return [
         opTarget(['schema-changes']),
         opTarget(['snapshots']),
