@@ -22,24 +22,29 @@ use unbak_types::LogicalType;
 use zeroize::Zeroizing;
 
 use crate::categorical::{
-    CategoricalProfile, CategoricalProfiler, WeightedCategoryTable, categorical_array_with_profile,
-    custom_categorical_array_with_table,
+    CategoricalProfile, CategoricalProfiler, CompiledCategoricalPrefixes, WeightedCategoryTable,
+    categorical_array_with_profile, custom_categorical_array_with_table,
 };
-use crate::character_scramble::character_scramble_array_with_ref;
+use crate::character_scramble::{
+    CompiledCharacterScramblePrefixes, ScrambleScratch, character_scramble_array_with_ref,
+};
 use crate::composite_string::CompositeStringExecCtx;
 use crate::constant::{constant_array, constant_array_parsed, parse_constant_for_column};
 use crate::csprng::CsprngStream;
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
 use crate::date_shift::{
-    DEFAULT_REFERENCE_DATE_DAYS, DateOffsetCacheKey, DateShiftRef, date_shift_array_with_cache,
+    DEFAULT_REFERENCE_DATE_DAYS, DateOffsetCacheKey, DateShiftPrefixes, DateShiftRef,
+    date_shift_array_with_cache,
 };
 use crate::entity::{EntityKeyColumn, EntityLinkMap};
 use crate::error::{DeidError, Result};
 #[cfg(test)]
 use crate::fake::FakeSeedLookupStats;
-use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, fake_array_with_cache};
-use crate::noise::{NoiseScratch, noise_array_with_ref};
+use crate::fake::{
+    CompiledFakePrefixes, LinkedFakeSeedCache, LinkedFakeSeedCacheKey, fake_array_with_cache,
+};
+use crate::noise::{CompiledNoisePrefixes, NoiseScratch, noise_array_with_ref};
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
 use crate::regex_mask::{CompiledRegexMaskPlan, regex_mask_array_compiled};
 use crate::semi_structured::{
@@ -67,7 +72,19 @@ struct BatchDeidStats {
     custom_categorical_runtime_compiles: usize,
     constant_runtime_parses: usize,
     tokenize_runtime_compiles: usize,
+    column_hmac_runtime_rebuilds: usize,
     categorical_rng_seeds: usize,
+    scramble_rng_seeds: usize,
+}
+
+#[derive(Debug)]
+enum CompiledColumnRuleHmac {
+    Fake(CompiledFakePrefixes),
+    DateShift(DateShiftPrefixes),
+    Noise(CompiledNoisePrefixes),
+    Categorical(CompiledCategoricalPrefixes),
+    CustomCategorical(CompiledCategoricalPrefixes),
+    CharacterScramble(CompiledCharacterScramblePrefixes),
 }
 
 struct BoundSchemaCache {
@@ -133,6 +150,7 @@ struct BatchDeidContext<'a> {
     linked_fake_seeds: BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>,
     categorical_rng: CsprngStream,
     noise_rng: NoiseScratch,
+    scramble_scratch: ScrambleScratch,
     #[cfg(test)]
     stats: BatchDeidStats,
 }
@@ -146,6 +164,7 @@ impl<'a> BatchDeidContext<'a> {
             linked_fake_seeds: BTreeMap::new(),
             categorical_rng: CsprngStream::default(),
             noise_rng: NoiseScratch::default(),
+            scramble_scratch: ScrambleScratch::default(),
             #[cfg(test)]
             stats: BatchDeidStats::default(),
         }
@@ -172,6 +191,8 @@ pub struct DeidTransform {
     conditional_constant: Vec<Option<ParsedConstant>>,
     base_tokenize: Vec<Option<CompiledTokenizePlan>>,
     conditional_tokenize: Vec<Option<CompiledTokenizePlan>>,
+    base_column_hmac: Vec<Option<CompiledColumnRuleHmac>>,
+    conditional_column_hmac: Vec<Option<CompiledColumnRuleHmac>>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
     bound_excludes: RwLock<Option<Arc<BoundPredicateCache>>>,
@@ -218,52 +239,16 @@ impl DeidTransform {
             .try_collect()
             .await?;
         let table_name = plan.table.to_string();
-        let mut output_col_indices: HashMap<&str, usize> =
-            HashMap::with_capacity(plan.output_columns.len());
-        let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
-        let mut base_regex_mask = Vec::with_capacity(plan.output_columns.len());
-        let mut base_custom_categorical = Vec::with_capacity(plan.output_columns.len());
-        let mut base_constant = Vec::with_capacity(plan.output_columns.len());
-        let mut base_tokenize = Vec::with_capacity(plan.output_columns.len());
         let mut categorical_profilers = BTreeMap::new();
-        for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
-            output_col_indices
-                .entry(col_plan.name.as_str())
-                .or_insert(col_idx);
-            let ent = col_plan
-                .entity_type
-                .as_ref()
-                .unwrap_or(&EntityType::Patient);
-            base_semi_structured.push(compile_semi_structured_for_rule(
-                &col_plan.name,
-                &col_plan.rule,
-                ent,
-                &keys,
-            )?);
-            base_regex_mask.push(compile_regex_mask_for_rule(
-                &col_plan.name,
-                &col_plan.rule,
-                ent,
-                &keys,
-            )?);
-            base_custom_categorical.push(compile_custom_categorical_for_rule(
-                &table_name,
-                &col_plan.name,
-                &col_plan.rule,
-            )?);
-            base_constant.push(compile_constant_for_rule(
-                &table_name,
-                &col_plan.name,
-                &col_plan.source_type,
-                &col_plan.rule,
-            )?);
-            base_tokenize.push(compile_tokenize_for_rule(&col_plan.rule, ent, &keys)?);
-            register_categorical_profiler(
-                &mut categorical_profilers,
-                &col_plan.name,
-                &col_plan.rule,
-            );
-        }
+        let (
+            output_col_indices,
+            base_semi_structured,
+            base_regex_mask,
+            base_custom_categorical,
+            base_constant,
+            base_tokenize,
+            base_column_hmac,
+        ) = compile_base_column_plans(&plan, &table_name, &keys, &mut categorical_profilers)?;
 
         let (
             conditional_rules_by_column,
@@ -272,6 +257,7 @@ impl DeidTransform {
             conditional_custom_categorical,
             conditional_constant,
             conditional_tokenize,
+            conditional_column_hmac,
         ) = compile_conditional_rules(
             &plan,
             &table_name,
@@ -294,6 +280,8 @@ impl DeidTransform {
             conditional_constant,
             base_tokenize,
             conditional_tokenize,
+            base_column_hmac,
+            conditional_column_hmac,
             conditional_rules_by_column,
             bound_schema: RwLock::new(None),
             bound_excludes: RwLock::new(None),
@@ -524,6 +512,7 @@ impl DeidTransform {
         #[cfg(test)]
         if let Some(slot) = stats_out {
             ctx.stats.categorical_rng_seeds = ctx.categorical_rng.seed_count();
+            ctx.stats.scramble_rng_seeds = ctx.scramble_scratch.seed_count();
             *slot = ctx.stats;
         }
         Ok(out)
@@ -558,6 +547,9 @@ impl DeidTransform {
                 self.conditional_tokenize
                     .get(cond_idx)
                     .and_then(Option::as_ref),
+                self.conditional_column_hmac
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
                 cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
                 cond.entity_key_column
                     .as_deref()
@@ -580,6 +572,7 @@ impl DeidTransform {
                     .and_then(Option::as_ref),
                 self.base_constant.get(col_idx).and_then(Option::as_ref),
                 self.base_tokenize.get(col_idx).and_then(Option::as_ref),
+                self.base_column_hmac.get(col_idx).and_then(Option::as_ref),
                 col_plan.entity_type.as_ref(),
                 col_plan.entity_key_column.as_deref(),
                 col_plan.consistency_key_column.as_deref(),
@@ -965,6 +958,7 @@ impl DeidTransform {
         compiled_custom_categorical: Option<&'a WeightedCategoryTable>,
         compiled_constant: Option<&'a ParsedConstant>,
         compiled_tokenize: Option<&'a CompiledTokenizePlan>,
+        compiled_column_hmac: Option<&'a CompiledColumnRuleHmac>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         consistency_key_column: Option<&'a str>,
@@ -1002,6 +996,14 @@ impl DeidTransform {
                 } else {
                     None
                 };
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::CharacterScramble(p)) => Some(p),
+                    _ => None,
+                };
+                #[cfg(test)]
+                if *consistent && precompiled.is_none() {
+                    ctx.stats.column_hmac_runtime_rebuilds += 1;
+                }
                 character_scramble_array_with_ref(
                     &col_plan.name,
                     src_arr.as_ref(),
@@ -1010,6 +1012,8 @@ impl DeidTransform {
                     key,
                     ref_keys,
                     row_indices,
+                    precompiled,
+                    &mut ctx.scramble_scratch,
                 )
             }
             ColumnRule::Tokenize {
@@ -1068,6 +1072,14 @@ impl DeidTransform {
                         .entry(cache_key)
                         .or_insert_with(|| LinkedFakeSeedCache::new(batch_rows))
                 });
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::Fake(p)) => Some(p),
+                    _ => None,
+                };
+                #[cfg(test)]
+                if precompiled.is_none() {
+                    ctx.stats.column_hmac_runtime_rebuilds += 1;
+                }
                 fake_array_with_cache(
                     &col_plan.name,
                     src_arr.as_ref(),
@@ -1077,6 +1089,7 @@ impl DeidTransform {
                     row_indices,
                     trimmed_group,
                     key,
+                    precompiled,
                     cached_seeds,
                     #[cfg(test)]
                     Some(&mut ctx.stats.fake_seeds),
@@ -1108,6 +1121,14 @@ impl DeidTransform {
                     .date_offsets
                     .entry(cache_key)
                     .or_insert_with(|| Zeroizing::new(vec![0_i32; batch_rows]));
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::DateShift(p)) => Some(p),
+                    _ => None,
+                };
+                #[cfg(test)]
+                if precompiled.is_none() {
+                    ctx.stats.column_hmac_runtime_rebuilds += 1;
+                }
                 date_shift_array_with_cache(
                     &col_plan.name,
                     src_arr.as_ref(),
@@ -1119,6 +1140,7 @@ impl DeidTransform {
                     *generalize_over_89,
                     self.date_ref,
                     self.entity_links.as_ref(),
+                    precompiled,
                     Some(cached_offsets.as_mut_slice()),
                     #[cfg(test)]
                     Some(&mut ctx.stats.date_shift),
@@ -1219,6 +1241,14 @@ impl DeidTransform {
                 } else {
                     None
                 };
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::Noise(p)) => Some(p),
+                    _ => None,
+                };
+                #[cfg(test)]
+                if *consistent && precompiled.is_none() {
+                    ctx.stats.column_hmac_runtime_rebuilds += 1;
+                }
                 noise_array_with_ref(
                     &col_plan.name,
                     src_arr.as_ref(),
@@ -1231,6 +1261,7 @@ impl DeidTransform {
                     key,
                     ref_keys,
                     row_indices,
+                    precompiled,
                     &mut ctx.noise_rng,
                 )
             }
@@ -1285,6 +1316,14 @@ impl DeidTransform {
                     owned_profile = profiler.finish();
                     &owned_profile
                 };
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::Categorical(p)) => Some(p),
+                    _ => None,
+                };
+                #[cfg(test)]
+                if *consistent && precompiled.is_none() {
+                    ctx.stats.column_hmac_runtime_rebuilds += 1;
+                }
                 categorical_array_with_profile(
                     &col_plan.name,
                     src_arr.as_ref(),
@@ -1293,6 +1332,7 @@ impl DeidTransform {
                     key_ctx.entity_keys,
                     row_indices,
                     key_ctx.key,
+                    precompiled,
                     &mut ctx.categorical_rng,
                     key_ctx.use_ref_domain,
                 )
@@ -1327,6 +1367,14 @@ impl DeidTransform {
                     )?;
                     &owned_table
                 };
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::CustomCategorical(p)) => Some(p),
+                    _ => None,
+                };
+                #[cfg(test)]
+                if *consistent && precompiled.is_none() {
+                    ctx.stats.column_hmac_runtime_rebuilds += 1;
+                }
                 custom_categorical_array_with_table(
                     &col_plan.name,
                     src_arr.as_ref(),
@@ -1335,6 +1383,7 @@ impl DeidTransform {
                     key_ctx.entity_keys,
                     row_indices,
                     key_ctx.key,
+                    precompiled,
                     &mut ctx.categorical_rng,
                     key_ctx.use_ref_domain,
                 )
@@ -1593,6 +1642,173 @@ fn register_categorical_profiler(
     }
 }
 
+fn compile_column_rule_hmac(
+    column: &str,
+    rule: &ColumnRule,
+    entity_type: &EntityType,
+    consistency_key_column: Option<&str>,
+    keys: &BTreeMap<String, SecretBytes>,
+) -> Option<CompiledColumnRuleHmac> {
+    let cross_column = consistency_key_column.is_some();
+    match rule {
+        ColumnRule::Fake {
+            key_ref,
+            kind,
+            link_group,
+            ..
+        } => {
+            let key = keys.get(key_ref)?;
+            let trimmed_group = link_group.as_deref().map(str::trim);
+            Some(CompiledColumnRuleHmac::Fake(CompiledFakePrefixes::compile(
+                column,
+                *kind,
+                entity_type,
+                trimmed_group,
+                key,
+            )))
+        }
+        ColumnRule::DateShift {
+            key_ref, max_days, ..
+        } => {
+            let key = keys.get(key_ref)?;
+            Some(CompiledColumnRuleHmac::DateShift(DateShiftPrefixes::new(
+                key,
+                entity_type,
+                *max_days,
+            )))
+        }
+        ColumnRule::Noise {
+            consistent: true,
+            key_ref,
+            ..
+        } => {
+            let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
+            Some(CompiledColumnRuleHmac::Noise(
+                CompiledNoisePrefixes::compile(column, entity_type, key, cross_column),
+            ))
+        }
+        ColumnRule::Categorical {
+            consistent: true,
+            key_ref,
+            ..
+        } => {
+            let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
+            Some(CompiledColumnRuleHmac::Categorical(
+                CompiledCategoricalPrefixes::compile_categorical(
+                    column,
+                    entity_type,
+                    key,
+                    cross_column,
+                ),
+            ))
+        }
+        ColumnRule::CustomCategorical {
+            consistent: true,
+            key_ref,
+            ..
+        } => {
+            let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
+            Some(CompiledColumnRuleHmac::CustomCategorical(
+                CompiledCategoricalPrefixes::compile_custom_categorical(
+                    column,
+                    entity_type,
+                    key,
+                    cross_column,
+                ),
+            ))
+        }
+        ColumnRule::CharacterScramble {
+            consistent: true,
+            key_ref,
+            ..
+        } => {
+            let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
+            Some(CompiledColumnRuleHmac::CharacterScramble(
+                CompiledCharacterScramblePrefixes::compile(column, entity_type, key, cross_column),
+            ))
+        }
+        _ => None,
+    }
+}
+
+type CompiledBasePlans<'a> = (
+    HashMap<&'a str, usize>,
+    Vec<Option<CompiledSemiStructuredPlan>>,
+    Vec<Option<CompiledRegexMaskPlan>>,
+    Vec<Option<WeightedCategoryTable>>,
+    Vec<Option<ParsedConstant>>,
+    Vec<Option<CompiledTokenizePlan>>,
+    Vec<Option<CompiledColumnRuleHmac>>,
+);
+
+fn compile_base_column_plans<'a>(
+    plan: &'a CompiledTablePlan,
+    table_name: &str,
+    keys: &BTreeMap<String, SecretBytes>,
+    categorical_profilers: &mut BTreeMap<String, CategoricalProfiler>,
+) -> Result<CompiledBasePlans<'a>> {
+    let mut output_col_indices: HashMap<&'a str, usize> =
+        HashMap::with_capacity(plan.output_columns.len());
+    let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
+    let mut base_regex_mask = Vec::with_capacity(plan.output_columns.len());
+    let mut base_custom_categorical = Vec::with_capacity(plan.output_columns.len());
+    let mut base_constant = Vec::with_capacity(plan.output_columns.len());
+    let mut base_tokenize = Vec::with_capacity(plan.output_columns.len());
+    let mut base_column_hmac = Vec::with_capacity(plan.output_columns.len());
+
+    for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
+        output_col_indices
+            .entry(col_plan.name.as_str())
+            .or_insert(col_idx);
+        let ent = col_plan
+            .entity_type
+            .as_ref()
+            .unwrap_or(&EntityType::Patient);
+        base_semi_structured.push(compile_semi_structured_for_rule(
+            &col_plan.name,
+            &col_plan.rule,
+            ent,
+            keys,
+        )?);
+        base_regex_mask.push(compile_regex_mask_for_rule(
+            &col_plan.name,
+            &col_plan.rule,
+            ent,
+            keys,
+        )?);
+        base_custom_categorical.push(compile_custom_categorical_for_rule(
+            table_name,
+            &col_plan.name,
+            &col_plan.rule,
+        )?);
+        base_constant.push(compile_constant_for_rule(
+            table_name,
+            &col_plan.name,
+            &col_plan.source_type,
+            &col_plan.rule,
+        )?);
+        base_tokenize.push(compile_tokenize_for_rule(&col_plan.rule, ent, keys)?);
+        base_column_hmac.push(compile_column_rule_hmac(
+            &col_plan.name,
+            &col_plan.rule,
+            ent,
+            col_plan.consistency_key_column.as_deref(),
+            keys,
+        ));
+        register_categorical_profiler(categorical_profilers, &col_plan.name, &col_plan.rule);
+    }
+
+    Ok((
+        output_col_indices,
+        base_semi_structured,
+        base_regex_mask,
+        base_custom_categorical,
+        base_constant,
+        base_tokenize,
+        base_column_hmac,
+    ))
+}
+
 type CompiledConditionalPlans = (
     Vec<Vec<usize>>,
     Vec<Option<CompiledSemiStructuredPlan>>,
@@ -1600,6 +1816,7 @@ type CompiledConditionalPlans = (
     Vec<Option<WeightedCategoryTable>>,
     Vec<Option<ParsedConstant>>,
     Vec<Option<CompiledTokenizePlan>>,
+    Vec<Option<CompiledColumnRuleHmac>>,
 );
 
 fn compile_conditional_rules(
@@ -1616,6 +1833,7 @@ fn compile_conditional_rules(
     let mut conditional_custom_categorical = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_constant = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_tokenize = Vec::with_capacity(plan.conditional_rules.len());
+    let mut conditional_column_hmac = Vec::with_capacity(plan.conditional_rules.len());
 
     for (cond_idx, cond) in plan.conditional_rules.iter().enumerate() {
         let base_col = output_col_indices
@@ -1658,6 +1876,13 @@ fn compile_conditional_rules(
             .flatten();
         conditional_constant.push(compiled_const);
         conditional_tokenize.push(compile_tokenize_for_rule(&cond.rule, ent, keys)?);
+        conditional_column_hmac.push(compile_column_rule_hmac(
+            &cond.column,
+            &cond.rule,
+            ent,
+            cond.consistency_key_column.as_deref(),
+            keys,
+        ));
         register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule);
     }
 
@@ -1668,6 +1893,7 @@ fn compile_conditional_rules(
         conditional_custom_categorical,
         conditional_constant,
         conditional_tokenize,
+        conditional_column_hmac,
     ))
 }
 
@@ -5523,5 +5749,774 @@ mod tests {
                 tokenize_str(s_raw, &EntityType::Patient, &key_secondary, true)
             );
         }
+    }
+
+    #[tokio::test]
+    async fn compiled_column_hmac_prefixes_debug_is_redacted() {
+        let keys = test_keys().await;
+        let key = keys.get_key("k-fake").await.unwrap();
+
+        let fake_p = CompiledFakePrefixes::compile(
+            "first_name",
+            FakeKind::FirstName,
+            &EntityType::Patient,
+            None,
+            &key,
+        );
+        assert_eq!(format!("{fake_p:?}"), "CompiledFakePrefixes(<redacted>)");
+
+        let ds_p = DateShiftPrefixes::new(&key, &EntityType::Member, 90);
+        let ds_dbg = format!("{ds_p:?}");
+        assert!(ds_dbg.contains("DateShiftPrefixes"));
+        assert!(ds_dbg.contains("has_patient_present: true"));
+
+        let noise_self =
+            CompiledNoisePrefixes::compile("amount", &EntityType::Patient, &key, false);
+        assert_eq!(
+            format!("{noise_self:?}"),
+            "CompiledNoisePrefixes::SelfConsistent(<redacted>)"
+        );
+        let noise_ref = CompiledNoisePrefixes::compile("amount", &EntityType::Patient, &key, true);
+        assert_eq!(
+            format!("{noise_ref:?}"),
+            "CompiledNoisePrefixes::CrossColumn(<redacted>)"
+        );
+
+        let cat_p = CompiledCategoricalPrefixes::compile_categorical(
+            "tier",
+            &EntityType::Patient,
+            &key,
+            false,
+        );
+        assert_eq!(
+            format!("{cat_p:?}"),
+            "CompiledCategoricalPrefixes(<redacted>)"
+        );
+
+        let scr_self =
+            CompiledCharacterScramblePrefixes::compile("code", &EntityType::Patient, &key, false);
+        assert_eq!(
+            format!("{scr_self:?}"),
+            "CompiledCharacterScramblePrefixes::SelfConsistent(<redacted>)"
+        );
+        let scr_ref =
+            CompiledCharacterScramblePrefixes::compile("code", &EntityType::Patient, &key, true);
+        assert_eq!(
+            format!("{scr_ref:?}"),
+            "CompiledCharacterScramblePrefixes::CrossColumn(<redacted>)"
+        );
+    }
+
+    fn build_keyed_hmac_base_columns(
+        custom_vals: &[unbak_policy::CustomCategoryValue],
+        noise_scale: unbak_policy::FiniteF64,
+    ) -> Vec<ColumnPolicy> {
+        use unbak_policy::NoiseMode;
+
+        vec![
+            ColumnPolicy::new("flag", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "first_name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FirstName,
+                    link_group: Some("person".to_owned()),
+                    consistent_with: None,
+                },
+            ),
+            ColumnPolicy::new(
+                "admit_date",
+                ColumnRule::DateShift {
+                    entity_type: Some(EntityType::Member),
+                    key_ref: "k-shift".to_owned(),
+                    max_days: 90,
+                    generalize_over_89: false,
+                    consistent_with: None,
+                },
+            ),
+            ColumnPolicy::new(
+                "score",
+                ColumnRule::Noise {
+                    mode: NoiseMode::Additive,
+                    scale: noise_scale,
+                    min: None,
+                    max: None,
+                    consistent: true,
+                    key_ref: Some("k-shift".to_owned()),
+                    preserve_nulls: true,
+                    consistent_with: Some("ref_key".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "tier",
+                ColumnRule::Categorical {
+                    consistent: true,
+                    key_ref: Some("k-fake".to_owned()),
+                    max_categories: Some(16),
+                    consistent_with: None,
+                },
+            ),
+            ColumnPolicy::new(
+                "plan_code",
+                ColumnRule::CustomCategorical {
+                    values: custom_vals.to_vec(),
+                    consistent: true,
+                    key_ref: Some("k-fake".to_owned()),
+                    consistent_with: Some("ref_key".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "mrn_code",
+                ColumnRule::CharacterScramble {
+                    preserve_case: true,
+                    consistent: true,
+                    key_ref: Some("k-shift".to_owned()),
+                    consistent_with: Some("ref_key".to_owned()),
+                },
+            ),
+        ]
+    }
+
+    fn build_keyed_hmac_precompile_plan() -> (
+        CompiledTablePlan,
+        Vec<unbak_policy::CustomCategoryValue>,
+        unbak_policy::FiniteF64,
+    ) {
+        use unbak_policy::{CustomCategoryValue, FiniteF64};
+
+        let table = TableId::new("dbo", "keyed_hmac_precompile");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "member_id", LogicalType::Utf8, true),
+                col_meta(1, "ref_key", LogicalType::Utf8, true),
+                col_meta(2, "flag", LogicalType::Utf8, false),
+                col_meta(3, "first_name", LogicalType::Utf8, true),
+                col_meta(4, "admit_date", LogicalType::Date32, true),
+                col_meta(5, "score", LogicalType::Float64, true),
+                col_meta(6, "tier", LogicalType::Utf8, true),
+                col_meta(7, "plan_code", LogicalType::Utf8, true),
+                col_meta(8, "mrn_code", LogicalType::Utf8, true),
+            ],
+            primary_key: vec!["flag".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let custom_vals = vec![
+            CustomCategoryValue {
+                value: "Alpha".into(),
+                weight: Some(3),
+            },
+            CustomCategoryValue {
+                value: "Beta".into(),
+                weight: Some(7),
+            },
+        ];
+        let noise_scale = FiniteF64::new(5.0).unwrap();
+        let spec = PolicySpec {
+            subsetting: None,
+            id: "pol-keyed-hmac-precompile".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table: table.clone(),
+                columns: build_keyed_hmac_base_columns(&custom_vals, noise_scale),
+                row_rules: build_keyed_hmac_conditional_rules(&custom_vals, noise_scale),
+                entity_binding: Some(EntityBinding {
+                    table,
+                    primary_entity: EntityType::Member,
+                    key_column: "member_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("member_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("ref_key".to_owned(), ClassificationLabel::Public),
+            ("flag".to_owned(), ClassificationLabel::Public),
+            ("first_name".to_owned(), ClassificationLabel::PhiDirect),
+            ("admit_date".to_owned(), ClassificationLabel::PhiQuasi),
+            ("score".to_owned(), ClassificationLabel::Public),
+            ("tier".to_owned(), ClassificationLabel::Public),
+            ("plan_code".to_owned(), ClassificationLabel::Public),
+            ("mrn_code".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+        (
+            PolicyCompiler::compile(&spec, &meta, &cls).unwrap(),
+            custom_vals,
+            noise_scale,
+        )
+    }
+
+    fn build_keyed_hmac_conditional_rules(
+        custom_vals: &[unbak_policy::CustomCategoryValue],
+        noise_scale: unbak_policy::FiniteF64,
+    ) -> Vec<RowRule> {
+        use unbak_policy::NoiseMode;
+
+        vec![
+            // Conditional override on `mrn_code` deliberately omits `consistent_with`
+            // to verify conditional rules do NOT inherit base `consistency_key_column`.
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("flag = 'VIP'").unwrap(),
+                column: "mrn_code".to_owned(),
+                rule: ColumnRule::CharacterScramble {
+                    preserve_case: true,
+                    consistent: true,
+                    key_ref: Some("k-fake".to_owned()),
+                    consistent_with: None,
+                },
+            },
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("flag = 'VIP'").unwrap(),
+                column: "score".to_owned(),
+                rule: ColumnRule::Noise {
+                    mode: NoiseMode::Additive,
+                    scale: noise_scale,
+                    min: None,
+                    max: None,
+                    consistent: true,
+                    key_ref: Some("k-fake".to_owned()),
+                    preserve_nulls: true,
+                    consistent_with: None,
+                },
+            },
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("flag = 'VIP'").unwrap(),
+                column: "first_name".to_owned(),
+                rule: ColumnRule::Fake {
+                    key_ref: "k-shift".to_owned(),
+                    kind: FakeKind::FirstName,
+                    link_group: None,
+                    consistent_with: None,
+                },
+            },
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("flag = 'VIP'").unwrap(),
+                column: "admit_date".to_owned(),
+                rule: ColumnRule::DateShift {
+                    entity_type: None,
+                    key_ref: "k-fake".to_owned(),
+                    max_days: 45,
+                    generalize_over_89: false,
+                    consistent_with: None,
+                },
+            },
+            RowRule::ConditionalColumn {
+                when: RowPredicate::parse("flag = 'VIP'").unwrap(),
+                column: "plan_code".to_owned(),
+                rule: ColumnRule::CustomCategorical {
+                    values: custom_vals.to_vec(),
+                    consistent: true,
+                    key_ref: Some("k-shift".to_owned()),
+                    consistent_with: None,
+                },
+            },
+        ]
+    }
+
+    fn make_keyed_hmac_batch(schema: &SchemaRef, b: i32) -> RecordBatch {
+        use arrow_array::Float64Array;
+
+        RecordBatch::try_new(
+            Arc::clone(schema),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("MEM-1"),
+                    Some("MEM-2"),
+                    None,
+                    Some("MEM-1"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("REF-A"),
+                    Some("REF-B"),
+                    None,
+                    Some("REF-C"),
+                ])),
+                Arc::new(StringArray::from(vec!["STD", "VIP", "STD", "STD"])),
+                Arc::new(StringArray::from(vec![
+                    Some("Jane"),
+                    Some("John"),
+                    Some("NoKey"),
+                    None,
+                ])),
+                Arc::new(Date32Array::from(vec![
+                    Some(19_000 + b),
+                    Some(19_100 + b),
+                    Some(19_200 + b),
+                    None,
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(100.0 + f64::from(b)),
+                    Some(200.0 + f64::from(b)),
+                    Some(300.0 + f64::from(b)),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("Gold"),
+                    Some("Silver"),
+                    Some("Bronze"),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("P1"),
+                    Some("P2"),
+                    Some("P3"),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("AB-1234"),
+                    Some("CD-5678"),
+                    Some("EF-9012"),
+                    None,
+                ])),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn assert_keyed_hmac_fake_and_date_parity(
+        batch: &RecordBatch,
+        out: &RecordBatch,
+        mem_keys: &[Option<unbak_core::Sensitive<String>>],
+        k_fake: &SecretBytes,
+        k_shift: &SecretBytes,
+        links: &EntityLinkMap,
+    ) {
+        let out_fn = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let exp_fn_base = fake_array_with_link_group(
+            "first_name",
+            batch.column(3).as_ref(),
+            FakeKind::FirstName,
+            &EntityType::Member,
+            mem_keys,
+            Some("person"),
+            k_fake,
+        )
+        .unwrap();
+        let exp_fn_base = exp_fn_base.as_any().downcast_ref::<StringArray>().unwrap();
+        let exp_fn_cond = fake_array_with_link_group(
+            "first_name",
+            batch.column(3).as_ref(),
+            FakeKind::FirstName,
+            &EntityType::Member,
+            mem_keys,
+            None,
+            k_shift,
+        )
+        .unwrap();
+        let exp_fn_cond = exp_fn_cond.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(out_fn.value(0), exp_fn_base.value(0));
+        assert_eq!(out_fn.value(1), exp_fn_cond.value(1));
+        assert_eq!(out_fn.value(2), exp_fn_base.value(2));
+        assert!(out_fn.is_null(3));
+
+        let out_dt = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .unwrap();
+        let exp_dt_base = date_shift_array(
+            "admit_date",
+            batch.column(4).as_ref(),
+            &EntityType::Member,
+            mem_keys,
+            k_shift,
+            90,
+            false,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            Some(links),
+        )
+        .unwrap();
+        let exp_dt_base = exp_dt_base.as_any().downcast_ref::<Date32Array>().unwrap();
+        let exp_dt_cond = date_shift_array(
+            "admit_date",
+            batch.column(4).as_ref(),
+            &EntityType::Member,
+            mem_keys,
+            k_fake,
+            45,
+            false,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            Some(links),
+        )
+        .unwrap();
+        let exp_dt_cond = exp_dt_cond.as_any().downcast_ref::<Date32Array>().unwrap();
+        assert_eq!(out_dt.value(0), exp_dt_base.value(0));
+        assert_eq!(out_dt.value(1), exp_dt_cond.value(1));
+        assert_eq!(out_dt.value(2), exp_dt_base.value(2));
+        assert!(out_dt.is_null(3));
+    }
+
+    fn assert_keyed_hmac_noise_and_scramble_parity(
+        batch: &RecordBatch,
+        out: &RecordBatch,
+        ref_keys: &[Option<unbak_core::Sensitive<String>>],
+        k_fake: &SecretBytes,
+        k_shift: &SecretBytes,
+        noise_scale: unbak_policy::FiniteF64,
+    ) {
+        use arrow_array::Float64Array;
+        use unbak_policy::NoiseMode;
+
+        use crate::character_scramble::character_scramble_array;
+        use crate::noise::noise_array;
+
+        let out_score = out
+            .column(3)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let exp_score_base = noise_array(
+            "score",
+            batch.column(5).as_ref(),
+            NoiseMode::Additive,
+            noise_scale,
+            None,
+            None,
+            true,
+            &EntityType::Member,
+            Some(k_shift),
+            Some(ref_keys),
+        )
+        .unwrap();
+        let exp_score_base = exp_score_base
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let exp_score_cond = noise_array(
+            "score",
+            batch.column(5).as_ref(),
+            NoiseMode::Additive,
+            noise_scale,
+            None,
+            None,
+            true,
+            &EntityType::Member,
+            Some(k_fake),
+            None,
+        )
+        .unwrap();
+        let exp_score_cond = exp_score_cond
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert_eq!(
+            out_score.value(0).to_bits(),
+            exp_score_base.value(0).to_bits()
+        );
+        assert_eq!(
+            out_score.value(1).to_bits(),
+            exp_score_cond.value(1).to_bits()
+        );
+        assert_eq!(
+            out_score.value(2).to_bits(),
+            exp_score_base.value(2).to_bits()
+        );
+        assert!(out_score.is_null(3));
+
+        let out_mrn = out
+            .column(6)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let exp_mrn_base = character_scramble_array(
+            "mrn_code",
+            batch.column(8).as_ref(),
+            true,
+            &EntityType::Member,
+            Some(k_shift),
+            Some(ref_keys),
+        )
+        .unwrap();
+        let exp_mrn_base = exp_mrn_base.as_any().downcast_ref::<StringArray>().unwrap();
+        let exp_mrn_cond = character_scramble_array(
+            "mrn_code",
+            batch.column(8).as_ref(),
+            true,
+            &EntityType::Member,
+            Some(k_fake),
+            None,
+        )
+        .unwrap();
+        let exp_mrn_cond = exp_mrn_cond.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(out_mrn.value(0), exp_mrn_base.value(0));
+        assert_eq!(out_mrn.value(1), exp_mrn_cond.value(1));
+        assert_eq!(out_mrn.value(2), exp_mrn_base.value(2));
+        assert!(out_mrn.is_null(3));
+    }
+
+    fn assert_keyed_hmac_categorical_parity(
+        batch: &RecordBatch,
+        out: &RecordBatch,
+        mem_keys: &[Option<unbak_core::Sensitive<String>>],
+        k_fake: &SecretBytes,
+        k_shift: &SecretBytes,
+        expected_profile: &CategoricalProfile,
+        custom_vals: &[unbak_policy::CustomCategoryValue],
+    ) {
+        use crate::categorical::{categorical_array, custom_categorical_array};
+
+        let out_tier = out
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let exp_tier = categorical_array(
+            "tier",
+            batch.column(6).as_ref(),
+            expected_profile,
+            &EntityType::Member,
+            Some(mem_keys),
+            Some(k_fake),
+        )
+        .unwrap();
+        let exp_tier = exp_tier.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(out_tier, exp_tier);
+
+        let out_plan = out
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let exp_plan_cond = custom_categorical_array(
+            "plan_code",
+            batch.column(7).as_ref(),
+            custom_vals,
+            &EntityType::Member,
+            Some(mem_keys),
+            Some(k_shift),
+        )
+        .unwrap();
+        let exp_plan_cond = exp_plan_cond
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(out_plan.value(1), exp_plan_cond.value(1));
+        assert!(out_plan.is_null(3));
+    }
+
+    #[tokio::test]
+    async fn keyed_column_rules_precompile_hmac_prefixes_with_zero_runtime_rebuilds_and_exact_parity()
+     {
+        let (compiled, custom_vals, noise_scale) = build_keyed_hmac_precompile_plan();
+        let keys = test_keys().await;
+        let k_fake = keys.get_key("k-fake").await.unwrap();
+        let k_shift = keys.get_key("k-shift").await.unwrap();
+
+        let mut links = EntityLinkMap::new();
+        links.insert_member_to_patient("MEM-1", "PAT-1");
+
+        let mut transform = DeidTransform::from_plan(compiled, &keys)
+            .await
+            .unwrap()
+            .with_entity_links(links.clone());
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("member_id", DataType::Utf8, true),
+            Field::new("ref_key", DataType::Utf8, true),
+            Field::new("flag", DataType::Utf8, false),
+            Field::new("first_name", DataType::Utf8, true),
+            Field::new("admit_date", DataType::Date32, true),
+            Field::new("score", DataType::Float64, true),
+            Field::new("tier", DataType::Utf8, true),
+            Field::new("plan_code", DataType::Utf8, true),
+            Field::new("mrn_code", DataType::Utf8, true),
+        ]));
+
+        let b0 = make_keyed_hmac_batch(&schema, 0);
+        transform.profile_batch(&b0).unwrap();
+        transform.finalize_categorical_profiles();
+
+        let mut profiler = CategoricalProfiler::new(16);
+        profiler
+            .observe_array("tier", b0.column(6).as_ref())
+            .unwrap();
+        let expected_profile = profiler.finish();
+
+        for batch_idx in 0..3 {
+            let batch = make_keyed_hmac_batch(&schema, batch_idx);
+            let (out, stats) = transform.apply_inner_with_stats(&batch).unwrap();
+            assert_eq!(
+                stats.column_hmac_runtime_rebuilds, 0,
+                "batch {batch_idx} must not rebuild columnar HMAC prefixes at runtime"
+            );
+            assert_eq!(
+                stats.scramble_rng_seeds, 0,
+                "keyed CharacterScramble must never seed OS CSPRNG"
+            );
+            let mem_keys = extract_entity_keys(&batch, "member_id").unwrap();
+            let ref_keys = extract_entity_keys(&batch, "ref_key").unwrap();
+            assert_keyed_hmac_fake_and_date_parity(
+                &batch, &out, &mem_keys, &k_fake, &k_shift, &links,
+            );
+            assert_keyed_hmac_noise_and_scramble_parity(
+                &batch,
+                &out,
+                &ref_keys,
+                &k_fake,
+                &k_shift,
+                noise_scale,
+            );
+            assert_keyed_hmac_categorical_parity(
+                &batch,
+                &out,
+                &mem_keys,
+                &k_fake,
+                &k_shift,
+                &expected_profile,
+                &custom_vals,
+            );
+        }
+    }
+
+    fn build_unkeyed_scramble_plan() -> CompiledTablePlan {
+        let table = TableId::new("dbo", "unkeyed_scramble_share");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "flag", LogicalType::Utf8, false),
+                col_meta(1, "s1", LogicalType::Utf8, true),
+                col_meta(2, "s2", LogicalType::Utf8, true),
+                col_meta(3, "s3", LogicalType::Utf8, true),
+            ],
+            primary_key: vec!["flag".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let unkeyed_rule = ColumnRule::CharacterScramble {
+            preserve_case: true,
+            consistent: false,
+            key_ref: None,
+            consistent_with: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            id: "pol-unkeyed-scramble".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new("flag", ColumnRule::Keep),
+                    ColumnPolicy::new("s1", unkeyed_rule.clone()),
+                    ColumnPolicy::new("s2", unkeyed_rule.clone()),
+                    ColumnPolicy::new("s3", unkeyed_rule),
+                ],
+                row_rules: vec![RowRule::ConditionalColumn {
+                    when: RowPredicate::parse("flag = 'VIP'").unwrap(),
+                    column: "s3".to_owned(),
+                    rule: ColumnRule::CharacterScramble {
+                        preserve_case: false,
+                        consistent: false,
+                        key_ref: None,
+                        consistent_with: None,
+                    },
+                }],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("flag".to_owned(), ClassificationLabel::Public),
+            ("s1".to_owned(), ClassificationLabel::PhiDirect),
+            ("s2".to_owned(), ClassificationLabel::PhiDirect),
+            ("s3".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+        PolicyCompiler::compile(&spec, &meta, &cls).unwrap()
+    }
+
+    #[tokio::test]
+    async fn unkeyed_character_scramble_columns_share_single_batch_csprng_seed() {
+        let compiled = build_unkeyed_scramble_plan();
+        let keys = test_keys().await;
+        let transform = DeidTransform::from_plan(compiled, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("flag", DataType::Utf8, false),
+            Field::new("s1", DataType::Utf8, true),
+            Field::new("s2", DataType::Utf8, true),
+            Field::new("s3", DataType::Utf8, true),
+        ]));
+
+        // Non-empty batch across 3 base columns + 1 conditional override must seed CSPRNG once.
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["STD", "VIP", "STD"])),
+                Arc::new(StringArray::from(vec![Some("ABC-123"), Some("XY-9"), None])),
+                Arc::new(StringArray::from(vec![
+                    Some("Hello World 42"),
+                    None,
+                    Some("Z9"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("Test-01"),
+                    Some("Vip-999"),
+                    Some("End-7"),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        for _ in 0..3 {
+            let (out, stats) = transform.apply_inner_with_stats(&batch).unwrap();
+            assert_eq!(
+                stats.scramble_rng_seeds, 1,
+                "multiple unkeyed CharacterScramble columns must share one CSPRNG seed per batch"
+            );
+            assert_eq!(stats.column_hmac_runtime_rebuilds, 0);
+
+            // Verify scratch buffer cleared cleanly between rows and columns (exact lengths).
+            let s1 = out
+                .column(1)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let s2 = out
+                .column(2)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            let s3 = out
+                .column(3)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap();
+            assert_eq!(s1.value(0).len(), "ABC-123".len());
+            assert_eq!(s1.value(1).len(), "XY-9".len());
+            assert!(s1.is_null(2));
+            assert_eq!(s2.value(0).len(), "Hello World 42".len());
+            assert!(s2.is_null(1));
+            assert_eq!(s2.value(2).len(), "Z9".len());
+            assert_eq!(s3.value(0).len(), "Test-01".len());
+            assert_eq!(s3.value(1).len(), "Vip-999".len());
+            assert_eq!(s3.value(2).len(), "End-7".len());
+        }
+
+        // All-null batch must not seed the scramble CSPRNG at all.
+        let all_null_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["STD", "VIP"])),
+                Arc::new(StringArray::from(vec![None::<&str>, None])),
+                Arc::new(StringArray::from(vec![None::<&str>, None])),
+                Arc::new(StringArray::from(vec![None::<&str>, None])),
+            ],
+        )
+        .unwrap();
+        let (_out, null_stats) = transform.apply_inner_with_stats(&all_null_batch).unwrap();
+        assert_eq!(null_stats.scramble_rng_seeds, 0);
     }
 }

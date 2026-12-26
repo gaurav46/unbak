@@ -82,6 +82,64 @@ impl ScrambleScratch {
     fn next_csprng_byte(&mut self, column: &str) -> Result<u8> {
         self.stream.next_byte(column, "character_scramble")
     }
+
+    #[cfg(test)]
+    pub(crate) const fn seed_count(&self) -> usize {
+        self.stream.seed_count()
+    }
+}
+
+/// Precompiled HMAC-SHA256 prefix state for a keyed `ColumnRule::CharacterScramble` rule.
+///
+/// Built once per column/conditional rule in `DeidTransform::from_plan` and reused across all
+/// streaming Arrow batches. Underlying HMAC state zeroizes on drop via `hmac/zeroize`, and `Debug`
+/// is redacted.
+pub(crate) enum CompiledCharacterScramblePrefixes {
+    SelfConsistent(FramedHmacPrefix),
+    CrossColumn {
+        present_prefix: FramedHmacPrefix,
+        absent_prefix: FramedHmacPrefix,
+    },
+}
+
+impl fmt::Debug for CompiledCharacterScramblePrefixes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SelfConsistent(_) => {
+                f.write_str("CompiledCharacterScramblePrefixes::SelfConsistent(<redacted>)")
+            }
+            Self::CrossColumn { .. } => {
+                f.write_str("CompiledCharacterScramblePrefixes::CrossColumn(<redacted>)")
+            }
+        }
+    }
+}
+
+impl CompiledCharacterScramblePrefixes {
+    #[must_use]
+    pub(crate) fn compile(
+        column: &str,
+        entity_type: &EntityType,
+        key: &SecretBytes,
+        cross_column: bool,
+    ) -> Self {
+        if cross_column {
+            let ref_base = FramedHmacPrefix::new(key, DOMAIN_CHAR_SCRAMBLE_REF)
+                .with_part(entity_type.domain_tag().as_bytes())
+                .with_part(column.as_bytes());
+            let present_prefix = ref_base.with_part(ENTITY_KEY_PRESENT_TAG);
+            let absent_prefix = ref_base.with_part(ENTITY_KEY_ABSENT_TAG);
+            Self::CrossColumn {
+                present_prefix,
+                absent_prefix,
+            }
+        } else {
+            Self::SelfConsistent(
+                FramedHmacPrefix::new(key, DOMAIN_CHAR_SCRAMBLE)
+                    .with_part(entity_type.domain_tag().as_bytes()),
+            )
+        }
+    }
 }
 
 impl fmt::Debug for ScrambleScratch {
@@ -271,6 +329,7 @@ pub fn character_scramble_array(
     ref_keys: Option<&[Option<Sensitive<String>>]>,
 ) -> Result<ArrayRef> {
     let ek_col = ref_keys.map(EntityKeyColumn::from_slice);
+    let mut scratch = ScrambleScratch::default();
     character_scramble_array_with_ref(
         column,
         array,
@@ -279,15 +338,19 @@ pub fn character_scramble_array(
         key,
         ek_col.as_ref(),
         None,
+        None,
+        &mut scratch,
     )
 }
 
 /// Apply character-class scrambling to an Arrow `Utf8` or `LargeUtf8` column with an optional
-/// borrowed [`EntityKeyColumn`] reference array and optional conditional-override row index map.
+/// borrowed [`EntityKeyColumn`] reference array, optional conditional-override row index map,
+/// optional precompiled [`CompiledCharacterScramblePrefixes`], and reusable [`ScrambleScratch`].
 ///
 /// # Errors
 /// Returns [`DeidError::UnsupportedType`] for non-UTF-8 columns, [`DeidError::LengthMismatch`] if
 /// `ref_keys` length mismatches `array.len()`, or [`DeidError::RngFailed`] if unkeyed CSPRNG fails.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn character_scramble_array_with_ref(
     column: &str,
     array: &dyn Array,
@@ -296,6 +359,8 @@ pub(crate) fn character_scramble_array_with_ref(
     key: Option<&SecretBytes>,
     ref_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
+    precompiled: Option<&CompiledCharacterScramblePrefixes>,
+    scratch: &mut ScrambleScratch,
 ) -> Result<ArrayRef> {
     if let Some(keys) = ref_keys {
         let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
@@ -316,6 +381,8 @@ pub(crate) fn character_scramble_array_with_ref(
             key,
             ref_keys,
             row_indices,
+            precompiled,
+            scratch,
         ),
         DataType::LargeUtf8 => character_scramble_utf8_array::<i64>(
             column,
@@ -325,6 +392,8 @@ pub(crate) fn character_scramble_array_with_ref(
             key,
             ref_keys,
             row_indices,
+            precompiled,
+            scratch,
         ),
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
@@ -334,6 +403,7 @@ pub(crate) fn character_scramble_array_with_ref(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn character_scramble_utf8_array<O: OffsetSizeTrait>(
     column: &str,
     array: &dyn Array,
@@ -342,51 +412,69 @@ fn character_scramble_utf8_array<O: OffsetSizeTrait>(
     key: Option<&SecretBytes>,
     ref_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
+    precompiled: Option<&CompiledCharacterScramblePrefixes>,
+    scratch: &mut ScrambleScratch,
 ) -> Result<ArrayRef> {
     let n = array.len();
     let typed = downcast::<GenericStringArray<O>>(array, column, "character_scramble")?;
     let mut builder = GenericStringBuilder::<O>::with_capacity(n, n.saturating_mul(16));
-    let mut scratch = ScrambleScratch::with_capacity(64);
 
     if let (Some(k), Some(keys)) = (key, ref_keys) {
-        let ref_base = FramedHmacPrefix::new(k, DOMAIN_CHAR_SCRAMBLE_REF)
-            .with_part(entity_type.domain_tag().as_bytes())
-            .with_part(column.as_bytes());
-        let present_prefix = ref_base.with_part(ENTITY_KEY_PRESENT_TAG);
-        let absent_prefix = ref_base.with_part(ENTITY_KEY_ABSENT_TAG);
-
-        for i in 0..n {
-            if typed.is_null(i) {
-                builder.append_null();
+        let owned_prefixes;
+        let compiled =
+            if let Some(c @ CompiledCharacterScramblePrefixes::CrossColumn { .. }) = precompiled {
+                c
             } else {
-                let val = Sensitive::new(typed.value(i));
-                let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
-                let stream = match keys.get(row_idx) {
-                    Some(ref_val) => {
-                        DeterministicByteStream::new(&present_prefix, ref_val.as_bytes())
-                    }
-                    None => DeterministicByteStream::from_value_prefix(
-                        &absent_prefix,
-                        absent_prefix.clone(),
-                    ),
-                };
-                character_scramble_str_with_stream(
-                    val.expose_secret(),
-                    preserve_case,
-                    stream,
-                    &mut scratch,
-                )?;
-                builder.append_value(scratch.as_str());
-                scratch.clear_output_and_zeroize();
+                owned_prefixes =
+                    CompiledCharacterScramblePrefixes::compile(column, entity_type, k, true);
+                &owned_prefixes
+            };
+        if let CompiledCharacterScramblePrefixes::CrossColumn {
+            present_prefix,
+            absent_prefix,
+        } = compiled
+        {
+            for i in 0..n {
+                if typed.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let val = Sensitive::new(typed.value(i));
+                    let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
+                    let stream = match keys.get(row_idx) {
+                        Some(ref_val) => {
+                            DeterministicByteStream::new(present_prefix, ref_val.as_bytes())
+                        }
+                        None => DeterministicByteStream::from_value_prefix(
+                            absent_prefix,
+                            absent_prefix.clone(),
+                        ),
+                    };
+                    character_scramble_str_with_stream(
+                        val.expose_secret(),
+                        preserve_case,
+                        stream,
+                        scratch,
+                    )?;
+                    builder.append_value(scratch.as_str());
+                    scratch.clear_output_and_zeroize();
+                }
             }
         }
         return Ok(Arc::new(builder.finish()));
     }
 
-    let prefix = key.map(|k| {
-        FramedHmacPrefix::new(k, DOMAIN_CHAR_SCRAMBLE)
-            .with_part(entity_type.domain_tag().as_bytes())
-    });
+    let owned_prefix;
+    let prefix = if let Some(k) = key {
+        if let Some(CompiledCharacterScramblePrefixes::SelfConsistent(p)) = precompiled {
+            Some(p)
+        } else {
+            owned_prefix = FramedHmacPrefix::new(k, DOMAIN_CHAR_SCRAMBLE)
+                .with_part(entity_type.domain_tag().as_bytes());
+            Some(&owned_prefix)
+        }
+    } else {
+        None
+    };
 
     for i in 0..n {
         if typed.is_null(i) {
@@ -397,8 +485,8 @@ fn character_scramble_utf8_array<O: OffsetSizeTrait>(
                 column,
                 val.expose_secret(),
                 preserve_case,
-                prefix.as_ref(),
-                &mut scratch,
+                prefix,
+                scratch,
             )?;
             builder.append_value(scratch.as_str());
             scratch.clear_output_and_zeroize();

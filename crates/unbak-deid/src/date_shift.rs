@@ -11,6 +11,7 @@ use arrow_schema::{DataType, TimeUnit};
 pub use unbak_core::calendar::{civil_from_days, days_from_civil};
 use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::EntityType;
+use zeroize::Zeroizing;
 
 use crate::downcast;
 use crate::entity::{
@@ -128,7 +129,7 @@ impl DateShiftPrefixes {
         let domain_prefix = FramedHmacPrefix::new(key, DOMAIN_DATE_SHIFT);
         let primary_entity = domain_prefix.with_part(entity_type.domain_tag().as_bytes());
         let primary_present = primary_entity.with_part(ENTITY_KEY_PRESENT_TAG);
-        let absent_digest = primary_entity.finalize_with(&[ENTITY_KEY_ABSENT_TAG]);
+        let absent_digest = Zeroizing::new(primary_entity.finalize_with(&[ENTITY_KEY_ABSENT_TAG]));
         let absent_offset = digest_to_day_offset(&absent_digest, max_days);
         let patient_present = if *entity_type == EntityType::Member {
             Some(
@@ -205,6 +206,7 @@ struct OffsetLookup<'a> {
     key: &'a SecretBytes,
     max_days: u16,
     links: Option<&'a EntityLinkMap>,
+    precompiled: Option<&'a DateShiftPrefixes>,
     prefixes: Option<DateShiftPrefixes>,
     cached_offsets: Option<&'a mut [i32]>,
     #[cfg(test)]
@@ -212,37 +214,39 @@ struct OffsetLookup<'a> {
 }
 
 impl OffsetLookup<'_> {
+    fn compute_offset(&mut self, orig_row: usize) -> i32 {
+        let prefixes = if let Some(compiled) = self.precompiled {
+            compiled
+        } else {
+            self.prefixes.get_or_insert_with(|| {
+                DateShiftPrefixes::new(self.key, self.entity_type, self.max_days)
+            })
+        };
+        prefixes.offset_for(self.entity_type, self.entity_keys.get(orig_row), self.links)
+    }
+
     fn offset_for_row(&mut self, orig_row: usize) -> i32 {
+        if let Some(cache) = self.cached_offsets.as_deref_mut()
+            && let Some(slot) = cache.get(orig_row)
+            && *slot != 0
+        {
+            #[cfg(test)]
+            if let Some(stats) = self.stats.as_deref_mut() {
+                stats.cache_hits += 1;
+            }
+            return *slot;
+        }
+        let offset = self.compute_offset(orig_row);
         if let Some(cache) = self.cached_offsets.as_deref_mut()
             && let Some(slot) = cache.get_mut(orig_row)
         {
-            if *slot != 0 {
-                #[cfg(test)]
-                if let Some(stats) = self.stats.as_deref_mut() {
-                    stats.cache_hits += 1;
-                }
-                return *slot;
-            }
-            let prefixes = self.prefixes.get_or_insert_with(|| {
-                DateShiftPrefixes::new(self.key, self.entity_type, self.max_days)
-            });
-            let offset =
-                prefixes.offset_for(self.entity_type, self.entity_keys.get(orig_row), self.links);
             *slot = offset;
-            #[cfg(test)]
-            if let Some(stats) = self.stats.as_deref_mut() {
-                stats.computations += 1;
-            }
-            return offset;
         }
-        let prefixes = self.prefixes.get_or_insert_with(|| {
-            DateShiftPrefixes::new(self.key, self.entity_type, self.max_days)
-        });
         #[cfg(test)]
         if let Some(stats) = self.stats.as_deref_mut() {
             stats.computations += 1;
         }
-        prefixes.offset_for(self.entity_type, self.entity_keys.get(orig_row), self.links)
+        offset
     }
 }
 
@@ -350,13 +354,15 @@ pub fn date_shift_array(
         date_ref,
         links,
         None,
+        None,
         #[cfg(test)]
         None,
     )
 }
 
 /// Apply per-entity date shift using a borrowed [`EntityKeyColumn`], hoisted [`DateShiftRef`],
-/// optional sparse `row_indices`, and optional per-batch offset cache (`0_i32` sentinel).
+/// optional sparse `row_indices`, optional precompiled [`DateShiftPrefixes`], and optional
+/// per-batch offset cache (`0_i32` sentinel).
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn date_shift_array_with_cache(
     column: &str,
@@ -369,6 +375,7 @@ pub(crate) fn date_shift_array_with_cache(
     generalize_over_89: bool,
     date_ref: DateShiftRef,
     links: Option<&EntityLinkMap>,
+    precompiled: Option<&DateShiftPrefixes>,
     cached_offsets: Option<&mut [i32]>,
     #[cfg(test)] stats: Option<&mut DateShiftLookupStats>,
 ) -> Result<ArrayRef> {
@@ -398,6 +405,7 @@ pub(crate) fn date_shift_array_with_cache(
         key,
         max_days,
         links,
+        precompiled,
         prefixes: None,
         cached_offsets,
         #[cfg(test)]

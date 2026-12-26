@@ -222,51 +222,75 @@ fn clamp_to_decimal128(v: f64, factor: f64, max_abs: i128, max_f: f64) -> i128 {
     }
 }
 
-enum NoiseSampler<'a> {
-    Unkeyed,
+/// Precompiled HMAC-SHA256 prefix state for a keyed `ColumnRule::Noise` rule.
+///
+/// Built once per column/conditional rule in `DeidTransform::from_plan` and reused across all
+/// streaming Arrow batches. Underlying HMAC state zeroizes on drop via `hmac/zeroize`, and `Debug`
+/// is redacted.
+pub(crate) enum CompiledNoisePrefixes {
     SelfConsistent(FramedHmacPrefix),
     CrossColumn {
         present_prefix: FramedHmacPrefix,
+        absent_u: f64,
+    },
+}
+
+impl fmt::Debug for CompiledNoisePrefixes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SelfConsistent(_) => {
+                f.write_str("CompiledNoisePrefixes::SelfConsistent(<redacted>)")
+            }
+            Self::CrossColumn { .. } => {
+                f.write_str("CompiledNoisePrefixes::CrossColumn(<redacted>)")
+            }
+        }
+    }
+}
+
+impl CompiledNoisePrefixes {
+    #[must_use]
+    pub(crate) fn compile(
+        column: &str,
+        entity_type: &EntityType,
+        key: &SecretBytes,
+        cross_column: bool,
+    ) -> Self {
+        if cross_column {
+            let ref_base = FramedHmacPrefix::new(key, DOMAIN_NOISE_REF)
+                .with_part(entity_type.domain_tag().as_bytes())
+                .with_part(column.as_bytes());
+            let present_prefix = ref_base.with_part(ENTITY_KEY_PRESENT_TAG);
+            let absent_digest = Zeroizing::new(ref_base.finalize_with(&[ENTITY_KEY_ABSENT_TAG]));
+            let mut absent_raw = Zeroizing::new([0_u8; 8]);
+            absent_raw.copy_from_slice(&absent_digest[..8]);
+            let absent_u = u64_to_unit_signed(u64::from_be_bytes(*absent_raw));
+            Self::CrossColumn {
+                present_prefix,
+                absent_u,
+            }
+        } else {
+            Self::SelfConsistent(
+                FramedHmacPrefix::new(key, DOMAIN_NOISE)
+                    .with_part(entity_type.domain_tag().as_bytes())
+                    .with_part(column.as_bytes()),
+            )
+        }
+    }
+}
+
+enum NoiseSampler<'a> {
+    Unkeyed,
+    SelfConsistent(&'a FramedHmacPrefix),
+    CrossColumn {
+        present_prefix: &'a FramedHmacPrefix,
         absent_u: f64,
         ref_keys: &'a EntityKeyColumn<'a>,
         row_indices: Option<&'a [usize]>,
     },
 }
 
-impl<'a> NoiseSampler<'a> {
-    fn new(
-        column: &str,
-        entity_type: &EntityType,
-        key: Option<&SecretBytes>,
-        ref_keys: Option<&'a EntityKeyColumn<'a>>,
-        row_indices: Option<&'a [usize]>,
-    ) -> Self {
-        match (key, ref_keys) {
-            (Some(k), Some(keys)) => {
-                let ref_base = FramedHmacPrefix::new(k, DOMAIN_NOISE_REF)
-                    .with_part(entity_type.domain_tag().as_bytes())
-                    .with_part(column.as_bytes());
-                let present_prefix = ref_base.with_part(ENTITY_KEY_PRESENT_TAG);
-                let absent_digest = ref_base.finalize_with(&[ENTITY_KEY_ABSENT_TAG]);
-                let mut absent_raw = Zeroizing::new([0_u8; 8]);
-                absent_raw.copy_from_slice(&absent_digest[..8]);
-                let absent_u = u64_to_unit_signed(u64::from_be_bytes(*absent_raw));
-                Self::CrossColumn {
-                    present_prefix,
-                    absent_u,
-                    ref_keys: keys,
-                    row_indices,
-                }
-            }
-            (Some(k), None) => Self::SelfConsistent(
-                FramedHmacPrefix::new(k, DOMAIN_NOISE)
-                    .with_part(entity_type.domain_tag().as_bytes())
-                    .with_part(column.as_bytes()),
-            ),
-            (None, _) => Self::Unkeyed,
-        }
-    }
-
+impl NoiseSampler<'_> {
     fn sample(
         &self,
         column: &str,
@@ -338,6 +362,7 @@ pub fn noise_array(
         entity_type,
         key,
         ek_col.as_ref(),
+        None,
         None,
         &mut scratch,
     )
@@ -452,6 +477,58 @@ fn perturb_decimal128(
 /// - [`DeidError::UnsupportedType`] if `array` is not a supported numeric Arrow type.
 /// - [`DeidError::LengthMismatch`] if `ref_keys` length mismatches `array.len()`.
 /// - [`DeidError::RngFailed`] if OS CSPRNG fails in unkeyed mode.
+fn resolve_noise_sampler<'a>(
+    column: &str,
+    entity_type: &EntityType,
+    key: Option<&SecretBytes>,
+    ref_keys: Option<&'a EntityKeyColumn<'a>>,
+    row_indices: Option<&'a [usize]>,
+    precompiled: Option<&'a CompiledNoisePrefixes>,
+    owned_slot: &'a mut Option<CompiledNoisePrefixes>,
+) -> NoiseSampler<'a> {
+    match (key, ref_keys) {
+        (Some(k), Some(keys)) => {
+            let compiled = if let Some(c @ CompiledNoisePrefixes::CrossColumn { .. }) = precompiled
+            {
+                c
+            } else {
+                owned_slot.insert(CompiledNoisePrefixes::compile(column, entity_type, k, true))
+            };
+            match compiled {
+                CompiledNoisePrefixes::CrossColumn {
+                    present_prefix,
+                    absent_u,
+                } => NoiseSampler::CrossColumn {
+                    present_prefix,
+                    absent_u: *absent_u,
+                    ref_keys: keys,
+                    row_indices,
+                },
+                CompiledNoisePrefixes::SelfConsistent(_) => NoiseSampler::Unkeyed,
+            }
+        }
+        (Some(k), None) => {
+            let compiled = if let Some(c @ CompiledNoisePrefixes::SelfConsistent(_)) = precompiled {
+                c
+            } else {
+                owned_slot.insert(CompiledNoisePrefixes::compile(
+                    column,
+                    entity_type,
+                    k,
+                    false,
+                ))
+            };
+            match compiled {
+                CompiledNoisePrefixes::SelfConsistent(prefix) => {
+                    NoiseSampler::SelfConsistent(prefix)
+                }
+                CompiledNoisePrefixes::CrossColumn { .. } => NoiseSampler::Unkeyed,
+            }
+        }
+        (None, _) => NoiseSampler::Unkeyed,
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn noise_array_with_ref(
     column: &str,
@@ -465,6 +542,7 @@ pub(crate) fn noise_array_with_ref(
     key: Option<&SecretBytes>,
     ref_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
+    precompiled: Option<&CompiledNoisePrefixes>,
     scratch: &mut NoiseScratch,
 ) -> Result<ArrayRef> {
     if let Some(keys) = ref_keys {
@@ -477,6 +555,16 @@ pub(crate) fn noise_array_with_ref(
             });
         }
     }
+    let mut owned_prefixes = None;
+    let sampler = resolve_noise_sampler(
+        column,
+        entity_type,
+        key,
+        ref_keys,
+        row_indices,
+        precompiled,
+        &mut owned_prefixes,
+    );
     let cfg = NoiseLoopConfig {
         column,
         mode,
@@ -484,7 +572,7 @@ pub(crate) fn noise_array_with_ref(
         min: min.map(FiniteF64::get),
         max: max.map(FiniteF64::get),
         preserve_nulls,
-        sampler: NoiseSampler::new(column, entity_type, key, ref_keys, row_indices),
+        sampler,
     };
 
     match array.data_type() {
@@ -849,6 +937,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 &mut scratch,
             )
             .expect("unkeyed noise succeeds");
@@ -919,6 +1008,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &mut scratch,
         )
         .expect("empty batch");
@@ -935,6 +1025,7 @@ mod tests {
             None,
             true,
             &EntityType::Patient,
+            None,
             None,
             None,
             None,
@@ -961,6 +1052,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &mut scratch,
         )
         .expect("non-finite f64");
@@ -983,6 +1075,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &mut scratch,
         )
         .expect("non-finite f32");
@@ -1000,6 +1093,7 @@ mod tests {
             true,
             &EntityType::Patient,
             Some(&key),
+            None,
             None,
             None,
             &mut scratch,

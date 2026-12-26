@@ -21,6 +21,7 @@ use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
 use unbak_core::SecretBytes;
 use unbak_policy::{CustomCategoryValue, EntityType, validate_custom_categories};
+use zeroize::Zeroizing;
 
 use crate::csprng::CsprngStream;
 use crate::downcast;
@@ -280,6 +281,73 @@ fn uniform_u64_from_seed(seed: &[u8; 32], total_weight: u64) -> u64 {
     fallback % total_weight
 }
 
+/// Precompiled HMAC-SHA256 prefix and absent-key seed for keyed `ColumnRule::Categorical` and
+/// `ColumnRule::CustomCategorical` rules.
+///
+/// Built once per column/conditional rule in `DeidTransform::from_plan` and reused across all
+/// streaming Arrow batches. Underlying HMAC state zeroizes on drop via `hmac/zeroize`, `absent_seed`
+/// is wrapped in [`Zeroizing`], and `Debug` is redacted.
+pub(crate) struct CompiledCategoricalPrefixes {
+    present_prefix: FramedHmacPrefix,
+    absent_seed: Zeroizing<[u8; 32]>,
+}
+
+impl fmt::Debug for CompiledCategoricalPrefixes {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CompiledCategoricalPrefixes(<redacted>)")
+    }
+}
+
+impl CompiledCategoricalPrefixes {
+    #[must_use]
+    pub(crate) fn compile(
+        column: &str,
+        domain: &[u8],
+        entity_type: &EntityType,
+        key: &SecretBytes,
+    ) -> Self {
+        let entity_tag = entity_type.domain_tag().as_bytes();
+        let col_bytes = column.as_bytes();
+        let prefix = FramedHmacPrefix::new(key, domain).with_part(entity_tag);
+        let present_prefix = prefix.with_part(ENTITY_KEY_PRESENT_TAG);
+        let absent_seed = Zeroizing::new(prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, col_bytes]));
+        Self {
+            present_prefix,
+            absent_seed,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn compile_categorical(
+        column: &str,
+        entity_type: &EntityType,
+        key: &SecretBytes,
+        use_ref_domain: bool,
+    ) -> Self {
+        let domain = if use_ref_domain {
+            DOMAIN_CATEGORICAL_REF
+        } else {
+            DOMAIN_CATEGORICAL
+        };
+        Self::compile(column, domain, entity_type, key)
+    }
+
+    #[must_use]
+    pub(crate) fn compile_custom_categorical(
+        column: &str,
+        entity_type: &EntityType,
+        key: &SecretBytes,
+        use_ref_domain: bool,
+    ) -> Self {
+        let domain = if use_ref_domain {
+            DOMAIN_CUSTOM_CATEGORICAL_REF
+        } else {
+            DOMAIN_CUSTOM_CATEGORICAL
+        };
+        Self::compile(column, domain, entity_type, key)
+    }
+}
+
 /// Resample an Arrow `Utf8` or `LargeUtf8` array from a finalized [`CategoricalProfile`],
 /// preserving `NULL` cells verbatim.
 ///
@@ -296,6 +364,7 @@ pub(crate) fn categorical_array_with_profile(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
+    precompiled: Option<&CompiledCategoricalPrefixes>,
     rng: &mut CsprngStream,
     use_ref_domain: bool,
 ) -> Result<ArrayRef> {
@@ -315,6 +384,7 @@ pub(crate) fn categorical_array_with_profile(
         entity_keys,
         row_indices,
         key,
+        precompiled,
         rng,
     )
 }
@@ -335,6 +405,7 @@ pub(crate) fn custom_categorical_array_with_table(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
+    precompiled: Option<&CompiledCategoricalPrefixes>,
     rng: &mut CsprngStream,
     use_ref_domain: bool,
 ) -> Result<ArrayRef> {
@@ -354,6 +425,7 @@ pub(crate) fn custom_categorical_array_with_table(
         entity_keys,
         row_indices,
         key,
+        precompiled,
         rng,
     )
 }
@@ -370,6 +442,7 @@ fn resample_categorical_array<'a, F>(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
+    precompiled: Option<&CompiledCategoricalPrefixes>,
     rng: &mut CsprngStream,
 ) -> Result<ArrayRef>
 where
@@ -399,6 +472,7 @@ where
                 entity_keys,
                 row_indices,
                 key,
+                precompiled,
                 rng,
             )?;
             Ok(Arc::new(out))
@@ -416,6 +490,7 @@ where
                 entity_keys,
                 row_indices,
                 key,
+                precompiled,
                 rng,
             )?;
             Ok(Arc::new(out))
@@ -450,6 +525,7 @@ pub fn categorical_array(
         ek_col.as_ref(),
         None,
         key,
+        None,
         &mut rng,
         false,
     )
@@ -479,6 +555,7 @@ pub fn custom_categorical_array(
         ek_col.as_ref(),
         None,
         key,
+        None,
         &mut rng,
         false,
     )
@@ -496,6 +573,7 @@ fn resample_string_array<'a, O, F>(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
+    precompiled: Option<&CompiledCategoricalPrefixes>,
     rng: &mut CsprngStream,
 ) -> Result<GenericStringArray<O>>
 where
@@ -513,11 +591,15 @@ where
     }
 
     if let Some(secret) = key {
-        let entity_tag = entity_type.domain_tag().as_bytes();
         let col_bytes = column.as_bytes();
-        let prefix = FramedHmacPrefix::new(secret, domain).with_part(entity_tag);
-        let present_prefix = prefix.with_part(ENTITY_KEY_PRESENT_TAG);
-        let absent_seed = prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, col_bytes]);
+        let owned_prefixes;
+        let prefixes = if let Some(compiled) = precompiled {
+            compiled
+        } else {
+            owned_prefixes =
+                CompiledCategoricalPrefixes::compile(column, domain, entity_type, secret);
+            &owned_prefixes
+        };
 
         for i in 0..len {
             if arr.is_null(i) {
@@ -527,11 +609,15 @@ where
             let seed = if let Some(keys) = entity_keys {
                 let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
                 match keys.get(row_idx) {
-                    Some(ekey) => present_prefix.finalize_with(&[ekey.as_bytes(), col_bytes]),
-                    None => absent_seed,
+                    Some(ekey) => prefixes
+                        .present_prefix
+                        .finalize_with(&[ekey.as_bytes(), col_bytes]),
+                    None => *prefixes.absent_seed,
                 }
             } else {
-                present_prefix.finalize_with(&[arr.value(i).as_bytes(), col_bytes])
+                prefixes
+                    .present_prefix
+                    .finalize_with(&[arr.value(i).as_bytes(), col_bytes])
             };
             let draw = uniform_u64_from_seed(&seed, total_weight);
             builder.append_value(pick_fn(draw));
@@ -836,6 +922,7 @@ mod tests {
             Some(&EntityKeyColumn::from_slice(&ekeys)),
             None,
             Some(&key),
+            None,
             &mut rng,
             false,
         )
@@ -991,6 +1078,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             &mut rng,
             false,
         )
@@ -1002,6 +1090,7 @@ mod tests {
             &arr,
             &table,
             &EntityType::Patient,
+            None,
             None,
             None,
             None,
