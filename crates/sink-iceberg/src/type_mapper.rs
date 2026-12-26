@@ -219,7 +219,7 @@ impl IcebergTypeMapper {
             let is_pk = validated.primary_key_names.contains(field.name().as_str());
             let nullable = match mode {
                 WriteMode::Raw => field.is_nullable(),
-                WriteMode::Lake => {
+                WriteMode::Lake | WriteMode::Incremental => {
                     if is_pk {
                         field.is_nullable()
                     } else {

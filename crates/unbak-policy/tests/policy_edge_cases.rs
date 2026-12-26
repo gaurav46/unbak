@@ -204,6 +204,7 @@ fn model_serde_roundtrips_all_logical_types_and_table_id_variants_and_errors() {
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
 
@@ -307,6 +308,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
             link_entity: Some(EntityType::Member),
         }),
         extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
+        incremental: None,
     };
 
     // 1. ProdAnalytics allows Keep on PhiDirect and Secret, plus Cast and all Generalize modes.
@@ -530,6 +532,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
         row_rules: vec![],
         entity_binding: None,
         extra_entity_keys: BTreeMap::new(),
+        incremental: None,
     };
     assert!(matches!(
         PolicyCompiler::compile(
@@ -1224,6 +1227,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
             link_entity: None,
         }),
         extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
+        incremental: None,
     };
 
     // Valid: two distinct link groups on the same table (including whitespace trimming).
@@ -1420,6 +1424,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
 

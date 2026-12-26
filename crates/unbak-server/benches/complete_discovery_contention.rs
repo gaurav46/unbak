@@ -240,6 +240,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
             schema_name: "dbo".to_owned(),
             table_name: format!("synth_table_{t}"),
             mode: TableMode::DeIdentify,
+            incremental: None,
             entity_type: None,
             entity_key_column: None,
             columns: vec![

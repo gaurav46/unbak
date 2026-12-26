@@ -262,6 +262,58 @@ pub const MIGRATION_0025_UP: &str =
 pub const MIGRATION_0025_DOWN: &str =
     include_str!("../../../migrations/0025_run_stage_timeline.down.sql");
 
+/// Embedded SQL for `migrations/0026_table_watermarks.up.sql`.
+pub const MIGRATION_0026_UP: &str =
+    include_str!("../../../migrations/0026_table_watermarks.up.sql");
+
+/// Embedded SQL for `migrations/0026_table_watermarks.down.sql`.
+pub const MIGRATION_0026_DOWN: &str =
+    include_str!("../../../migrations/0026_table_watermarks.down.sql");
+
+/// List all persisted table watermarks for a pipeline in deterministic schema/table order.
+pub const LIST_PIPELINE_TABLE_WATERMARKS_SQL: &str = r#"
+SELECT pipeline_id, schema_name, table_name, watermark_column, watermark_value,
+       watermark_type, last_run_id, last_delta_rows, updated_at, reset_at, reset_by
+FROM pipeline_table_watermarks
+WHERE pipeline_id = $1
+ORDER BY schema_name ASC, table_name ASC;
+"#;
+
+/// Fetch a single table watermark for a pipeline.
+pub const GET_PIPELINE_TABLE_WATERMARK_SQL: &str = r#"
+SELECT pipeline_id, schema_name, table_name, watermark_column, watermark_value,
+       watermark_type, last_run_id, last_delta_rows, updated_at, reset_at, reset_by
+FROM pipeline_table_watermarks
+WHERE pipeline_id = $1 AND schema_name = $2 AND table_name = $3;
+"#;
+
+/// Atomically insert or update a committed table watermark for a pipeline after sink commit.
+pub const UPSERT_PIPELINE_TABLE_WATERMARK_SQL: &str = r#"
+INSERT INTO pipeline_table_watermarks (
+    pipeline_id, schema_name, table_name, watermark_column, watermark_value,
+    watermark_type, last_run_id, last_delta_rows, updated_at, reset_at, reset_by
+)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now(), NULL, NULL)
+ON CONFLICT (pipeline_id, schema_name, table_name)
+DO UPDATE SET
+    watermark_column = EXCLUDED.watermark_column,
+    watermark_value = EXCLUDED.watermark_value,
+    watermark_type = EXCLUDED.watermark_type,
+    last_run_id = EXCLUDED.last_run_id,
+    last_delta_rows = EXCLUDED.last_delta_rows,
+    updated_at = now(),
+    reset_at = NULL,
+    reset_by = NULL
+RETURNING pipeline_id, schema_name, table_name, watermark_column, watermark_value,
+          watermark_type, last_run_id, last_delta_rows, updated_at, reset_at, reset_by;
+"#;
+
+/// Delete a persisted table watermark for a pipeline so the next run performs a full load.
+pub const DELETE_PIPELINE_TABLE_WATERMARK_SQL: &str = r#"
+DELETE FROM pipeline_table_watermarks
+WHERE pipeline_id = $1 AND schema_name = $2 AND table_name = $3;
+"#;
+
 /// List all workspace-managed pipeline tags in deterministic case-insensitive name order.
 pub const LIST_PIPELINE_TAGS_SQL: &str = r#"
 SELECT id, name, color, created_by, created_at
@@ -1283,6 +1335,12 @@ mod tests {
         assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS wave_index"));
         assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS wave_order"));
         assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS commit_started_at"));
+
+        // Migration 0026: per-pipeline table watermarks for incremental table sync mode.
+        assert!(MIGRATION_0026_UP.contains("CREATE TABLE IF NOT EXISTS pipeline_table_watermarks"));
+        assert!(MIGRATION_0026_UP.contains("PRIMARY KEY (pipeline_id, schema_name, table_name)"));
+        assert!(MIGRATION_0026_UP.contains("ON DELETE CASCADE"));
+        assert!(MIGRATION_0026_DOWN.contains("DROP TABLE IF EXISTS pipeline_table_watermarks;"));
     }
 
     #[test]

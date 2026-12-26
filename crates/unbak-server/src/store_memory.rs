@@ -107,14 +107,15 @@ use crate::models::{
     PropagatePolicyDraftResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
     PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
     RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
-    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
-    RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SchemaChangesSummary, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
-    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SuggestionStatus, TableMode, TableSyncStatus, TargetMode, TransformParams,
+    ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest,
+    RowColumnOverride, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry,
+    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
+    SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus,
+    TableWatermark, TableWatermarkListResponse, TargetMode, TransformParams,
     TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
     TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
@@ -3019,6 +3020,7 @@ struct StoreInner {
     indexed_presets_by_policy: HashMap<Uuid, Vec<Uuid>>,
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
     pipelines: BTreeMap<Uuid, Pipeline>,
+    pipeline_table_watermarks: BTreeMap<(Uuid, String, String), TableWatermark>,
     pipeline_tags: BTreeMap<Uuid, PipelineTag>,
     pipeline_tag_assignments: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pipelines_by_policy: BTreeMap<Uuid, BTreeSet<Uuid>>,
@@ -3387,6 +3389,7 @@ impl StoreInner {
             indexed_presets_by_policy: HashMap::new(),
             approvals: BTreeMap::new(),
             pipelines: BTreeMap::new(),
+            pipeline_table_watermarks: BTreeMap::new(),
             pipeline_tags: BTreeMap::new(),
             pipeline_tag_assignments: BTreeMap::new(),
             pipelines_by_policy: BTreeMap::new(),
@@ -8390,6 +8393,7 @@ impl InMemoryStore {
                 schema_name: "dbo".to_owned(),
                 table_name: "items".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -13663,6 +13667,7 @@ impl MetadataStore for InMemoryStore {
                         schema_name: self.schema_name,
                         table_name: self.table_name,
                         mode: self.mode,
+                        incremental: None,
                         entity_type: self.entity_type,
                         entity_key_column: self.entity_key_column,
                         columns: self.columns.into_vec(),
@@ -13712,6 +13717,7 @@ impl MetadataStore for InMemoryStore {
                                     schema_name: change.schema_name.clone(),
                                     table_name: change.table_name.clone(),
                                     mode: TableMode::DeIdentify,
+                                    incremental: None,
                                     entity_type: None,
                                     entity_key_column: None,
                                     columns: vec![new_rule],
@@ -13792,6 +13798,7 @@ impl MetadataStore for InMemoryStore {
                                     schema_name: change.schema_name.clone(),
                                     table_name: change.table_name.clone(),
                                     mode: TableMode::DeIdentify,
+                                    incremental: None,
                                     entity_type: None,
                                     entity_key_column: None,
                                     columns: new_cols,
@@ -18206,6 +18213,9 @@ impl MetadataStore for InMemoryStore {
             // drop the pipeline's secondary-index bucket while preserving the snapshotted
             // `pipeline_name`, compliance reports, and lineage.
             guard.active_runs_by_pipeline.remove(&pipeline_id);
+            guard
+                .pipeline_table_watermarks
+                .retain(|(pid, _, _), _| *pid != pipeline_id);
             if let Some(run_keys) = guard.runs_by_pipeline.remove(&pipeline_id) {
                 for (_, run_id) in run_keys {
                     let status = if let Some(run) = guard.runs.get_mut(&run_id) {
@@ -20270,6 +20280,155 @@ impl MetadataStore for InMemoryStore {
             offset: u64::try_from(offset).unwrap_or(u64::MAX),
             has_more,
         })
+    }
+
+    async fn list_pipeline_watermarks(
+        &self,
+        pipeline_id: Uuid,
+    ) -> Result<TableWatermarkListResponse> {
+        let guard = self.read()?;
+        if !guard.pipelines.contains_key(&pipeline_id) {
+            return Err(ServerError::NotFound {
+                resource: "pipeline",
+                id: pipeline_id.to_string(),
+            });
+        }
+        let items = guard
+            .pipeline_table_watermarks
+            .range(
+                (pipeline_id, String::new(), String::new())
+                    ..=(
+                        pipeline_id,
+                        "\u{10FFFF}".to_owned(),
+                        "\u{10FFFF}".to_owned(),
+                    ),
+            )
+            .map(|(_, wm)| wm.clone())
+            .collect();
+        Ok(TableWatermarkListResponse { pipeline_id, items })
+    }
+
+    async fn get_pipeline_table_watermark(
+        &self,
+        pipeline_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Result<Option<TableWatermark>> {
+        let guard = self.read()?;
+        if !guard.pipelines.contains_key(&pipeline_id) {
+            return Err(ServerError::NotFound {
+                resource: "pipeline",
+                id: pipeline_id.to_string(),
+            });
+        }
+        Ok(guard
+            .pipeline_table_watermarks
+            .get(&(pipeline_id, schema_name.to_owned(), table_name.to_owned()))
+            .cloned())
+    }
+
+    async fn upsert_pipeline_table_watermark(
+        &self,
+        pipeline_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+        watermark_column: &str,
+        watermark_value: &str,
+        watermark_type: &str,
+        last_run_id: Option<Uuid>,
+        last_delta_rows: u64,
+    ) -> Result<TableWatermark> {
+        if schema_name.trim().is_empty()
+            || table_name.trim().is_empty()
+            || watermark_column.trim().is_empty()
+            || watermark_value.trim().is_empty()
+            || watermark_type.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "schema_name, table_name, watermark_column, watermark_value, and watermark_type must be non-empty".to_owned(),
+            ));
+        }
+        let mut guard = self.write()?;
+        if !guard.pipelines.contains_key(&pipeline_id) {
+            return Err(ServerError::NotFound {
+                resource: "pipeline",
+                id: pipeline_id.to_string(),
+            });
+        }
+        let wm = TableWatermark {
+            pipeline_id,
+            schema_name: schema_name.to_owned(),
+            table_name: table_name.to_owned(),
+            watermark_column: watermark_column.to_owned(),
+            watermark_value: watermark_value.to_owned(),
+            watermark_type: watermark_type.to_owned(),
+            last_run_id,
+            last_delta_rows,
+            updated_at: Timestamp::now(),
+            reset_at: None,
+            reset_by: None,
+        };
+        guard.pipeline_table_watermarks.insert(
+            (pipeline_id, schema_name.to_owned(), table_name.to_owned()),
+            wm.clone(),
+        );
+        Ok(wm)
+    }
+
+    async fn reset_pipeline_table_watermark(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Result<ResetTableWatermarkResponse> {
+        if schema_name.trim().is_empty() || table_name.trim().is_empty() {
+            return Err(ServerError::Validation(
+                "schema_name and table_name must be non-empty".to_owned(),
+            ));
+        }
+        let schema_owned = schema_name.to_owned();
+        let table_owned = table_name.to_owned();
+        self.audited_write(|guard| {
+            let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
+                return Err(ServerError::NotFound {
+                    resource: "pipeline",
+                    id: pipeline_id.to_string(),
+                });
+            };
+            let pipeline_name = pipeline.name.clone();
+            let removed = guard.pipeline_table_watermarks.remove(&(
+                pipeline_id,
+                schema_owned.clone(),
+                table_owned.clone(),
+            ));
+            let reset_at = Timestamp::now();
+            let cleared = removed.is_some();
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline.watermark_reset".to_owned(),
+                resource_kind: "pipeline_table_watermark".to_owned(),
+                resource_id: format!("{pipeline_id}:{schema_owned}.{table_owned}"),
+                metadata: json!({
+                    "pipeline_id": pipeline_id,
+                    "pipeline_name": pipeline_name,
+                    "schema_name": schema_owned,
+                    "table_name": table_owned,
+                    "cleared": cleared,
+                    "previous_watermark": removed.as_ref().map(|w| &w.watermark_value),
+                }),
+            };
+            let resp = ResetTableWatermarkResponse {
+                pipeline_id,
+                schema_name: schema_owned,
+                table_name: table_owned,
+                cleared,
+                reset_at,
+            };
+            Ok((resp, audit_event))
+        })
+        .await
     }
 
     async fn start_run(
@@ -26129,6 +26288,7 @@ mod tests {
                         subsetting: None,
                         tables: vec![PolicyTableRule {
                             mode: crate::models::TableMode::DeIdentify,
+                            incremental: None,
                             schema_name: "dbo".to_owned(),
                             table_name: "patients".to_owned(),
                             entity_type: Some("patient".to_owned()),
@@ -27933,6 +28093,7 @@ mod tests {
                         subsetting: None,
                         tables: vec![PolicyTableRule {
                             mode: crate::models::TableMode::DeIdentify,
+                            incremental: None,
                             schema_name: "dbo".to_owned(),
                             table_name: "patients".to_owned(),
                             entity_type: None,
@@ -28126,6 +28287,7 @@ mod tests {
                 .iter()
                 .map(|(schema, table)| PolicyTableRule {
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: (*schema).to_owned(),
                     table_name: (*table).to_owned(),
                     entity_type: None,
@@ -29254,6 +29416,7 @@ mod tests {
             &store,
             vec![PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -29426,6 +29589,7 @@ mod tests {
             vec![
                 PolicyTableRule {
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "visits".to_owned(),
                     entity_type: None,
@@ -29466,6 +29630,7 @@ mod tests {
                 },
                 PolicyTableRule {
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "accounts".to_owned(),
                     entity_type: None,
@@ -29651,6 +29816,7 @@ mod tests {
     fn simple_public_table_rules() -> Vec<PolicyTableRule> {
         vec![PolicyTableRule {
             mode: crate::models::TableMode::DeIdentify,
+            incremental: None,
             schema_name: "dbo".to_owned(),
             table_name: "events".to_owned(),
             entity_type: None,
@@ -30809,6 +30975,7 @@ mod tests {
             subsetting: None,
             tables: vec![PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: schema_name.to_owned(),
                 table_name: table_name.to_owned(),
                 entity_type: None,
@@ -33634,6 +33801,7 @@ mod tests {
             snapshot_id: None,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -34096,6 +34264,7 @@ mod tests {
             snapshot_id: None,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -36373,6 +36542,7 @@ mod tests {
             subsetting: None,
             tables: vec![PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -37076,6 +37246,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "patients".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -39140,6 +39311,7 @@ mod tests {
                     schema_name: "dbo".to_owned(),
                     table_name: "patients".to_owned(),
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     entity_type: None,
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
@@ -39232,6 +39404,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -39565,6 +39738,7 @@ mod tests {
             subsetting: None,
             tables: vec![PolicyTableRule {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -39887,6 +40061,7 @@ mod tests {
                                 .collect();
                             PolicyTableRule {
                                 mode: TableMode::DeIdentify,
+                                incremental: None,
                                 schema_name: "dbo".to_owned(),
                                 table_name: format!("table_{t_idx}"),
                                 entity_type: None,
@@ -40042,6 +40217,7 @@ mod tests {
                 subsetting: None,
                 tables: vec![PolicyTableRule {
                     mode: TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "records".to_owned(),
                     entity_type: None,
@@ -40380,6 +40556,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "users".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -40435,6 +40612,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "users".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -40628,6 +40806,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "sample_tbl".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -40816,6 +40995,7 @@ mod tests {
                                 .collect();
                             PolicyTableRule {
                                 mode: TableMode::DeIdentify,
+                                incremental: None,
                                 schema_name: "dbo".to_owned(),
                                 table_name: format!("table_{t_idx}"),
                                 entity_type: None,
@@ -41004,6 +41184,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -41181,6 +41362,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "records".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -44926,6 +45108,7 @@ mod tests {
         let tables = (0..num_tables)
             .map(|t| PolicyTableRule {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: format!("tbl_{t:04}"),
                 entity_type: None,
@@ -45024,6 +45207,7 @@ mod tests {
             tables: vec![
                 PolicyTableRule {
                     mode: TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "patients".to_owned(),
                     entity_type: None,
@@ -45043,6 +45227,7 @@ mod tests {
                 // Duplicate (schema, table) entry with a disjoint column.
                 PolicyTableRule {
                     mode: TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "patients".to_owned(),
                     entity_type: None,
@@ -45062,6 +45247,7 @@ mod tests {
                 // Table rule with empty columns list.
                 PolicyTableRule {
                     mode: TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "analytics".to_owned(),
                     table_name: "empty_cols".to_owned(),
                     entity_type: None,
@@ -46163,6 +46349,7 @@ mod tests {
                     let tables = (0..4usize)
                         .map(|t_idx| PolicyTableRule {
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             schema_name: "dbo".to_owned(),
                             table_name: format!("table_{t_idx}"),
                             entity_type: None,
@@ -46653,6 +46840,7 @@ mod tests {
             subsetting: None,
             tables: vec![PolicyTableRule {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "orders".to_owned(),
                 entity_type: None,
@@ -47104,6 +47292,7 @@ mod tests {
                     subsetting: None,
                     tables: vec![PolicyTableRule {
                         mode: TableMode::DeIdentify,
+                        incremental: None,
                         schema_name: "dbo".to_owned(),
                         table_name: "orders".to_owned(),
                         entity_type: None,
@@ -51554,6 +51743,7 @@ mod tests {
             snapshot_id: Some(snap.id),
             table_rule: PolicyTableRule {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -52188,6 +52378,7 @@ mod tests {
                                 }],
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
+                                incremental: None,
                             },
                             PolicyTableRule {
                                 schema_name: "public".to_owned(),
@@ -52218,6 +52409,7 @@ mod tests {
                                 ],
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
+                                incremental: None,
                             },
                         ],
                         subsetting: Some(PolicySubsettingConfig {
@@ -52774,6 +52966,7 @@ mod tests {
                         schema_name: "dbo".to_owned(),
                         table_name: "patients".to_owned(),
                         mode: TableMode::DeIdentify,
+                        incremental: None,
                         entity_type: None,
                         entity_key_column: None,
                         columns: vec![
@@ -52824,6 +53017,7 @@ mod tests {
                         schema_name: "dbo".to_owned(),
                         table_name: "unselected_tbl".to_owned(),
                         mode: TableMode::DeIdentify,
+                        incremental: None,
                         entity_type: None,
                         entity_key_column: None,
                         columns: vec![PolicyColumnRule {
@@ -52976,6 +53170,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: format!("tbl_{t:03}"),
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns,
@@ -54796,6 +54991,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -54913,6 +55109,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -55280,6 +55477,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![
@@ -55803,6 +56001,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![
@@ -57268,6 +57467,7 @@ mod tests {
             schema_name: "dbo".to_owned(),
             table_name: "events".to_owned(),
             mode: TableMode::DeIdentify,
+            incremental: None,
             entity_type: None,
             entity_key_column: None,
             columns: vec![PolicyColumnRule {
@@ -57669,6 +57869,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "events".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -57922,6 +58123,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "events".to_owned(),
                             mode: TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {

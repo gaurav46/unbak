@@ -756,6 +756,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let classifications = BTreeMap::from([

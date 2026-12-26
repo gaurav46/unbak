@@ -17,17 +17,18 @@ pub mod subset;
 pub use compiler::{
     CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
     MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, PolicyCompiler,
+    is_orderable_watermark_type,
 };
 pub use constant_literal::{ParsedConstant, parse_constant_literal};
 pub use error::{PolicyError, Result};
 pub use model::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, CycleBreakEdge,
     DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityBinding, EntityType, EnvironmentTag, FakeKind,
-    FiniteF64, GeneralizeMode, LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT,
-    MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback, NoiseMode, OutOfSubsetTableMode,
-    ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule,
-    SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
-    validate_custom_categories, validate_link_group, validate_max_categories,
+    FiniteF64, GeneralizeMode, IncrementalTableConfig, IncrementalWriteStrategy, LookupTableMode,
+    MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback,
+    NoiseMode, OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState,
+    RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
+    VirtualForeignKey, validate_custom_categories, validate_link_group, validate_max_categories,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,

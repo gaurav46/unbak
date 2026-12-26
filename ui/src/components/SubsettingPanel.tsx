@@ -115,6 +115,8 @@ function roleBadgeClass(role: SubsetPreviewRole, isUnionTarget = false): string 
       return 'bg-amber-100 text-amber-900 border-amber-200';
     case 'preserve_destination':
       return 'bg-sky-100 text-sky-900 border-sky-200';
+    case 'incremental':
+      return 'bg-emerald-100 text-emerald-900 border-emerald-200';
     case 'full':
       return 'bg-slate-100 text-slate-700 border-slate-200';
   }
@@ -136,6 +138,8 @@ function roleLabel(
       return 'Truncate (0 rows)';
     case 'preserve_destination':
       return 'Preserved';
+    case 'incremental':
+      return 'Incremental';
     case 'full':
       return 'Full copy';
   }
@@ -159,6 +163,7 @@ const ROLE_FILTER_OPTIONS: ReadonlyArray<{ role: SubsetPreviewRole; label: strin
   { role: 'full', label: 'Full copy' },
   { role: 'truncate', label: 'Truncate' },
   { role: 'preserve_destination', label: 'Preserved' },
+  { role: 'incremental', label: 'Incremental' },
 ];
 
 const ZOOM_MIN = 0.5;
@@ -650,6 +655,7 @@ function CascadePreviewBody({
       full: 0,
       truncate: 0,
       preserve_destination: 0,
+      incremental: 0,
     };
     let count = 0;
     for (const wave of preview.waves) {
@@ -2015,7 +2021,8 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                 const isEligible = eligibleTargetsByKey.has(rowTargetKey);
                 const matchingTable = tablesByKey.get(rowTargetKey);
                 const matchingMode = matchingTable?.mode ?? 'de_identify';
-                const invalidReason: 'duplicate' | 'truncated' | 'preserved' | 'removed' | null =
+                const invalidReason:
+                  'duplicate' | 'truncated' | 'preserved' | 'incremental' | 'removed' | null =
                   isDuplicate
                     ? 'duplicate'
                     : isEligible
@@ -2024,7 +2031,9 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                         ? 'truncated'
                         : matchingMode === 'preserve_destination'
                           ? 'preserved'
-                          : 'removed';
+                          : matchingMode === 'incremental'
+                            ? 'incremental'
+                            : 'removed';
                 const unionParents = unionParentsByTable.get(rowTargetKey) ?? [];
                 const displayedPct = getDisplayedSamplePercent(idx, target.sample_percent);
                 const shouldLazyLoadOptions = eligibleTargets.length > LAZY_TARGET_SELECT_THRESHOLD;
@@ -2077,7 +2086,9 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                                 ? 'truncated'
                                 : invalidReason === 'preserved'
                                   ? 'preserved'
-                                  : 'removed'}
+                                  : invalidReason === 'incremental'
+                                    ? 'incremental'
+                                    : 'removed'}
                               )
                             </option>
                           )}

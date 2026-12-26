@@ -369,6 +369,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
     assert!(matches!(
@@ -389,6 +390,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
     assert!(matches!(
@@ -508,6 +510,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
+                incremental: None,
             },
             TablePolicy {
                 mode: unbak_policy::TableMode::DeIdentify,
@@ -550,6 +553,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
+                incremental: None,
             },
         ],
     };
@@ -973,6 +977,7 @@ async fn predicate_pushdown_enforces_exclude_when_and_direct_filters_at_sql_laye
             )],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
     let compiled =

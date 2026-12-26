@@ -126,6 +126,10 @@ pub enum WriteMode {
     /// Lake mode: analytics/lake-friendly schema (for example Iceberg Parquet or ClickHouse
     /// Nullable non-PK columns with `_version`).
     Lake,
+    /// Incremental delta mode: uses lake-compatible schema (`ReplacingMergeTree(_version)` in
+    /// ClickHouse, appended Parquet snapshots in Iceberg) and appends delta batches without
+    /// overwriting prior committed rows.
+    Incremental,
 }
 
 /// Target table definition passed to [`crate::Sink::prepare`].

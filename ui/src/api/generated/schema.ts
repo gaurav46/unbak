@@ -1193,6 +1193,41 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/pipelines/{id}/watermarks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** List committed per-table incremental watermarks for a pipeline (catalog:read) */
+        get: operations["listPipelineWatermarks"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pipelines/{id}/watermarks/{schema}/{table}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Fetch the committed incremental watermark for a table in a pipeline (catalog:read) */
+        get: operations["getPipelineTableWatermark"];
+        put?: never;
+        post?: never;
+        /** Reset a table's committed incremental watermark so the next run performs a full load without re-approving the policy (pipelines:manage) */
+        delete: operations["resetPipelineTableWatermark"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/policies": {
         parameters: {
             query?: never;
@@ -3243,6 +3278,8 @@ export interface components {
             skipped_count: number;
         };
         /** @enum {string} */
+        IncrementalWriteStrategy: "upsert" | "append_only";
+        /** @enum {string} */
         InvitationDeliveryStatus: "email_sent" | "manual_link" | "email_failed";
         /** @enum {string} */
         InvitationStatus: "pending" | "redeemed" | "revoked" | "expired";
@@ -3762,6 +3799,11 @@ export interface components {
             table_count?: number;
             version: components["schemas"]["PolicyVersionSummary"];
         };
+        PolicyIncrementalConfig: {
+            lookback_seconds?: number | null;
+            watermark_column: string;
+            write_strategy?: components["schemas"]["IncrementalWriteStrategy"];
+        };
         PolicyPreviewRequest: {
             column?: string | null;
             reason?: string | null;
@@ -3868,6 +3910,7 @@ export interface components {
             columns: components["schemas"]["PolicyColumnRule"][];
             entity_key_column?: string | null;
             entity_type?: string | null;
+            incremental?: components["schemas"]["PolicyIncrementalConfig"] | null;
             mode?: components["schemas"]["TableMode"];
             rows?: components["schemas"]["PolicyRowRule"][];
             schema_name: string;
@@ -4238,6 +4281,15 @@ export interface components {
             password?: string | null;
             pqc_encrypted_password?: components["schemas"]["PqcEncryptedEnvelope"] | null;
         };
+        ResetTableWatermarkResponse: {
+            cleared: boolean;
+            /** Format: uuid */
+            pipeline_id: string;
+            /** Format: date-time */
+            reset_at: string;
+            schema_name: string;
+            table_name: string;
+        };
         ResolveSchemaChangeRequest: {
             note?: string | null;
             status: components["schemas"]["SchemaChangeStatus"];
@@ -4588,7 +4640,7 @@ export interface components {
         /** @enum {string} */
         SubsetEstimateProvenance: "catalog_heuristic" | "run_calibrated";
         /** @enum {string} */
-        SubsetEstimateRole: "root" | "downstream" | "upstream_lookup" | "full" | "truncate" | "preserve_destination";
+        SubsetEstimateRole: "root" | "downstream" | "upstream_lookup" | "full" | "truncate" | "preserve_destination" | "incremental";
         /** @enum {string} */
         SuggestionStatus: "pending" | "accepted" | "rejected" | "overridden";
         SystemStatusResponse: {
@@ -4602,7 +4654,7 @@ export interface components {
             storage_mode: string;
         };
         /** @enum {string} */
-        TableMode: "de_identify" | "truncate" | "preserve_destination";
+        TableMode: "de_identify" | "truncate" | "preserve_destination" | "incremental";
         TablePrivacySummary: {
             at_risk_column_names: string[];
             at_risk_columns: number;
@@ -4630,6 +4682,28 @@ export interface components {
         };
         /** @enum {string} */
         TableSyncStatus: "committed" | "failed" | "running" | "pending" | "aborted";
+        TableWatermark: {
+            last_delta_rows: number;
+            /** Format: uuid */
+            last_run_id?: string | null;
+            /** Format: uuid */
+            pipeline_id: string;
+            /** Format: date-time */
+            reset_at?: string | null;
+            reset_by?: string | null;
+            schema_name: string;
+            table_name: string;
+            /** Format: date-time */
+            updated_at: string;
+            watermark_column: string;
+            watermark_type: string;
+            watermark_value: string;
+        };
+        TableWatermarkListResponse: {
+            items: components["schemas"]["TableWatermark"][];
+            /** Format: uuid */
+            pipeline_id: string;
+        };
         /** @enum {string} */
         TargetMode: "raw" | "lake";
         TestConnectionRequest: {
@@ -11597,6 +11671,239 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PipelineTimelineResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    listPipelineWatermarks: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TableWatermarkListResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getPipelineTableWatermark: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+                /** @description Source schema name */
+                schema: string;
+                /** @description Source table name */
+                table: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TableWatermark"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    resetPipelineTableWatermark: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+                /** @description Source schema name */
+                schema: string;
+                /** @description Source table name */
+                table: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ResetTableWatermarkResponse"];
                 };
             };
             /** @description Unauthorized */

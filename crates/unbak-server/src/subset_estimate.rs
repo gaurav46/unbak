@@ -160,6 +160,7 @@ const fn map_table_mode(mode: ServerTableMode) -> PolicyTableMode {
         ServerTableMode::DeIdentify => PolicyTableMode::DeIdentify,
         ServerTableMode::Truncate => PolicyTableMode::Truncate,
         ServerTableMode::PreserveDestination => PolicyTableMode::PreserveDestination,
+        ServerTableMode::Incremental => PolicyTableMode::Incremental,
     }
 }
 
@@ -169,6 +170,7 @@ const fn unmap_table_mode(mode: PolicyTableMode) -> ServerTableMode {
         PolicyTableMode::DeIdentify => ServerTableMode::DeIdentify,
         PolicyTableMode::Truncate => ServerTableMode::Truncate,
         PolicyTableMode::PreserveDestination => ServerTableMode::PreserveDestination,
+        PolicyTableMode::Incremental => ServerTableMode::Incremental,
     }
 }
 
@@ -300,6 +302,7 @@ fn compile_subset_plan(
                     comment: None,
                 }],
                 row_rules: Vec::new(),
+                incremental: None,
             });
             continue;
         };
@@ -323,6 +326,7 @@ fn compile_subset_plan(
                 comment: None,
             }],
             row_rules: Vec::new(),
+            incremental: None,
         });
     }
 
@@ -504,6 +508,7 @@ pub fn compute_policy_subset_estimate(
                 SubsetTableRole::PreserveDestination => {
                     (SubsetEstimateRole::PreserveDestination, 0.0, false)
                 }
+                SubsetTableRole::Incremental => (SubsetEstimateRole::Incremental, 1.0, false),
                 SubsetTableRole::Full => (SubsetEstimateRole::Full, 1.0, false),
                 SubsetTableRole::Root {
                     sample_percent: root_pct,
@@ -886,6 +891,7 @@ mod tests {
             mode,
             entity_type: None,
             entity_key_column: None,
+            incremental: None,
             columns: vec![PolicyColumnRule {
                 column: col.to_owned(),
                 action: ColumnAction::Keep,

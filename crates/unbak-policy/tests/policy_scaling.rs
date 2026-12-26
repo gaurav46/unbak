@@ -97,6 +97,7 @@ fn build_synthetic_catalog(
             extra_entity_keys: BTreeMap::new(),
             columns: col_policies,
             row_rules: vec![],
+            incremental: None,
         });
 
         classifications.insert(id, cls);
@@ -311,6 +312,7 @@ fn build_wide_high_edge_catalog(
             extra_entity_keys: BTreeMap::new(),
             columns: col_policies,
             row_rules: vec![],
+            incremental: None,
         });
         classifications.insert(id, cls);
     }

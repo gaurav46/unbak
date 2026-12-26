@@ -10,7 +10,13 @@ import type {
 } from '../api/types';
 
 export type SubsetPreviewRole =
-  'root' | 'downstream' | 'upstream_lookup' | 'full' | 'truncate' | 'preserve_destination';
+  | 'root'
+  | 'downstream'
+  | 'upstream_lookup'
+  | 'full'
+  | 'truncate'
+  | 'preserve_destination'
+  | 'incremental';
 
 export type SubsetEdgeOrigin = 'physical' | 'virtual';
 
@@ -131,7 +137,9 @@ export function decodeSubsettingTablesKey(key: string): SubsetTableSummary[] {
         ? 'truncate'
         : rawMode === 'preserve_destination'
           ? 'preserve_destination'
-          : 'de_identify';
+          : rawMode === 'incremental'
+            ? 'incremental'
+            : 'de_identify';
 
     result.push({ schema_name, table_name, mode });
     pos = entryEnd + 1;
@@ -245,6 +253,17 @@ export function buildSubsetGraphPreview(
         outOfSubsetCount: 0,
       };
     }
+    if ((targetRule.mode ?? 'de_identify') === 'incremental') {
+      return {
+        valid: false,
+        error: `Target table "${targetKey}" cannot use Incremental mode.`,
+        cycle: null,
+        cycleEdgeCandidates: [],
+        orphanedVirtualFks,
+        waves: [],
+        outOfSubsetCount: 0,
+      };
+    }
     targetMap.set(targetKey, { samplePercent: target.sample_percent });
     targetKeys.push(targetKey);
   }
@@ -291,7 +310,7 @@ export function buildSubsetGraphPreview(
   const activeTables = new Set<string>();
   for (const [k, t] of policyMap) {
     const mode = t.mode ?? 'de_identify';
-    if (mode !== 'truncate' && mode !== 'preserve_destination') {
+    if (mode !== 'truncate' && mode !== 'preserve_destination' && mode !== 'incremental') {
       activeTables.add(k);
     }
   }
@@ -532,6 +551,8 @@ export function buildSubsetGraphPreview(
         role = 'truncate';
       } else if (mode === 'preserve_destination') {
         role = 'preserve_destination';
+      } else if (mode === 'incremental') {
+        role = 'incremental';
       } else if (targetSet.has(k)) {
         role = 'root';
       } else if (downstream.has(k)) {

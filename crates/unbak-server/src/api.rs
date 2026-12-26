@@ -70,24 +70,24 @@ use crate::models::{
     PropagateTransformPresetRequest, PropagateTransformPresetResponse, PushPartitionLogsRequest,
     PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
     RequestPasswordResetRequest, RequestPasswordResetResponse, ResetPasswordRequest,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse,
-    RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
-    SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
-    SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SuggestionStatus, SystemStatusResponse,
-    TestConnectionRequest, TestNotificationChannelDraftRequest,
-    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
-    TestWorkspaceSmtpSettingsResponse, TransformPresetExportBundle, TransformPresetRecord,
-    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse,
-    WorkerActivityKind, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
-    WorkspaceSmtpSettings,
+    ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
+    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus,
+    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, SystemStatusResponse,
+    TableWatermark, TableWatermarkListResponse, TestConnectionRequest,
+    TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
+    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
+    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -806,6 +806,14 @@ pub fn build_router(mut state: AppState) -> Router {
             get(get_pipeline_sync_summary),
         )
         .route("/api/pipelines/{id}/timeline", get(get_pipeline_timeline))
+        .route(
+            "/api/pipelines/{id}/watermarks",
+            get(list_pipeline_watermarks),
+        )
+        .route(
+            "/api/pipelines/{id}/watermarks/{schema}/{table}",
+            get(get_pipeline_table_watermark).delete(reset_pipeline_table_watermark),
+        )
         .route("/api/pipelines/{id}/runs", post(start_run))
         .route("/api/pipelines/{id}/clear", post(clear_pipeline))
         .route("/api/runs", get(list_runs))
@@ -4607,6 +4615,49 @@ async fn get_pipeline_timeline(
             )
             .await?,
     ))
+}
+
+async fn list_pipeline_watermarks(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+) -> Result<Json<TableWatermarkListResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(
+        state.store.list_pipeline_watermarks(pipeline_id).await?,
+    ))
+}
+
+async fn get_pipeline_table_watermark(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((pipeline_id, schema_name, table_name)): ApiPath<(Uuid, String, String)>,
+) -> Result<Json<TableWatermark>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let Some(wm) = state
+        .store
+        .get_pipeline_table_watermark(pipeline_id, &schema_name, &table_name)
+        .await?
+    else {
+        return Err(ServerError::NotFound {
+            resource: "pipeline_table_watermark",
+            id: format!("{pipeline_id}:{schema_name}.{table_name}"),
+        });
+    };
+    Ok(Json(wm))
+}
+
+async fn reset_pipeline_table_watermark(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((pipeline_id, schema_name, table_name)): ApiPath<(Uuid, String, String)>,
+) -> Result<Json<ResetTableWatermarkResponse>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let resp = state
+        .store
+        .reset_pipeline_table_watermark(&user, pipeline_id, &schema_name, &table_name)
+        .await?;
+    Ok(Json(resp))
 }
 
 async fn start_run(

@@ -3003,4 +3003,110 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn incremental_mode_appends_delta_snapshots_preserving_prior_rows() {
+        use futures::stream;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{PartitionSpec, Projection, RunId, Selection};
+
+        let dir = std::env::temp_dir().join(format!("unbak-iceberg-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let catalog = Arc::new(crate::catalog::InMemorySqlCatalog::new("test").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+
+        let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![arrow_schema::Field::new(
+            "id",
+            arrow_schema::DataType::Int64,
+            false,
+        )]));
+        let target = TargetSchema::new(
+            TableId::new("dbo", "Claims"),
+            Arc::clone(&arrow_schema),
+            vec!["id".to_owned()],
+        );
+        let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).unwrap());
+        let sel = Selection::new(
+            TableId::new("dbo", "Claims"),
+            Projection::new(vec!["id".to_owned()]).expect("proj"),
+        );
+        let p1 = Partition::new(
+            "mock",
+            sel,
+            PartitionSpec::Streaming {
+                stripe: 0,
+                start_block: 0,
+                end_block: 1,
+            },
+            Some(2),
+        );
+
+        // Commit 1 (initial load)
+        let ctx1 = Ctx::new(
+            RunId::new("run-ice-inc-1"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let h1 = sink
+            .prepare(&ctx1, &target, WriteMode::Lake)
+            .await
+            .expect("prepare 1");
+        let b1 = arrow_array::RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![Arc::new(arrow_array::Int64Array::from(vec![1, 2]))],
+        )
+        .expect("batch 1");
+        let w1 = sink
+            .write(&ctx1, &h1, &p1, Box::pin(stream::iter(vec![Ok(b1)])))
+            .await
+            .expect("write 1");
+        sink.commit(&ctx1, h1, vec![w1]).await.expect("commit 1");
+
+        // Commit 2 (incremental delta append)
+        let ctx2 = Ctx::new(
+            RunId::new("run-ice-inc-2"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let h2 = sink
+            .prepare(&ctx2, &target, WriteMode::Incremental)
+            .await
+            .expect("prepare 2");
+        let b2 = arrow_array::RecordBatch::try_new(
+            Arc::clone(&arrow_schema),
+            vec![Arc::new(arrow_array::Int64Array::from(vec![3, 4]))],
+        )
+        .expect("batch 2");
+        let w2 = sink
+            .write(&ctx2, &h2, &p1, Box::pin(stream::iter(vec![Ok(b2)])))
+            .await
+            .expect("write 2");
+        sink.commit(&ctx2, h2, vec![w2]).await.expect("commit 2");
+
+        let entry = catalog
+            .load_table("dbo", "Claims")
+            .await
+            .expect("load")
+            .expect("entry");
+        let meta_bytes = std::fs::read(&entry.metadata_location).expect("read metadata");
+        let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).expect("parse metadata");
+        let snapshots = meta["snapshots"].as_array().expect("snapshots array");
+        assert_eq!(
+            snapshots.len(),
+            2,
+            "incremental commit must append a second snapshot preserving history"
+        );
+        assert_eq!(
+            snapshots[1]["parent-snapshot-id"], snapshots[0]["snapshot-id"],
+            "second snapshot must chain onto the first snapshot"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

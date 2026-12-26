@@ -38,6 +38,7 @@ import type {
   SecretRef,
   SinkRecord,
   SourceSnapshot,
+  TableWatermark,
   TransformParams,
   TransformPresetRecord,
   UserInvitation,
@@ -1188,6 +1189,7 @@ export interface MockState {
   approvals: ApprovalRecord[];
   pipelineTags: PipelineTag[];
   pipelines: Pipeline[];
+  tableWatermarks: TableWatermark[];
   runs: Run[];
   runLogs: Map<
     string,
@@ -2904,6 +2906,21 @@ export function createInitialMockState(): MockState {
     approvals,
     pipelineTags,
     pipelines,
+    tableWatermarks: [
+      {
+        pipeline_id: PIPELINE_CLINICAL,
+        schema_name: 'dbo',
+        table_name: 'Encounters',
+        watermark_column: 'admit_date',
+        watermark_value: '2026-12-26T18:40:00Z',
+        watermark_type: 'timestamp_microsecond',
+        last_run_id: null,
+        last_delta_rows: 14280,
+        updated_at: '2026-12-26T18:40:12Z',
+        reset_at: null,
+        reset_by: null,
+      },
+    ],
     runs: [],
     runLogs: new Map(),
     reports: [],

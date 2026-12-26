@@ -103,6 +103,7 @@ proptest! {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
 
@@ -162,6 +163,7 @@ fn deny_by_default_excludes_unlisted_tables_and_columns_and_tracks_hidden_helper
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
 
@@ -218,6 +220,7 @@ fn requires_approved_state_and_classifications_and_blocks_conditional_keep_in_lo
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
 
@@ -335,6 +338,7 @@ fn policy_spec_round_trips_json_and_yaml() {
                 link_entity: Some(EntityType::Member),
             }),
             extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
+            incremental: None,
         }],
     };
 
@@ -460,6 +464,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
     assert!(matches!(
@@ -488,6 +493,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
     assert!(matches!(
@@ -519,6 +525,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
     assert!(matches!(
@@ -548,6 +555,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             }],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
     assert!(matches!(
@@ -595,6 +603,7 @@ fn conditional_null_propagates_nullability_and_3vl_coalesce_and_entity_binding_c
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
     let plan = PolicyCompiler::compile(&policy, &table, &classifications).expect("compile");
@@ -674,6 +683,7 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
 
@@ -694,6 +704,7 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
             }],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
 
@@ -943,6 +954,7 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
     PolicyCompiler::compile(&p_valid_lower, &table, &classifications)
@@ -983,6 +995,7 @@ fn lower_env_forbids_unsafe_rules_on_free_text_possible_phi() {
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
 
@@ -1032,6 +1045,7 @@ fn lower_env_forbids_unsafe_rules_on_free_text_possible_phi() {
                 }],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         assert!(

@@ -2945,6 +2945,7 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
             schema_name: "dbo".to_owned(),
             table_name: format!("table_{t:03}"),
             mode: TableMode::DeIdentify,
+            incremental: None,
             entity_type: None,
             entity_key_column: None,
             columns: (0..COLS_PER_TABLE)

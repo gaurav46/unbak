@@ -196,7 +196,7 @@ fn build_table_ddl_with_settings(
         let is_pk = validated.primary_key_names.contains(field.name().as_str());
         let effective_nullable = match mode {
             WriteMode::Raw => field.is_nullable(),
-            WriteMode::Lake => {
+            WriteMode::Lake | WriteMode::Incremental => {
                 if is_pk {
                     field.is_nullable()
                 } else {
@@ -212,13 +212,15 @@ fn build_table_ddl_with_settings(
         col_defs.push(format!("    {quoted_col} {col_ddl}"));
     }
 
-    if mode == WriteMode::Lake && !validated.column_names.contains("_version") {
+    if matches!(mode, WriteMode::Lake | WriteMode::Incremental)
+        && !validated.column_names.contains("_version")
+    {
         col_defs.push("    `_version` UInt64 DEFAULT 0".to_owned());
     }
 
     let engine = match mode {
         WriteMode::Raw => "MergeTree()",
-        WriteMode::Lake => "ReplacingMergeTree(`_version`)",
+        WriteMode::Lake | WriteMode::Incremental => "ReplacingMergeTree(`_version`)",
     };
 
     let order_by = if quoted_pk.is_empty() {

@@ -1679,6 +1679,78 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/pipelines/{id}/watermarks",
+        json!({
+            "get": op(
+                "listPipelineWatermarks",
+                "pipelines",
+                "List committed per-table incremental watermarks for a pipeline (catalog:read)",
+                true,
+                json!([id_param.clone()]),
+                None,
+                "200",
+                ref_schema("TableWatermarkListResponse"),
+            )
+        }),
+    );
+    add(
+        "/api/pipelines/{id}/watermarks/{schema}/{table}",
+        json!({
+            "get": op(
+                "getPipelineTableWatermark",
+                "pipelines",
+                "Fetch the committed incremental watermark for a table in a pipeline (catalog:read)",
+                true,
+                json!([
+                    id_param.clone(),
+                    {
+                        "name": "schema",
+                        "in": "path",
+                        "required": true,
+                        "description": "Source schema name",
+                        "schema": { "type": "string" }
+                    },
+                    {
+                        "name": "table",
+                        "in": "path",
+                        "required": true,
+                        "description": "Source table name",
+                        "schema": { "type": "string" }
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("TableWatermark"),
+            ),
+            "delete": op(
+                "resetPipelineTableWatermark",
+                "pipelines",
+                "Reset a table's committed incremental watermark so the next run performs a full load without re-approving the policy (pipelines:manage)",
+                true,
+                json!([
+                    id_param.clone(),
+                    {
+                        "name": "schema",
+                        "in": "path",
+                        "required": true,
+                        "description": "Source schema name",
+                        "schema": { "type": "string" }
+                    },
+                    {
+                        "name": "table",
+                        "in": "path",
+                        "required": true,
+                        "description": "Source table name",
+                        "schema": { "type": "string" }
+                    }
+                ]),
+                None,
+                "200",
+                ref_schema("ResetTableWatermarkResponse"),
+            )
+        }),
+    );
+    add(
         "/api/pipelines/{id}/runs",
         json!({ "post": op("startRun", "runs", "Start a pipeline run and emit deterministic partitions (runs:execute)", true, json!([id_param.clone()]), Some(req_body("StartRunRequest")), "201", ref_schema("Run")) }),
     );
@@ -4544,7 +4616,23 @@ fn build_schemas() -> Value {
     );
     add(
         "TableMode",
-        json!({ "type": "string", "enum": ["de_identify", "truncate", "preserve_destination"] }),
+        json!({ "type": "string", "enum": ["de_identify", "truncate", "preserve_destination", "incremental"] }),
+    );
+    add(
+        "IncrementalWriteStrategy",
+        json!({ "type": "string", "enum": ["upsert", "append_only"] }),
+    );
+    add(
+        "PolicyIncrementalConfig",
+        json!({
+            "type": "object",
+            "required": ["watermark_column"],
+            "properties": {
+                "watermark_column": { "type": "string" },
+                "write_strategy": ref_schema("IncrementalWriteStrategy"),
+                "lookback_seconds": { "type": ["integer", "null"], "minimum": 0 }
+            }
+        }),
     );
     add(
         "LookupTableMode",
@@ -4631,6 +4719,7 @@ fn build_schemas() -> Value {
                 "schema_name": { "type": "string" },
                 "table_name": { "type": "string" },
                 "mode": ref_schema("TableMode"),
+                "incremental": { "anyOf": [ref_schema("PolicyIncrementalConfig"), { "type": "null" }] },
                 "entity_type": { "type": ["string", "null"] },
                 "entity_key_column": { "type": ["string", "null"] },
                 "columns": { "type": "array", "items": ref_schema("PolicyColumnRule") },
@@ -5007,7 +5096,61 @@ fn build_schemas() -> Value {
     );
     add(
         "SubsetEstimateRole",
-        json!({ "type": "string", "enum": ["root", "downstream", "upstream_lookup", "full", "truncate", "preserve_destination"] }),
+        json!({ "type": "string", "enum": ["root", "downstream", "upstream_lookup", "full", "truncate", "preserve_destination", "incremental"] }),
+    );
+    add(
+        "TableWatermark",
+        json!({
+            "type": "object",
+            "required": [
+                "pipeline_id",
+                "schema_name",
+                "table_name",
+                "watermark_column",
+                "watermark_value",
+                "watermark_type",
+                "last_delta_rows",
+                "updated_at"
+            ],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "watermark_column": { "type": "string" },
+                "watermark_value": { "type": "string" },
+                "watermark_type": { "type": "string" },
+                "last_run_id": { "type": ["string", "null"], "format": "uuid" },
+                "last_delta_rows": { "type": "integer", "minimum": 0 },
+                "updated_at": { "type": "string", "format": "date-time" },
+                "reset_at": { "type": ["string", "null"], "format": "date-time" },
+                "reset_by": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "TableWatermarkListResponse",
+        json!({
+            "type": "object",
+            "required": ["pipeline_id", "items"],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "items": { "type": "array", "items": ref_schema("TableWatermark") }
+            }
+        }),
+    );
+    add(
+        "ResetTableWatermarkResponse",
+        json!({
+            "type": "object",
+            "required": ["pipeline_id", "schema_name", "table_name", "cleared", "reset_at"],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "cleared": { "type": "boolean" },
+                "reset_at": { "type": "string", "format": "date-time" }
+            }
+        }),
     );
     add(
         "PolicySubsetEstimateRequest",

@@ -559,6 +559,7 @@ fn build_patients_policy(keep_ssn: bool, state: PolicyState) -> PolicySpec {
                 link_entity: None,
             }),
             extra_entity_keys,
+            incremental: None,
         }],
     }
 }

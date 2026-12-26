@@ -46,6 +46,8 @@ pub struct ForeignKeyFilter {
 pub enum SubsetTableRole {
     /// Retain all rows (subject to the table's own `ExcludeWhen` rules).
     Full,
+    /// Process only source rows newer than the last committed control-plane watermark.
+    Incremental,
     /// Skip source scanning and emit an empty table matching the compiled Arrow schema.
     Truncate,
     /// Skip source scanning and sink writes, leaving existing destination rows untouched.
@@ -189,6 +191,7 @@ pub(crate) fn compile_policy_inner(
             )?;
             let role = match table_policy.mode {
                 TableMode::DeIdentify => SubsetTableRole::Full,
+                TableMode::Incremental => SubsetTableRole::Incremental,
                 TableMode::Truncate => SubsetTableRole::Truncate,
                 TableMode::PreserveDestination => SubsetTableRole::PreserveDestination,
             };
@@ -225,14 +228,15 @@ pub(crate) fn compile_policy_inner(
         &mut table_column_cache,
     )?;
 
-    // Active (`DeIdentify`) tables participate in the FK dependency graph; `Truncate` and
-    // `PreserveDestination` tables are excluded.
+    // Active (`DeIdentify`) tables participate in the FK dependency graph; `Truncate`,
+    // `PreserveDestination`, and `Incremental` tables are excluded until incremental cascade
+    // semantics are defined.
     let active_tables: BTreeSet<TableId> = policy_tables
         .iter()
         .filter(|(_, tp)| {
             !matches!(
                 tp.mode,
-                TableMode::Truncate | TableMode::PreserveDestination
+                TableMode::Truncate | TableMode::PreserveDestination | TableMode::Incremental
             )
         })
         .map(|(id, _)| id.clone())
@@ -433,6 +437,8 @@ pub(crate) fn compile_policy_inner(
             SubsetTableRole::Truncate
         } else if table_policy.mode == TableMode::PreserveDestination {
             SubsetTableRole::PreserveDestination
+        } else if table_policy.mode == TableMode::Incremental {
+            SubsetTableRole::Incremental
         } else if let Some(target) = target_map.get(table_id) {
             let root_key_columns = if catalog_table.primary_key.is_empty() {
                 table_policy
@@ -566,11 +572,12 @@ fn validate_subsetting_config<'c>(
         };
         if matches!(
             target_policy.mode,
-            TableMode::Truncate | TableMode::PreserveDestination
+            TableMode::Truncate | TableMode::PreserveDestination | TableMode::Incremental
         ) {
             let mode_name = match target_policy.mode {
                 TableMode::Truncate => "truncate",
                 TableMode::PreserveDestination => "preserve_destination",
+                TableMode::Incremental => "incremental",
                 TableMode::DeIdentify => "de_identify",
             };
             return Err(PolicyError::InvalidSubsetting {
@@ -901,6 +908,7 @@ mod tests {
             extra_entity_keys: BTreeMap::new(),
             columns: Vec::new(),
             row_rules: Vec::new(),
+            incremental: None,
         }
     }
 

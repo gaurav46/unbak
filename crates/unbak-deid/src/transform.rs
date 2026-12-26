@@ -2029,6 +2029,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
 
@@ -2222,6 +2223,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
 
@@ -2476,6 +2478,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
 
@@ -2625,6 +2628,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
 
@@ -2745,6 +2749,9 @@ mod tests {
                 environment: EnvironmentTag::LowerEnv,
                 table: table.clone(),
                 mode: TableMode::DeIdentify,
+                primary_key: vec![],
+                incremental: None,
+                watermark_column_type: None,
                 selection: Selection {
                     table: table.clone(),
                     projection: Projection::new(vec!["doc".to_owned()]).expect("projection"),
@@ -3001,6 +3008,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
 
@@ -3262,6 +3270,9 @@ mod tests {
             environment: EnvironmentTag::LowerEnv,
             table: table.clone(),
             mode: TableMode::DeIdentify,
+            primary_key: vec![],
+            incremental: None,
+            watermark_column_type: None,
             selection: Selection {
                 table: table.clone(),
                 projection: Projection::new(vec![
@@ -3553,6 +3564,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
 
@@ -3707,6 +3719,7 @@ mod tests {
                 ],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
 
@@ -3799,6 +3812,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let classifications = BTreeMap::from([
@@ -3872,6 +3886,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
 
@@ -3935,6 +3950,9 @@ mod tests {
             environment: EnvironmentTag::LowerEnv,
             table: table.clone(),
             mode: TableMode::PreserveDestination,
+            primary_key: vec![],
+            incremental: None,
+            watermark_column_type: None,
             selection: Selection {
                 table,
                 projection: Projection::new(vec!["invoice_id".to_owned()]).expect("projection"),
@@ -4014,6 +4032,7 @@ mod tests {
                     .collect(),
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let classifications = BTreeMap::from([
@@ -4141,6 +4160,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn deid_transform_binds_predicates_once_per_schema_across_batches() {
         let col = |name: &str, ordinal: u32, logical_type: LogicalType, pk: bool| ColumnMeta {
             name: name.to_owned(),
@@ -4190,6 +4210,7 @@ mod tests {
                 ],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let classifications = ["id", "status", "region"]
@@ -4355,6 +4376,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let classifications = BTreeMap::from([
@@ -4885,6 +4907,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let classifications = BTreeMap::from([
@@ -5061,6 +5084,7 @@ mod tests {
                     ),
                 ],
                 row_rules: vec![],
+                incremental: None,
             }],
             subsetting: None,
         };
@@ -5301,6 +5325,7 @@ mod tests {
                     ),
                 ],
                 row_rules: vec![],
+                incremental: None,
             }],
             subsetting: None,
         };
@@ -5387,6 +5412,7 @@ mod tests {
                 }],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let cls = BTreeMap::from([
@@ -5479,6 +5505,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let classifications = BTreeMap::from([("count".to_owned(), ClassificationLabel::Public)]);
@@ -5550,6 +5577,7 @@ mod tests {
                 }],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let cls = BTreeMap::from([
@@ -5703,6 +5731,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let cls = BTreeMap::from([("payload".to_owned(), ClassificationLabel::PhiDirect)]);
@@ -5932,6 +5961,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let cls = BTreeMap::from([
@@ -6426,6 +6456,7 @@ mod tests {
                 }],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
         };
         let cls = BTreeMap::from([

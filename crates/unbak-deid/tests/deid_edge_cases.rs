@@ -786,6 +786,7 @@ async fn deid_transform_covers_null_cast_empty_batch_conditional_entity_and_erro
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
 
@@ -1376,6 +1377,7 @@ async fn linked_fake_columns_emit_coherent_identities_and_separate_groups() {
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
 

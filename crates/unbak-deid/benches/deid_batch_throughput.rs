@@ -882,6 +882,7 @@ async fn build_json_wildcard_array_transform(
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         }],
     };
 

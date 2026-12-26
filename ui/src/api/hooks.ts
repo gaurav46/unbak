@@ -2037,6 +2037,42 @@ export function usePipelineTimeline(
   });
 }
 
+export function usePipelineWatermarks(pipelineId: string | null, options?: { enabled?: boolean }) {
+  return useQuery({
+    queryKey: ['pipeline-watermarks', pipelineId],
+    enabled: Boolean(pipelineId) && (options?.enabled ?? true),
+    staleTime: 10_000,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/pipelines/{id}/watermarks', {
+        path: { id: pipelineId ?? '' },
+        signal,
+      }),
+  });
+}
+
+export function useResetPipelineTableWatermark() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      pipelineId,
+      schema,
+      table,
+    }: {
+      pipelineId: string;
+      schema: string;
+      table: string;
+    }) =>
+      apiCall('delete', '/pipelines/{id}/watermarks/{schema}/{table}', {
+        path: { id: pipelineId, schema, table },
+      }),
+    onSuccess: (_data, variables) => {
+      void queryClient.invalidateQueries({
+        queryKey: ['pipeline-watermarks', variables.pipelineId],
+      });
+    },
+  });
+}
+
 export interface RunListFilters {
   pipeline_id?: string;
   status?: RunStatus;
