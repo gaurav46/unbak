@@ -562,6 +562,8 @@ export function UsersTab({
       onRetry={() => void usersQuery.refetch()}
       isRetrying={usersQuery.isFetching}
       loadingLabel="Loading user directory…"
+      loadingVariant="table"
+      loadingCount={5}
       errorTitle="Unable to load users."
       errorFallback="Could not load users."
     >

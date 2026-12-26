@@ -99,4 +99,59 @@ describe('AsyncSection', () => {
     expect(screen.getByText('Custom inline error')).toBeInTheDocument();
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
+
+  it('renders structured skeleton presets for cards, table, list, and compact variants', () => {
+    const { container, rerender } = render(
+      <AsyncSection
+        isLoading
+        loadingVariant="cards"
+        loadingCount={4}
+        loadingLabel="Loading pipelines…"
+      >
+        <p>Loaded body</p>
+      </AsyncSection>,
+    );
+
+    let status = screen.getByRole('status');
+    expect(status).toHaveTextContent('Loading pipelines…');
+    expect(container.querySelectorAll('.min-h-\\[188px\\]')).toHaveLength(4);
+    expect(container.querySelector('[aria-hidden="true"]')).toBeInTheDocument();
+
+    rerender(
+      <AsyncSection isLoading loadingVariant="table" loadingCount={6} loadingLabel="Loading runs…">
+        <p>Loaded body</p>
+      </AsyncSection>,
+    );
+    status = screen.getByRole('status');
+    expect(status).toHaveTextContent('Loading runs…');
+    expect(container.querySelectorAll('.min-h-\\[52px\\]')).toHaveLength(6);
+
+    rerender(
+      <AsyncSection
+        isLoading
+        loadingVariant="list"
+        loadingCount={3}
+        loadingLabel="Loading alert channels…"
+      >
+        <p>Loaded body</p>
+      </AsyncSection>,
+    );
+    status = screen.getByRole('status');
+    expect(status).toHaveTextContent('Loading alert channels…');
+    expect(container.querySelectorAll('.min-h-\\[72px\\]')).toHaveLength(3);
+
+    rerender(
+      <AsyncSection
+        isLoading
+        loadingVariant="compact"
+        loadingCount={5}
+        loadingLabel="Loading catalog tree…"
+      >
+        <p>Loaded body</p>
+      </AsyncSection>,
+    );
+    status = screen.getByRole('status');
+    expect(status).toHaveTextContent('Loading catalog tree…');
+    expect(container.querySelectorAll('.min-h-\\[40px\\]')).toHaveLength(5);
+  });
 });

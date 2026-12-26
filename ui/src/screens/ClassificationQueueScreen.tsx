@@ -1847,7 +1847,8 @@ export function ClassificationQueueScreen({
                     onRetry={() => void suggestionsQuery.refetch()}
                     isRetrying={suggestionsQuery.isFetching}
                     loadingLabel="Loading classification suggestions…"
-                    loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
+                    loadingVariant="cards"
+                    loadingCount={4}
                     errorTitle="Unable to load classification suggestions."
                     empty={
                       <EmptyState
@@ -2341,7 +2342,8 @@ function CustomRulePacksPanel({
         onRetry={() => void packsQuery.refetch()}
         isRetrying={packsQuery.isFetching}
         loadingLabel="Loading classification rule packs…"
-        loadingClassName="rounded-xl border border-slate-200 bg-white px-5 py-8"
+        loadingVariant="list"
+        loadingCount={4}
         errorTitle="Unable to load classification rule packs."
       >
         <div className="space-y-5">

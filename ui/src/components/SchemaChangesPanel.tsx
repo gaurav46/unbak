@@ -1290,7 +1290,9 @@ export function SchemaChangesPanel({
             onRetry={() => void changesQuery.refetch()}
             isRetrying={changesQuery.isFetching}
             loadingLabel="Loading schema changes…"
-            loadingClassName="px-5 py-8 text-xs"
+            loadingVariant="table"
+            loadingCount={5}
+            loadingClassName="p-4 sm:p-5"
             errorTitle="Unable to load schema changes."
             empty={
               <div className="p-6">

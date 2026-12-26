@@ -1504,7 +1504,9 @@ export function ConnectionsSnapshotsScreen({
             error={connectionsError}
             isEmpty={connections.length === 0}
             loadingLabel="Loading discovered snapshots…"
-            loadingClassName="py-4"
+            loadingVariant="list"
+            loadingCount={3}
+            loadingClassName="py-2"
             errorContent={
               <p className="text-xs text-slate-500">
                 Snapshots will appear once source connections load.
@@ -1806,7 +1808,9 @@ function ConnectionSnapshots({
         onRetry={() => void snapshotsQuery.refetch()}
         isRetrying={snapshotsQuery.isFetching}
         loadingLabel="Loading…"
-        loadingClassName="py-3 text-xs"
+        loadingVariant="compact"
+        loadingCount={3}
+        loadingClassName="py-2"
         errorTitle="Unable to load snapshots."
         errorClassName="mb-2"
         empty={

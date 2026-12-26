@@ -1445,6 +1445,8 @@ export function PipelinesRunsScreen({
           onRetry={() => void filteredPipelinesQuery.refetch()}
           isRetrying={filteredPipelinesQuery.isFetching}
           loadingLabel="Loading pipelines…"
+          loadingVariant="cards"
+          loadingCount={4}
           errorTitle="Unable to load pipelines."
           empty={
             hasPipelineFilters ? (
@@ -2307,6 +2309,8 @@ export function PipelinesRunsScreen({
             onRetry={() => void runsQuery.refetch()}
             isRetrying={runsQuery.isFetching}
             loadingLabel="Loading runs…"
+            loadingVariant="table"
+            loadingCount={5}
             errorTitle="Unable to load runs."
             empty={
               <EmptyState
@@ -8295,7 +8299,9 @@ function RunDetail({
             onRetry={() => void reportQuery.refetch()}
             isRetrying={reportQuery.isFetching}
             loadingLabel="Loading compliance report…"
-            loadingClassName="py-2 text-xs"
+            loadingVariant="compact"
+            loadingCount={3}
+            loadingClassName="py-2"
             errorTitle="Unable to load compliance report."
             empty={
               <EmptyState
@@ -8417,7 +8423,9 @@ function RunDetail({
             onRetry={() => void lineageQuery.refetch()}
             isRetrying={lineageQuery.isFetching}
             loadingLabel="Loading column lineage…"
-            loadingClassName="py-2 text-xs"
+            loadingVariant="compact"
+            loadingCount={3}
+            loadingClassName="py-2"
             errorTitle="Unable to load column lineage."
             empty={
               <EmptyState

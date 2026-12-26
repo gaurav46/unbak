@@ -1590,6 +1590,8 @@ export function SecurityAuditScreen({
                     onRetry={() => void auditQuery.refetch()}
                     isRetrying={auditQuery.isFetching}
                     loadingLabel="Loading audit log…"
+                    loadingVariant="table"
+                    loadingCount={6}
                     errorTitle="Unable to load audit log."
                     errorFallback="Could not load audit log."
                     empty={
