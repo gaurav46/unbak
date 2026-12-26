@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unbak_core::{Error, Result};
@@ -197,19 +198,17 @@ impl DeltaManifest {
     /// Returns [`Error::InvalidInput`] on JSON serialization failure or [`Error::Io`] on disk
     /// failure.
     pub fn write_atomic(&self, metadata_dir: &Path) -> Result<PathBuf> {
-        let json = serde_json::to_vec(self).map_err(|_| {
-            Error::data(
-                "DeltaManifest::write_atomic",
-                "failed to serialize delta manifest JSON",
-            )
-        })?;
         let filename = format!(
             "manifest-{}-v{}.json",
             self.snapshot_id, self.sequence_number
         );
-        let path = metadata_dir.join(filename);
-        atomic_write_bytes(&path, &json)?;
-        Ok(path)
+        write_json_atomic(
+            self,
+            metadata_dir,
+            &filename,
+            "DeltaManifest::write_atomic",
+            "failed to serialize delta manifest JSON",
+        )
     }
 
     /// Load and validate a [`DeltaManifest`] from disk.
@@ -218,23 +217,13 @@ impl DeltaManifest {
     /// Returns [`Error::Io`] if reading fails, or [`Error::InvalidInput`] if JSON parsing or
     /// format-version validation fails.
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path)?;
-        let manifest: Self = serde_json::from_slice(&bytes).map_err(|_| {
-            Error::data(
-                "DeltaManifest::load_from_file",
-                "invalid Iceberg delta manifest JSON",
-            )
-        })?;
-        if manifest.format_version != ICEBERG_FORMAT_VERSION {
-            return Err(Error::data(
-                "DeltaManifest::load_from_file",
-                format!(
-                    "unsupported delta manifest format-version {}; expected {ICEBERG_FORMAT_VERSION}",
-                    manifest.format_version
-                ),
-            ));
-        }
-        Ok(manifest)
+        load_versioned_json(
+            path,
+            "DeltaManifest::load_from_file",
+            "invalid Iceberg delta manifest JSON",
+            "delta manifest",
+            |manifest: &Self| manifest.format_version,
+        )
     }
 }
 
@@ -293,19 +282,17 @@ impl SnapshotManifest {
     /// Returns [`Error::InvalidInput`] on JSON serialization failure or [`Error::Io`] on disk
     /// failure.
     pub fn write_atomic(&self, metadata_dir: &Path) -> Result<PathBuf> {
-        let json = serde_json::to_vec(self).map_err(|_| {
-            Error::data(
-                "SnapshotManifest::write_atomic",
-                "failed to serialize snapshot manifest JSON",
-            )
-        })?;
         let filename = format!(
             "snap-{}-v{}.manifest.json",
             self.snapshot_id, self.sequence_number
         );
-        let path = metadata_dir.join(filename);
-        atomic_write_bytes(&path, &json)?;
-        Ok(path)
+        write_json_atomic(
+            self,
+            metadata_dir,
+            &filename,
+            "SnapshotManifest::write_atomic",
+            "failed to serialize snapshot manifest JSON",
+        )
     }
 
     /// Load and validate a [`SnapshotManifest`] from disk.
@@ -314,23 +301,13 @@ impl SnapshotManifest {
     /// Returns [`Error::Io`] if reading fails, or [`Error::InvalidInput`] if JSON parsing or
     /// format-version validation fails.
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path)?;
-        let manifest: Self = serde_json::from_slice(&bytes).map_err(|_| {
-            Error::data(
-                "SnapshotManifest::load_from_file",
-                "invalid Iceberg snapshot manifest JSON",
-            )
-        })?;
-        if manifest.format_version != ICEBERG_FORMAT_VERSION {
-            return Err(Error::data(
-                "SnapshotManifest::load_from_file",
-                format!(
-                    "unsupported manifest format-version {}; expected {ICEBERG_FORMAT_VERSION}",
-                    manifest.format_version
-                ),
-            ));
-        }
-        Ok(manifest)
+        load_versioned_json(
+            path,
+            "SnapshotManifest::load_from_file",
+            "invalid Iceberg snapshot manifest JSON",
+            "manifest",
+            |manifest: &Self| manifest.format_version,
+        )
     }
 }
 
@@ -795,23 +772,13 @@ impl TableMetadataV2 {
     /// Returns [`Error::Io`] on file read failure or [`Error::InvalidInput`] if JSON parsing or
     /// format-version validation fails.
     pub fn load_from_file(path: &Path) -> Result<Self> {
-        let bytes = fs::read(path)?;
-        let metadata: Self = serde_json::from_slice(&bytes).map_err(|_| {
-            Error::data(
-                "TableMetadataV2::load_from_file",
-                "invalid Iceberg v2 metadata JSON",
-            )
-        })?;
-        if metadata.format_version != ICEBERG_FORMAT_VERSION {
-            return Err(Error::data(
-                "TableMetadataV2::load_from_file",
-                format!(
-                    "unsupported Iceberg format-version {}; expected {ICEBERG_FORMAT_VERSION}",
-                    metadata.format_version
-                ),
-            ));
-        }
-        Ok(metadata)
+        load_versioned_json(
+            path,
+            "TableMetadataV2::load_from_file",
+            "invalid Iceberg v2 metadata JSON",
+            "Iceberg",
+            |metadata: &Self| metadata.format_version,
+        )
     }
 }
 
@@ -936,6 +903,40 @@ pub(crate) fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> Result<()>
     }
 
     Ok(())
+}
+
+fn write_json_atomic<T: Serialize>(
+    value: &T,
+    metadata_dir: &Path,
+    filename: &str,
+    context: &'static str,
+    serialize_err: &'static str,
+) -> Result<PathBuf> {
+    let json = serde_json::to_vec(value).map_err(|_| Error::data(context, serialize_err))?;
+    let path = metadata_dir.join(filename);
+    atomic_write_bytes(&path, &json)?;
+    Ok(path)
+}
+
+fn load_versioned_json<T: DeserializeOwned>(
+    path: &Path,
+    context: &'static str,
+    parse_err: &'static str,
+    version_label: &str,
+    format_version: fn(&T) -> u8,
+) -> Result<T> {
+    let bytes = fs::read(path)?;
+    let parsed: T = serde_json::from_slice(&bytes).map_err(|_| Error::data(context, parse_err))?;
+    let version = format_version(&parsed);
+    if version != ICEBERG_FORMAT_VERSION {
+        return Err(Error::data(
+            context,
+            format!(
+                "unsupported {version_label} format-version {version}; expected {ICEBERG_FORMAT_VERSION}"
+            ),
+        ));
+    }
+    Ok(parsed)
 }
 
 pub(crate) fn sum_file_stats(files: &[DataFileEntry]) -> Result<(u64, u64)> {

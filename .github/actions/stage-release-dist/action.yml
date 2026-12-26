@@ -1,0 +1,46 @@
+name: Stage release artifacts and generate SHA256SUMS
+description: Download binary archives, Helm chart, and SBOMs into dist/ and generate verified SHA256SUMS
+runs:
+  using: composite
+  steps:
+    - name: Download binary archives
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: binary-*
+        path: dist
+        merge-multiple: true
+    - name: Download Helm chart archive
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: helm-chart-unbak
+        path: dist
+    - name: Download SBOMs
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        pattern: sbom-*
+        path: dist
+        merge-multiple: true
+    - name: Generate SHA256SUMS
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd dist
+        shopt -s nullglob
+        archives=(*.tar.gz *.zip)
+        charts=(unbak-*.tgz)
+        sboms=(*.cdx.json *-linux-*-container.spdx.json)
+        if [ "${#archives[@]}" -eq 0 ]; then
+          echo "::error::No binary archives found in dist/"
+          exit 1
+        fi
+        if [ "${#charts[@]}" -ne 1 ]; then
+          echo "::error::Expected 1 Helm chart archive in dist/, found ${#charts[@]}"
+          exit 1
+        fi
+        if [ "${#sboms[@]}" -ne 7 ]; then
+          echo "::error::Expected 7 SBOM files in dist/, found ${#sboms[@]}"
+          exit 1
+        fi
+        LC_ALL=C sha256sum "${archives[@]}" "${charts[@]}" "${sboms[@]}" > SHA256SUMS
+        sha256sum -c SHA256SUMS
+        cat SHA256SUMS

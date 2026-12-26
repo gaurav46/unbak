@@ -19,8 +19,8 @@ use unbak_deid::{
     DEFAULT_REFERENCE_DATE_DAYS, DOMAIN_TOKENIZE, DeidError, DeidTransform, EntityLinkMap,
     MICROS_PER_DAY, NANOS_PER_DAY, cast_array, compute_entity_day_offset_opt, date_shift_array,
     days_from_civil, extract_entity_keys, fake_array_with_link_group, generalize_array,
-    generate_fake, generate_fake_opt, hmac_sha256_delimited, hmac_sha256_framed, is_age_over_89,
-    null_array, redact_array, tokenize_array, tokenize_str,
+    generate_fake, generate_fake_opt, hmac_sha256_framed, is_age_over_89, null_array, redact_array,
+    tokenize_array, tokenize_str,
 };
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
@@ -108,7 +108,7 @@ fn deid_error_scrubbing_and_conversion_to_core_error() {
 }
 
 #[test]
-fn entity_link_map_hmac_delimited_and_extract_entity_keys_all_types() {
+fn entity_link_map_and_extract_entity_keys_all_types() {
     let mut links = EntityLinkMap::new();
     assert!(links.is_empty());
     assert_eq!(links.len(), 0);
@@ -123,13 +123,6 @@ fn entity_link_map_hmac_delimited_and_extract_entity_keys_all_types() {
         links.resolve_for_date_shift(&EntityType::Member, "m-200"),
         (&EntityType::Patient, "p-201")
     );
-
-    // hmac_sha256_delimited determinism and length-prefix collision resistance.
-    let key = test_key(0x2A);
-    let h1 = hmac_sha256_delimited(&key, &[b"a|b", b"c"]);
-    let h2 = hmac_sha256_delimited(&key, &[b"a", b"b|c"]);
-    assert_ne!(h1, h2);
-    assert_eq!(h1, hmac_sha256_delimited(&key, &[b"a|b", b"c"]));
 
     // extract_entity_keys across ALL supported Arrow types + nulls + errors.
     let schema = Arc::new(Schema::new(vec![

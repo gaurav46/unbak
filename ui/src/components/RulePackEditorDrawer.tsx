@@ -11,7 +11,7 @@ import {
 import { QueryClientContext } from '@tanstack/react-query';
 import { AlertTriangle, Plus, RefreshCw, Sparkles, Trash2, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useCreateTransformPreset, useKeys, useTransformPresets } from '../api/hooks';
+import { useCreateTransformPreset, useTransformPresets } from '../api/hooks';
 import type {
   ClassificationLabel,
   ClassificationRulePackRecord,
@@ -35,6 +35,7 @@ import {
   validateRustRegexPattern,
 } from '../lib/transformParams';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import {
   ActionButton,
   Checkbox,
@@ -265,33 +266,10 @@ function RulePackEditorDrawerWithPresets(props: Omit<RulePackEditorDrawerProps, 
   const canCreatePreset = session ? session.hasPermission('policies:author') : true;
   const canReadKeys = session ? session.hasPermission('keys:read') : false;
   const presetsQuery = useTransformPresets(true);
-  const keysQuery = useKeys(canReadKeys);
+  const { tokenizationKeys, keysQueryStatus } = useTokenizationKeyPicker({
+    enabled: canReadKeys,
+  });
   const createPresetMutation = useCreateTransformPreset();
-
-  const {
-    isLoading: keysLoading,
-    error: keysError,
-    isFetching: keysFetching,
-    refetch: refetchKeys,
-  } = keysQuery;
-
-  const keysQueryStatus = useMemo<PickerQueryStatus | undefined>(
-    () =>
-      canReadKeys
-        ? {
-            isLoading: keysLoading,
-            error: keysError,
-            isFetching: keysFetching,
-            onRetry: () => void refetchKeys(),
-          }
-        : undefined,
-    [canReadKeys, keysLoading, keysError, keysFetching, refetchKeys],
-  );
-
-  const tokenizationKeys = useMemo(
-    () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
-    [keysQuery.data],
-  );
 
   return (
     <RulePackEditorDrawerContent

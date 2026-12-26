@@ -93,15 +93,6 @@ pub enum Error {
     #[error("no key provider configured in execution context")]
     KeyProviderUnavailable,
 
-    /// A requested source or sink kind is not registered in [`crate::ConnectorRegistry`].
-    #[error("{role} connector `{kind}` is not registered")]
-    ConnectorNotFound {
-        /// Connector role (`"source"` or `"sink"`).
-        role: &'static str,
-        /// Requested connector kind.
-        kind: String,
-    },
-
     /// Logical or native type mapping error.
     #[error(transparent)]
     Type(#[from] unbak_types::TypeError),
@@ -144,9 +135,7 @@ impl Error {
                 ErrorKind::Transient
             }
 
-            Self::KeyProviderUnavailable
-            | Self::ConnectorNotFound { .. }
-            | Self::Invariant { .. } => ErrorKind::Bug,
+            Self::KeyProviderUnavailable | Self::Invariant { .. } => ErrorKind::Bug,
         }
     }
 
@@ -340,10 +329,6 @@ mod tests {
 
         for bug_err in [
             Error::KeyProviderUnavailable,
-            Error::ConnectorNotFound {
-                role: "sink",
-                kind: "missing".to_owned(),
-            },
             Error::bug("broken invariant"),
         ] {
             assert_eq!(bug_err.kind(), ErrorKind::Bug);

@@ -7,7 +7,6 @@
 //! - Redacting wrappers for sensitive values and key material: [`Sensitive`] and [`SecretBytes`].
 //! - Deny-by-default planning and deterministic partitioning: [`Projection`], [`Selection`],
 //!   [`ReadPlan`], [`Partition`], [`PartitionSpec`], and [`PartitionId`].
-//! - In-process connector discovery: [`ConnectorRegistry`].
 //! - Canonical governance classification labels: [`ClassificationLabel`].
 //! - Proleptic Gregorian civil calendar helpers: [`days_from_civil`], [`civil_from_days`], and
 //!   [`civil_from_unix_days`].
@@ -30,7 +29,6 @@ pub mod ctx;
 pub mod error;
 pub mod plan;
 pub mod post_commit_sql;
-pub mod registry;
 pub mod sensitive;
 pub mod sink;
 pub mod traits;
@@ -53,7 +51,6 @@ pub use plan::{
     Partition, PartitionId, PartitionSpec, Projection, ReadMode, ReadPlan, SampleRequest, Selection,
 };
 pub use post_commit_sql::{split_sql_statements, validate_clickhouse_post_commit_sql};
-pub use registry::ConnectorRegistry;
 pub use sensitive::{SecretBytes, Sensitive, secret_bytes};
 pub use sink::{
     CommitInfo, CommitTally, DestinationNamespaceMode, DestinationNamingConfig,
