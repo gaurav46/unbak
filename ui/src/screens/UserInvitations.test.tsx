@@ -378,6 +378,7 @@ describe('Email invitations, activation, and password reset flows', () => {
     expect(screen.queryByTestId('fresh-invite-link-banner')).not.toBeInTheDocument();
     const pendingHeading = screen.getByRole('heading', { name: /pending invitations/i });
     expect(pendingHeading).toHaveFocus();
+    expect(pendingHeading).toHaveClass('focus-ring-visible');
     expect(document.activeElement).not.toBe(document.body);
   });
 

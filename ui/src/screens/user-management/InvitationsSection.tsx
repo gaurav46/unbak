@@ -172,7 +172,11 @@ export function PendingInvitationsCard({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <Mail className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-            <h3 ref={headingRef} tabIndex={-1} className="text-sm font-semibold text-slate-900">
+            <h3
+              ref={headingRef}
+              tabIndex={-1}
+              className="text-sm font-semibold text-slate-900 focus-ring-visible"
+            >
               Pending invitations
             </h3>
             <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
