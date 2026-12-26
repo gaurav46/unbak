@@ -4476,6 +4476,7 @@ export interface components {
         };
         TransformParams: {
             consistent?: boolean | null;
+            consistent_with?: string | null;
             format_preserving?: boolean | null;
             generalize_over_89?: boolean | null;
             keep_last?: number | null;

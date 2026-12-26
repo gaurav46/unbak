@@ -519,6 +519,10 @@ pub enum ColumnRule {
         /// `consistent` is `true`, omitted when `consistent` is `false`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_ref: Option<String>,
+        /// Optional reference column in the same table used to seed deterministic output when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
     /// Deterministic HMAC-SHA256 tokenization (optionally format-preserving).
     Tokenize {
@@ -537,6 +541,10 @@ pub enum ColumnRule {
         /// Optional intra-table column link group name so correlated columns share an entity seed.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         link_group: Option<String>,
+        /// Optional reference column in the same table overriding the entity key column for
+        /// deterministic seeding.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
     /// Per-entity deterministic date/timestamp shift preserving exact intervals (`b - a`).
     DateShift {
@@ -550,6 +558,10 @@ pub enum ColumnRule {
         /// Apply HIPAA Safe Harbor age > 89 top-coding when `true`.
         #[serde(default)]
         generalize_over_89: bool,
+        /// Optional reference column in the same table overriding the entity key column for
+        /// deterministic shift derivation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
     /// Generalize values (Safe Harbor ZIP3, year-only date, or numeric bucket).
     Generalize {
@@ -611,6 +623,10 @@ pub enum ColumnRule {
         /// Preserve existing `NULL` values when `true` (default: `true`); perturb `0` when `false`.
         #[serde(default = "default_true")]
         preserve_nulls: bool,
+        /// Optional reference column in the same table used to seed deterministic noise when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
     /// Replace column values with a fixed typed constant literal.
     Constant {
@@ -637,6 +653,10 @@ pub enum ColumnRule {
         /// (defaults to [`DEFAULT_MAX_CATEGORICAL_DISTINCT`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_categories: Option<usize>,
+        /// Optional reference column in the same table used to seed deterministic resampling when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
     /// Single-pass weighted sampling from an approved ordered list of custom category values.
     CustomCategorical {
@@ -649,6 +669,10 @@ pub enum ColumnRule {
         /// `consistent` is `true`, omitted when `consistent` is `false`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_ref: Option<String>,
+        /// Optional reference column in the same table used to seed deterministic sampling when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
     },
 }
 

@@ -3784,6 +3784,7 @@ mod tests {
                 rule: ColumnRule::Keep,
                 entity_type: None,
                 entity_key_column: None,
+                consistency_key_column: None,
                 link_group: None,
             }],
             hidden_columns: vec!["hidden_customer_id".to_owned()],

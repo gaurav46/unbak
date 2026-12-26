@@ -87,7 +87,11 @@ import {
   TextInput,
 } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
-import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
+import {
+  KeyReferenceField,
+  LeafTransformParamsEditor,
+  type TableColumnOption,
+} from './LeafTransformParamsEditor';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -134,6 +138,8 @@ export interface TransformPresetDrawerProps {
   docked?: boolean;
   /** Live health status of the adjacent table preview when `docked` is true. */
   previewStatus?: TablePreviewStatus;
+  /** Optional full catalog column list for this table (including hidden/unselected columns). */
+  catalogColumns?: readonly TableColumnOption[];
 }
 
 const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
@@ -280,6 +286,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   conditionalOverride,
   docked = false,
   previewStatus = 'live',
+  catalogColumns,
 }: TransformPresetDrawerProps) {
   const isTablePreserved = tableRule.mode === 'preserve_destination';
   const editable = editableProp && !isTablePreserved;
@@ -345,6 +352,19 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       onUpdateColumn(patch);
     }
   };
+
+  const availableTableColumns = useMemo<TableColumnOption[]>(() => {
+    const byName = new Map<string, TableColumnOption>();
+    for (const col of catalogColumns ?? []) {
+      byName.set(col.name, col);
+    }
+    for (const col of tableRule.columns) {
+      if (!byName.has(col.column)) {
+        byName.set(col.column, { name: col.column });
+      }
+    }
+    return Array.from(byName.values());
+  }, [catalogColumns, tableRule.columns]);
 
   const availableActions = isOverrideMode ? POLICY_ROW_OVERRIDE_ACTIONS : POLICY_COLUMN_ACTIONS;
   const availablePresets = useMemo(
@@ -2035,6 +2055,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           draftSourceKey={draftSourceKey}
           onChange={updateParams}
           flushRef={flushTopLevelDraftsRef}
+          tableColumns={availableTableColumns}
+          currentColumnName={effectiveRule.column}
           extraFakeContent={
             <div className="space-y-1.5">
               <FormField

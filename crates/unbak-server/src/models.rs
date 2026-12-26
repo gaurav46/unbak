@@ -2826,9 +2826,13 @@ pub struct TransformParams {
     /// Preserve letter casing for `character_scramble` (default: `true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preserve_case: Option<bool>,
-    /// Enable keyed deterministic HMAC-SHA256 mode for `character_scramble` (default: `false`).
+    /// Enable keyed deterministic HMAC-SHA256 mode for `character_scramble`, `noise`, `categorical`, and `custom_categorical` (default: `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistent: Option<bool>,
+    /// Optional reference column name in the same table whose value seeds deterministic output for
+    /// `character_scramble`, `noise`, `categorical`, `custom_categorical`, `date_shift`, and `fake`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistent_with: Option<String>,
     /// Ordered regex masking rules with per-capture-group leaf sub-generators for `regex_mask`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub regex_rules: Option<Vec<RegexRuleParam>>,
@@ -2881,6 +2885,7 @@ impl TransformParams {
             && self.on_parse_error.is_none()
             && self.preserve_case.is_none()
             && self.consistent.is_none()
+            && self.consistent_with.is_none()
             && self.regex_rules.is_none()
             && self.replace_all.is_none()
             && self.on_no_match.is_none()

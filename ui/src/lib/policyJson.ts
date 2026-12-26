@@ -95,6 +95,7 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'on_parse_error',
   'preserve_case',
   'consistent',
+  'consistent_with',
   'regex_rules',
   'replace_all',
   'on_no_match',
@@ -374,6 +375,15 @@ function validateTransformParams(
       };
     }
     params.consistent = raw.consistent;
+  }
+  if (raw.consistent_with !== undefined && raw.consistent_with !== null) {
+    if (typeof raw.consistent_with !== 'string' || raw.consistent_with.trim().length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.consistent_with for ${context}: expected a non-empty column name.`,
+      };
+    }
+    params.consistent_with = raw.consistent_with.trim();
   }
   if (raw.max_categories !== undefined && raw.max_categories !== null) {
     if (
