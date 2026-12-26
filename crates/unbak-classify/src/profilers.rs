@@ -3,14 +3,15 @@
 //! Every profiler inspects at most `max_sample_rows` non-null cells and emits only aggregate
 //! match counts, match rates, and non-sensitive diagnostic descriptions — never raw cell values.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use arrow_array::{
     Array, Date32Array, Int64Array, LargeStringArray, RecordBatch, StringArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray,
 };
-use arrow_schema::{DataType, TimeUnit};
+use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use unbak_core::calendar::civil_from_unix_days;
 
 use crate::error::{ClassifyError, Result};
@@ -141,12 +142,64 @@ pub(crate) struct ColumnProfile {
     pub hits: Vec<ProfilerHit>,
 }
 
-/// Profile a single column across a slice of Arrow [`RecordBatch`]es, respecting NULLs and
-/// `max_sample_rows`.
+/// Pre-indexed column-name lookup table across a slice of Arrow [`RecordBatch`]es.
+///
+/// Deduplicates consecutive batches that share the same [`SchemaRef`] via pointer equality,
+/// reducing per-table schema lookup cost from `O(C^2 * B)` to `O(C + B)`.
+pub(crate) struct BatchSchemaIndex<'a> {
+    schemas: Vec<HashMap<&'a str, usize>>,
+    batch_schema_ids: Vec<usize>,
+}
+
+impl<'a> BatchSchemaIndex<'a> {
+    #[must_use]
+    pub(crate) fn new(samples: &'a [RecordBatch]) -> Self {
+        let mut schemas: Vec<HashMap<&'a str, usize>> = Vec::new();
+        let mut batch_schema_ids = Vec::with_capacity(samples.len());
+        let mut last_schema: Option<&'a SchemaRef> = None;
+
+        for batch in samples {
+            let schema_ref = batch.schema_ref();
+            if last_schema.is_some_and(|prev| Arc::ptr_eq(prev, schema_ref)) {
+                let reused_id = schemas.len().saturating_sub(1);
+                batch_schema_ids.push(reused_id);
+                continue;
+            }
+
+            let fields = schema_ref.fields();
+            let mut map = HashMap::with_capacity(fields.len());
+            for (idx, field) in fields.iter().enumerate() {
+                // Preserve Arrow `Schema::index_of` first-match semantics on duplicate names.
+                map.entry(field.name().as_str()).or_insert(idx);
+            }
+            let schema_id = schemas.len();
+            schemas.push(map);
+            batch_schema_ids.push(schema_id);
+            last_schema = Some(schema_ref);
+        }
+
+        Self {
+            schemas,
+            batch_schema_ids,
+        }
+    }
+
+    pub(crate) fn resolve_column(&self, column_name: &str, out: &mut Vec<Option<usize>>) {
+        out.clear();
+        out.extend(
+            self.batch_schema_ids
+                .iter()
+                .map(|&schema_id| self.schemas[schema_id].get(column_name).copied()),
+        );
+    }
+}
+
+/// Profile a single column across a slice of Arrow [`RecordBatch`]es using pre-resolved per-batch
+/// column indices, respecting NULLs and `max_sample_rows`.
 #[must_use]
-pub(crate) fn profile_column(
-    column_name: &str,
+pub(crate) fn profile_column_indexed(
     samples: &[RecordBatch],
+    col_indices: &[Option<usize>],
     max_sample_rows: usize,
     config: &ProfilerConfig,
 ) -> ColumnProfile {
@@ -154,13 +207,12 @@ pub(crate) fn profile_column(
         return ColumnProfile::default();
     }
 
-    let first_dtype = samples.iter().find_map(|batch| {
-        batch
-            .schema()
-            .index_of(column_name)
-            .ok()
-            .map(|idx| batch.schema().field(idx).data_type().clone())
-    });
+    let first_dtype = samples
+        .iter()
+        .zip(col_indices)
+        .find_map(|(batch, &col_idx)| {
+            col_idx.map(|idx| batch.schema_ref().field(idx).data_type().clone())
+        });
 
     let Some(dtype) = first_dtype else {
         return ColumnProfile::default();
@@ -168,15 +220,31 @@ pub(crate) fn profile_column(
 
     match dtype {
         DataType::Utf8 | DataType::LargeUtf8 => {
-            profile_string_column(column_name, samples, max_sample_rows, config)
+            profile_string_column(samples, col_indices, max_sample_rows, config)
         }
-        DataType::Date32 => profile_date32_column(column_name, samples, max_sample_rows, config),
+        DataType::Date32 => profile_date32_column(samples, col_indices, max_sample_rows, config),
         DataType::Timestamp(unit, _) => {
-            profile_timestamp_column(column_name, samples, unit, max_sample_rows, config)
+            profile_timestamp_column(samples, col_indices, unit, max_sample_rows, config)
         }
-        DataType::Int64 => profile_int64_column(column_name, samples, max_sample_rows, config),
+        DataType::Int64 => profile_int64_column(samples, col_indices, max_sample_rows, config),
         _ => ColumnProfile::default(),
     }
+}
+
+/// Profile a single column across a slice of Arrow [`RecordBatch`]es, respecting NULLs and
+/// `max_sample_rows`.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn profile_column(
+    column_name: &str,
+    samples: &[RecordBatch],
+    max_sample_rows: usize,
+    config: &ProfilerConfig,
+) -> ColumnProfile {
+    let schema_index = BatchSchemaIndex::new(samples);
+    let mut col_indices = Vec::with_capacity(samples.len());
+    schema_index.resolve_column(column_name, &mut col_indices);
+    profile_column_indexed(samples, &col_indices, max_sample_rows, config)
 }
 
 #[derive(Default)]
@@ -211,65 +279,132 @@ impl StringStats {
             self.max_chars = char_len;
         }
 
-        let is_ssn = is_valid_ssn(bounded, config.detect_synthetic_ssns);
-        if is_ssn {
-            self.ssn_matches += 1;
+        let trimmed = bounded.trim();
+        let tlen = trimmed.len();
+        if tlen == 0 {
+            return;
         }
-        let is_luhn_card = is_valid_luhn_card(bounded);
-        if is_luhn_card {
-            self.luhn_card_matches += 1;
-        }
-        if is_valid_npi(bounded) {
-            self.npi_matches += 1;
-        }
-        let is_email = is_valid_email(bounded);
-        if is_email {
-            self.email_matches += 1;
-        }
-        let is_phone = is_valid_us_phone(bounded);
-        if is_phone {
-            self.phone_matches += 1;
-        }
-        if is_valid_us_zip(bounded) {
-            self.zip_matches += 1;
-            if bounded.trim().len() == 10 {
-                self.zip_plus4_matches += 1;
-            }
-        }
-        if is_jwt(bounded) {
-            self.jwt_matches += 1;
-        }
-        if is_pem_material(bounded) {
+
+        let (matched_structured, excluded_from_secret) = self.observe_structured(trimmed, config);
+
+        if !matched_structured && bounded.len() >= 19 && is_pem_material(bounded) {
             self.pem_matches += 1;
         }
-        if !(is_email || is_phone || is_ssn || is_luhn_card) {
-            let trimmed = bounded.trim();
-            if trimmed.len() >= config.min_secret_len
-                && !trimmed.is_empty()
-                && (config.detect_synthetic_ssns
-                    || !matches!(trimmed.len(), 9 | 11)
-                    || !is_synthetic_ssn(trimmed))
-                && is_high_entropy_secret_body(trimmed, config.min_secret_entropy)
-            {
-                self.high_entropy_matches += 1;
+
+        if !excluded_from_secret
+            && tlen >= config.min_secret_len
+            && (config.detect_synthetic_ssns
+                || !matches!(tlen, 9 | 11)
+                || !is_synthetic_ssn(trimmed))
+            && is_high_entropy_secret_body(trimmed, config.min_secret_entropy)
+        {
+            self.high_entropy_matches += 1;
+        }
+    }
+
+    /// Dispatch mutually exclusive structured format validators gated by exact byte-length and
+    /// character-class bounds. Returns `(matched_structured, excluded_from_secret)`.
+    fn observe_structured(&mut self, trimmed: &str, config: &ProfilerConfig) -> (bool, bool) {
+        let bytes = trimmed.as_bytes();
+        let tlen = bytes.len();
+        let first = bytes[0];
+
+        if first.is_ascii_digit() {
+            match tlen {
+                5 if is_valid_us_zip(trimmed) => {
+                    self.zip_matches += 1;
+                    return (true, false);
+                }
+                9 if is_valid_ssn(trimmed, config.detect_synthetic_ssns) => {
+                    self.ssn_matches += 1;
+                    return (true, true);
+                }
+                10 => {
+                    if bytes[5] == b'-' {
+                        if is_valid_us_zip(trimmed) {
+                            self.zip_matches += 1;
+                            self.zip_plus4_matches += 1;
+                            return (true, false);
+                        }
+                    } else if matches!(first, b'1' | b'2') && is_valid_npi(trimmed) {
+                        self.npi_matches += 1;
+                        return (true, false);
+                    }
+                }
+                11 => {
+                    if bytes[3] == b'-'
+                        && bytes[6] == b'-'
+                        && is_valid_ssn(trimmed, config.detect_synthetic_ssns)
+                    {
+                        self.ssn_matches += 1;
+                        return (true, true);
+                    }
+                    if is_valid_us_phone(trimmed) {
+                        self.phone_matches += 1;
+                        return (true, true);
+                    }
+                }
+                12..=25 => {
+                    if tlen >= 13 && is_valid_luhn_card(trimmed) {
+                        self.luhn_card_matches += 1;
+                        return (true, true);
+                    }
+                    if tlen <= 20 && is_valid_us_phone(trimmed) {
+                        self.phone_matches += 1;
+                        return (true, true);
+                    }
+                }
+                _ => {}
             }
+        } else if (11..=20).contains(&tlen)
+            && matches!(first, b'+' | b'(' | b'-' | b'.')
+            && is_valid_us_phone(trimmed)
+        {
+            self.phone_matches += 1;
+            return (true, true);
         }
-        if contains_free_text_phi_token(bounded, config.detect_synthetic_ssns) {
-            self.free_text_phi_matches += 1;
+
+        if (5..=318).contains(&tlen) && trimmed.contains('@') && is_valid_email(trimmed) {
+            self.email_matches += 1;
+            return (true, true);
         }
+        if tlen >= 28 && trimmed.starts_with("eyJ") && is_jwt(trimmed) {
+            self.jwt_matches += 1;
+            return (true, false);
+        }
+
+        (false, false)
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_FREE_TEXT_PASS2_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn profile_string_column(
-    column_name: &str,
     samples: &[RecordBatch],
+    col_indices: &[Option<usize>],
     max_sample_rows: usize,
     config: &ProfilerConfig,
 ) -> ColumnProfile {
-    let stats = collect_string_stats(column_name, samples, max_sample_rows, config);
+    let mut stats = collect_string_stats(samples, col_indices, max_sample_rows, config);
     if stats.sample_size == 0 {
         return ColumnProfile::default();
     }
+
+    let avg_len = ratio_f64(stats.total_chars, stats.sample_size);
+    let is_long_text =
+        avg_len > config.free_text_min_avg_len || stats.max_chars > config.free_text_min_max_len;
+    if is_long_text {
+        stats.free_text_phi_matches = collect_free_text_phi_matches(
+            samples,
+            col_indices,
+            max_sample_rows,
+            config.detect_synthetic_ssns,
+        );
+    }
+
     ColumnProfile {
         sample_size: stats.sample_size,
         hits: build_string_hits(&stats, config),
@@ -277,16 +412,16 @@ fn profile_string_column(
 }
 
 fn collect_string_stats(
-    column_name: &str,
     samples: &[RecordBatch],
+    col_indices: &[Option<usize>],
     max_sample_rows: usize,
     config: &ProfilerConfig,
 ) -> StringStats {
     let mut stats = StringStats::default();
     let mut visited_rows = 0_usize;
 
-    'batches: for batch in samples {
-        let Ok(col_idx) = batch.schema().index_of(column_name) else {
+    'batches: for (batch, &col_idx) in samples.iter().zip(col_indices) {
+        let Some(col_idx) = col_idx else {
             continue;
         };
         let col = batch.column(col_idx).as_ref();
@@ -314,6 +449,53 @@ fn collect_string_stats(
     }
 
     stats
+}
+
+fn collect_free_text_phi_matches(
+    samples: &[RecordBatch],
+    col_indices: &[Option<usize>],
+    max_sample_rows: usize,
+    allow_synthetic_ssns: bool,
+) -> usize {
+    #[cfg(test)]
+    TEST_FREE_TEXT_PASS2_CALLS.with(|c| c.set(c.get().saturating_add(1)));
+
+    let mut matches = 0_usize;
+    let mut visited_rows = 0_usize;
+
+    'batches: for (batch, &col_idx) in samples.iter().zip(col_indices) {
+        let Some(col_idx) = col_idx else {
+            continue;
+        };
+        let col = batch.column(col_idx).as_ref();
+        if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+            for row_idx in 0..arr.len() {
+                if visited_rows >= max_sample_rows {
+                    break 'batches;
+                }
+                visited_rows += 1;
+                if !arr.is_null(row_idx)
+                    && contains_free_text_phi_token(arr.value(row_idx), allow_synthetic_ssns)
+                {
+                    matches += 1;
+                }
+            }
+        } else if let Some(arr) = col.as_any().downcast_ref::<LargeStringArray>() {
+            for row_idx in 0..arr.len() {
+                if visited_rows >= max_sample_rows {
+                    break 'batches;
+                }
+                visited_rows += 1;
+                if !arr.is_null(row_idx)
+                    && contains_free_text_phi_token(arr.value(row_idx), allow_synthetic_ssns)
+                {
+                    matches += 1;
+                }
+            }
+        }
+    }
+
+    matches
 }
 
 fn build_string_hits(stats: &StringStats, config: &ProfilerConfig) -> Vec<ProfilerHit> {
@@ -461,8 +643,8 @@ fn append_high_severity_string_hits(
 }
 
 fn profile_date32_column(
-    column_name: &str,
     samples: &[RecordBatch],
+    col_indices: &[Option<usize>],
     max_sample_rows: usize,
     config: &ProfilerConfig,
 ) -> ColumnProfile {
@@ -471,8 +653,8 @@ fn profile_date32_column(
     let mut plausible_matches = 0_usize;
     let mut distinct_years = BTreeSet::new();
 
-    'batches: for batch in samples {
-        let Ok(col_idx) = batch.schema().index_of(column_name) else {
+    'batches: for (batch, &col_idx) in samples.iter().zip(col_indices) {
+        let Some(col_idx) = col_idx else {
             continue;
         };
         let Some(arr) = batch.column(col_idx).as_any().downcast_ref::<Date32Array>() else {
@@ -549,8 +731,8 @@ impl TimestampStats {
 }
 
 fn profile_timestamp_column(
-    column_name: &str,
     samples: &[RecordBatch],
+    col_indices: &[Option<usize>],
     unit: TimeUnit,
     max_sample_rows: usize,
     config: &ProfilerConfig,
@@ -558,8 +740,8 @@ fn profile_timestamp_column(
     let mut stats = TimestampStats::default();
     let mut visited_rows = 0_usize;
 
-    'batches: for batch in samples {
-        let Ok(col_idx) = batch.schema().index_of(column_name) else {
+    'batches: for (batch, &col_idx) in samples.iter().zip(col_indices) {
+        let Some(col_idx) = col_idx else {
             continue;
         };
         let col = batch.column(col_idx).as_ref();
@@ -662,8 +844,8 @@ fn profile_timestamp_column(
 }
 
 fn profile_int64_column(
-    column_name: &str,
     samples: &[RecordBatch],
+    col_indices: &[Option<usize>],
     max_sample_rows: usize,
     config: &ProfilerConfig,
 ) -> ColumnProfile {
@@ -671,8 +853,8 @@ fn profile_int64_column(
     let mut sample_size = 0_usize;
     let mut npi_matches = 0_usize;
 
-    'batches: for batch in samples {
-        let Ok(col_idx) = batch.schema().index_of(column_name) else {
+    'batches: for (batch, &col_idx) in samples.iter().zip(col_indices) {
+        let Some(col_idx) = col_idx else {
             continue;
         };
         let Some(arr) = batch.column(col_idx).as_any().downcast_ref::<Int64Array>() else {
@@ -1676,5 +1858,263 @@ mod tests {
         ssn_stats.observe(" 900160006 ", &config);
         assert_eq!(ssn_stats.ssn_matches, 0);
         assert_eq!(ssn_stats.high_entropy_matches, 0);
+    }
+
+    fn reference_observe(stats: &mut StringStats, value: &str, config: &ProfilerConfig) {
+        stats.sample_size += 1;
+        let bounded = truncate_utf8_prefix(value, MAX_CELL_PROFILE_BYTES);
+        let char_len = if bounded.is_ascii() {
+            bounded.len()
+        } else {
+            bounded.chars().count()
+        };
+        stats.total_chars = stats.total_chars.saturating_add(char_len);
+        if char_len > stats.max_chars {
+            stats.max_chars = char_len;
+        }
+
+        let is_ssn = is_valid_ssn(bounded, config.detect_synthetic_ssns);
+        if is_ssn {
+            stats.ssn_matches += 1;
+        }
+        let is_luhn_card = is_valid_luhn_card(bounded);
+        if is_luhn_card {
+            stats.luhn_card_matches += 1;
+        }
+        if is_valid_npi(bounded) {
+            stats.npi_matches += 1;
+        }
+        let is_email = is_valid_email(bounded);
+        if is_email {
+            stats.email_matches += 1;
+        }
+        let is_phone = is_valid_us_phone(bounded);
+        if is_phone {
+            stats.phone_matches += 1;
+        }
+        if is_valid_us_zip(bounded) {
+            stats.zip_matches += 1;
+            if bounded.trim().len() == 10 {
+                stats.zip_plus4_matches += 1;
+            }
+        }
+        if is_jwt(bounded) {
+            stats.jwt_matches += 1;
+        }
+        if is_pem_material(bounded) {
+            stats.pem_matches += 1;
+        }
+        if !(is_email || is_phone || is_ssn || is_luhn_card) {
+            let trimmed = bounded.trim();
+            if trimmed.len() >= config.min_secret_len
+                && !trimmed.is_empty()
+                && (config.detect_synthetic_ssns
+                    || !matches!(trimmed.len(), 9 | 11)
+                    || !is_synthetic_ssn(trimmed))
+                && is_high_entropy_secret_body(trimmed, config.min_secret_entropy)
+            {
+                stats.high_entropy_matches += 1;
+            }
+        }
+        if contains_free_text_phi_token(bounded, config.detect_synthetic_ssns) {
+            stats.free_text_phi_matches += 1;
+        }
+    }
+
+    fn reference_profile_string_column(
+        column_name: &str,
+        samples: &[RecordBatch],
+        max_sample_rows: usize,
+        config: &ProfilerConfig,
+    ) -> ColumnProfile {
+        let mut stats = StringStats::default();
+        let mut visited_rows = 0_usize;
+
+        'batches: for batch in samples {
+            let Ok(col_idx) = batch.schema().index_of(column_name) else {
+                continue;
+            };
+            let col = batch.column(col_idx).as_ref();
+            if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+                for row_idx in 0..arr.len() {
+                    if visited_rows >= max_sample_rows {
+                        break 'batches;
+                    }
+                    visited_rows += 1;
+                    if !arr.is_null(row_idx) {
+                        reference_observe(&mut stats, arr.value(row_idx), config);
+                    }
+                }
+            } else if let Some(arr) = col.as_any().downcast_ref::<LargeStringArray>() {
+                for row_idx in 0..arr.len() {
+                    if visited_rows >= max_sample_rows {
+                        break 'batches;
+                    }
+                    visited_rows += 1;
+                    if !arr.is_null(row_idx) {
+                        reference_observe(&mut stats, arr.value(row_idx), config);
+                    }
+                }
+            }
+        }
+
+        if stats.sample_size == 0 {
+            return ColumnProfile::default();
+        }
+        ColumnProfile {
+            sample_size: stats.sample_size,
+            hits: build_string_hits(&stats, config),
+        }
+    }
+
+    #[test]
+    fn short_columns_skip_deferred_free_text_phi_pass_while_long_columns_run_it() {
+        use arrow_schema::{Field, Schema};
+
+        let config = ProfilerConfig::default();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("short_col", DataType::Utf8, true),
+            Field::new("long_col", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                // Short values that contain PHI-like tokens, below free_text thresholds.
+                Arc::new(StringArray::from(vec![
+                    Some("Alice Smith"),
+                    Some("Dr. Jones"),
+                    Some("212-555-0199"),
+                    None,
+                ])),
+                // Long values that exceed free_text thresholds.
+                Arc::new(StringArray::from(vec![
+                    Some("Patient Alice Smith reported headache and confirmed callback 212-555-0199 during synthetic intake."),
+                    Some("Routine synthetic encounter note recorded with standard vitals and no complications observed."),
+                    None,
+                    Some("Follow-up note for synthetic test record with no direct identifiers included here."),
+                ])),
+            ],
+        )
+        .expect("batch");
+
+        TEST_FREE_TEXT_PASS2_CALLS.with(|c| c.set(0));
+        let short_opt = profile_column("short_col", std::slice::from_ref(&batch), 100, &config);
+        let short_pass2_calls = TEST_FREE_TEXT_PASS2_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            short_pass2_calls, 0,
+            "short column must skip deferred free-text PHI pass"
+        );
+        let short_ref = reference_profile_string_column(
+            "short_col",
+            std::slice::from_ref(&batch),
+            100,
+            &config,
+        );
+        assert_eq!(short_opt.sample_size, short_ref.sample_size);
+        assert_eq!(short_opt.hits, short_ref.hits);
+
+        TEST_FREE_TEXT_PASS2_CALLS.with(|c| c.set(0));
+        let long_opt = profile_column("long_col", std::slice::from_ref(&batch), 100, &config);
+        let long_pass2_calls = TEST_FREE_TEXT_PASS2_CALLS.with(std::cell::Cell::get);
+        assert_eq!(
+            long_pass2_calls, 1,
+            "long column must run deferred free-text PHI pass exactly once"
+        );
+        let long_ref =
+            reference_profile_string_column("long_col", std::slice::from_ref(&batch), 100, &config);
+        assert_eq!(long_opt.sample_size, long_ref.sample_size);
+        assert_eq!(long_opt.hits, long_ref.hits);
+        assert!(
+            long_opt
+                .hits
+                .iter()
+                .any(|h| h.profiler_id == "profiler.free_text_possible_phi")
+        );
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_prefiltered_string_stats_and_deferred_pass2_match_reference(
+            cells in proptest::collection::vec(
+                proptest::option::of(proptest::prop_oneof![
+                    proptest::strategy::Just("123-45-6789".to_owned()),
+                    proptest::strategy::Just("  900-16-0006  ".to_owned()),
+                    proptest::strategy::Just("900160006".to_owned()),
+                    proptest::strategy::Just("00106".to_owned()),
+                    proptest::strategy::Just("00108-0001".to_owned()),
+                    proptest::strategy::Just("1234567893".to_owned()),
+                    proptest::strategy::Just("4111-1111-1111-1111".to_owned()),
+                    proptest::strategy::Just("(212) 555-0199".to_owned()),
+                    proptest::strategy::Just("+1-212-555-0199".to_owned()),
+                    proptest::strategy::Just("-212-555-0199".to_owned()),
+                    proptest::strategy::Just("12345@synthetic.invalid".to_owned()),
+                    proptest::strategy::Just("+tag@example.co".to_owned()),
+                    proptest::strategy::Just("eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk".to_owned()),
+                    proptest::strategy::Just("-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0B".to_owned()),
+                    proptest::strategy::Just("-----BEGIN KEY-----".to_owned()),
+                    proptest::strategy::Just("k9XmP2vL8qR4wN7zB3cF6hJ1".to_owned()),
+                    proptest::strategy::Just("Patient Alice Smith called regarding follow-up visit and confirmed 212-555-0199.".to_owned()),
+                    proptest::strategy::Just("患者記録 café résumé 12345".to_owned()),
+                    proptest::strategy::Just("   ".to_owned()),
+                    "[ -~]{0,120}",
+                    ".{0,100}",
+                ]),
+                0..24
+            ),
+            detect_synthetic_ssns in proptest::bool::ANY,
+            min_secret_len in 1_usize..24,
+            free_text_min_avg_len in 0.0_f64..60.0,
+            free_text_min_max_len in 0_usize..100,
+            max_sample_rows in 1_usize..30,
+        ) {
+            use arrow_schema::{Field, Schema};
+
+            let config = ProfilerConfig {
+                detect_synthetic_ssns,
+                min_secret_len,
+                free_text_min_avg_len,
+                free_text_min_max_len,
+                ..ProfilerConfig::default()
+            };
+
+            // Verify per-cell StringStats counts (excluding deferred free_text_phi_matches).
+            let mut opt_stats = StringStats::default();
+            let mut ref_stats = StringStats::default();
+            for cell in cells.iter().flatten() {
+                opt_stats.observe(cell, &config);
+                reference_observe(&mut ref_stats, cell, &config);
+            }
+            proptest::prop_assert_eq!(opt_stats.sample_size, ref_stats.sample_size);
+            proptest::prop_assert_eq!(opt_stats.total_chars, ref_stats.total_chars);
+            proptest::prop_assert_eq!(opt_stats.max_chars, ref_stats.max_chars);
+            proptest::prop_assert_eq!(opt_stats.ssn_matches, ref_stats.ssn_matches);
+            proptest::prop_assert_eq!(opt_stats.luhn_card_matches, ref_stats.luhn_card_matches);
+            proptest::prop_assert_eq!(opt_stats.npi_matches, ref_stats.npi_matches);
+            proptest::prop_assert_eq!(opt_stats.email_matches, ref_stats.email_matches);
+            proptest::prop_assert_eq!(opt_stats.phone_matches, ref_stats.phone_matches);
+            proptest::prop_assert_eq!(opt_stats.zip_matches, ref_stats.zip_matches);
+            proptest::prop_assert_eq!(opt_stats.zip_plus4_matches, ref_stats.zip_plus4_matches);
+            proptest::prop_assert_eq!(opt_stats.jwt_matches, ref_stats.jwt_matches);
+            proptest::prop_assert_eq!(opt_stats.pem_matches, ref_stats.pem_matches);
+            proptest::prop_assert_eq!(opt_stats.high_entropy_matches, ref_stats.high_entropy_matches);
+
+            // Verify end-to-end ColumnProfile parity across split RecordBatches (including Pass 2).
+            let schema = Arc::new(Schema::new(vec![Field::new("c", DataType::Utf8, true)]));
+            let split = cells.len() / 2;
+            let b1 = RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![Arc::new(StringArray::from(cells[..split].to_vec()))],
+            ).expect("batch1");
+            let b2 = RecordBatch::try_new(
+                schema,
+                vec![Arc::new(StringArray::from(cells[split..].to_vec()))],
+            ).expect("batch2");
+            let batches = [b1, b2];
+
+            let opt_profile = profile_column("c", &batches, max_sample_rows, &config);
+            let ref_profile = reference_profile_string_column("c", &batches, max_sample_rows, &config);
+            proptest::prop_assert_eq!(opt_profile.sample_size, ref_profile.sample_size);
+            proptest::prop_assert_eq!(opt_profile.hits, ref_profile.hits);
+        }
     }
 }
