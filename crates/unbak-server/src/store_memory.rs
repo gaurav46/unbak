@@ -133,13 +133,13 @@ use crate::sample_dataset::{
 };
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
-    AuditSortOrder, CreatedPasswordReset, CreatedUserInvitation, DEFAULT_AUDIT_PAGE_LIMIT,
-    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS,
-    DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT, DEFAULT_PIPELINE_TIMELINE_LIMIT,
-    DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
-    MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT,
-    MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS, MAX_NOTIFICATION_CHANNELS,
-    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    AuditSortOrder, ConnectionsOverviewParams, CreatedPasswordReset, CreatedUserInvitation,
+    DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT,
+    DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS, DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT,
+    DEFAULT_PIPELINE_TIMELINE_LIMIT, DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
+    DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
+    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
+    MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
     MAX_PIPELINE_TIMELINE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
     MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
@@ -4622,20 +4622,37 @@ impl StoreInner {
         reaped
     }
 
-    fn build_connections_overview(&self) -> Vec<ConnectionOverview> {
+    fn build_connections_overview(
+        &self,
+        params: ConnectionsOverviewParams,
+    ) -> Vec<ConnectionOverview> {
+        #[cfg(test)]
+        ON_BUILD_CONNECTIONS_OVERVIEW.with(|hook| {
+            if let Some(callback) = hook.borrow_mut().as_mut() {
+                callback();
+            }
+        });
+        let snapshot_limit = params.resolved_snapshot_limit();
+        let discovery_job_limit = params.resolved_discovery_job_limit();
         self.connections
             .values()
             .map(|conn| {
-                let snapshots = self
+                let (snapshots, total_snapshot_count) = self
                     .snapshots_by_connection
                     .get(&conn.id)
                     .map(|entries| {
-                        entries
+                        let total = entries.len();
+                        let mut newest: Vec<SourceSnapshot> = entries
                             .iter()
+                            .rev()
+                            .take(snapshot_limit)
                             .filter_map(|(_, snap_id)| self.snapshots.get(snap_id).cloned())
-                            .collect()
+                            .collect();
+                        newest.reverse();
+                        (newest, total)
                     })
                     .unwrap_or_default();
+                let has_more_snapshots = total_snapshot_count > snapshots.len();
                 let discovery_jobs = self
                     .discovery_jobs_by_connection
                     .get(&conn.id)
@@ -4643,6 +4660,7 @@ impl StoreInner {
                         entries
                             .iter()
                             .rev()
+                            .take(discovery_job_limit)
                             .filter_map(|(_, job_id)| self.discovery_jobs.get(job_id).cloned())
                             .collect()
                     })
@@ -4650,6 +4668,8 @@ impl StoreInner {
                 ConnectionOverview {
                     connection: self.connection_with_latest_snapshot(conn),
                     snapshots,
+                    total_snapshot_count,
+                    has_more_snapshots,
                     discovery_jobs,
                 }
             })
@@ -10383,17 +10403,23 @@ impl MetadataStore for InMemoryStore {
             .collect())
     }
 
-    async fn list_connections_overview(&self) -> Result<Vec<ConnectionOverview>> {
+    async fn list_connections_overview(
+        &self,
+        params: ConnectionsOverviewParams,
+    ) -> Result<Vec<ConnectionOverview>> {
         let now = Timestamp::now();
         {
             let guard = self.read()?;
             if !guard.has_expired_pending_discovery_job(now) {
-                return Ok(guard.build_connections_overview());
+                return Ok(guard.build_connections_overview(params));
             }
         }
-        let mut guard = self.write()?;
-        let _ = guard.reap_expired_pending_discovery_jobs(now);
-        Ok(guard.build_connections_overview())
+        {
+            let mut guard = self.write()?;
+            let _ = guard.reap_expired_pending_discovery_jobs(now);
+        }
+        let guard = self.read()?;
+        Ok(guard.build_connections_overview(params))
     }
 
     async fn governance_readiness(&self) -> Result<GovernanceReadiness> {
@@ -33058,7 +33084,7 @@ mod tests {
             vec![low_id, high_id]
         );
         let overview = store
-            .list_connections_overview()
+            .list_connections_overview(ConnectionsOverviewParams::default())
             .await
             .expect("list_connections_overview");
         let conn_overview = overview
@@ -41678,7 +41704,10 @@ mod tests {
 
         let overview_start = std::time::Instant::now();
         let overview = store
-            .list_connections_overview()
+            .list_connections_overview(ConnectionsOverviewParams {
+                snapshot_limit: Some(20),
+                discovery_job_limit: Some(20),
+            })
             .await
             .expect("list_connections_overview");
         let _overview_elapsed = overview_start.elapsed();
@@ -54613,4 +54642,406 @@ mod tests {
         assert!(!cleared.schedule_enabled);
         assert!(cleared.next_run_at.is_none());
     }
+
+    fn seed_overview_dataset(
+        store: &InMemoryStore,
+        num_connections: usize,
+        snapshots_per_connection: usize,
+        jobs_per_connection: usize,
+        expired_pending_jobs: usize,
+    ) -> Vec<Uuid> {
+        let now = Timestamp::now();
+        let mut guard = store.write().expect("write lock");
+        let mut conn_ids = Vec::with_capacity(num_connections);
+        for c in 0..num_connections {
+            let conn_id = Uuid::new_v4();
+            conn_ids.push(conn_id);
+            guard.connections.insert(
+                conn_id,
+                Connection {
+                    id: conn_id,
+                    name: format!("synthetic-overview-conn-{c:02}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({ "uri": format!("s3://synthetic-bucket/conn-{c:02}/") }),
+                    secret_id: None,
+                    created_by: None,
+                    created_at: now,
+                    latest_snapshot_id: None,
+                    ssh_tunnel_secret_id: None,
+                    is_sample: false,
+                },
+            );
+
+            for s in 0..snapshots_per_connection {
+                let snap_id = Uuid::new_v4();
+                guard.insert_snapshot(SourceSnapshot {
+                    id: snap_id,
+                    connection_id: conn_id,
+                    snapshot_key: format!("synthetic_backup_c{c:02}_s{s:04}.bak"),
+                    database_name: Some("SyntheticClinicDB".to_owned()),
+                    backup_lsn: Some(format!("000001:{c:02}{s:04}:0001")),
+                    content_hash: Some(format!("sha256:synthetic-{c:02}-{s:04}")),
+                    discovered_at: now + jiff::SignedDuration::from_secs(s as i64),
+                    is_sample: false,
+                });
+            }
+
+            for j in 0..jobs_per_connection {
+                let job_id = Uuid::new_v4();
+                let created_at = now + jiff::SignedDuration::from_secs(j as i64);
+                guard.discovery_jobs.insert(
+                    job_id,
+                    DiscoveryJob {
+                        id: job_id,
+                        connection_id: conn_id,
+                        status: DiscoveryJobStatus::Completed,
+                        trigger_source: DiscoveryJobTrigger::Manual,
+                        requested_by: None,
+                        lease_owner: Some("worker-bench-01".to_owned()),
+                        lease_expires_at: None,
+                        snapshot_id: None,
+                        tables_discovered: 12,
+                        suggestions_registered: 48,
+                        error_detail: None,
+                        created_at,
+                        started_at: Some(created_at),
+                        finished_at: Some(created_at),
+                    },
+                );
+                guard
+                    .discovery_jobs_by_connection
+                    .entry(conn_id)
+                    .or_default()
+                    .insert((created_at, job_id));
+            }
+        }
+
+        for e in 0..expired_pending_jobs {
+            let conn_id = conn_ids[e % conn_ids.len()];
+            let job_id = Uuid::new_v4();
+            let expired_created_at = now
+                - jiff::SignedDuration::from_secs(DISCOVERY_JOB_PENDING_TTL_SECS + 60 + e as i64);
+            guard.discovery_jobs.insert(
+                job_id,
+                DiscoveryJob {
+                    id: job_id,
+                    connection_id: conn_id,
+                    status: DiscoveryJobStatus::Pending,
+                    trigger_source: DiscoveryJobTrigger::Manual,
+                    requested_by: None,
+                    lease_owner: None,
+                    lease_expires_at: None,
+                    snapshot_id: None,
+                    tables_discovered: 0,
+                    suggestions_registered: 0,
+                    error_detail: None,
+                    created_at: expired_created_at,
+                    started_at: None,
+                    finished_at: None,
+                },
+            );
+            guard
+                .discovery_jobs_by_connection
+                .entry(conn_id)
+                .or_default()
+                .insert((expired_created_at, job_id));
+            guard
+                .pending_discovery_jobs
+                .insert((expired_created_at, job_id));
+        }
+
+        conn_ids
+    }
+
+    #[tokio::test]
+    async fn connections_overview_bounds_slices_preserves_order_and_reports_totals() {
+        use crate::store::{
+            DEFAULT_OVERVIEW_DISCOVERY_JOB_LIMIT, DEFAULT_OVERVIEW_SNAPSHOT_LIMIT,
+            MAX_OVERVIEW_DISCOVERY_JOB_LIMIT, MAX_OVERVIEW_SNAPSHOT_LIMIT,
+        };
+        let store = InMemoryStore::new();
+        let conn_ids = seed_overview_dataset(&store, 2, 130, 120, 0);
+        let conn_id = conn_ids[0];
+
+        // Default params: 20 newest snapshots in ascending order, 5 newest jobs newest-first.
+        let default_overview = store
+            .list_connections_overview(ConnectionsOverviewParams::default())
+            .await
+            .expect("default overview");
+        let entry = default_overview
+            .iter()
+            .find(|o| o.connection.id == conn_id)
+            .expect("connection entry");
+        assert_eq!(entry.snapshots.len(), DEFAULT_OVERVIEW_SNAPSHOT_LIMIT);
+        assert_eq!(entry.total_snapshot_count, 130);
+        assert!(entry.has_more_snapshots);
+        assert_eq!(
+            entry.discovery_jobs.len(),
+            DEFAULT_OVERVIEW_DISCOVERY_JOB_LIMIT
+        );
+
+        // Snapshots must be the newest 20 (indices 110..130) in (discovered_at, id) ascending order.
+        let expected_keys: Vec<String> = (110..130)
+            .map(|s| format!("synthetic_backup_c00_s{s:04}.bak"))
+            .collect();
+        let actual_keys: Vec<String> = entry
+            .snapshots
+            .iter()
+            .map(|s| s.snapshot_key.clone())
+            .collect();
+        assert_eq!(actual_keys, expected_keys);
+        for window in entry.snapshots.windows(2) {
+            assert!(
+                (window[0].discovered_at, window[0].id) <= (window[1].discovered_at, window[1].id),
+                "snapshots must stay sorted ascending"
+            );
+        }
+        // Discovery jobs must be newest first.
+        for window in entry.discovery_jobs.windows(2) {
+            assert!(
+                (window[0].created_at, window[0].id) >= (window[1].created_at, window[1].id),
+                "discovery jobs must stay sorted newest-first"
+            );
+        }
+
+        // Custom small limits.
+        let custom_overview = store
+            .list_connections_overview(ConnectionsOverviewParams {
+                snapshot_limit: Some(3),
+                discovery_job_limit: Some(2),
+            })
+            .await
+            .expect("custom overview");
+        let custom_entry = custom_overview
+            .iter()
+            .find(|o| o.connection.id == conn_id)
+            .expect("custom entry");
+        assert_eq!(custom_entry.snapshots.len(), 3);
+        assert_eq!(custom_entry.total_snapshot_count, 130);
+        assert!(custom_entry.has_more_snapshots);
+        assert_eq!(custom_entry.discovery_jobs.len(), 2);
+
+        // Limits above the hard upper bound are clamped to 100; 0 is clamped to 1.
+        let clamped_high = store
+            .list_connections_overview(ConnectionsOverviewParams {
+                snapshot_limit: Some(500),
+                discovery_job_limit: Some(500),
+            })
+            .await
+            .expect("clamped high overview");
+        let high_entry = clamped_high
+            .iter()
+            .find(|o| o.connection.id == conn_id)
+            .expect("high entry");
+        assert_eq!(high_entry.snapshots.len(), MAX_OVERVIEW_SNAPSHOT_LIMIT);
+        assert_eq!(high_entry.total_snapshot_count, 130);
+        assert!(high_entry.has_more_snapshots);
+        assert_eq!(
+            high_entry.discovery_jobs.len(),
+            MAX_OVERVIEW_DISCOVERY_JOB_LIMIT
+        );
+
+        let clamped_low = store
+            .list_connections_overview(ConnectionsOverviewParams {
+                snapshot_limit: Some(0),
+                discovery_job_limit: Some(0),
+            })
+            .await
+            .expect("clamped low overview");
+        let low_entry = clamped_low
+            .iter()
+            .find(|o| o.connection.id == conn_id)
+            .expect("low entry");
+        assert_eq!(low_entry.snapshots.len(), 1);
+        assert_eq!(low_entry.discovery_jobs.len(), 1);
+
+        // Full snapshot history remains intact in list_snapshots.
+        let all_snapshots = store.list_snapshots(conn_id).await.expect("list_snapshots");
+        assert_eq!(all_snapshots.len(), 130);
+    }
+
+    #[tokio::test]
+    async fn list_connections_overview_releases_write_lock_before_building_on_expired_reap() {
+        let store = Arc::new(InMemoryStore::new());
+        let _conn_ids = seed_overview_dataset(&store, 4, 30, 10, 3);
+
+        let observed_shared_read = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let observed_write_blocked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_invocations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let store_for_hook = Arc::clone(&store);
+        let shared_flag = Arc::clone(&observed_shared_read);
+        let write_blocked_flag = Arc::clone(&observed_write_blocked);
+        let invocations = Arc::clone(&hook_invocations);
+
+        struct ResetHook;
+        impl Drop for ResetHook {
+            fn drop(&mut self) {
+                ON_BUILD_CONNECTIONS_OVERVIEW.with(|hook| {
+                    *hook.borrow_mut() = None;
+                });
+            }
+        }
+        let _reset = ResetHook;
+        ON_BUILD_CONNECTIONS_OVERVIEW.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                invocations.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (can_read, write_blocked) = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let read_ok = store_for_hook.inner.try_read().is_ok();
+                        let write_err = store_for_hook.inner.try_write().is_err();
+                        (read_ok, write_err)
+                    })
+                    .join()
+                    .expect("lock probe thread")
+                });
+                shared_flag.store(can_read, std::sync::atomic::Ordering::SeqCst);
+                write_blocked_flag.store(write_blocked, std::sync::atomic::Ordering::SeqCst);
+            }));
+        });
+
+        let overview = store
+            .list_connections_overview(ConnectionsOverviewParams::default())
+            .await
+            .expect("overview with expired jobs");
+        assert_eq!(overview.len(), 4);
+        assert_eq!(
+            hook_invocations.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "build_connections_overview must execute once on the reap path"
+        );
+        assert!(
+            observed_shared_read.load(std::sync::atomic::Ordering::SeqCst),
+            "concurrent readers must acquire the read lock during build_connections_overview (write lock must already be released)"
+        );
+        assert!(
+            observed_write_blocked.load(std::sync::atomic::Ordering::SeqCst),
+            "build_connections_overview must execute while holding a shared read lock"
+        );
+
+        // Verify expired pending jobs were actually reaped to Failed.
+        let guard = store.read().expect("read lock");
+        assert!(
+            guard.pending_discovery_jobs.is_empty(),
+            "expired pending discovery jobs must have been reaped"
+        );
+    }
+
+    #[tokio::test]
+    async fn benchmark_connections_overview_payload_and_lock_hold_scaling() {
+        use crate::store::{DEFAULT_OVERVIEW_DISCOVERY_JOB_LIMIT, DEFAULT_OVERVIEW_SNAPSHOT_LIMIT};
+        // Dataset: 10 connections, 500 snapshots per connection, 100 discovery jobs per connection.
+        let large_store = InMemoryStore::new();
+        let _large_conns = seed_overview_dataset(&large_store, 10, 500, 100, 5);
+
+        // Baseline (unbounded full clone of all snapshots and discovery jobs).
+        let (unbounded_bytes, unbounded_build_dur) = {
+            let guard = large_store.read().expect("read lock");
+            let start = std::time::Instant::now();
+            let unbounded: Vec<ConnectionOverview> = guard
+                .connections
+                .values()
+                .map(|conn| {
+                    let snapshots: Vec<SourceSnapshot> = guard
+                        .snapshots_by_connection
+                        .get(&conn.id)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .filter_map(|(_, snap_id)| guard.snapshots.get(snap_id).cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let total_snapshot_count = snapshots.len();
+                    let discovery_jobs: Vec<DiscoveryJob> = guard
+                        .discovery_jobs_by_connection
+                        .get(&conn.id)
+                        .map(|entries| {
+                            entries
+                                .iter()
+                                .rev()
+                                .filter_map(|(_, job_id)| guard.discovery_jobs.get(job_id).cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    ConnectionOverview {
+                        connection: guard.connection_with_latest_snapshot(conn),
+                        snapshots,
+                        total_snapshot_count,
+                        has_more_snapshots: false,
+                        discovery_jobs,
+                    }
+                })
+                .collect();
+            let elapsed = start.elapsed();
+            let bytes = serde_json::to_vec(&unbounded)
+                .expect("serialize unbounded overview")
+                .len();
+            (bytes, elapsed)
+        };
+
+        // Reap-path write-lock hold time (only reaping 5 expired pending jobs).
+        let now = Timestamp::now();
+        let write_lock_reap_dur = {
+            let start = std::time::Instant::now();
+            let mut guard = large_store.write().expect("write lock");
+            let reaped = guard.reap_expired_pending_discovery_jobs(now);
+            let elapsed = start.elapsed();
+            assert_eq!(reaped.len(), 5);
+            elapsed
+        };
+
+        // Bounded overview build under shared read lock (500 snapshots/conn).
+        let (bounded_bytes, bounded_500_build_dur) = {
+            let guard = large_store.read().expect("read lock");
+            let start = std::time::Instant::now();
+            let bounded = guard.build_connections_overview(ConnectionsOverviewParams::default());
+            let elapsed = start.elapsed();
+            for entry in &bounded {
+                assert_eq!(entry.snapshots.len(), DEFAULT_OVERVIEW_SNAPSHOT_LIMIT);
+                assert_eq!(entry.total_snapshot_count, 500);
+                assert!(entry.has_more_snapshots);
+                assert_eq!(
+                    entry.discovery_jobs.len(),
+                    DEFAULT_OVERVIEW_DISCOVERY_JOB_LIMIT
+                );
+            }
+            let bytes = serde_json::to_vec(&bounded)
+                .expect("serialize bounded overview")
+                .len();
+            (bytes, elapsed)
+        };
+
+        // Compare read-lock build duration at 50 snapshots/conn vs 500 snapshots/conn.
+        let small_store = InMemoryStore::new();
+        let _small_conns = seed_overview_dataset(&small_store, 10, 50, 100, 0);
+        let bounded_50_build_dur = {
+            let guard = small_store.read().expect("read lock");
+            let start = std::time::Instant::now();
+            let bounded = guard.build_connections_overview(ConnectionsOverviewParams::default());
+            let elapsed = start.elapsed();
+            assert_eq!(bounded.len(), 10);
+            elapsed
+        };
+
+        let reduction_pct = 100.0 * (1.0 - (bounded_bytes as f64 / unbounded_bytes as f64));
+        eprintln!(
+            "[overview-bench] unbounded_bytes={unbounded_bytes} bounded_bytes={bounded_bytes} \
+             reduction={reduction_pct:.2}% unbounded_build={unbounded_build_dur:?} \
+             bounded_50_build={bounded_50_build_dur:?} bounded_500_build={bounded_500_build_dur:?} \
+             reap_write_lock={write_lock_reap_dur:?}"
+        );
+
+        assert!(
+            reduction_pct >= 90.0,
+            "expected >= 90% overview payload reduction, got {reduction_pct:.2}% \
+             (unbounded={unbounded_bytes}B, bounded={bounded_bytes}B)"
+        );
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ON_BUILD_CONNECTIONS_OVERVIEW: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
 }

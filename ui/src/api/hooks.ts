@@ -161,13 +161,32 @@ export function useConnections(options?: { enabled?: boolean }) {
   });
 }
 
-export function useConnectionsOverview(options?: { enabled?: boolean }) {
+export function useConnectionsOverview(options?: {
+  enabled?: boolean;
+  snapshotLimit?: number;
+  discoveryJobLimit?: number;
+}) {
   const queryClient = useQueryClient();
+  const query =
+    options?.snapshotLimit !== undefined || options?.discoveryJobLimit !== undefined
+      ? {
+          ...(options.snapshotLimit !== undefined ? { snapshot_limit: options.snapshotLimit } : {}),
+          ...(options.discoveryJobLimit !== undefined
+            ? { discovery_job_limit: options.discoveryJobLimit }
+            : {}),
+        }
+      : undefined;
+  const queryKey = query
+    ? (['connections', 'overview', query] as const)
+    : (['connections', 'overview'] as const);
   return useQuery({
-    queryKey: ['connections', 'overview'],
+    queryKey,
     enabled: options?.enabled ?? true,
     queryFn: async ({ signal }) => {
-      const overview = await apiCall('get', '/connections/overview', { signal });
+      const overview = await apiCall('get', '/connections/overview', {
+        ...(query ? { query } : {}),
+        signal,
+      });
       queryClient.setQueryData(
         ['connections'],
         overview.map((entry) => entry.connection),
