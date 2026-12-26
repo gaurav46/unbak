@@ -58,10 +58,10 @@ use crate::models::{
     LeaseProbeJobResponse, LeaseWorkRequest, LeasedWork, LineageEdge, ListUserInvitationsResponse,
     LoginRequest, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
     NotificationDelivery, PartitionStatus, PasswordResetStatusResponse, Permission, PermissionInfo,
-    Pipeline, PipelineFailureAlert, PipelineScheduleStatus, PipelineSyncSummaryResponse,
-    PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse, Policy,
-    PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
+    Pipeline, PipelineFailureAlert, PipelineHealthStatus, PipelineScheduleStatus,
+    PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse,
+    Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState,
+    PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
     PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
     ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
     PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
@@ -81,7 +81,7 @@ use crate::models::{
     UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
     UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile,
     ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus,
-    WorkspaceSmtpSettings,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -689,6 +689,10 @@ pub fn build_router(mut state: AppState) -> Router {
             patch(update_pipeline_tag).delete(delete_pipeline_tag),
         )
         .route("/api/pipelines", get(list_pipelines).post(create_pipeline))
+        .route(
+            "/api/pipelines/health-summary",
+            get(get_workspace_pipeline_health_summary),
+        )
         .route(
             "/api/pipelines/bulk-schedule",
             post(bulk_update_pipeline_schedule),
@@ -3702,6 +3706,25 @@ struct PipelineListQuery {
     q: Option<String>,
     schedule_status: Option<PipelineScheduleStatus>,
     tag_ids: Option<String>,
+    health_status: Option<PipelineHealthStatus>,
+    connection_id: Option<String>,
+    sink_id: Option<String>,
+}
+
+fn parse_optional_uuid(raw: Option<&str>, field_name: &str) -> Result<Option<Uuid>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let id = Uuid::parse_str(trimmed).map_err(|_| {
+        ServerError::BadRequest(format!(
+            "invalid UUID `{trimmed}` in `{field_name}` query parameter"
+        ))
+    })?;
+    Ok(Some(id))
 }
 
 fn parse_csv_uuids(raw: Option<&str>, field_name: &str) -> Result<Vec<Uuid>> {
@@ -3724,21 +3747,41 @@ fn parse_csv_uuids(raw: Option<&str>, field_name: &str) -> Result<Vec<Uuid>> {
     Ok(ids)
 }
 
+fn parse_pipeline_list_params(query: PipelineListQuery) -> Result<PipelineListParams> {
+    let tag_ids = parse_csv_uuids(query.tag_ids.as_deref(), "tag_ids")?;
+    let connection_id = parse_optional_uuid(query.connection_id.as_deref(), "connection_id")?;
+    let sink_id = parse_optional_uuid(query.sink_id.as_deref(), "sink_id")?;
+    Ok(PipelineListParams {
+        q: query.q,
+        schedule_status: query.schedule_status,
+        tag_ids,
+        health_status: query.health_status,
+        connection_id,
+        sink_id,
+    })
+}
+
 async fn list_pipelines(
     user: AuthUser,
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<PipelineListQuery>,
 ) -> Result<Json<Vec<Pipeline>>> {
     user.require_permission(Permission::CatalogRead)?;
-    let tag_ids = parse_csv_uuids(query.tag_ids.as_deref(), "tag_ids")?;
+    let params = parse_pipeline_list_params(query)?;
+    Ok(Json(state.store.list_pipelines_filtered(params).await?))
+}
+
+async fn get_workspace_pipeline_health_summary(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<PipelineListQuery>,
+) -> Result<Json<WorkspacePipelineHealthSummaryResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let params = parse_pipeline_list_params(query)?;
     Ok(Json(
         state
             .store
-            .list_pipelines_filtered(PipelineListParams {
-                q: query.q,
-                schedule_status: query.schedule_status,
-                tag_ids,
-            })
+            .get_workspace_pipeline_health_summary(params)
             .await?,
     ))
 }
@@ -7186,5 +7229,446 @@ mod draft_probe_mtls_binding_tests {
         )
         .await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    }
+
+    #[tokio::test]
+    async fn pipelines_list_and_health_summary_support_multi_facet_filters_and_sparklines() {
+        use crate::models::{
+            Pipeline, PipelineHealthStatus, RunStatus, WorkspacePipelineHealthSummaryResponse,
+        };
+        use uuid::Uuid;
+
+        let store: Arc<dyn MetadataStore> = Arc::new(InMemoryStore::new());
+        let password = "SynthPassword!HealthStrip2026#9";
+        let password_hash = hash_password(&secret_string(password)).expect("hash password");
+        store
+            .create_user(NewUser {
+                username: "health.admin".to_owned(),
+                display_name: "Health Admin".to_owned(),
+                password_hash: password_hash.clone(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        store
+            .create_user(NewUser {
+                username: "health.approver".to_owned(),
+                display_name: "Health Approver".to_owned(),
+                password_hash,
+                roles: vec![Role::Approver],
+            })
+            .await
+            .expect("create approver");
+
+        let app = build_router(AppState::new(store));
+
+        let login = |username: &str| {
+            let app = app.clone();
+            let username = username.to_owned();
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "username": username, "password": password }).to_string(),
+                    ))
+                    .expect("build login");
+                let resp = app.oneshot(req).await.expect("login");
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("read login body");
+                let val: Value = serde_json::from_slice(&bytes).expect("parse login");
+                val["access_token"]
+                    .as_str()
+                    .expect("access_token")
+                    .to_owned()
+            }
+        };
+
+        let admin_token = login("health.admin").await;
+        let approver_token = login("health.approver").await;
+
+        // Create two connections and two sinks
+        let (_, conn_a) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections",
+            &admin_token,
+            json!({
+                "name": "health-conn-a",
+                "kind": "mssql_bak",
+                "config": { "path": "/tmp/a.bak" }
+            }),
+        )
+        .await;
+        let conn_a_id: Uuid = serde_json::from_value(conn_a["id"].clone()).expect("conn_a id");
+
+        let (_, conn_b) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections",
+            &admin_token,
+            json!({
+                "name": "health-conn-b",
+                "kind": "mssql_bak",
+                "config": { "path": "/tmp/b.bak" }
+            }),
+        )
+        .await;
+        let conn_b_id: Uuid = serde_json::from_value(conn_b["id"].clone()).expect("conn_b id");
+
+        let (_, sink_a) = send_json(
+            &app,
+            Method::POST,
+            "/api/sinks",
+            &admin_token,
+            json!({
+                "name": "health-sink-a",
+                "kind": "clickhouse",
+                "config": { "endpoint": "http://127.0.0.1:8123", "database": "raw_a" }
+            }),
+        )
+        .await;
+        let sink_a_id: Uuid = serde_json::from_value(sink_a["id"].clone()).expect("sink_a id");
+
+        let (_, sink_b) = send_json(
+            &app,
+            Method::POST,
+            "/api/sinks",
+            &admin_token,
+            json!({
+                "name": "health-sink-b",
+                "kind": "clickhouse",
+                "config": { "endpoint": "http://127.0.0.1:8123", "database": "raw_b" }
+            }),
+        )
+        .await;
+        let sink_b_id: Uuid = serde_json::from_value(sink_b["id"].clone()).expect("sink_b id");
+
+        // Helper to create & approve a policy bound to (conn_id, sink_id)
+        async fn make_approved_policy(
+            app: &axum::Router,
+            admin_token: &str,
+            approver_token: &str,
+            name: &str,
+            conn_id: Uuid,
+            sink_id: Uuid,
+        ) -> Uuid {
+            let (st, pol) = send_json(
+                app,
+                Method::POST,
+                "/api/policies",
+                admin_token,
+                json!({
+                    "name": name,
+                    "description": "Synthetic policy",
+                    "connection_id": conn_id,
+                    "sink_id": sink_id,
+                    "environment": "lower-env",
+                    "target_mode": "raw"
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{pol}");
+            let pol_id: Uuid = serde_json::from_value(pol["id"].clone()).expect("pol id");
+
+            let (st, _) = send_json(
+                app,
+                Method::POST,
+                &format!("/api/policies/{pol_id}/versions"),
+                admin_token,
+                json!({
+                    "definition": {
+                        "tables": [{
+                            "schema_name": "dbo",
+                            "table_name": "Items",
+                            "columns": [
+                                { "column": "ItemId", "action": "keep", "classification": "public" }
+                            ],
+                            "row_rules": []
+                        }]
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED);
+
+            let sub_req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/policies/{pol_id}/versions/1/submit"))
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .expect("submit req");
+            assert_eq!(
+                app.clone().oneshot(sub_req).await.expect("submit").status(),
+                StatusCode::OK
+            );
+
+            let (st, _) = send_json(
+                app,
+                Method::POST,
+                &format!("/api/policies/{pol_id}/versions/1/approve"),
+                approver_token,
+                json!({ "comment": "approved" }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+            pol_id
+        }
+
+        let pol_a = make_approved_policy(
+            &app,
+            &admin_token,
+            &approver_token,
+            "health-pol-a",
+            conn_a_id,
+            sink_a_id,
+        )
+        .await;
+        let pol_b = make_approved_policy(
+            &app,
+            &admin_token,
+            &approver_token,
+            "health-pol-b",
+            conn_b_id,
+            sink_b_id,
+        )
+        .await;
+
+        // 1) Never-run manual pipeline on (conn_a, sink_a)
+        let (st, pipe_never) = send_json(
+            &app,
+            Method::POST,
+            "/api/pipelines",
+            &admin_token,
+            json!({
+                "name": "pipe-never-run",
+                "connection_id": conn_a_id,
+                "policy_id": pol_a,
+                "policy_version": 1,
+                "sink_id": sink_a_id,
+                "target_mode": "raw"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{pipe_never}");
+        let pipe_never_id: Uuid =
+            serde_json::from_value(pipe_never["id"].clone()).expect("pipe_never id");
+
+        // 2) Paused scheduled pipeline on (conn_a, sink_a)
+        let (st, pipe_paused) = send_json(
+            &app,
+            Method::POST,
+            "/api/pipelines",
+            &admin_token,
+            json!({
+                "name": "pipe-paused-sched",
+                "connection_id": conn_a_id,
+                "policy_id": pol_a,
+                "policy_version": 1,
+                "sink_id": sink_a_id,
+                "target_mode": "raw"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{pipe_paused}");
+        let pipe_paused_id: Uuid =
+            serde_json::from_value(pipe_paused["id"].clone()).expect("pipe_paused id");
+        let (st, sched_updated) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/pipelines/{pipe_paused_id}/schedule"),
+            &admin_token,
+            json!({
+                "schedule_cron": "0 3 * * *",
+                "schedule_enabled": false
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{sched_updated}");
+
+        // 3) Running pipeline on (conn_b, sink_b) with > 8 historical runs + 1 active run
+        let (st, pipe_running) = send_json(
+            &app,
+            Method::POST,
+            "/api/pipelines",
+            &admin_token,
+            json!({
+                "name": "pipe-active-run",
+                "connection_id": conn_b_id,
+                "policy_id": pol_b,
+                "policy_version": 1,
+                "sink_id": sink_b_id,
+                "target_mode": "raw"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{pipe_running}");
+        let pipe_running_id: Uuid =
+            serde_json::from_value(pipe_running["id"].clone()).expect("pipe_running id");
+
+        // Start & abort 9 runs so we have > 8 runs, then start 1 active run (total 10 runs -> sparkline keeps last 8)
+        for _ in 0..9 {
+            let (st, run_val) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/pipelines/{pipe_running_id}/runs"),
+                &admin_token,
+                json!({}),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "{run_val}");
+            let run_id: Uuid = serde_json::from_value(run_val["id"].clone()).expect("run id");
+            let (st, _) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/runs/{run_id}/abort"),
+                &admin_token,
+                json!({ "reason": "synthetic" }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+        let (st, active_run) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/pipelines/{pipe_running_id}/runs"),
+            &admin_token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{active_run}");
+        let active_run_id: Uuid =
+            serde_json::from_value(active_run["id"].clone()).expect("active run id");
+
+        // Invalid UUID on connection_id and sink_id must return 400 Bad Request
+        for uri in [
+            "/api/pipelines?connection_id=not-a-uuid",
+            "/api/pipelines?sink_id=not-a-uuid",
+            "/api/pipelines/health-summary?connection_id=not-a-uuid",
+            "/api/pipelines/health-summary?sink_id=not-a-uuid",
+        ] {
+            let req = Request::builder()
+                .method(Method::GET)
+                .uri(uri)
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(Body::empty())
+                .expect("invalid uuid req");
+            let resp = app.clone().oneshot(req).await.expect("invalid uuid resp");
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+        }
+
+        // Filter GET /api/pipelines by connection_id
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("/api/pipelines?connection_id={conn_a_id}"))
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .expect("conn_a req");
+        let resp = app.clone().oneshot(req).await.expect("conn_a resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let pipes_a: Vec<Pipeline> = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("pipes_a json");
+        let ids_a: Vec<Uuid> = pipes_a.iter().map(|p| p.id).collect();
+        assert_eq!(ids_a.len(), 2);
+        assert!(ids_a.contains(&pipe_never_id));
+        assert!(ids_a.contains(&pipe_paused_id));
+
+        // Filter GET /api/pipelines by sink_id and health_status=running
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/api/pipelines?sink_id={sink_b_id}&health_status=running"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .expect("running req");
+        let resp = app.clone().oneshot(req).await.expect("running resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let running_pipes: Vec<Pipeline> = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("running_pipes json");
+        assert_eq!(running_pipes.len(), 1);
+        assert_eq!(running_pipes[0].id, pipe_running_id);
+
+        // GET /api/pipelines/health-summary with no filters returns all 3 pipelines + accurate counts + 8-run sparkline
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/pipelines/health-summary")
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .expect("summary req");
+        let resp = app.clone().oneshot(req).await.expect("summary resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let summary: WorkspacePipelineHealthSummaryResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("summary json");
+        assert_eq!(summary.counts.total, 3);
+        assert_eq!(summary.counts.running, 1);
+        assert_eq!(summary.counts.paused, 1);
+        assert_eq!(summary.counts.never_run, 1);
+        assert_eq!(summary.counts.failing, 0);
+        assert_eq!(summary.counts.healthy, 0);
+
+        let running_item = summary
+            .pipelines
+            .iter()
+            .find(|item| item.pipeline_id == pipe_running_id)
+            .expect("running pipeline item");
+        assert_eq!(running_item.health_status, PipelineHealthStatus::Running);
+        assert_eq!(
+            running_item.recent_runs.len(),
+            8,
+            "sparkline must cap at 8 runs"
+        );
+        // Chronological order: newest run is last
+        assert_eq!(
+            running_item.recent_runs.last().expect("last run").run_id,
+            active_run_id
+        );
+        assert_eq!(running_item.latest_run_status, Some(RunStatus::Planned));
+
+        // GET /api/pipelines/health-summary respects connection_id filter
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!(
+                "/api/pipelines/health-summary?connection_id={conn_a_id}"
+            ))
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .expect("filtered summary req");
+        let resp = app.clone().oneshot(req).await.expect("filtered summary");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let filtered_summary: WorkspacePipelineHealthSummaryResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("filtered summary json");
+        assert_eq!(filtered_summary.counts.total, 2);
+        assert_eq!(filtered_summary.counts.paused, 1);
+        assert_eq!(filtered_summary.counts.never_run, 1);
+        assert_eq!(filtered_summary.counts.running, 0);
+
+        // Unauthenticated request is rejected with 401
+        let unauth_req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/pipelines/health-summary")
+            .body(Body::empty())
+            .expect("unauth req");
+        let unauth_resp = app.clone().oneshot(unauth_req).await.expect("unauth resp");
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

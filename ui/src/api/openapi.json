@@ -4385,6 +4385,132 @@
         ],
         "type": "object"
       },
+      "PipelineHealthCounts": {
+        "additionalProperties": false,
+        "properties": {
+          "failing": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "healthy": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "never_run": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "paused": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "running": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total",
+          "failing",
+          "running",
+          "healthy",
+          "paused",
+          "never_run"
+        ],
+        "type": "object"
+      },
+      "PipelineHealthItem": {
+        "additionalProperties": false,
+        "properties": {
+          "consecutive_failures": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "health_status": {
+            "$ref": "#/components/schemas/PipelineHealthStatus"
+          },
+          "latest_run_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_run_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/RunStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "recent_runs": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineHealthRunOutcome"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "pipeline_id",
+          "health_status",
+          "recent_runs",
+          "latest_run_at",
+          "latest_run_status",
+          "consecutive_failures"
+        ],
+        "type": "object"
+      },
+      "PipelineHealthRunOutcome": {
+        "additionalProperties": false,
+        "properties": {
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "started_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/RunStatus"
+          }
+        },
+        "required": [
+          "run_id",
+          "status",
+          "started_at",
+          "finished_at"
+        ],
+        "type": "object"
+      },
+      "PipelineHealthStatus": {
+        "enum": [
+          "failing",
+          "running",
+          "healthy",
+          "paused",
+          "never_run"
+        ],
+        "type": "string"
+      },
       "PipelineScheduleStatus": {
         "enum": [
           "active",
@@ -10016,6 +10142,25 @@
           "last_seen_at",
           "uptime_secs",
           "activity_kind"
+        ],
+        "type": "object"
+      },
+      "WorkspacePipelineHealthSummaryResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "counts": {
+            "$ref": "#/components/schemas/PipelineHealthCounts"
+          },
+          "pipelines": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineHealthItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "counts",
+          "pipelines"
         ],
         "type": "object"
       },
@@ -16565,6 +16710,35 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "description": "Optional sync health status filter (failing, running, healthy, paused, or never_run)",
+            "in": "query",
+            "name": "health_status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/PipelineHealthStatus"
+            }
+          },
+          {
+            "description": "Optional source connection UUID filter",
+            "in": "query",
+            "name": "connection_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional destination sink UUID filter",
+            "in": "query",
+            "name": "sink_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
           }
         ],
         "responses": {
@@ -16640,7 +16814,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List configured pipelines with optional name substring, schedule status, and tag filters",
+        "summary": "List configured pipelines with optional name substring, schedule status, tag, health status, source connection, and destination sink filters",
         "tags": [
           "pipelines"
         ]
@@ -16827,6 +17001,143 @@
           }
         ],
         "summary": "Bulk pause or resume schedules across multiple pipelines with per-pipeline results (pipelines:manage)",
+        "tags": [
+          "pipelines"
+        ]
+      }
+    },
+    "/api/pipelines/health-summary": {
+      "get": {
+        "operationId": "getWorkspacePipelineHealthSummary",
+        "parameters": [
+          {
+            "description": "Optional case-insensitive substring match on pipeline name",
+            "in": "query",
+            "name": "q",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional schedule status filter (active, paused, or manual)",
+            "in": "query",
+            "name": "schedule_status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/PipelineScheduleStatus"
+            }
+          },
+          {
+            "description": "Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags)",
+            "in": "query",
+            "name": "tag_ids",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional sync health status filter (failing, running, healthy, paused, or never_run)",
+            "in": "query",
+            "name": "health_status",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/PipelineHealthStatus"
+            }
+          },
+          {
+            "description": "Optional source connection UUID filter",
+            "in": "query",
+            "name": "connection_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional destination sink UUID filter",
+            "in": "query",
+            "name": "sink_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WorkspacePipelineHealthSummaryResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Return aggregate workspace pipeline health status counts and chronological 8-run sparklines for matching pipelines (catalog:read)",
         "tags": [
           "pipelines"
         ]

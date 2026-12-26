@@ -1231,42 +1231,79 @@ fn build_paths() -> Value {
             )
         }),
     );
+    let pipeline_filter_params = json!([
+        {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "description": "Optional case-insensitive substring match on pipeline name",
+            "schema": { "type": "string" }
+        },
+        {
+            "name": "schedule_status",
+            "in": "query",
+            "required": false,
+            "description": "Optional schedule status filter (active, paused, or manual)",
+            "schema": ref_schema("PipelineScheduleStatus")
+        },
+        {
+            "name": "tag_ids",
+            "in": "query",
+            "required": false,
+            "description": "Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags)",
+            "schema": { "type": "string" }
+        },
+        {
+            "name": "health_status",
+            "in": "query",
+            "required": false,
+            "description": "Optional sync health status filter (failing, running, healthy, paused, or never_run)",
+            "schema": ref_schema("PipelineHealthStatus")
+        },
+        {
+            "name": "connection_id",
+            "in": "query",
+            "required": false,
+            "description": "Optional source connection UUID filter",
+            "schema": { "type": "string", "format": "uuid" }
+        },
+        {
+            "name": "sink_id",
+            "in": "query",
+            "required": false,
+            "description": "Optional destination sink UUID filter",
+            "schema": { "type": "string", "format": "uuid" }
+        }
+    ]);
     add(
         "/api/pipelines",
         json!({
             "get": op(
                 "listPipelines",
                 "pipelines",
-                "List configured pipelines with optional name substring, schedule status, and tag filters",
+                "List configured pipelines with optional name substring, schedule status, tag, health status, source connection, and destination sink filters",
                 true,
-                json!([
-                    {
-                        "name": "q",
-                        "in": "query",
-                        "required": false,
-                        "description": "Optional case-insensitive substring match on pipeline name",
-                        "schema": { "type": "string" }
-                    },
-                    {
-                        "name": "schedule_status",
-                        "in": "query",
-                        "required": false,
-                        "description": "Optional schedule status filter (active, paused, or manual)",
-                        "schema": ref_schema("PipelineScheduleStatus")
-                    },
-                    {
-                        "name": "tag_ids",
-                        "in": "query",
-                        "required": false,
-                        "description": "Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags)",
-                        "schema": { "type": "string" }
-                    }
-                ]),
+                pipeline_filter_params.clone(),
                 None,
                 "200",
                 json!({ "type": "array", "items": ref_schema("Pipeline") })
             ),
             "post": create_pipeline_op
+        }),
+    );
+    add(
+        "/api/pipelines/health-summary",
+        json!({
+            "get": op(
+                "getWorkspacePipelineHealthSummary",
+                "pipelines",
+                "Return aggregate workspace pipeline health status counts and chronological 8-run sparklines for matching pipelines (catalog:read)",
+                true,
+                pipeline_filter_params,
+                None,
+                "200",
+                ref_schema("WorkspacePipelineHealthSummaryResponse")
+            )
         }),
     );
     add(
@@ -5323,6 +5360,75 @@ fn build_schemas() -> Value {
     add(
         "PipelineScheduleStatus",
         json!({ "type": "string", "enum": ["active", "paused", "manual"] }),
+    );
+    add(
+        "PipelineHealthStatus",
+        json!({ "type": "string", "enum": ["failing", "running", "healthy", "paused", "never_run"] }),
+    );
+    add(
+        "PipelineHealthCounts",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["total", "failing", "running", "healthy", "paused", "never_run"],
+            "properties": {
+                "total": { "type": "integer", "minimum": 0 },
+                "failing": { "type": "integer", "minimum": 0 },
+                "running": { "type": "integer", "minimum": 0 },
+                "healthy": { "type": "integer", "minimum": 0 },
+                "paused": { "type": "integer", "minimum": 0 },
+                "never_run": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "PipelineHealthRunOutcome",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["run_id", "status", "started_at", "finished_at"],
+            "properties": {
+                "run_id": { "type": "string", "format": "uuid" },
+                "status": ref_schema("RunStatus"),
+                "started_at": { "type": "string", "format": "date-time" },
+                "finished_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "PipelineHealthItem",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "pipeline_id",
+                "health_status",
+                "recent_runs",
+                "latest_run_at",
+                "latest_run_status",
+                "consecutive_failures"
+            ],
+            "properties": {
+                "pipeline_id": { "type": "string", "format": "uuid" },
+                "health_status": ref_schema("PipelineHealthStatus"),
+                "recent_runs": { "type": "array", "items": ref_schema("PipelineHealthRunOutcome") },
+                "latest_run_at": { "type": ["string", "null"], "format": "date-time" },
+                "latest_run_status": { "anyOf": [ref_schema("RunStatus"), { "type": "null" }] },
+                "consecutive_failures": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "WorkspacePipelineHealthSummaryResponse",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["counts", "pipelines"],
+            "properties": {
+                "counts": ref_schema("PipelineHealthCounts"),
+                "pipelines": { "type": "array", "items": ref_schema("PipelineHealthItem") }
+            }
+        }),
     );
     let mut clone_pipeline_props = serde_json::Map::new();
     insert_pipeline_core_properties(&mut clone_pipeline_props);

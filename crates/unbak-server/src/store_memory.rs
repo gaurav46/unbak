@@ -86,7 +86,8 @@ use crate::models::{
     MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS,
     NotificationChannel, NotificationChannelKind, NotificationDelivery, PASSWORD_RESET_EXPIRY_SECS,
     PartitionAttemptInterval, PartitionAttemptOutcome, PartitionStatus, Permission,
-    PermissionEffect, PermissionOverride, Pipeline, PipelineFailureAlert, PipelineScheduleStatus,
+    PermissionEffect, PermissionOverride, Pipeline, PipelineFailureAlert, PipelineHealthCounts,
+    PipelineHealthItem, PipelineHealthRunOutcome, PipelineHealthStatus, PipelineScheduleStatus,
     PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PipelineTag,
     PipelineTimelineCategory, PipelineTimelineItem, PipelineTimelineResponse, PlannedReadMode,
     Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
@@ -112,7 +113,8 @@ use crate::models::{
     UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
     UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
     ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
-    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus, WorkspaceSmtpSettings,
+    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
@@ -125,11 +127,12 @@ use crate::sample_dataset::{
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
     AuditSortOrder, CreatedPasswordReset, CreatedUserInvitation, DEFAULT_AUDIT_PAGE_LIMIT,
-    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT,
-    DEFAULT_PIPELINE_TIMELINE_LIMIT, DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
-    DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
-    MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS,
+    DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT, DEFAULT_PIPELINE_TIMELINE_LIMIT,
+    DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
+    MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT,
+    MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS, MAX_NOTIFICATION_CHANNELS,
+    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
     MAX_PIPELINE_TIMELINE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
     MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
@@ -2654,6 +2657,79 @@ fn sync_pipelines_for_tag(guard: &mut StoreInner, tag_id: Uuid) {
             pipeline.tags = resolved;
         }
     }
+}
+
+fn pipeline_matches_base_filters(
+    guard: &StoreInner,
+    pipeline: &Pipeline,
+    query: Option<&str>,
+    schedule_status: Option<PipelineScheduleStatus>,
+    required_tag_ids: &BTreeSet<Uuid>,
+    connection_id: Option<Uuid>,
+    sink_id: Option<Uuid>,
+) -> bool {
+    if let Some(needle) = query
+        && !pipeline.name.to_lowercase().contains(needle)
+    {
+        return false;
+    }
+    if let Some(required_connection_id) = connection_id
+        && pipeline.connection_id != required_connection_id
+    {
+        return false;
+    }
+    if let Some(required_sink_id) = sink_id
+        && pipeline.sink_id != required_sink_id
+    {
+        return false;
+    }
+    if !required_tag_ids.is_empty() {
+        let Some(assigned) = guard.pipeline_tag_assignments.get(&pipeline.id) else {
+            return false;
+        };
+        if !required_tag_ids.iter().all(|tid| assigned.contains(tid)) {
+            return false;
+        }
+    }
+    match schedule_status {
+        None => true,
+        Some(PipelineScheduleStatus::Active) => {
+            pipeline.schedule_cron.is_some() && pipeline.schedule_enabled
+        }
+        Some(PipelineScheduleStatus::Paused) => {
+            pipeline.schedule_cron.is_some() && !pipeline.schedule_enabled
+        }
+        Some(PipelineScheduleStatus::Manual) => pipeline.schedule_cron.is_none(),
+    }
+}
+
+fn classify_pipeline_health_in_state(
+    guard: &StoreInner,
+    pipeline: &Pipeline,
+) -> PipelineHealthStatus {
+    let has_active_run = guard
+        .active_runs_by_pipeline
+        .get(&pipeline.id)
+        .is_some_and(|set| !set.is_empty());
+    if has_active_run {
+        return PipelineHealthStatus::Running;
+    }
+    let latest_run_status = guard
+        .runs_by_pipeline
+        .get(&pipeline.id)
+        .and_then(|set| set.iter().next_back())
+        .and_then(|(_, run_id)| guard.runs.get(run_id))
+        .map(|run| run.status);
+    if matches!(latest_run_status, Some(RunStatus::Failed)) || pipeline.auto_disabled_at.is_some() {
+        return PipelineHealthStatus::Failing;
+    }
+    if pipeline.schedule_cron.is_some() && !pipeline.schedule_enabled {
+        return PipelineHealthStatus::Paused;
+    }
+    if latest_run_status.is_none() {
+        return PipelineHealthStatus::NeverRun;
+    }
+    PipelineHealthStatus::Healthy
 }
 
 struct StoreInner {
@@ -14413,32 +14489,122 @@ impl MetadataStore for InMemoryStore {
             .pipelines
             .values()
             .filter(|p| {
-                if let Some(ref needle) = query
-                    && !p.name.to_lowercase().contains(needle)
-                {
+                if !pipeline_matches_base_filters(
+                    &guard,
+                    p,
+                    query.as_deref(),
+                    params.schedule_status,
+                    &required_tag_ids,
+                    params.connection_id,
+                    params.sink_id,
+                ) {
                     return false;
                 }
-                if !required_tag_ids.is_empty() {
-                    let Some(assigned) = guard.pipeline_tag_assignments.get(&p.id) else {
-                        return false;
-                    };
-                    if !required_tag_ids.iter().all(|tid| assigned.contains(tid)) {
+                if let Some(required_health) = params.health_status {
+                    let health = classify_pipeline_health_in_state(&guard, p);
+                    if health != required_health {
                         return false;
                     }
                 }
-                match params.schedule_status {
-                    None => true,
-                    Some(PipelineScheduleStatus::Active) => {
-                        p.schedule_cron.is_some() && p.schedule_enabled
-                    }
-                    Some(PipelineScheduleStatus::Paused) => {
-                        p.schedule_cron.is_some() && !p.schedule_enabled
-                    }
-                    Some(PipelineScheduleStatus::Manual) => p.schedule_cron.is_none(),
-                }
+                true
             })
             .cloned()
             .collect())
+    }
+
+    async fn get_workspace_pipeline_health_summary(
+        &self,
+        params: PipelineListParams,
+    ) -> Result<WorkspacePipelineHealthSummaryResponse> {
+        let query = params
+            .q
+            .as_deref()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
+        let required_tag_ids: BTreeSet<Uuid> = params.tag_ids.into_iter().collect();
+        let guard = self.read()?;
+
+        let mut counts = PipelineHealthCounts::default();
+        let mut items = Vec::new();
+
+        for p in guard.pipelines.values() {
+            if !pipeline_matches_base_filters(
+                &guard,
+                p,
+                query.as_deref(),
+                params.schedule_status,
+                &required_tag_ids,
+                params.connection_id,
+                params.sink_id,
+            ) {
+                continue;
+            }
+
+            let health_status = classify_pipeline_health_in_state(&guard, p);
+            if let Some(required_health) = params.health_status
+                && health_status != required_health
+            {
+                continue;
+            }
+
+            counts.total = counts.total.saturating_add(1);
+            match health_status {
+                PipelineHealthStatus::Failing => {
+                    counts.failing = counts.failing.saturating_add(1);
+                }
+                PipelineHealthStatus::Running => {
+                    counts.running = counts.running.saturating_add(1);
+                }
+                PipelineHealthStatus::Healthy => {
+                    counts.healthy = counts.healthy.saturating_add(1);
+                }
+                PipelineHealthStatus::Paused => {
+                    counts.paused = counts.paused.saturating_add(1);
+                }
+                PipelineHealthStatus::NeverRun => {
+                    counts.never_run = counts.never_run.saturating_add(1);
+                }
+            }
+
+            let mut recent_runs = Vec::new();
+            if let Some(index) = guard.runs_by_pipeline.get(&p.id) {
+                recent_runs.reserve(DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS.min(index.len()));
+                for (_, run_id) in index
+                    .iter()
+                    .rev()
+                    .take(DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS)
+                {
+                    if let Some(run) = guard.runs.get(run_id) {
+                        recent_runs.push(PipelineHealthRunOutcome {
+                            run_id: run.id,
+                            status: run.status,
+                            started_at: run.started_at,
+                            finished_at: run.finished_at,
+                        });
+                    }
+                }
+                recent_runs.reverse();
+            }
+
+            let latest_run = recent_runs.last();
+            let latest_run_at = latest_run.map(|r| r.finished_at.unwrap_or(r.started_at));
+            let latest_run_status = latest_run.map(|r| r.status);
+
+            items.push(PipelineHealthItem {
+                pipeline_id: p.id,
+                health_status,
+                recent_runs,
+                latest_run_at,
+                latest_run_status,
+                consecutive_failures: p.consecutive_failures,
+            });
+        }
+
+        Ok(WorkspacePipelineHealthSummaryResponse {
+            counts,
+            pipelines: items,
+        })
     }
 
     async fn create_pipeline(

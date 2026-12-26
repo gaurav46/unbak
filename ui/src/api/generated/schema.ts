@@ -977,7 +977,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List configured pipelines with optional name substring, schedule status, and tag filters */
+        /** List configured pipelines with optional name substring, schedule status, tag, health status, source connection, and destination sink filters */
         get: operations["listPipelines"];
         put?: never;
         /** Create a pipeline referencing an approved policy version (pipelines:manage) */
@@ -999,6 +999,23 @@ export interface paths {
         put?: never;
         /** Bulk pause or resume schedules across multiple pipelines with per-pipeline results (pipelines:manage) */
         post: operations["bulkUpdatePipelineSchedule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/pipelines/health-summary": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Return aggregate workspace pipeline health status counts and chronological 8-run sparklines for matching pipelines (catalog:read) */
+        get: operations["getWorkspacePipelineHealthSummary"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3311,6 +3328,35 @@ export interface components {
             tags: components["schemas"]["PipelineTag"][];
             target_mode: components["schemas"]["TargetMode"];
         };
+        PipelineHealthCounts: {
+            failing: number;
+            healthy: number;
+            never_run: number;
+            paused: number;
+            running: number;
+            total: number;
+        };
+        PipelineHealthItem: {
+            consecutive_failures: number;
+            health_status: components["schemas"]["PipelineHealthStatus"];
+            /** Format: date-time */
+            latest_run_at: string | null;
+            latest_run_status: components["schemas"]["RunStatus"] | null;
+            /** Format: uuid */
+            pipeline_id: string;
+            recent_runs: components["schemas"]["PipelineHealthRunOutcome"][];
+        };
+        PipelineHealthRunOutcome: {
+            /** Format: date-time */
+            finished_at: string | null;
+            /** Format: uuid */
+            run_id: string;
+            /** Format: date-time */
+            started_at: string;
+            status: components["schemas"]["RunStatus"];
+        };
+        /** @enum {string} */
+        PipelineHealthStatus: "failing" | "running" | "healthy" | "paused" | "never_run";
         /** @enum {string} */
         PipelineScheduleStatus: "active" | "paused" | "manual";
         PipelineSyncRunPoint: {
@@ -4618,6 +4664,10 @@ export interface components {
             status: components["schemas"]["WorkerHealthStatus"];
             uptime_secs: number;
             worker_id: string;
+        };
+        WorkspacePipelineHealthSummaryResponse: {
+            counts: components["schemas"]["PipelineHealthCounts"];
+            pipelines: components["schemas"]["PipelineHealthItem"][];
         };
         WorkspaceSmtpSettings: {
             configured: boolean;
@@ -10017,6 +10067,12 @@ export interface operations {
                 schedule_status?: components["schemas"]["PipelineScheduleStatus"];
                 /** @description Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags) */
                 tag_ids?: string;
+                /** @description Optional sync health status filter (failing, running, healthy, paused, or never_run) */
+                health_status?: components["schemas"]["PipelineHealthStatus"];
+                /** @description Optional source connection UUID filter */
+                connection_id?: string;
+                /** @description Optional destination sink UUID filter */
+                sink_id?: string;
             };
             header?: never;
             path?: never;
@@ -10192,6 +10248,91 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["BulkPipelineScheduleResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getWorkspacePipelineHealthSummary: {
+        parameters: {
+            query?: {
+                /** @description Optional case-insensitive substring match on pipeline name */
+                q?: string;
+                /** @description Optional schedule status filter (active, paused, or manual) */
+                schedule_status?: components["schemas"]["PipelineScheduleStatus"];
+                /** @description Optional comma-separated workspace tag UUIDs (returns pipelines assigned all listed tags) */
+                tag_ids?: string;
+                /** @description Optional sync health status filter (failing, running, healthy, paused, or never_run) */
+                health_status?: components["schemas"]["PipelineHealthStatus"];
+                /** @description Optional source connection UUID filter */
+                connection_id?: string;
+                /** @description Optional destination sink UUID filter */
+                sink_id?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspacePipelineHealthSummaryResponse"];
                 };
             };
             /** @description Unauthorized */
