@@ -201,8 +201,55 @@ export function ModalDialog({
       }
     };
 
+    let isClosing = false;
+    let recoveryHandle: number | null = null;
+    const dialog = dialogRef.current;
+    let observer: MutationObserver | null = null;
+    const cancelRecovery = () => {
+      if (recoveryHandle === null) return;
+      if (typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(recoveryHandle);
+      } else {
+        clearTimeout(recoveryHandle);
+      }
+      recoveryHandle = null;
+    };
+    const isFocusLostOutsideDialog = (): boolean => {
+      const activeEl = document.activeElement;
+      return (activeEl === null || activeEl === document.body) && !dialog!.contains(activeEl);
+    };
+    if (dialog && typeof MutationObserver !== 'undefined') {
+      observer = new MutationObserver((mutations) => {
+        if (isClosing || !dialog.isConnected || !isTopmostDialog(dialogInstanceId)) {
+          return;
+        }
+        const hasRemovedNodes = mutations.some((mutation) => mutation.removedNodes.length > 0);
+        if (!hasRemovedNodes || !isFocusLostOutsideDialog() || recoveryHandle !== null) return;
+
+        // Defer recovery by one frame so child passive effects (e.g. `useDismissFocusRestore`
+        // with a specific `returnFocusRef`) run first; only recover if focus is still lost.
+        const runRecovery = () => {
+          recoveryHandle = null;
+          if (isClosing || !dialog.isConnected || !isTopmostDialog(dialogInstanceId)) {
+            return;
+          }
+          if (isFocusLostOutsideDialog()) {
+            restoreModalFocus();
+          }
+        };
+        recoveryHandle =
+          typeof requestAnimationFrame === 'function'
+            ? requestAnimationFrame(runRecovery)
+            : window.setTimeout(runRecovery, 0);
+      });
+      observer.observe(dialog, { childList: true, subtree: true });
+    }
+
     document.addEventListener('keydown', handleKeyDown);
     return () => {
+      isClosing = true;
+      cancelRecovery();
+      observer?.disconnect();
       document.removeEventListener('keydown', handleKeyDown);
       const stackIdx = openDialogStack.lastIndexOf(dialogInstanceId);
       if (stackIdx !== -1) {
