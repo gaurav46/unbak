@@ -1,5 +1,5 @@
-import { fireEvent, render, screen } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Run, RunPartition } from '../api/types';
 import { RunTimelinePanel } from './RunTimelinePanel';
 
@@ -177,6 +177,10 @@ function buildFixtureRun(overrides: Partial<Run> = {}): Run {
 }
 
 describe('RunTimelinePanel', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
   it('renders waves, bottleneck badge, commit stage, and post-job scripts', () => {
     render(<RunTimelinePanel run={buildFixtureRun()} />);
 
@@ -219,8 +223,74 @@ describe('RunTimelinePanel', () => {
     expect(tooltip).toHaveTextContent('public.orders · Wave 1');
     expect(tooltip).toHaveTextContent('2m 44s');
 
-    fireEvent.keyDown(window, { key: 'Escape' });
+    fireEvent.keyDown(document, { key: 'Escape' });
     expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
+  });
+
+  it('keeps hovered tooltip open while pointer is over it, closes 150ms after leaving, and stops Escape propagation', () => {
+    vi.useFakeTimers();
+    render(<RunTimelinePanel run={buildFixtureRun()} />);
+
+    const ordersBar = screen.getByTestId('timeline-bar-table-bar:public.orders');
+    fireEvent.mouseEnter(ordersBar);
+
+    const tooltip = screen.getByTestId('timeline-tooltip');
+    expect(tooltip).not.toHaveClass('pointer-events-none');
+    expect(tooltip).toHaveTextContent('public.orders · Wave 1');
+
+    // Moving pointer off the bar and onto the tooltip within 150ms keeps it open.
+    fireEvent.mouseLeave(ordersBar);
+    act(() => {
+      vi.advanceTimersByTime(100);
+    });
+    expect(screen.getByTestId('timeline-tooltip')).toBeInTheDocument();
+
+    fireEvent.mouseEnter(tooltip);
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(screen.getByTestId('timeline-tooltip')).toBeInTheDocument();
+
+    // Leaving the tooltip closes it after 150ms.
+    fireEvent.mouseLeave(tooltip);
+    act(() => {
+      vi.advanceTimersByTime(149);
+    });
+    expect(screen.getByTestId('timeline-tooltip')).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
+
+    // Re-open via hover and verify Escape stops propagation before reaching window listeners.
+    fireEvent.mouseEnter(ordersBar);
+    expect(screen.getByTestId('timeline-tooltip')).toBeInTheDocument();
+
+    const windowKeyDown = vi.fn();
+    window.addEventListener('keydown', windowKeyDown);
+    const escapeEvent = new KeyboardEvent('keydown', {
+      key: 'Escape',
+      bubbles: true,
+      cancelable: true,
+    });
+    const stopPropagationSpy = vi.spyOn(escapeEvent, 'stopPropagation');
+    act(() => {
+      document.dispatchEvent(escapeEvent);
+    });
+    window.removeEventListener('keydown', windowKeyDown);
+
+    expect(stopPropagationSpy).toHaveBeenCalledTimes(1);
+    expect(windowKeyDown).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('timeline-tooltip')).not.toBeInTheDocument();
+  });
+
+  it('sets scroll-padding-left on the horizontal timeline region so focused bars clear sticky labels', () => {
+    render(<RunTimelinePanel run={buildFixtureRun()} />);
+
+    const horizontalRegion = screen.getByRole('region', { name: 'Run stage timeline' });
+    expect(horizontalRegion).toHaveAttribute('tabindex', '0');
+    expect(horizontalRegion.style.scrollPaddingLeft).toBe('18rem');
   });
 
   it('invokes onInspectPartition when clicking a retried partition label', () => {
@@ -302,9 +372,13 @@ describe('RunTimelinePanel', () => {
     // Collapsed by default when >= 100 partitions
     expect(screen.queryByTestId('timeline-partition-row-partition_000')).not.toBeInTheDocument();
 
-    // Expanding switches to virtualized container and renders only a slice of DOM rows
+    // Expanding switches to virtualized ScrollableRegion and renders only a slice of DOM rows
     fireEvent.click(screen.getByRole('button', { name: 'public.events' }));
-    expect(screen.getByTestId('timeline-virtual-body')).toBeInTheDocument();
+    const virtualBody = screen.getByTestId('timeline-virtual-body');
+    expect(virtualBody).toBeInTheDocument();
+    expect(virtualBody).toHaveAttribute('role', 'region');
+    expect(virtualBody).toHaveAttribute('aria-label', 'Run stage timeline rows');
+    expect(virtualBody).toHaveAttribute('tabindex', '0');
     const renderedPartitionRows = screen.getAllByTestId(/^timeline-partition-row-/);
     expect(renderedPartitionRows.length).toBeGreaterThan(0);
     expect(renderedPartitionRows.length).toBeLessThan(60);

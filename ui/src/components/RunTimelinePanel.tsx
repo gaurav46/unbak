@@ -8,7 +8,7 @@ import {
   Layers,
   Terminal,
 } from 'lucide-react';
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useCallback, useId, useMemo, useRef, useState } from 'react';
 import type { Run } from '../api/types';
 import {
   buildRunTimeline,
@@ -23,6 +23,7 @@ import {
   type TimelineStageFilter,
   type TimelineZoom,
 } from '../lib/runTimeline';
+import { useHoverFocusTooltip } from '../lib/useHoverFocusTooltip';
 import { useLiveClock } from '../lib/useLiveClock';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -104,18 +105,11 @@ function formatStatusLabel(status: string): string {
   }
 }
 
-interface ActiveTooltipState {
-  segment: TimelineBarSegment;
-  anchorLeftPct: number;
-  pinnedByFocus: boolean;
-}
-
 export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelProps) {
   const tooltipId = useId();
   const [stageFilter, setStageFilter] = useState<TimelineStageFilter>('all');
   const [zoom, setZoom] = useState<TimelineZoom>(1);
   const [toggledTables, setToggledTables] = useState<Record<string, boolean>>({});
-  const [activeTooltip, setActiveTooltip] = useState<ActiveTooltipState | null>(null);
 
   const runActive =
     run.status === 'planned' ||
@@ -178,43 +172,32 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
     [defaultExpandedTableKey],
   );
 
-  const showTooltip = useCallback((segment: TimelineBarSegment, pinnedByFocus: boolean) => {
-    const centerPct = Math.min(82, Math.max(12, segment.leftPct + segment.widthPct / 2));
-    setActiveTooltip({
-      segment,
-      anchorLeftPct: centerPct,
-      pinnedByFocus,
-    });
-  }, []);
-
-  const clearHoverTooltip = useCallback((segmentId: string) => {
-    setActiveTooltip((prev) => {
-      if (!prev || prev.segment.id !== segmentId || prev.pinnedByFocus) {
-        return prev;
-      }
-      return null;
-    });
-  }, []);
-
-  const clearFocusTooltip = useCallback((segmentId: string) => {
-    setActiveTooltip((prev) => {
-      if (!prev || prev.segment.id !== segmentId) {
-        return prev;
-      }
-      return null;
-    });
-  }, []);
-
-  useEffect(() => {
-    if (!activeTooltip) return;
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        setActiveTooltip(null);
-      }
+  const { tooltipSegments, segmentIndexById } = useMemo(() => {
+    const segments: TimelineBarSegment[] = [];
+    const indexById = new Map<string, number>();
+    const addSegment = (segment: TimelineBarSegment | null | undefined) => {
+      if (!segment) return;
+      indexById.set(segment.id, segments.length);
+      segments.push(segment);
     };
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [activeTooltip]);
+    for (const row of flatRows) {
+      if (row.kind === 'table' || row.kind === 'commit' || row.kind === 'post_job_script') {
+        addSegment(row.bar);
+      } else if (row.kind === 'partition') {
+        for (const segment of row.segments) {
+          addSegment(segment);
+        }
+      }
+    }
+    return { tooltipSegments: segments, segmentIndexById: indexById };
+  }, [flatRows]);
+
+  const tooltip = useHoverFocusTooltip({ itemCount: tooltipSegments.length });
+  const activeSegment =
+    tooltip.activeIndex !== null ? (tooltipSegments[tooltip.activeIndex] ?? null) : null;
+  const activeTooltipAnchorLeftPct = activeSegment
+    ? Math.min(82, Math.max(12, activeSegment.leftPct + activeSegment.widthPct / 2))
+    : 0;
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const shouldVirtualize = flatRows.length > VIRTUALIZE_THRESHOLD_ROWS;
@@ -257,7 +240,8 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
     heightClass: string,
     showInlineDuration: boolean,
   ) => {
-    const isSelected = activeTooltip?.segment.id === segment.id;
+    const segmentIndex = segmentIndexById.get(segment.id);
+    const isSelected = segmentIndex !== undefined && tooltip.activeIndex === segmentIndex;
 
     if (segment.kind === 'backoff') {
       return (
@@ -267,10 +251,18 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
           aria-label={segment.ariaLabel}
           aria-describedby={isSelected ? tooltipId : undefined}
           data-testid={`timeline-bar-${segment.id}`}
-          onMouseEnter={() => showTooltip(segment, false)}
-          onMouseLeave={() => clearHoverTooltip(segment.id)}
-          onFocus={() => showTooltip(segment, true)}
-          onBlur={() => clearFocusTooltip(segment.id)}
+          onMouseEnter={() => {
+            if (segmentIndex !== undefined) tooltip.onTriggerMouseEnter(segmentIndex);
+          }}
+          onMouseLeave={() => {
+            if (segmentIndex !== undefined) tooltip.onTriggerMouseLeave(segmentIndex);
+          }}
+          onFocus={() => {
+            if (segmentIndex !== undefined) tooltip.onTriggerFocus(segmentIndex);
+          }}
+          onBlur={() => {
+            if (segmentIndex !== undefined) tooltip.onTriggerBlur(segmentIndex);
+          }}
           className="absolute top-1/2 -translate-y-1/2 h-4 flex items-center cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-primary"
           style={{
             left: `${segment.leftPct}%`,
@@ -289,10 +281,18 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
         aria-label={segment.ariaLabel}
         aria-describedby={isSelected ? tooltipId : undefined}
         data-testid={`timeline-bar-${segment.id}`}
-        onMouseEnter={() => showTooltip(segment, false)}
-        onMouseLeave={() => clearHoverTooltip(segment.id)}
-        onFocus={() => showTooltip(segment, true)}
-        onBlur={() => clearFocusTooltip(segment.id)}
+        onMouseEnter={() => {
+          if (segmentIndex !== undefined) tooltip.onTriggerMouseEnter(segmentIndex);
+        }}
+        onMouseLeave={() => {
+          if (segmentIndex !== undefined) tooltip.onTriggerMouseLeave(segmentIndex);
+        }}
+        onFocus={() => {
+          if (segmentIndex !== undefined) tooltip.onTriggerFocus(segmentIndex);
+        }}
+        onBlur={() => {
+          if (segmentIndex !== undefined) tooltip.onTriggerBlur(segmentIndex);
+        }}
         className={`absolute top-1/2 -translate-y-1/2 ${heightClass} rounded flex items-center overflow-hidden px-1.5 text-left transition-opacity hover:opacity-90 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary cursor-pointer ${barToneClasses(segment.tone, segment.inferred)}`}
         style={{
           left: `${segment.leftPct}%`,
@@ -607,99 +607,100 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
 
       {/* Active Tooltip Card (hover or keyboard focus) */}
       <div className="relative">
-        {activeTooltip && (
+        {activeSegment && (
           <div
             id={tooltipId}
             role="tooltip"
             data-testid="timeline-tooltip"
-            className="pointer-events-none absolute top-2 z-50 w-72 rounded-lg border border-outline-variant bg-white p-3 shadow-lg"
+            onMouseEnter={tooltip.onTooltipMouseEnter}
+            onMouseLeave={tooltip.onTooltipMouseLeave}
+            className="absolute top-2 z-50 w-72 rounded-lg border border-outline-variant bg-white p-3 shadow-lg"
             style={{
-              left: `clamp(18rem, calc(18rem + (${activeTooltip.anchorLeftPct}% * 0.65) - 9rem), calc(100% - 19rem))`,
+              left: `clamp(18rem, calc(18rem + (${activeTooltipAnchorLeftPct}% * 0.65) - 9rem), calc(100% - 19rem))`,
             }}
           >
             <div className="flex items-center justify-between gap-2 pb-2 mb-2 border-b border-outline-variant">
               <span className="font-mono text-xs font-semibold text-on-surface truncate">
-                {activeTooltip.segment.tooltip.title}
+                {activeSegment.tooltip.title}
               </span>
               <span className="inline-flex items-center gap-1.5 shrink-0 text-[11px] font-medium text-on-surface-variant">
                 <span
-                  className={`h-2 w-2 rounded-full ${dotToneClass(activeTooltip.segment.tooltip.tone)}`}
+                  className={`h-2 w-2 rounded-full ${dotToneClass(activeSegment.tooltip.tone)}`}
                   aria-hidden="true"
                 />
-                {formatStatusLabel(activeTooltip.segment.tooltip.status)}
+                {formatStatusLabel(activeSegment.tooltip.status)}
               </span>
             </div>
             <dl className="space-y-1 text-xs">
               <div className="flex justify-between gap-3">
                 <dt className="text-on-surface-variant">Duration:</dt>
                 <dd className="font-mono text-on-surface tabular-nums">
-                  {formatCompactDuration(activeTooltip.segment.tooltip.durationMs)} (
-                  {activeTooltip.segment.tooltip.percentOfRun}% of run)
+                  {formatCompactDuration(activeSegment.tooltip.durationMs)} (
+                  {activeSegment.tooltip.percentOfRun}% of run)
                 </dd>
               </div>
               <div className="flex justify-between gap-3">
                 <dt className="text-on-surface-variant">Window:</dt>
                 <dd className="font-mono text-on-surface tabular-nums">
-                  {formatExactTimestamp(activeTooltip.segment.tooltip.startedAtMs)} –{' '}
-                  {activeTooltip.segment.tooltip.inProgress
+                  {formatExactTimestamp(activeSegment.tooltip.startedAtMs)} –{' '}
+                  {activeSegment.tooltip.inProgress
                     ? 'in progress'
-                    : formatExactTimestamp(activeTooltip.segment.tooltip.finishedAtMs)}
+                    : formatExactTimestamp(activeSegment.tooltip.finishedAtMs)}
                 </dd>
               </div>
-              {activeTooltip.segment.tooltip.waveIndex !== undefined &&
-                activeTooltip.segment.tooltip.waveIndex !== null && (
+              {activeSegment.tooltip.waveIndex !== undefined &&
+                activeSegment.tooltip.waveIndex !== null && (
                   <div className="flex justify-between gap-3">
                     <dt className="text-on-surface-variant">Wave:</dt>
                     <dd className="font-mono text-on-surface tabular-nums">
-                      Wave {activeTooltip.segment.tooltip.waveIndex + 1}
+                      Wave {activeSegment.tooltip.waveIndex + 1}
                     </dd>
                   </div>
                 )}
-              {activeTooltip.segment.tooltip.workerId && (
+              {activeSegment.tooltip.workerId && (
                 <div className="flex justify-between gap-3">
                   <dt className="text-on-surface-variant">Worker:</dt>
                   <dd className="font-mono text-on-surface truncate">
-                    {activeTooltip.segment.tooltip.workerId}
+                    {activeSegment.tooltip.workerId}
                   </dd>
                 </div>
               )}
-              {activeTooltip.segment.tooltip.attempts !== undefined &&
-                activeTooltip.segment.tooltip.attempts > 0 && (
+              {activeSegment.tooltip.attempts !== undefined &&
+                activeSegment.tooltip.attempts > 0 && (
                   <div className="flex justify-between gap-3">
                     <dt className="text-on-surface-variant">Attempts:</dt>
                     <dd className="font-mono text-on-surface tabular-nums">
-                      {activeTooltip.segment.tooltip.attempts}
-                      {activeTooltip.segment.tooltip.retries &&
-                      activeTooltip.segment.tooltip.retries > 0
-                        ? ` (${activeTooltip.segment.tooltip.retries} ${
-                            activeTooltip.segment.tooltip.retries === 1 ? 'retry' : 'retries'
+                      {activeSegment.tooltip.attempts}
+                      {activeSegment.tooltip.retries && activeSegment.tooltip.retries > 0
+                        ? ` (${activeSegment.tooltip.retries} ${
+                            activeSegment.tooltip.retries === 1 ? 'retry' : 'retries'
                           })`
                         : ''}
                     </dd>
                   </div>
                 )}
-              {activeTooltip.segment.tooltip.rowsPerSec !== undefined &&
-                activeTooltip.segment.tooltip.rowsPerSec !== null && (
+              {activeSegment.tooltip.rowsPerSec !== undefined &&
+                activeSegment.tooltip.rowsPerSec !== null && (
                   <div className="flex justify-between gap-3">
                     <dt className="text-on-surface-variant">Throughput:</dt>
                     <dd className="font-mono text-on-surface tabular-nums">
-                      {activeTooltip.segment.tooltip.rowsPerSec.toLocaleString()} rows/s
+                      {activeSegment.tooltip.rowsPerSec.toLocaleString()} rows/s
                     </dd>
                   </div>
                 )}
-              {activeTooltip.segment.tooltip.destination && (
+              {activeSegment.tooltip.destination && (
                 <div className="flex justify-between gap-3">
                   <dt className="text-on-surface-variant">Destination:</dt>
                   <dd className="font-mono text-on-surface truncate">
-                    {activeTooltip.segment.tooltip.destination}
+                    {activeSegment.tooltip.destination}
                   </dd>
                 </div>
               )}
-              {activeTooltip.segment.tooltip.errorKind && (
+              {activeSegment.tooltip.errorKind && (
                 <div className="flex justify-between gap-3">
                   <dt className="text-on-surface-variant">Error kind:</dt>
                   <dd className="font-mono text-rose-700 truncate">
-                    {activeTooltip.segment.tooltip.errorKind}
+                    {activeSegment.tooltip.errorKind}
                   </dd>
                 </div>
               )}
@@ -711,6 +712,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
         <ScrollableRegion
           axis="x"
           ariaLabel="Run stage timeline"
+          scrollPaddingLeft="18rem"
           className="border border-outline-variant rounded-lg bg-white"
         >
           {/* Time-Axis Header */}
@@ -748,10 +750,12 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
                 : 'No timeline stages match the selected filter.'}
             </div>
           ) : shouldVirtualize ? (
-            <div
+            <ScrollableRegion
               ref={scrollContainerRef}
+              axis="y"
+              ariaLabel="Run stage timeline rows"
               data-testid="timeline-virtual-body"
-              className="max-h-[520px] overflow-y-auto"
+              className="max-h-[520px]"
             >
               <div
                 style={{
@@ -779,7 +783,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
                   );
                 })}
               </div>
-            </div>
+            </ScrollableRegion>
           ) : (
             <div data-testid="timeline-body">{flatRows.map((row) => renderRow(row))}</div>
           )}
