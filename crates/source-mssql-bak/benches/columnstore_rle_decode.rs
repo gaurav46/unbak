@@ -33,7 +33,7 @@ fn build_rle_dict_rowgroup(row_count: usize) -> (ColumnstoreRowgroup, Arc<Schema
     for i in 0..DICT_ENTRIES {
         dict_values.push(format!("dept-{i:05}-synthetic-label"));
     }
-    let dict = ColumnstoreDictionary::Utf8(dict_values);
+    let dict = ColumnstoreDictionary::from_utf8(dict_values).expect("build utf8 dictionary");
     let dict_bytes = dict.to_bytes().expect("encode dictionary");
 
     let mut dict_runs = Vec::with_capacity(run_count);
