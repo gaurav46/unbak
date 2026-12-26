@@ -73,51 +73,12 @@ use crate::models::{
     DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
     DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DriftPreviewRow, DryRunResponse,
-    EntityType, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest,
-    FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    ImportPipelineRequest, InvitationDeliveryStatus, InvitationStatus, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse, LogoutOtherSessionsResponse,
-    LogoutResponse, MAX_INVITATION_EXPIRY_HOURS, MAX_PARTITION_ATTEMPT_HISTORY,
-    MAX_PIPELINE_SCHEDULES, MAX_PIPELINE_TAG_NAME_LEN, MAX_POST_JOB_SCRIPT_SQL_BYTES,
-    MAX_POST_JOB_SCRIPT_TIMEOUT_SECS, MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
-    MAX_PRE_RUN_FRESHNESS_LIMIT_SECS, MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS,
-    MAX_RETRY_MAX_ATTEMPTS, MAX_RETRY_MAX_DELAY_SECS, MAX_SCHEDULE_LABEL_LEN,
-    MAX_TAGS_PER_PIPELINE, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER,
-    MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel,
-    NotificationChannelKind, NotificationDelivery, PASSWORD_RESET_EXPIRY_SECS,
-    PIPELINE_EXPORT_VERSION, PartitionAttemptInterval, PartitionAttemptOutcome, PartitionStatus,
-    Permission, PermissionEffect, PermissionOverride, Pipeline, PipelineExport,
-    PipelineExportConfig, PipelineExportReferences, PipelineExportTagRef, PipelineFailureAlert,
-    PipelineHealthCounts, PipelineHealthItem, PipelineHealthRunOutcome, PipelineHealthStatus,
-    PipelineImportMode, PipelineScheduleEntry, PipelineScheduleEntryInput, PipelineScheduleStatus,
-    PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PipelineTag,
-    PipelineTimelineCategory, PipelineTimelineItem, PipelineTimelineResponse, PlannedReadMode,
-    Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment,
-    PolicyExport, PolicyRowRule, PolicyTableRef, PolicyTableRule, PolicyVersion,
-    PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript,
-    PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse,
-    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
-    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    EntityType, ExportedTransformPreset, FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest, ImportPipelineRequest, ImportTransformPresetItemResult, ImportTransformPresetStatus, ImportTransformPresetsRequest, ImportTransformPresetsResponse, InvitationDeliveryStatus, InvitationStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, MAX_INVITATION_EXPIRY_HOURS, MAX_PARTITION_ATTEMPT_HISTORY, MAX_PIPELINE_SCHEDULES, MAX_PIPELINE_TAG_NAME_LEN, MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS, MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS, MAX_RETRY_MAX_DELAY_SECS, MAX_SCHEDULE_LABEL_LEN, MAX_TAGS_PER_PIPELINE, MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS, MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery, PASSWORD_RESET_EXPIRY_SECS, PIPELINE_EXPORT_VERSION, PartitionAttemptInterval, PartitionAttemptOutcome, PartitionStatus, Permission, PermissionEffect, PermissionOverride, Pipeline, PipelineExport, PipelineExportConfig, PipelineExportReferences, PipelineExportTagRef, PipelineFailureAlert, PipelineHealthCounts, PipelineHealthItem, PipelineHealthRunOutcome, PipelineHealthStatus, PipelineImportMode, PipelineScheduleEntry, PipelineScheduleEntryInput, PipelineScheduleStatus, PipelineSyncRunPoint, PipelineSyncSummaryResponse, PipelineTableFreshness, PipelineTag, PipelineTimelineCategory, PipelineTimelineItem, PipelineTimelineResponse, PlannedReadMode, Policy, PolicyColumnRule, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyRowRule, PolicyTableRef, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, PresetImportConflictMode, PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome, PropagatePolicyDraftResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
     PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
     RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
     ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
     ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
-    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunDestinationTarget,
-    RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome,
-    SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef,
-    SecretUsageRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus, TargetMode,
-    TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
-    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus, TargetMode, TransformParams, TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
@@ -140,10 +101,10 @@ use crate::store::{
     MAX_PIPELINE_TIMELINE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
     MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
     MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
-    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MetadataStore, NewUser,
-    NotificationRoutingSnapshot, NotificationRoutingSubscription, PasswordChangeRevocations,
-    PipelineListParams, PipelineTimelineParams, RunListParams, RunLogListParams,
-    SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SecretTargetBinding,
+    MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MAX_TRANSFORM_PRESET_NAME_LEN,
+    MetadataStore, NewUser, NotificationRoutingSnapshot, NotificationRoutingSubscription,
+    PasswordChangeRevocations, PipelineListParams, PipelineTimelineParams, RunListParams,
+    RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SecretTargetBinding,
     SessionClientMetadata, WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS,
     WORKER_STALE_THRESHOLD_SECS, allowed_credential_secret_purposes_for_target,
     builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
@@ -152,22 +113,15 @@ use crate::store::{
     hash_policy_definition, is_allowed_credential_secret_purpose_for_target,
     is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
     is_allowed_tls_client_secret_purpose, is_allowed_webhook_secret_purpose,
-    is_builtin_rule_pack_id, is_builtin_transform_preset_id,
+    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_builtin_transform_preset_name,
     is_selectable_connector_secret_purpose, is_server_generated_secret_purpose,
     parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
     render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
     sanitize_text_bounded_bytes, summarize_user_agent, target_endpoint_changed,
-    validate_api_token_request, validate_api_token_scopes, validate_connection_config,
-    validate_custom_rule_pack, validate_custom_transform_preset, validate_email_address,
-    validate_notification_channel_name, validate_notification_custom_headers,
-    validate_notification_email_recipients, validate_notification_environments,
-    validate_notification_events, validate_notification_payload_properties,
-    validate_notification_pipeline_ids, validate_notification_webhook_url,
-    validate_object_store_url, validate_password_strength, validate_policy_definition,
-    validate_policy_definition_with_lookup, validate_role_slug,
-    validate_rule_pack_preset_references, validate_smtp_host, validate_smtp_port,
-    validate_smtp_username, validate_username,
+    transform_preset_config_matches, validate_api_token_request, validate_api_token_scopes, validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset, validate_email_address, validate_notification_channel_name, validate_notification_custom_headers, validate_notification_email_recipients, validate_notification_environments, validate_notification_events, validate_notification_payload_properties, validate_notification_pipeline_ids, validate_notification_webhook_url, validate_object_store_url, validate_password_strength, validate_policy_definition, validate_policy_definition_with_lookup, validate_role_slug, validate_rule_pack_preset_references, validate_smtp_host, validate_smtp_port, validate_smtp_username, validate_username,
 };
+
+type TransformPresetConfigSnapshot = (ColumnAction, Option<String>, Option<TransformParams>);
 
 struct CredentialSecretRefCheck<'a> {
     target_kind: ProbeJobTargetKind,
@@ -2899,6 +2853,7 @@ struct StoreInner {
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
     custom_transform_presets: BTreeMap<Uuid, TransformPresetRecord>,
+    previous_transform_preset_configs: BTreeMap<Uuid, Vec<TransformPresetConfigSnapshot>>,
     entity_types: Vec<EntityType>,
     policies: BTreeMap<Uuid, Policy>,
     policy_versions: BTreeMap<(Uuid, u32), PolicyVersion>,
@@ -3249,6 +3204,7 @@ impl StoreInner {
             classifications: BTreeMap::new(),
             custom_rule_packs: BTreeMap::new(),
             custom_transform_presets: BTreeMap::new(),
+            previous_transform_preset_configs: BTreeMap::new(),
             entity_types,
             policies: BTreeMap::new(),
             policy_versions: BTreeMap::new(),
@@ -13003,6 +12959,11 @@ impl MetadataStore for InMemoryStore {
                     id: preset_id.to_string(),
                 })?;
 
+            let prev_config = (
+                existing.action,
+                existing.key_name.clone(),
+                existing.transform_params.clone(),
+            );
             let next_name = req
                 .name
                 .map(|v| v.trim().to_owned())
@@ -13046,6 +13007,14 @@ impl MetadataStore for InMemoryStore {
                     "custom transform preset `{next_name}` already exists"
                 )));
             }
+            let config_changed = !transform_preset_config_matches(
+                prev_config.0,
+                prev_config.1.as_deref(),
+                prev_config.2.as_ref(),
+                next_action,
+                next_key_name.as_deref(),
+                next_params.as_ref(),
+            );
             let entry = guard
                 .custom_transform_presets
                 .get_mut(&preset_id)
@@ -13061,6 +13030,17 @@ impl MetadataStore for InMemoryStore {
             entry.updated_by = Some(actor.id());
             entry.updated_at = Timestamp::now();
             let updated = entry.clone();
+            if config_changed {
+                let history = guard
+                    .previous_transform_preset_configs
+                    .entry(preset_id)
+                    .or_default();
+                history.push(prev_config);
+                if history.len() > 10 {
+                    let excess = history.len() - 10;
+                    history.drain(0..excess);
+                }
+            }
 
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -13100,6 +13080,7 @@ impl MetadataStore for InMemoryStore {
                     resource: "transform_preset",
                     id: preset_id.to_string(),
                 })?;
+            guard.previous_transform_preset_configs.remove(&preset_id);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -13118,6 +13099,716 @@ impl MetadataStore for InMemoryStore {
             id: preset_id,
             deleted: true,
         })
+    }
+
+    async fn list_transform_preset_usage(&self) -> Result<Vec<TransformPresetUsage>> {
+        let guard = self.read()?;
+        let mut presets = builtin_transform_presets();
+        let mut custom: Vec<TransformPresetRecord> =
+            guard.custom_transform_presets.values().cloned().collect();
+        custom.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        presets.extend(custom);
+
+        let presets_by_id: BTreeMap<Uuid, &TransformPresetRecord> =
+            presets.iter().map(|p| (p.id, p)).collect();
+        let mut occurrences_by_preset: BTreeMap<Uuid, Vec<TransformPresetOccurrence>> =
+            presets.iter().map(|p| (p.id, Vec::new())).collect();
+
+        for policy in guard.policies.values() {
+            if policy.archived_at.is_some() || policy.latest_version == 0 {
+                continue;
+            }
+            let Some(pv) = guard
+                .policy_versions
+                .get(&(policy.id, policy.latest_version))
+            else {
+                continue;
+            };
+            for table in &pv.definition.tables {
+                for col in &table.columns {
+                    let Some(preset_id) = col.preset_id else {
+                        continue;
+                    };
+                    let Some(preset) = presets_by_id.get(&preset_id) else {
+                        continue;
+                    };
+                    let is_baseline = transform_preset_config_matches(
+                        col.action,
+                        col.key_name.as_deref(),
+                        col.transform_params.as_ref(),
+                        preset.action,
+                        preset.key_name.as_deref(),
+                        preset.transform_params.as_ref(),
+                    );
+                    if let Some(list) = occurrences_by_preset.get_mut(&preset_id) {
+                        list.push(TransformPresetOccurrence {
+                            policy_id: policy.id,
+                            policy_name: policy.name.clone(),
+                            policy_version: pv.version,
+                            policy_version_state: pv.state,
+                            schema: table.schema_name.clone(),
+                            table: table.table_name.clone(),
+                            column: col.column.clone(),
+                            is_row_override: false,
+                            row_rule_when: None,
+                            is_override: !is_baseline,
+                            action: col.action,
+                            key_name: col.key_name.clone(),
+                            transform_params: col.transform_params.clone(),
+                        });
+                    }
+                }
+                for row_rule in &table.rows {
+                    for (col_name, override_val) in &row_rule.column_overrides {
+                        let RowColumnOverride::Detailed(spec) = override_val else {
+                            continue;
+                        };
+                        let Some(preset_id) = spec.preset_id else {
+                            continue;
+                        };
+                        let Some(preset) = presets_by_id.get(&preset_id) else {
+                            continue;
+                        };
+                        let is_baseline = transform_preset_config_matches(
+                            spec.action,
+                            spec.key_name.as_deref(),
+                            spec.transform_params.as_ref(),
+                            preset.action,
+                            preset.key_name.as_deref(),
+                            preset.transform_params.as_ref(),
+                        );
+                        if let Some(list) = occurrences_by_preset.get_mut(&preset_id) {
+                            list.push(TransformPresetOccurrence {
+                                policy_id: policy.id,
+                                policy_name: policy.name.clone(),
+                                policy_version: pv.version,
+                                policy_version_state: pv.state,
+                                schema: table.schema_name.clone(),
+                                table: table.table_name.clone(),
+                                column: col_name.clone(),
+                                is_row_override: true,
+                                row_rule_when: row_rule.when.clone(),
+                                is_override: !is_baseline,
+                                action: spec.action,
+                                key_name: spec.key_name.clone(),
+                                transform_params: spec.transform_params.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(presets.len());
+        for preset in presets {
+            let mut occs = occurrences_by_preset.remove(&preset.id).unwrap_or_default();
+            occs.sort_by(|a, b| {
+                a.policy_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.policy_name.to_ascii_lowercase())
+                    .then_with(|| a.schema.cmp(&b.schema))
+                    .then_with(|| a.table.cmp(&b.table))
+                    .then_with(|| a.column.cmp(&b.column))
+                    .then_with(|| a.is_row_override.cmp(&b.is_row_override))
+            });
+            let mut baseline_count = 0usize;
+            let mut override_count = 0usize;
+            let mut policy_ids = BTreeSet::new();
+            for occ in &occs {
+                policy_ids.insert(occ.policy_id);
+                if occ.is_override {
+                    override_count += 1;
+                } else {
+                    baseline_count += 1;
+                }
+            }
+            results.push(TransformPresetUsage {
+                preset_id: preset.id,
+                baseline_count,
+                override_count,
+                affected_policy_count: policy_ids.len(),
+                occurrences: occs,
+            });
+        }
+        Ok(results)
+    }
+
+    async fn propagate_transform_preset(
+        &self,
+        actor: &AuthUser,
+        preset_id: Uuid,
+        req: PropagateTransformPresetRequest,
+    ) -> Result<PropagateTransformPresetResponse> {
+        if req.policy_ids.is_empty() {
+            return Err(ServerError::Validation(
+                "policy_ids must contain at least one policy ID".to_owned(),
+            ));
+        }
+
+        let mut deduped_policy_ids = Vec::with_capacity(req.policy_ids.len());
+        let mut seen_policy_ids = BTreeSet::new();
+        for pid in req.policy_ids {
+            if seen_policy_ids.insert(pid) {
+                deduped_policy_ids.push(pid);
+            }
+        }
+
+        self.audited_write(|guard| {
+            let preset = builtin_transform_presets()
+                .into_iter()
+                .find(|p| p.id == preset_id)
+                .or_else(|| guard.custom_transform_presets.get(&preset_id).cloned())
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "transform_preset",
+                    id: preset_id.to_string(),
+                })?;
+
+            let previous_configs = guard
+                .previous_transform_preset_configs
+                .get(&preset_id)
+                .cloned()
+                .unwrap_or_default();
+
+            let is_baseline_for_propagation = |action: ColumnAction,
+                                               key_name: Option<&str>,
+                                               params: Option<&TransformParams>|
+             -> bool {
+                if transform_preset_config_matches(
+                    action,
+                    key_name,
+                    params,
+                    preset.action,
+                    preset.key_name.as_deref(),
+                    preset.transform_params.as_ref(),
+                ) {
+                    return true;
+                }
+                previous_configs
+                    .iter()
+                    .any(|(prev_action, prev_key, prev_params)| {
+                        transform_preset_config_matches(
+                            action,
+                            key_name,
+                            params,
+                            *prev_action,
+                            prev_key.as_deref(),
+                            prev_params.as_ref(),
+                        )
+                    })
+            };
+
+            let mut drafts_created = 0usize;
+            let mut drafts_updated = 0usize;
+            let mut total_columns_updated = 0usize;
+            let mut policy_results = Vec::with_capacity(deduped_policy_ids.len());
+
+            // Pre-validate all target policies before mutating state so propagation is atomic.
+            struct PlannedPolicyUpdate {
+                policy_id: Uuid,
+                policy_name: String,
+                update_existing_draft: bool,
+                next_version: u32,
+                existing_draft: Option<PolicyVersion>,
+                next_definition: PolicyDefinition,
+                definition_hash: String,
+                updated_columns: usize,
+            }
+
+            let mut planned_updates: Vec<PlannedPolicyUpdate> = Vec::new();
+
+            for &policy_id in &deduped_policy_ids {
+                let policy =
+                    guard
+                        .policies
+                        .get(&policy_id)
+                        .ok_or_else(|| ServerError::NotFound {
+                            resource: "policy",
+                            id: policy_id.to_string(),
+                        })?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
+                if policy.latest_version == 0 {
+                    policy_results.push(PropagatePolicyDraftResult {
+                        policy_id,
+                        policy_name: policy.name.clone(),
+                        outcome: PropagatePolicyDraftOutcome::Skipped,
+                        version: None,
+                        version_id: None,
+                        updated_columns: 0,
+                    });
+                    continue;
+                }
+                let latest_pv = guard
+                    .policy_versions
+                    .get(&(policy_id, policy.latest_version))
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{policy_id}:v{}", policy.latest_version),
+                    })?;
+
+                let mut next_def = latest_pv.definition.clone();
+                let mut updated_columns = 0usize;
+
+                for table in &mut next_def.tables {
+                    for col in &mut table.columns {
+                        if col.preset_id != Some(preset_id) {
+                            continue;
+                        }
+                        let already_matches = transform_preset_config_matches(
+                            col.action,
+                            col.key_name.as_deref(),
+                            col.transform_params.as_ref(),
+                            preset.action,
+                            preset.key_name.as_deref(),
+                            preset.transform_params.as_ref(),
+                        );
+                        if already_matches {
+                            continue;
+                        }
+                        if req.include_overrides
+                            || is_baseline_for_propagation(
+                                col.action,
+                                col.key_name.as_deref(),
+                                col.transform_params.as_ref(),
+                            )
+                        {
+                            col.action = preset.action;
+                            col.key_name.clone_from(&preset.key_name);
+                            col.transform_params.clone_from(&preset.transform_params);
+                            updated_columns += 1;
+                        }
+                    }
+                    for row_rule in &mut table.rows {
+                        for override_val in row_rule.column_overrides.values_mut() {
+                            let RowColumnOverride::Detailed(spec) = override_val else {
+                                continue;
+                            };
+                            if spec.preset_id != Some(preset_id) {
+                                continue;
+                            }
+                            let already_matches = transform_preset_config_matches(
+                                spec.action,
+                                spec.key_name.as_deref(),
+                                spec.transform_params.as_ref(),
+                                preset.action,
+                                preset.key_name.as_deref(),
+                                preset.transform_params.as_ref(),
+                            );
+                            if already_matches {
+                                continue;
+                            }
+                            if req.include_overrides
+                                || is_baseline_for_propagation(
+                                    spec.action,
+                                    spec.key_name.as_deref(),
+                                    spec.transform_params.as_ref(),
+                                )
+                            {
+                                spec.action = preset.action;
+                                spec.key_name.clone_from(&preset.key_name);
+                                spec.transform_params.clone_from(&preset.transform_params);
+                                updated_columns += 1;
+                            }
+                        }
+                    }
+                }
+
+                if updated_columns == 0 {
+                    policy_results.push(PropagatePolicyDraftResult {
+                        policy_id,
+                        policy_name: policy.name.clone(),
+                        outcome: PropagatePolicyDraftOutcome::Skipped,
+                        version: None,
+                        version_id: None,
+                        updated_columns: 0,
+                    });
+                    continue;
+                }
+
+                match policy.environment {
+                    PolicyEnvironment::ProdAnalytics => {
+                        validate_policy_definition(policy.environment, &next_def)?;
+                    }
+                    PolicyEnvironment::LowerEnv => {
+                        let connection_id = policy.connection_id;
+                        validate_policy_definition_with_lookup(
+                            policy.environment,
+                            &next_def,
+                            |schema, table, column| {
+                                guard.latest_classification_for_column_name(
+                                    connection_id,
+                                    schema,
+                                    table,
+                                    column,
+                                )
+                            },
+                        )?;
+                    }
+                }
+
+                let definition_hash = hash_policy_definition(&next_def)?;
+                let update_existing_draft = latest_pv.state == PolicyVersionState::Draft;
+                let next_version = if update_existing_draft {
+                    latest_pv.version
+                } else {
+                    policy.latest_version.checked_add(1).ok_or_else(|| {
+                        ServerError::Internal("policy version overflow".to_owned())
+                    })?
+                };
+
+                planned_updates.push(PlannedPolicyUpdate {
+                    policy_id,
+                    policy_name: policy.name.clone(),
+                    update_existing_draft,
+                    next_version,
+                    existing_draft: update_existing_draft.then(|| latest_pv.clone()),
+                    next_definition: next_def,
+                    definition_hash,
+                    updated_columns,
+                });
+            }
+
+            // Apply all validated draft creations/updates.
+            for plan in planned_updates {
+                let (outcome, pv_id) = if plan.update_existing_draft {
+                    let mut draft = plan.existing_draft.ok_or_else(|| {
+                        ServerError::Internal("missing existing draft version".to_owned())
+                    })?;
+                    draft.definition = plan.next_definition;
+                    draft.definition_hash = plan.definition_hash;
+                    draft.author_id = actor.id();
+                    draft.author_display_name = None;
+                    draft.author_username = None;
+                    let id = draft.id;
+                    guard.insert_policy_version(draft);
+                    drafts_updated += 1;
+                    (PropagatePolicyDraftOutcome::UpdatedDraft, id)
+                } else {
+                    let pv = PolicyVersion {
+                        id: Uuid::new_v4(),
+                        policy_id: plan.policy_id,
+                        version: plan.next_version,
+                        state: PolicyVersionState::Draft,
+                        author_id: actor.id(),
+                        author_display_name: None,
+                        author_username: None,
+                        definition: plan.next_definition,
+                        definition_hash: plan.definition_hash,
+                        created_at: Timestamp::now(),
+                        submitted_at: None,
+                        finalized_at: None,
+                    };
+                    let id = pv.id;
+                    guard.insert_policy_version(pv);
+                    if let Some(policy) = guard.policies.get_mut(&plan.policy_id) {
+                        policy.latest_version = plan.next_version;
+                        policy.latest_version_state = Some(PolicyVersionState::Draft);
+                    }
+                    drafts_created += 1;
+                    (PropagatePolicyDraftOutcome::CreatedDraft, id)
+                };
+
+                total_columns_updated += plan.updated_columns;
+                policy_results.push(PropagatePolicyDraftResult {
+                    policy_id: plan.policy_id,
+                    policy_name: plan.policy_name,
+                    outcome,
+                    version: Some(plan.next_version),
+                    version_id: Some(pv_id),
+                    updated_columns: plan.updated_columns,
+                });
+            }
+
+            let response = PropagateTransformPresetResponse {
+                preset_id,
+                preset_name: preset.name.clone(),
+                include_overrides: req.include_overrides,
+                drafts_created,
+                drafts_updated,
+                total_columns_updated,
+                policies: policy_results,
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "transform_preset.propagate".to_owned(),
+                resource_kind: "transform_preset".to_owned(),
+                resource_id: preset_id.to_string(),
+                metadata: json!({
+                    "preset_name": response.preset_name,
+                    "include_overrides": response.include_overrides,
+                    "drafts_created": response.drafts_created,
+                    "drafts_updated": response.drafts_updated,
+                    "total_columns_updated": response.total_columns_updated,
+                    "policy_count": response.policies.len(),
+                }),
+            };
+
+            Ok((response, audit_event))
+        })
+        .await
+    }
+
+    async fn export_transform_presets(
+        &self,
+        ids: Option<Vec<Uuid>>,
+    ) -> Result<TransformPresetExportBundle> {
+        let guard = self.read()?;
+        let filter_set: Option<BTreeSet<Uuid>> = ids.map(|list| list.into_iter().collect());
+        let mut custom: Vec<&TransformPresetRecord> = guard
+            .custom_transform_presets
+            .values()
+            .filter(|preset| {
+                filter_set
+                    .as_ref()
+                    .is_none_or(|allowed| allowed.contains(&preset.id))
+            })
+            .collect();
+        custom.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let presets = custom
+            .into_iter()
+            .map(|preset| ExportedTransformPreset {
+                name: preset.name.clone(),
+                description: preset.description.clone(),
+                action: preset.action,
+                key_name: preset.key_name.clone(),
+                transform_params: preset.transform_params.clone(),
+            })
+            .collect();
+        Ok(TransformPresetExportBundle {
+            schema_version: 1,
+            exported_at: Timestamp::now(),
+            presets,
+        })
+    }
+
+    async fn import_transform_presets(
+        &self,
+        actor: &AuthUser,
+        req: ImportTransformPresetsRequest,
+    ) -> Result<ImportTransformPresetsResponse> {
+        if req.schema_version != 1 {
+            return Err(ServerError::Validation(format!(
+                "unsupported transform preset export schema_version `{}` (expected 1)",
+                req.schema_version
+            )));
+        }
+        if req.presets.is_empty() {
+            return Err(ServerError::Validation(
+                "import payload must contain at least one transform preset".to_owned(),
+            ));
+        }
+        if req.presets.len() > MAX_CUSTOM_TRANSFORM_PRESETS {
+            return Err(ServerError::Validation(format!(
+                "import payload exceeds maximum of {MAX_CUSTOM_TRANSFORM_PRESETS} presets"
+            )));
+        }
+
+        self.audited_write(|guard| {
+            let mut imported = Vec::new();
+            let mut results = Vec::with_capacity(req.presets.len());
+            let mut created_count = 0usize;
+            let mut renamed_count = 0usize;
+            let mut skipped_count = 0usize;
+            let mut error_count = 0usize;
+
+            let name_exists =
+                |candidate: &str, custom_map: &BTreeMap<Uuid, TransformPresetRecord>| -> bool {
+                    is_builtin_transform_preset_name(candidate)
+                        || custom_map
+                            .values()
+                            .any(|existing| existing.name.eq_ignore_ascii_case(candidate))
+                };
+
+            let resolve_unique_name =
+                |base: &str, custom_map: &BTreeMap<Uuid, TransformPresetRecord>| -> Option<String> {
+                    for suffix_idx in 1..=999usize {
+                        let suffix = if suffix_idx == 1 {
+                            " (imported)".to_owned()
+                        } else {
+                            format!(" (imported {suffix_idx})")
+                        };
+                        let max_base_len = MAX_TRANSFORM_PRESET_NAME_LEN.saturating_sub(suffix.len());
+                        let mut truncated = base;
+                        while truncated.len() > max_base_len {
+                            let mut next_end = truncated.len().saturating_sub(1);
+                            while next_end > 0 && !truncated.is_char_boundary(next_end) {
+                                next_end -= 1;
+                            }
+                            truncated = &truncated[..next_end];
+                        }
+                        let candidate = format!("{}{suffix}", truncated.trim_end());
+                        if !candidate.is_empty() && !name_exists(&candidate, custom_map) {
+                            return Some(candidate);
+                        }
+                    }
+                    None
+                };
+
+            for (index, item) in req.presets.into_iter().enumerate() {
+                let original_name = item.name.trim().to_owned();
+                let description = item.description.trim().to_owned();
+                let key_name = item
+                    .key_name
+                    .map(|k| k.trim().to_owned())
+                    .filter(|k| !k.is_empty());
+                let transform_params = item.transform_params.filter(|p| !p.is_empty());
+
+                let collides = !original_name.is_empty()
+                    && name_exists(&original_name, &guard.custom_transform_presets);
+
+                let (final_name, was_renamed) = if collides {
+                    match req.on_conflict {
+                        PresetImportConflictMode::Skip => {
+                            skipped_count += 1;
+                            results.push(ImportTransformPresetItemResult {
+                                index,
+                                original_name,
+                                final_name: None,
+                                status: ImportTransformPresetStatus::Skipped,
+                                preset_id: None,
+                                error: None,
+                            });
+                            continue;
+                        }
+                        PresetImportConflictMode::Rename => {
+                            let Some(unique) =
+                                resolve_unique_name(&original_name, &guard.custom_transform_presets)
+                            else {
+                                error_count += 1;
+                                results.push(ImportTransformPresetItemResult {
+                                    index,
+                                    original_name,
+                                    final_name: None,
+                                    status: ImportTransformPresetStatus::Error,
+                                    preset_id: None,
+                                    error: Some(
+                                        "could not allocate a unique renamed preset name"
+                                            .to_owned(),
+                                    ),
+                                });
+                                continue;
+                            };
+                            (unique, true)
+                        }
+                    }
+                } else {
+                    (original_name.clone(), false)
+                };
+
+                if let Err(err) = validate_custom_transform_preset(
+                    &final_name,
+                    &description,
+                    item.action,
+                    key_name.as_deref(),
+                    transform_params.as_ref(),
+                ) {
+                    error_count += 1;
+                    results.push(ImportTransformPresetItemResult {
+                        index,
+                        original_name,
+                        final_name: None,
+                        status: ImportTransformPresetStatus::Error,
+                        preset_id: None,
+                        error: Some(err.to_string()),
+                    });
+                    continue;
+                }
+
+                if guard.custom_transform_presets.len() >= MAX_CUSTOM_TRANSFORM_PRESETS {
+                    error_count += 1;
+                    results.push(ImportTransformPresetItemResult {
+                        index,
+                        original_name,
+                        final_name: None,
+                        status: ImportTransformPresetStatus::Error,
+                        preset_id: None,
+                        error: Some(format!(
+                            "maximum of {MAX_CUSTOM_TRANSFORM_PRESETS} custom transform presets reached"
+                        )),
+                    });
+                    continue;
+                }
+
+                let now = Timestamp::now();
+                let id = Uuid::new_v4();
+                let record = TransformPresetRecord {
+                    id,
+                    name: final_name.clone(),
+                    description,
+                    action: item.action,
+                    key_name,
+                    transform_params,
+                    built_in: false,
+                    created_by: Some(actor.id()),
+                    updated_by: Some(actor.id()),
+                    created_at: now,
+                    updated_at: now,
+                };
+                guard.custom_transform_presets.insert(id, record.clone());
+                imported.push(record);
+                if was_renamed {
+                    renamed_count += 1;
+                } else {
+                    created_count += 1;
+                }
+                results.push(ImportTransformPresetItemResult {
+                    index,
+                    original_name,
+                    final_name: Some(final_name),
+                    status: if was_renamed {
+                        ImportTransformPresetStatus::Renamed
+                    } else {
+                        ImportTransformPresetStatus::Created
+                    },
+                    preset_id: Some(id),
+                    error: None,
+                });
+            }
+
+            let response = ImportTransformPresetsResponse {
+                imported,
+                results,
+                created_count,
+                renamed_count,
+                skipped_count,
+                error_count,
+            };
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "transform_preset.import".to_owned(),
+                resource_kind: "transform_preset".to_owned(),
+                resource_id: "batch".to_owned(),
+                metadata: json!({
+                    "on_conflict": match req.on_conflict {
+                        PresetImportConflictMode::Skip => "skip",
+                        PresetImportConflictMode::Rename => "rename",
+                    },
+                    "created_count": response.created_count,
+                    "renamed_count": response.renamed_count,
+                    "skipped_count": response.skipped_count,
+                    "error_count": response.error_count,
+                }),
+            };
+            Ok((response, audit_event))
+        })
+        .await
     }
 
     async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>> {

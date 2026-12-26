@@ -4205,6 +4205,9 @@ function PolicyVersionEditor({
               onConfigureColumn={handleConfigureColumn}
               onConfigureRowOverride={handleConfigureRowOverride}
               onOpenKeys={onOpenKeys}
+              onManagePresets={
+                onNavigate ? () => void onNavigate({ screen: 'presets', params: {} }) : undefined
+              }
               onDeleteRowRule={(nextRule, ruleLabel, deletedRowIndex) =>
                 deleteRowRule(activeKey, nextRule, ruleLabel, deletedRowIndex)
               }
@@ -4266,6 +4269,9 @@ function PolicyVersionEditor({
             );
           }}
           onClose={handleCloseParams}
+          onManagePresets={
+            onNavigate ? () => void onNavigate({ screen: 'presets', params: {} }) : undefined
+          }
           returnFocusRef={paramTriggerRef}
         />
       )}
@@ -4329,6 +4335,9 @@ function PolicyVersionEditor({
               },
             }}
             onClose={handleCloseOverride}
+            onManagePresets={
+              onNavigate ? () => void onNavigate({ screen: 'presets', params: {} }) : undefined
+            }
             returnFocusRef={overrideTriggerRef}
           />
         )}
@@ -4407,6 +4416,7 @@ interface TableRuleEditorProps {
     trigger?: HTMLButtonElement | null,
   ) => void;
   onOpenKeys?: (secretId?: string) => void;
+  onManagePresets?: () => void;
   onDeleteRowRule?: (next: PolicyTableRule, ruleLabel: string, deletedRowIndex: number) => void;
   onChange: (next: PolicyTableRule) => void;
 }
@@ -4599,6 +4609,7 @@ function TableRuleEditor({
   onConfigureColumn,
   onConfigureRowOverride,
   onOpenKeys,
+  onManagePresets,
   onDeleteRowRule,
   onChange,
 }: TableRuleEditorProps) {
@@ -5093,6 +5104,7 @@ function TableRuleEditor({
             canAuthor={canAuthor}
             canPreview={canPreview}
             onUpdateColumn={handleUpdatePreviewColumn}
+            onManagePresets={onManagePresets}
           />
         ) : (
           <div className="space-y-4">

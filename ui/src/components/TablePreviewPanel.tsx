@@ -47,6 +47,7 @@ export interface TablePreviewPanelProps {
   onUpdateColumn: (columnName: string, patch: Partial<PolicyColumnRule>) => void;
   /** Optional full catalog column list for this table (including hidden/unselected columns). */
   catalogColumns?: readonly TableColumnOption[];
+  onManagePresets?: () => void;
 }
 
 interface UnmaskReasonFormProps {
@@ -127,6 +128,7 @@ export function TablePreviewPanel({
   canPreview,
   onUpdateColumn,
   catalogColumns,
+  onManagePresets,
 }: TablePreviewPanelProps) {
   const { hasPermission } = useSession();
   const canUnmask = hasPermission('samples:unmask');
@@ -760,6 +762,7 @@ export function TablePreviewPanel({
           canPreview={canPreview}
           onUpdateColumn={handleUpdateActiveColumn}
           onClose={handleCloseDrawer}
+          onManagePresets={onManagePresets}
           returnFocusRef={drawerReturnFocusRef}
           catalogColumns={catalogColumns}
         />

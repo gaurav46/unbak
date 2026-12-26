@@ -50,25 +50,22 @@ use crate::models::{
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
     FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
     FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
-    ImportPipelineRequest, InvitationDeliveryStatus, LeaseDiscoveryJobRequest,
-    LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob,
-    LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse, LogoutOtherSessionsResponse,
-    LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery, Permission,
-    PermissionOverride, Pipeline, PipelineExport, PipelineHealthStatus, PipelineScheduleStatus,
+    ImportPipelineRequest, ImportTransformPresetsRequest, ImportTransformPresetsResponse, InvitationDeliveryStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel, NotificationChannelKind, NotificationDelivery, Permission, PermissionOverride, Pipeline, PipelineExport, PipelineHealthStatus, PipelineScheduleStatus,
     PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse,
     Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
     PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
     PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
-    ProbeStepResult, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse,
-    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    TransformParams, TransformPresetRecord, UnmaskSampleRequest, UnmaskSampleResponse,
+    ProbeStepResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
+    PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
+    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
+    Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, TransformParams, TransformPresetExportBundle,
+    TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
     UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
@@ -2781,6 +2778,30 @@ pub trait MetadataStore: Send + Sync {
         actor: &AuthUser,
         preset_id: Uuid,
     ) -> Result<DeleteTransformPresetResponse>;
+
+    /// Compute baseline and override occurrence counts across active policies' latest versions.
+    async fn list_transform_preset_usage(&self) -> Result<Vec<TransformPresetUsage>>;
+
+    /// Propagate a transform preset's configuration into draft versions for selected policies.
+    async fn propagate_transform_preset(
+        &self,
+        actor: &AuthUser,
+        preset_id: Uuid,
+        req: PropagateTransformPresetRequest,
+    ) -> Result<PropagateTransformPresetResponse>;
+
+    /// Export custom workspace transform presets as a portable JSON bundle (no raw key material).
+    async fn export_transform_presets(
+        &self,
+        ids: Option<Vec<Uuid>>,
+    ) -> Result<TransformPresetExportBundle>;
+
+    /// Validate and import custom transform presets from a JSON bundle with conflict handling.
+    async fn import_transform_presets(
+        &self,
+        actor: &AuthUser,
+        req: ImportTransformPresetsRequest,
+    ) -> Result<ImportTransformPresetsResponse>;
 
     /// List governance policies (active only by default; include archived when `include_archived` is `true`).
     async fn list_policies(&self, include_archived: bool) -> Result<Vec<Policy>>;
@@ -6563,7 +6584,7 @@ pub const BUILTIN_PRESET_FAKE_EMAIL_ID: Uuid = Uuid::from_u128(0x307);
 pub const MAX_CUSTOM_TRANSFORM_PRESETS: usize = 128;
 
 /// Maximum allowed byte length for a transform preset name.
-const MAX_TRANSFORM_PRESET_NAME_LEN: usize = 128;
+pub const MAX_TRANSFORM_PRESET_NAME_LEN: usize = 128;
 
 /// Maximum allowed byte length for a transform preset description.
 const MAX_TRANSFORM_PRESET_DESCRIPTION_LEN: usize = 512;
@@ -6756,6 +6777,24 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
             updated_at: epoch,
         },
     ]
+}
+
+/// Compare two transform preset configurations for baseline equality, normalizing empty
+/// `key_name` strings and empty [`TransformParams`] structs to `None`.
+#[must_use]
+pub fn transform_preset_config_matches(
+    lhs_action: ColumnAction,
+    lhs_key_name: Option<&str>,
+    lhs_params: Option<&TransformParams>,
+    rhs_action: ColumnAction,
+    rhs_key_name: Option<&str>,
+    rhs_params: Option<&TransformParams>,
+) -> bool {
+    let lhs_key = lhs_key_name.map(str::trim).filter(|s| !s.is_empty());
+    let rhs_key = rhs_key_name.map(str::trim).filter(|s| !s.is_empty());
+    let lhs_p = lhs_params.filter(|params| !params.is_empty());
+    let rhs_p = rhs_params.filter(|params| !params.is_empty());
+    lhs_action == rhs_action && lhs_key == rhs_key && lhs_p == rhs_p
 }
 
 /// Validate a custom workspace transform preset before persisting.

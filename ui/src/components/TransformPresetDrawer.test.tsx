@@ -5040,5 +5040,45 @@ describe('TransformPresetDrawer', () => {
     expect(within(dialog).queryByLabelText(/^consistent with$/i)).not.toBeInTheDocument();
     expect(updates.at(-1)?.transform_params?.consistent).toBe(false);
     expect(updates.at(-1)?.transform_params?.consistent_with).toBeUndefined();
+
+  it('renders Manage all presets link pointing to /presets and invokes onManagePresets', async () => {
+    const user = userEvent.setup();
+    const onManagePresets = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const rule: PolicyColumnRule = {
+      column: 'mrn',
+      action: 'tokenize',
+      classification: 'phi.direct',
+      key_name: 'patient-token-key',
+    };
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={{ ...SAMPLE_TABLE_RULE, columns: [rule] }}
+              columnRule={rule}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+              onManagePresets={onManagePresets}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const manageLink = within(dialog).getByRole('link', { name: /manage all presets/i });
+    expect(manageLink).toHaveAttribute('href', '/presets');
+    await user.click(manageLink);
+    expect(onManagePresets).toHaveBeenCalledTimes(1);
   });
 });

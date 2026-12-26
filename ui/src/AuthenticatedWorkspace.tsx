@@ -62,6 +62,11 @@ const PolicyEditorScreen = lazyWithRetry(
   () => import('./screens/PolicyEditorScreen').then((m) => ({ default: m.PolicyEditorScreen })),
   { id: 'policies' },
 );
+const TransformPresetsScreen = lazyWithRetry(
+  () =>
+    import('./screens/TransformPresetsScreen').then((m) => ({ default: m.TransformPresetsScreen })),
+  { id: 'presets' },
+);
 const SecurityAuditScreen = lazyWithRetry(
   () => import('./screens/SecurityAuditScreen').then((m) => ({ default: m.SecurityAuditScreen })),
   { id: 'security' },
@@ -87,6 +92,7 @@ const SCREEN_LOADERS: Record<ScreenId, ResettableLazyHandle> = {
   keys: KeysSecretsScreen,
   pipelines: PipelinesRunsScreen,
   policies: PolicyEditorScreen,
+  presets: TransformPresetsScreen,
   security: SecurityAuditScreen,
   users: UserManagementScreen,
 };
@@ -531,6 +537,19 @@ function AuthenticatedWorkspaceContent({
     [commitRoute],
   );
 
+  const handleSelectPreset = useCallback(
+    (presetId: string | null) => {
+      commitRoute(
+        {
+          screen: 'presets',
+          params: presetId ? { presetId } : {},
+        },
+        { replace: true },
+      );
+    },
+    [commitRoute],
+  );
+
   const handleSelectRun = useCallback(
     (runId: string | null) => {
       const current = routeRef.current;
@@ -704,6 +723,15 @@ function AuthenticatedWorkspaceContent({
                   params: secretId ? { secretId } : {},
                 })
               }
+              onSelectScreen={handleSelectScreen}
+              onNavigate={navigate}
+            />
+          )}
+          {activeScreen === 'presets' && (
+            <TransformPresetsScreen
+              selectedPresetId={route.params.presetId ?? null}
+              onSelectPreset={handleSelectPreset}
+              onOpenPolicyTable={handleOpenPolicyFromDrift}
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
             />

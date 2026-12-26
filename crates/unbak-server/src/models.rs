@@ -2996,6 +2996,224 @@ pub struct DeleteTransformPresetResponse {
     pub deleted: bool,
 }
 
+/// Single reference to a transform preset found in a policy's latest version.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransformPresetOccurrence {
+    /// Owning policy ID.
+    pub policy_id: Uuid,
+    /// Owning policy display name.
+    pub policy_name: String,
+    /// Latest policy version number scanned.
+    pub policy_version: u32,
+    /// Lifecycle state of the latest policy version.
+    pub policy_version_state: PolicyVersionState,
+    /// Source table schema name.
+    pub schema: String,
+    /// Source table name.
+    pub table: String,
+    /// Source column name.
+    pub column: String,
+    /// `true` when the reference comes from a conditional [`RowColumnOverrideSpec`] rather than a
+    /// top-level [`PolicyColumnRule`].
+    pub is_row_override: bool,
+    /// Optional row-rule predicate expression when `is_row_override` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_rule_when: Option<String>,
+    /// `true` when the column's `action`, `key_name`, or `transform_params` diverged from the
+    /// preset baseline.
+    pub is_override: bool,
+    /// Effective column action currently configured on the rule.
+    pub action: ColumnAction,
+    /// Effective logical key reference name currently configured on the rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Effective transform parameters currently configured on the rule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+}
+
+/// Usage audit summary for a single transform preset across all active policies' latest versions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransformPresetUsage {
+    /// Transform preset identifier.
+    pub preset_id: Uuid,
+    /// Number of column / row-override occurrences matching the preset baseline configuration.
+    pub baseline_count: usize,
+    /// Number of column / row-override occurrences whose configuration drifted from the preset.
+    pub override_count: usize,
+    /// Number of distinct active policies referencing this preset in their latest version.
+    pub affected_policy_count: usize,
+    /// Detailed list of occurrences ordered by policy name, schema, table, and column.
+    pub occurrences: Vec<TransformPresetOccurrence>,
+}
+
+/// Request body for `POST /api/transform-presets/{id}/propagate`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PropagateTransformPresetRequest {
+    /// Selected policy IDs whose latest versions should receive the preset update.
+    pub policy_ids: Vec<Uuid>,
+    /// When `true`, also overwrite columns that drifted from the preset baseline. When `false`,
+    /// only baseline occurrences are updated.
+    #[serde(default)]
+    pub include_overrides: bool,
+}
+
+/// Outcome of propagating a preset update to a single policy.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PropagatePolicyDraftOutcome {
+    /// A new draft policy version was created from the latest non-draft version.
+    CreatedDraft,
+    /// An existing open draft policy version was updated in place.
+    UpdatedDraft,
+    /// No matching columns changed in this policy, so no draft was created or modified.
+    Skipped,
+}
+
+/// Per-policy summary entry returned by `POST /api/transform-presets/{id}/propagate`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PropagatePolicyDraftResult {
+    /// Target policy ID.
+    pub policy_id: Uuid,
+    /// Target policy display name.
+    pub policy_name: String,
+    /// Whether a draft was created, updated, or skipped.
+    pub outcome: PropagatePolicyDraftOutcome,
+    /// Resulting draft version number (`None` when skipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// Resulting draft policy version ID (`None` when skipped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_id: Option<Uuid>,
+    /// Number of column / row-override entries updated in this policy.
+    pub updated_columns: usize,
+}
+
+/// Response returned by `POST /api/transform-presets/{id}/propagate`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PropagateTransformPresetResponse {
+    /// Propagated preset identifier.
+    pub preset_id: Uuid,
+    /// Propagated preset name.
+    pub preset_name: String,
+    /// Whether overridden columns were included in this propagation.
+    pub include_overrides: bool,
+    /// Count of policies where a brand-new draft version was created.
+    pub drafts_created: usize,
+    /// Count of policies where an existing open draft version was updated.
+    pub drafts_updated: usize,
+    /// Total number of column / row-override rules updated across all selected policies.
+    pub total_columns_updated: usize,
+    /// Per-policy propagation outcomes.
+    pub policies: Vec<PropagatePolicyDraftResult>,
+}
+
+/// Portable JSON representation of a custom transform preset (never contains raw key material).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ExportedTransformPreset {
+    /// Preset display name.
+    pub name: String,
+    /// Human-readable description of when to use this preset.
+    #[serde(default)]
+    pub description: String,
+    /// Column transformation action configured by this preset.
+    pub action: ColumnAction,
+    /// Optional logical key reference name (never raw key bytes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters matching `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<TransformParams>,
+}
+
+/// JSON export bundle returned by `GET /api/transform-presets/export`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TransformPresetExportBundle {
+    /// Export format schema version (currently `1`).
+    pub schema_version: u32,
+    /// Timestamp when the export bundle was generated.
+    pub exported_at: Timestamp,
+    /// Exported custom transform presets.
+    pub presets: Vec<ExportedTransformPreset>,
+}
+
+/// Conflict resolution strategy for `POST /api/transform-presets/import`.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PresetImportConflictMode {
+    /// Skip incoming presets whose name collides with an existing preset.
+    #[default]
+    Skip,
+    /// Import colliding presets under a unique suffixed name (e.g. `Name (imported)`).
+    Rename,
+}
+
+/// Request body for `POST /api/transform-presets/import`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ImportTransformPresetsRequest {
+    /// Export format schema version (must be `1`).
+    pub schema_version: u32,
+    /// Conflict resolution strategy when an incoming preset name already exists.
+    #[serde(default)]
+    pub on_conflict: PresetImportConflictMode,
+    /// Custom presets to validate and import.
+    pub presets: Vec<ExportedTransformPreset>,
+}
+
+/// Per-item import outcome status.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportTransformPresetStatus {
+    /// Preset was created with its original name.
+    Created,
+    /// Preset collided with an existing name and was created under a unique renamed title.
+    Renamed,
+    /// Preset collided with an existing name and was skipped.
+    Skipped,
+    /// Preset failed validation or workspace capacity checks.
+    Error,
+}
+
+/// Per-preset outcome entry returned by `POST /api/transform-presets/import`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportTransformPresetItemResult {
+    /// Zero-based index of the preset in the request `presets` array.
+    pub index: usize,
+    /// Original preset name supplied in the import payload.
+    pub original_name: String,
+    /// Final persisted preset name (`None` when skipped or errored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_name: Option<String>,
+    /// Outcome status for this item.
+    pub status: ImportTransformPresetStatus,
+    /// Created preset ID (`None` when skipped or errored).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset_id: Option<Uuid>,
+    /// Validation or capacity error message when `status` is `error`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Response returned by `POST /api/transform-presets/import`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportTransformPresetsResponse {
+    /// Newly created custom transform preset records.
+    pub imported: Vec<TransformPresetRecord>,
+    /// Per-preset import outcomes including validation errors and conflict resolutions.
+    pub results: Vec<ImportTransformPresetItemResult>,
+    /// Count of presets created with their original name.
+    pub created_count: usize,
+    /// Count of presets created under a renamed title.
+    pub renamed_count: usize,
+    /// Count of colliding presets skipped.
+    pub skipped_count: usize,
+    /// Count of presets that failed validation or capacity checks.
+    pub error_count: usize,
+}
+
 /// Per-column policy rule entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyColumnRule {

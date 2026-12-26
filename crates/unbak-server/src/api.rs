@@ -53,30 +53,7 @@ use crate::models::{
     DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
     DiscoveryJob, DocEntry, DryRunResponse, FailDiscoveryJobRequest, FailPartitionRequest,
     FailProbeJobRequest, GovernanceReadiness, HealthResponse, HeartbeatDiscoveryJobRequest,
-    HeartbeatRequest, ImportPipelineRequest, InvitationDeliveryStatus, KeyMetadataResponse,
-    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
-    LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
-    LeasedWork, LineageEdge, ListUserInvitationsResponse, LoginRequest, LoginResponse,
-    LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel, NotificationDelivery,
-    PIPELINE_EXPORT_VERSION, PartitionStatus, PasswordResetStatusResponse, Permission,
-    PermissionInfo, Pipeline, PipelineExport, PipelineFailureAlert, PipelineHealthStatus,
-    PipelineImportMode, PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag,
-    PipelineTimelineCategory, PipelineTimelineResponse, Policy, PolicyDecisionResponse,
-    PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
-    PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest,
-    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    RequestPasswordResetRequest, RequestPasswordResetResponse, ResetPasswordRequest,
-    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
-    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse,
-    RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
-    SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse,
-    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SystemStatusResponse, TestConnectionRequest, TestNotificationChannelDraftRequest,
-    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
-    TestWorkspaceSmtpSettingsResponse, TransformPresetRecord, UnmaskSampleRequest,
+    HeartbeatRequest, ImportPipelineRequest, ImportTransformPresetsRequest, ImportTransformPresetsResponse, InvitationDeliveryStatus, KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest, LeasedWork, LineageEdge, ListUserInvitationsResponse, LoginRequest, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel, NotificationDelivery, PIPELINE_EXPORT_VERSION, PartitionStatus, PasswordResetStatusResponse, Permission, PermissionInfo, Pipeline, PipelineExport, PipelineFailureAlert, PipelineHealthStatus, PipelineImportMode, PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyExport, PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse, PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome, PropagateTransformPresetRequest, PropagateTransformPresetResponse, PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest, RequestPasswordResetRequest, RequestPasswordResetResponse, ResetPasswordRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest, TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse, TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
     UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
@@ -127,6 +104,12 @@ pub const SUBSET_ESTIMATE_MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Maximum JSON request body size accepted by `POST /api/pipelines/import` (1 MiB).
 pub const PIPELINE_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum JSON request body size accepted by `POST /api/transform-presets/import` (1 MiB).
+pub const TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum JSON nesting depth accepted by `POST /api/transform-presets/import`.
+const MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH: usize = 32;
 
 /// Maximum request body size accepted by `POST /api/crypto/pqc-challenge` (1 KiB).
 ///
@@ -577,6 +560,22 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let transform_preset_import_route = Router::new()
+        .route(
+            "/api/transform-presets/import",
+            post(import_transform_presets),
+        )
+        .layer(DefaultBodyLimit::max(
+            TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES,
+        ))
+        .layer(RequestBodyLimitLayer::new(
+            TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES,
+        ))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let pqc_challenge_route = Router::new()
         .route("/api/crypto/pqc-challenge", post(issue_pqc_challenge))
         .layer(DefaultBodyLimit::max(PQC_CHALLENGE_MAX_BODY_BYTES))
@@ -700,8 +699,20 @@ pub fn build_router(mut state: AppState) -> Router {
             get(list_transform_presets).post(create_transform_preset),
         )
         .route(
+            "/api/transform-presets/usage",
+            get(list_transform_preset_usage),
+        )
+        .route(
+            "/api/transform-presets/export",
+            get(export_transform_presets),
+        )
+        .route(
             "/api/transform-presets/{id}",
             patch(update_transform_preset).delete(delete_transform_preset),
+        )
+        .route(
+            "/api/transform-presets/{id}/propagate",
+            post(propagate_transform_preset),
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
@@ -871,6 +882,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(privacy_summary_route)
         .merge(subset_estimate_route)
         .merge(pipeline_import_route)
+        .merge(transform_preset_import_route)
         .merge(pqc_challenge_route)
         .merge(http_routes)
         .merge(ws_routes)
@@ -3194,6 +3206,166 @@ async fn delete_transform_preset(
         EventSeverity::Warning,
     );
     Ok(Json(deleted))
+}
+
+async fn list_transform_preset_usage(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<TransformPresetUsage>>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.list_transform_preset_usage().await?))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ExportTransformPresetsQuery {
+    ids: Option<String>,
+}
+
+async fn export_transform_presets(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ExportTransformPresetsQuery>,
+) -> Result<Json<TransformPresetExportBundle>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let parsed_ids = match query.ids {
+        Some(raw) if !raw.trim().is_empty() => {
+            let mut ids = Vec::new();
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let id = Uuid::parse_str(trimmed).map_err(|_| {
+                    ServerError::Validation(format!(
+                        "invalid preset UUID `{trimmed}` in `ids` query parameter"
+                    ))
+                })?;
+                ids.push(id);
+            }
+            if ids.is_empty() { None } else { Some(ids) }
+        }
+        _ => None,
+    };
+    Ok(Json(
+        state.store.export_transform_presets(parsed_ids).await?,
+    ))
+}
+
+fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' | b'[' => {
+                depth = depth.saturating_add(1);
+                if depth > max_depth {
+                    return Err(ServerError::Validation(format!(
+                        "import JSON nesting exceeds maximum depth of {max_depth}"
+                    )));
+                }
+            }
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+async fn import_transform_presets(
+    user: AuthUser,
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Result<Json<ImportTransformPresetsResponse>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    validate_json_nesting_depth(&body, MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH)?;
+    let req: ImportTransformPresetsRequest = serde_json::from_slice(&body)
+        .map_err(|err| ServerError::Validation(format!("invalid import JSON payload: {err}")))?;
+    let response = state.store.import_transform_presets(&user, req).await?;
+    let total_imported = response.created_count + response.renamed_count;
+    if total_imported > 0 {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::TransformPresetCreated,
+            "transform_preset",
+            "batch".to_owned(),
+            None,
+            format!(
+                "{} imported {total_imported} transform preset(s)",
+                user.profile.username
+            ),
+            None,
+            EventSeverity::Info,
+        );
+    }
+    Ok(Json(response))
+}
+
+async fn propagate_transform_preset(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(preset_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<PropagateTransformPresetRequest>,
+) -> Result<Json<PropagateTransformPresetResponse>> {
+    user.require_permission(Permission::PoliciesAuthor)?;
+    let response = state
+        .store
+        .propagate_transform_preset(&user, preset_id, req)
+        .await?;
+    if response.drafts_created > 0 || response.drafts_updated > 0 {
+        emit_event(
+            &state,
+            &user,
+            RealtimeEventKind::TransformPresetUpdated,
+            "transform_preset",
+            response.preset_id.to_string(),
+            None,
+            format!(
+                "{} propagated transform preset `{}` to {} policy draft(s)",
+                user.profile.username,
+                response.preset_name,
+                response.drafts_created + response.drafts_updated
+            ),
+            None,
+            EventSeverity::Info,
+        );
+        for item in &response.policies {
+            if matches!(
+                item.outcome,
+                PropagatePolicyDraftOutcome::CreatedDraft
+                    | PropagatePolicyDraftOutcome::UpdatedDraft
+            ) && let (Some(version), Some(version_id)) = (item.version, item.version_id)
+            {
+                emit_event(
+                    &state,
+                    &user,
+                    RealtimeEventKind::PolicyVersionCreated,
+                    "policy_version",
+                    version_id.to_string(),
+                    Some(item.policy_id.to_string()),
+                    format!(
+                        "{} propagated preset `{}` into policy `{}` v{version} draft",
+                        user.profile.username, response.preset_name, item.policy_name
+                    ),
+                    None,
+                    EventSeverity::Info,
+                );
+            }
+        }
+    }
+    Ok(Json(response))
 }
 
 async fn unmask_sample(

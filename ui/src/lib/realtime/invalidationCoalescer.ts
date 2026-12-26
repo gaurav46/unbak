@@ -135,7 +135,11 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'transform_preset_created':
     case 'transform_preset_updated':
     case 'transform_preset_deleted':
-      return [opTarget(['transform-presets']), auditTarget()];
+      return [
+        opTarget(['transform-presets']),
+        opTarget(['transform-presets', 'usage']),
+        auditTarget(),
+      ];
     case 'sample_unmasked':
       return [auditTarget()];
     case 'policy_created':
@@ -146,6 +150,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         opTarget(['policies'], { exact: true }),
         opTarget(['policies', 'include-archived'], { exact: true }),
         opTarget(['approvals', 'queue']),
+        opTarget(['transform-presets', 'usage']),
         auditTarget(),
       ];
     case 'policy_version_created':
@@ -156,6 +161,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         opTarget(['policies'], { exact: true }),
         opTarget(['policies', 'include-archived'], { exact: true }),
         opTarget(['approvals', 'queue']),
+        opTarget(['transform-presets', 'usage']),
       ];
       if (event.parent_id) {
         const versionKey = ['policies', event.parent_id, 'versions'] as const;

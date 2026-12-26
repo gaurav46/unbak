@@ -39,6 +39,7 @@ import type {
   CreateTransformPresetRequest,
   CreateUserInvitationRequest,
   CreateUserRequest,
+  ImportTransformPresetsRequest,
   Pipeline,
   PipelineHealthStatus,
   PipelineScheduleStatus,
@@ -51,6 +52,7 @@ import type {
   PolicySubsetEstimateRequest,
   PolicyVersionState,
   PreviewSchemaChangesForDraftResponse,
+    PropagateTransformPresetRequest, RequestPasswordResetRequest,
   ResetPasswordRequest,
   ApplySchemaChangesToDraftRequest,
   ResolveSchemaChangeRequest,
@@ -857,12 +859,22 @@ export function useTransformPresets(enabled = true) {
   });
 }
 
+export function useTransformPresetUsage(enabled = true) {
+  return useQuery({
+    queryKey: ['transform-presets', 'usage'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/transform-presets/usage', { signal }),
+  });
+}
+
 export function useCreateTransformPreset() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateTransformPresetRequest) =>
       apiCall('post', '/transform-presets', { body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['transform-presets'] }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['transform-presets'] });
+    },
   });
 }
 
@@ -871,7 +883,9 @@ export function useUpdateTransformPreset() {
   return useMutation({
     mutationFn: ({ id, body }: { id: string; body: UpdateTransformPresetRequest }) =>
       apiCall('patch', '/transform-presets/{id}', { path: { id }, body }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['transform-presets'] }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['transform-presets'] });
+    },
   });
 }
 
@@ -879,7 +893,39 @@ export function useDeleteTransformPreset() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => apiCall('delete', '/transform-presets/{id}', { path: { id } }),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['transform-presets'] }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['transform-presets'] });
+    },
+  });
+}
+
+export function usePropagateTransformPreset() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: PropagateTransformPresetRequest }) =>
+      apiCall('post', '/transform-presets/{id}/propagate', { path: { id }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['transform-presets'] });
+      void queryClient.invalidateQueries({ queryKey: ['policies'] });
+      void queryClient.invalidateQueries({ queryKey: ['approvals', 'queue'] });
+    },
+  });
+}
+
+export function useExportTransformPresets() {
+  return useMutation({
+    mutationFn: () => apiCall('get', '/transform-presets/export', {}),
+  });
+}
+
+export function useImportTransformPresets() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: ImportTransformPresetsRequest) =>
+      apiCall('post', '/transform-presets/import', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['transform-presets'] });
+    },
   });
 }
 
