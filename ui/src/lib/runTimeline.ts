@@ -102,6 +102,7 @@ export interface TimelineCommitRow {
   durationMs: number;
   percentOfRun: number;
   isBottleneck: boolean;
+  hasFailure: boolean;
   inferred: boolean;
   bar: TimelineBarSegment;
 }
@@ -243,21 +244,25 @@ function attemptOutcomeTone(
   inProgress: boolean,
 ): TimelineBarTone {
   if (outcome === 'failed' || outcome === 'lease_expired') return 'error';
-  if (inProgress || outcome === 'running') return 'running';
+  if (inProgress) return 'running';
+  if (outcome === 'running') return 'muted';
   return 'primary';
 }
 
-function partitionStatusTone(status: string): TimelineBarTone {
+function partitionStatusTone(status: string, isActive: boolean): TimelineBarTone {
   if (status === 'failed') return 'error';
-  if (status === 'leased' || status === 'running') return 'running';
+  if (status === 'leased' || status === 'running') return isActive ? 'running' : 'muted';
   if (status === 'completed') return 'primary';
   return 'muted';
 }
 
-function postJobStatusTone(status: PostJobScriptExecution['status']): TimelineBarTone {
+function postJobStatusTone(
+  status: PostJobScriptExecution['status'],
+  isActive: boolean,
+): TimelineBarTone {
   if (status === 'failed') return 'error';
   if (status === 'warned') return 'warning';
-  if (status === 'running') return 'running';
+  if (status === 'running') return isActive ? 'running' : 'muted';
   if (status === 'skipped') return 'muted';
   return 'secondary';
 }
@@ -296,7 +301,7 @@ function resolveDestinationForTable(run: Run, tableKey: string): string | null {
   return `${target.destination_namespace}.${target.destination_table}`;
 }
 
-export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimelineModel {
+export function buildRunTimeline(run: Run, nowMs?: number | null): RunTimelineModel {
   const isActive = ACTIVE_RUN_STATUSES.has(run.status);
   const partitions = run.partitions ?? [];
   const postJobResults = run.post_job_results ?? [];
@@ -326,14 +331,18 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
     pushTs(s.finished_at);
   }
 
+  const needsFallbackNow = isActive || candidateTimestamps.length === 0;
+  const resolvedNowMs = nowMs ?? (needsFallbackNow ? Date.now() : 0);
+
   const parsedRunStart = parseIsoMs(run.started_at);
-  const earliestTs = candidateTimestamps.length > 0 ? Math.min(...candidateTimestamps) : nowMs;
+  const earliestTs =
+    candidateTimestamps.length > 0 ? Math.min(...candidateTimestamps) : resolvedNowMs;
   const runStartMs = parsedRunStart !== null ? Math.min(parsedRunStart, earliestTs) : earliestTs;
 
   const latestTs = candidateTimestamps.length > 0 ? Math.max(...candidateTimestamps) : runStartMs;
   const parsedRunFinished = parseIsoMs(run.finished_at);
   const rawEndMs = isActive
-    ? Math.max(nowMs, latestTs, runStartMs + 1_000)
+    ? Math.max(resolvedNowMs, latestTs, runStartMs + 1_000)
     : Math.max(parsedRunFinished ?? latestTs, latestTs, runStartMs + 1_000);
   const totalDurationMs = Math.max(1, rawEndMs - runStartMs);
 
@@ -436,10 +445,11 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
             workerIds.add(attempt.worker_id);
           }
           const aStartMs = parseIsoMs(attempt.started_at) ?? parseIsoMs(p.started_at) ?? runStartMs;
-          const aInProgress = attempt.outcome === 'running' && !attempt.finished_at;
+          const aInProgress = isActive && attempt.outcome === 'running' && !attempt.finished_at;
+          const aStatus = !isActive && attempt.outcome === 'running' ? 'stopped' : attempt.outcome;
           const aEndMs =
             parseIsoMs(attempt.finished_at) ??
-            (aInProgress ? rawEndMs : (parseIsoMs(p.finished_at) ?? aStartMs));
+            (aInProgress ? rawEndMs : (parseIsoMs(p.finished_at) ?? parsedRunFinished ?? aStartMs));
 
           if (aInProgress) tableInProgress = true;
           if (pStartMs === null || aStartMs < pStartMs) pStartMs = aStartMs;
@@ -501,16 +511,16 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
             leftPct: aGeom.leftPct,
             widthPct: aGeom.widthPct,
             tone: aTone,
-            status: attempt.outcome,
+            status: aStatus,
             inProgress: aInProgress,
             attempt: attempt.attempt,
             workerId: attempt.worker_id,
             errorKind: attempt.error_kind ?? null,
             label: `Attempt ${attempt.attempt}`,
-            ariaLabel: `${tableKey} ${p.partition_id} attempt ${attempt.attempt}, status ${attempt.outcome}, duration ${formatCompactDuration(aDurationMs)}`,
+            ariaLabel: `${tableKey} ${p.partition_id} attempt ${attempt.attempt}, status ${aStatus}, duration ${formatCompactDuration(aDurationMs)}`,
             tooltip: {
               title: `${p.partition_id} · Attempt ${attempt.attempt}`,
-              status: attempt.outcome,
+              status: aStatus,
               tone: aTone,
               startedAtMs: aStartMs,
               finishedAtMs: aEndMs,
@@ -582,13 +592,16 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
       } else {
         const parsedStart = parseIsoMs(p.started_at);
         if (parsedStart !== null) {
-          const pInProgress = p.status === 'leased' && !p.finished_at;
-          const parsedEnd = parseIsoMs(p.finished_at) ?? (pInProgress ? rawEndMs : parsedStart);
+          const pInProgress = isActive && p.status === 'leased' && !p.finished_at;
+          const pStatus = !isActive && p.status === 'leased' ? 'stopped' : p.status;
+          const parsedEnd =
+            parseIsoMs(p.finished_at) ??
+            (pInProgress ? rawEndMs : (parsedRunFinished ?? parsedStart));
           if (pInProgress) tableInProgress = true;
           pStartMs = parsedStart;
           pEndMs = Math.max(parsedStart, parsedEnd);
           const pDurationMs = pEndMs - pStartMs;
-          const tone = partitionStatusTone(p.status);
+          const tone = partitionStatusTone(p.status, isActive);
           const geom = computeBarGeometry(pStartMs, pEndMs, runStartMs, totalDurationMs);
           const rowsPerSec =
             pRowsOut > 0 && pDurationMs > 0 ? Math.round((pRowsOut / pDurationMs) * 1_000) : null;
@@ -601,16 +614,16 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
             leftPct: geom.leftPct,
             widthPct: geom.widthPct,
             tone,
-            status: p.status,
+            status: pStatus,
             inProgress: pInProgress,
             attempt: Math.max(1, p.attempts),
             workerId: p.lease_owner ?? null,
             errorKind: p.error_kind ?? null,
             label: p.partition_id,
-            ariaLabel: `${tableKey} ${p.partition_id}, status ${p.status}, duration ${formatCompactDuration(pDurationMs)}`,
+            ariaLabel: `${tableKey} ${p.partition_id}, status ${pStatus}, duration ${formatCompactDuration(pDurationMs)}`,
             tooltip: {
               title: `${tableKey} · ${p.partition_id}`,
-              status: p.status,
+              status: pStatus,
               tone,
               startedAtMs: pStartMs,
               finishedAtMs: pEndMs,
@@ -641,6 +654,7 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
       }
 
       const pDurationMs = pStartMs !== null && pEndMs !== null ? Math.max(0, pEndMs - pStartMs) : 0;
+      const effectivePartitionStatus = !isActive && p.status === 'leased' ? 'stopped' : p.status;
 
       return {
         kind: 'partition',
@@ -649,7 +663,7 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
         partitionId: p.partition_id,
         partitionUuid: p.id,
         waveIndex,
-        status: p.status,
+        status: effectivePartitionStatus,
         durationMs: pDurationMs,
         isRetried,
         hasFailureOrRetry: hasIssue,
@@ -668,7 +682,9 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
           ? 'running'
           : completedCount === tablePartitions.length && tablePartitions.length > 0
             ? 'completed'
-            : 'pending';
+            : !isActive && tableStartMs !== null
+              ? 'stopped'
+              : 'pending';
     const baseTone: TimelineBarTone =
       tableStatus === 'failed'
         ? 'error'
@@ -792,7 +808,7 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
   const hasExplicitCommit = explicitCommitStart !== null;
 
   if (hasExplicitCommit) {
-    const inProgress = run.status === 'committing' && explicitCommitEnd === null;
+    const inProgress = isActive && run.status === 'committing' && explicitCommitEnd === null;
     const endMs =
       explicitCommitEnd ??
       (inProgress
@@ -800,8 +816,25 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
         : (earliestPostJobStartMs ?? parsedRunFinished ?? explicitCommitStart));
     const durationMs = Math.max(0, endMs - explicitCommitStart);
     const pct = computePercentOfRun(durationMs, totalDurationMs);
-    const status = inProgress ? 'committing' : run.data_committed ? 'committed' : run.status;
-    const tone: TimelineBarTone = inProgress ? 'running' : 'secondary';
+    const isFailedCommit = !inProgress && !run.data_committed && run.status === 'failed';
+    const isStoppedCommit = !inProgress && !run.data_committed && !isFailedCommit;
+    const status = inProgress
+      ? 'committing'
+      : run.data_committed
+        ? 'committed'
+        : isFailedCommit
+          ? 'failed'
+          : 'stopped';
+    const tone: TimelineBarTone = inProgress
+      ? 'running'
+      : isFailedCommit
+        ? 'error'
+        : isStoppedCommit
+          ? 'muted'
+          : 'secondary';
+    if (isFailedCommit) {
+      failedOrRetriedCount += 1;
+    }
     const geom = computeBarGeometry(explicitCommitStart, endMs, runStartMs, totalDurationMs);
     commitRow = {
       kind: 'commit',
@@ -811,6 +844,7 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
       durationMs,
       percentOfRun: pct,
       isBottleneck: false,
+      hasFailure: isFailedCommit,
       inferred: false,
       bar: {
         id: 'bar:commit',
@@ -847,7 +881,7 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
     run.status === 'post_job'
   ) {
     // Historical run fallback: infer commit span between last partition and post-job/finish
-    const inProgress = run.status === 'committing';
+    const inProgress = isActive && run.status === 'committing';
     const startMs = Math.max(runStartMs, lastPartitionEndMs);
     const endMs = Math.max(
       startMs,
@@ -866,6 +900,7 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
       durationMs,
       percentOfRun: pct,
       isBottleneck: false,
+      hasFailure: false,
       inferred: true,
       bar: {
         id: 'bar:commit',
@@ -902,7 +937,8 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
   const postJobScripts: TimelinePostJobScriptRow[] = sortedScripts.map((script, idx) => {
     const startMs =
       parseIsoMs(script.started_at) ?? parseIsoMs(run.post_job_started_at) ?? commitEndMs;
-    const inProgress = script.status === 'running' && !script.finished_at;
+    const inProgress = isActive && script.status === 'running' && !script.finished_at;
+    const effectiveStatus = !isActive && script.status === 'running' ? 'stopped' : script.status;
     const parsedEnd = parseIsoMs(script.finished_at);
     const endMs =
       parsedEnd !== null
@@ -911,10 +947,12 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
           ? startMs + script.duration_ms
           : inProgress
             ? rawEndMs
-            : startMs;
+            : parsedRunFinished !== null
+              ? Math.max(startMs, parsedRunFinished)
+              : startMs;
     const durationMs = Math.max(script.duration_ms ?? 0, endMs - startMs);
     const pct = computePercentOfRun(durationMs, totalDurationMs);
-    const tone = postJobStatusTone(script.status);
+    const tone = postJobStatusTone(script.status, isActive);
     const geom = computeBarGeometry(
       startMs,
       Math.max(endMs, startMs + durationMs),
@@ -931,7 +969,7 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
       id: `post_job:${script.script_id}:${idx}`,
       scriptId: script.script_id,
       scriptName: script.script_name,
-      status: script.status,
+      status: effectiveStatus,
       durationMs,
       percentOfRun: pct,
       isBottleneck: false,
@@ -945,13 +983,13 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
         leftPct: geom.leftPct,
         widthPct: geom.widthPct,
         tone,
-        status: script.status,
+        status: effectiveStatus,
         inProgress,
         label: script.script_name,
-        ariaLabel: `Post-job script ${script.script_name}, status ${script.status}, duration ${formatCompactDuration(durationMs)}`,
+        ariaLabel: `Post-job script ${script.script_name}, status ${effectiveStatus}, duration ${formatCompactDuration(durationMs)}`,
         tooltip: {
           title: script.script_name,
-          status: script.status,
+          status: effectiveStatus,
           tone,
           startedAtMs: startMs,
           finishedAtMs: Math.max(endMs, startMs + durationMs),
@@ -959,7 +997,7 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
           durationMs,
           percentOfRun: pct,
           destination: script.destination_kind,
-          errorKind: script.error_summary ? 'script_error' : null,
+          errorKind: script.error_summary ?? null,
         },
       },
     };
@@ -981,7 +1019,7 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
           durationMs: table.durationMs,
           apply: () => {
             table.isBottleneck = true;
-            if (bar.tone !== 'error') {
+            if (bar.tone !== 'error' && bar.tone !== 'muted') {
               bar.tone = 'bottleneck';
               bar.tooltip.tone = 'bottleneck';
             }
@@ -997,8 +1035,10 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
       durationMs: row.durationMs,
       apply: () => {
         row.isBottleneck = true;
-        row.bar.tone = 'bottleneck';
-        row.bar.tooltip.tone = 'bottleneck';
+        if (row.bar.tone !== 'error' && row.bar.tone !== 'muted') {
+          row.bar.tone = 'bottleneck';
+          row.bar.tooltip.tone = 'bottleneck';
+        }
       },
     });
   }
@@ -1009,7 +1049,7 @@ export function buildRunTimeline(run: Run, nowMs: number = Date.now()): RunTimel
         durationMs: script.durationMs,
         apply: () => {
           script.isBottleneck = true;
-          if (script.bar.tone !== 'error') {
+          if (script.bar.tone !== 'error' && script.bar.tone !== 'muted') {
             script.bar.tone = 'bottleneck';
             script.bar.tooltip.tone = 'bottleneck';
           }
@@ -1058,7 +1098,10 @@ export function flattenTimelineRows(
 
   const includePartitions =
     filter === 'all' || filter === 'partitions' || filter === 'failed_retried';
-  const includeCommit = filter === 'all' || filter === 'commit';
+  const includeCommit =
+    filter === 'all' ||
+    filter === 'commit' ||
+    (filter === 'failed_retried' && Boolean(model.commitRow?.hasFailure));
   const includePostJob = filter === 'all' || filter === 'post_job' || filter === 'failed_retried';
 
   if (includePartitions) {

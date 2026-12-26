@@ -110,7 +110,9 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     await user.click(newSecretBtn);
 
     const dialog = screen.getByRole('dialog');
-    expect(within(dialog).getByLabelText(/purpose/i)).toHaveValue('webhook_signing');
+    const purposeSelect = within(dialog).getByLabelText(/purpose/i);
+    expect(purposeSelect).toHaveValue('webhook_signing');
+    expect(within(purposeSelect).getAllByRole('option')).toHaveLength(1);
     await user.type(within(dialog).getByLabelText(/secret name/i), 'siem-inline-hmac');
     await user.type(within(dialog).getByLabelText(/secret value/i), 'whsec_inline_secret_value');
     await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
@@ -139,7 +141,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     ).toBeInTheDocument();
   });
 
-  it('disables inline + New Secret when user has keys:read but lacks keys:manage', async () => {
+  it('locks webhook signing secret controls and signed URL when user has keys:read but lacks keys:manage', async () => {
     const user = userEvent.setup();
     const baseSession = issueMockSession('casey.admin');
     const limitedSession = {
@@ -158,9 +160,44 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
 
     const newSecretBtn = within(formRegion).getByRole('button', { name: /\+ new secret/i });
     expect(newSecretBtn).toBeDisabled();
+    expect(within(formRegion).getByLabelText(/signing secret/i)).toBeDisabled();
+    expect(
+      within(formRegion).getByText(/attaching or changing a signing secret requires/i),
+    ).toHaveTextContent(/keys:manage.*admin role/i);
+
+    // When keys lookup fails while editing a signed webhook, fallback TextInput is also locked.
+    server.use(
+      http.get(`${API_BASE}/keys`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal_error', message: 'Key catalog temporarily unavailable' } },
+          { status: 500 },
+        ),
+      ),
+    );
+    const channelsRegion = screen.getByRole('region', { name: /configured alert channels/i });
+    const pagerDutyCard = (
+      await within(channelsRegion).findByText('PagerDuty Security Webhook')
+    ).closest('li')!;
+    await user.click(
+      within(pagerDutyCard).getByRole('button', { name: /^edit pagerduty security webhook$/i }),
+    );
+    await user.click(await screen.findByRole('button', { name: /discard changes/i }));
+
+    const editForm = screen.getByRole('region', { name: /edit alert channel/i });
+    expect(within(editForm).getByRole('button', { name: /slack webhook/i })).toBeDisabled();
+    expect(within(editForm).getByRole('button', { name: /generic https/i })).toBeDisabled();
+    expect(within(editForm).getByRole('button', { name: /^email$/i })).toBeDisabled();
+    expect(within(editForm).getByText(/target type requires/i)).toHaveTextContent(
+      /keys:manage.*admin role/i,
+    );
+    expect(within(editForm).getByLabelText(/endpoint url/i)).toBeDisabled();
+    expect(within(editForm).getByText(/endpoint url requires/i)).toHaveTextContent(
+      /keys:manage.*admin role/i,
+    );
+    expect(within(editForm).getByLabelText(/signing secret/i)).toBeDisabled();
   });
 
-  it('defaults Operator directly to Alert Channels & Webhooks and lets them attach and clear a signing secret UUID without keys:read', async () => {
+  it('defaults Operator directly to Alert Channels & Webhooks and locks webhook secret and signed URL fields', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'security');
 
@@ -171,60 +208,159 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     });
     expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
 
-    // Operator sees Signing secret ID (optional UUID) text input instead of a select dropdown.
+    // Operator sees a locked Signing secret ID input instead of a select dropdown on a new webhook,
+    // while Endpoint URL remains editable for creating an unsigned webhook.
     const formRegion = screen.getByRole('region', { name: /new alert channel/i });
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
     expect(
       within(formRegion).queryByRole('button', { name: /\+ new secret/i }),
     ).not.toBeInTheDocument();
 
+    const newUrlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    expect(newUrlInput).toBeEnabled();
     const secretUuidInput = within(formRegion).getByLabelText(
       /signing secret id \(optional uuid\)/i,
     );
     expect(secretUuidInput.tagName).toBe('INPUT');
-
-    await user.type(within(formRegion).getByLabelText(/^name$/i), 'SIEM Incident Webhook');
-    await user.type(
-      within(formRegion).getByLabelText(/endpoint url/i),
-      'https://hooks.example.com/unbak-alerts',
-    );
-    await user.type(secretUuidInput, SECRET_PAGERDUTY_WEBHOOK);
-    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
-
+    expect(secretUuidInput).toBeDisabled();
     expect(
-      await within(formRegion).findByText(/saved alert channel "siem incident webhook"/i),
+      within(formRegion).getByText(/attaching or changing a signing secret requires/i),
+    ).toHaveTextContent(/keys:manage.*admin role/i);
+
+    // Operator can create an unsigned Generic HTTPS webhook and later edit its Endpoint URL freely.
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Unsigned Ops Webhook');
+    await user.type(newUrlInput, 'https://hooks.example.com/unsigned-ops');
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(
+      await within(formRegion).findByText(/saved alert channel "unsigned ops webhook"/i),
     ).toBeInTheDocument();
 
-    // Newly created channel displays HMAC-SHA256 signed badge.
-    const siemHeading = await within(channelsRegion).findByText('SIEM Incident Webhook');
-    const siemCard = siemHeading.closest('li')!;
-    expect(within(siemCard).getByText(/hmac-sha256 signed/i)).toBeInTheDocument();
-
-    // Operator can edit the channel and clear the signing secret UUID via the inline Clear button.
+    const unsignedCard = (await within(channelsRegion).findByText('Unsigned Ops Webhook')).closest(
+      'li',
+    )!;
     await user.click(
-      within(siemCard).getByRole('button', { name: /^edit siem incident webhook$/i }),
+      within(unsignedCard).getByRole('button', { name: /^edit unsigned ops webhook$/i }),
+    );
+    const unsignedEditForm = screen.getByRole('region', { name: /edit alert channel/i });
+    expect(within(unsignedEditForm).getByRole('button', { name: /slack webhook/i })).toBeEnabled();
+    expect(within(unsignedEditForm).getByRole('button', { name: /generic https/i })).toBeEnabled();
+    expect(within(unsignedEditForm).getByRole('button', { name: /^email$/i })).toBeEnabled();
+    expect(within(unsignedEditForm).getByLabelText(/endpoint url/i)).toBeEnabled();
+    expect(
+      within(unsignedEditForm).getByLabelText(/signing secret id \(optional uuid\)/i),
+    ).toBeDisabled();
+
+    // Editing a signed webhook locks Target type, Endpoint URL, and Signing secret ID (without Clear button).
+    const pagerDutyCard = within(channelsRegion)
+      .getByText('PagerDuty Security Webhook')
+      .closest('li')!;
+    await user.click(
+      within(pagerDutyCard).getByRole('button', { name: /^edit pagerduty security webhook$/i }),
+    );
+    const signedEditForm = screen.getByRole('region', { name: /edit alert channel/i });
+    const slackTypeBtn = within(signedEditForm).getByRole('button', { name: /slack webhook/i });
+    const genericTypeBtn = within(signedEditForm).getByRole('button', { name: /generic https/i });
+    const emailTypeBtn = within(signedEditForm).getByRole('button', { name: /^email$/i });
+    expect(slackTypeBtn).toBeDisabled();
+    expect(genericTypeBtn).toBeDisabled();
+    expect(emailTypeBtn).toBeDisabled();
+    expect(within(signedEditForm).getByText(/target type requires/i)).toHaveTextContent(
+      /keys:manage.*admin role/i,
+    );
+    expect(within(signedEditForm).getByLabelText(/endpoint url/i)).toBeDisabled();
+    expect(within(signedEditForm).getByText(/endpoint url requires/i)).toHaveTextContent(
+      /keys:manage.*admin role/i,
+    );
+    const editSecretInput = within(signedEditForm).getByLabelText(
+      /signing secret id \(optional uuid\)/i,
+    );
+    expect(editSecretInput).toHaveValue(SECRET_PAGERDUTY_WEBHOOK);
+    expect(editSecretInput).toBeDisabled();
+    expect(
+      within(signedEditForm).queryByRole('button', { name: /clear signing secret id/i }),
+    ).not.toBeInTheDocument();
+
+    // Operator can still update non-locked fields (like Name) on the signed webhook.
+    const nameInput = within(signedEditForm).getByLabelText(/^name$/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'PagerDuty SecOps Webhook');
+    await user.click(within(signedEditForm).getByRole('button', { name: /update channel/i }));
+    expect(
+      await within(signedEditForm).findByText(/updated alert channel "pagerduty secops webhook"/i),
+    ).toBeInTheDocument();
+  });
+
+  it('syncs open edit form enabled state with row toggle on success and preserves it on failure', async () => {
+    const user = userEvent.setup();
+    let failNextToggle = false;
+    const patchPayloads: Record<string, unknown>[] = [];
+
+    server.use(
+      http.patch(`${API_BASE}/notifications/channels/:id`, async ({ request, params }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchPayloads.push(body);
+        if (failNextToggle) {
+          failNextToggle = false;
+          return HttpResponse.json(
+            { error: { code: 'internal_error', message: 'Temporary toggle failure' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json({
+          id: String(params.id),
+          name: (body.name as string | undefined) ?? 'PagerDuty Security Webhook',
+          kind: (body.kind as string | undefined) ?? 'generic_webhook',
+          url: (body.url as string | undefined) ?? 'https://hooks.example.com/unbak-alerts',
+          recipients: [],
+          events: (body.events as string[] | undefined) ?? ['run_failed'],
+          pipeline_ids: [],
+          environments: [],
+          enabled: (body.enabled as boolean | undefined) ?? false,
+          secret_id: SECRET_PAGERDUTY_WEBHOOK,
+          created_at: '2026-12-01T10:00:00Z',
+          updated_at: '2026-12-25T10:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'security');
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    const pagerDutyCard = (
+      await within(channelsRegion).findByText('PagerDuty Security Webhook')
+    ).closest('li')!;
+
+    await user.click(
+      within(pagerDutyCard).getByRole('button', { name: /^edit pagerduty security webhook$/i }),
     );
     const editForm = screen.getByRole('region', { name: /edit alert channel/i });
-    const editSecretInput = within(editForm).getByLabelText(/signing secret id \(optional uuid\)/i);
-    expect(editSecretInput).toHaveValue(SECRET_PAGERDUTY_WEBHOOK);
+    const enabledCheckbox = within(editForm).getByLabelText(/enable channel immediately/i);
+    expect(enabledCheckbox).toBeChecked();
 
-    const clearSecretBtn = within(editForm).getByRole('button', {
-      name: /clear signing secret id/i,
+    // If the row toggle fails on the server, open edit form checkbox stays unchanged.
+    failNextToggle = true;
+    const rowToggle = within(pagerDutyCard).getByRole('switch', {
+      name: /enable pagerduty security webhook/i,
     });
-    expect(clearSecretBtn).toHaveClass('min-h-[34px]', 'min-w-6');
-
-    await user.click(clearSecretBtn);
-    expect(editSecretInput).toHaveValue('');
-    expect(editSecretInput).toHaveFocus();
-    await user.click(within(editForm).getByRole('button', { name: /update channel/i }));
-
+    await user.click(rowToggle);
     expect(
-      await within(editForm).findByText(/updated alert channel "siem incident webhook"/i),
+      await within(channelsRegion).findByText(/temporary toggle failure/i),
     ).toBeInTheDocument();
+    expect(enabledCheckbox).toBeChecked();
+
+    // When the row toggle succeeds, open edit form checkbox syncs to unchecked.
+    await user.click(rowToggle);
     await waitFor(() => {
-      const updatedCard = within(channelsRegion).getByText('SIEM Incident Webhook').closest('li')!;
-      expect(within(updatedCard).queryByText(/hmac-sha256 signed/i)).not.toBeInTheDocument();
+      expect(enabledCheckbox).not.toBeChecked();
     });
+
+    // Saving the open edit form submits enabled: false (preserving the live toggle state).
+    await user.click(within(editForm).getByRole('button', { name: /update channel/i }));
+    await waitFor(() => {
+      expect(patchPayloads).toHaveLength(3);
+    });
+    expect(patchPayloads[2]).toMatchObject({ enabled: false });
   });
 
   it('renders the Recent Deliveries table inside a keyboard-focusable ScrollableRegion landmark', async () => {
@@ -278,7 +414,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     const failedBadge = await within(deliveriesRegion).findByText('502 Failed');
     const failedRow = failedBadge.closest('tr');
     expect(failedRow).not.toBeNull();
-    await user.click(within(failedRow!).getByRole('button', { name: /^details$/i }));
+    await user.click(within(failedRow!).getByRole('button', { name: /^details for delivery /i }));
 
     expect(
       await within(deliveriesRegion).findByText(/request payload preview/i),
@@ -289,7 +425,7 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     ).toBeInTheDocument();
 
     // Click Retry on the failed delivery and verify the new linked Replayed delivery succeeds
-    await user.click(within(failedRow!).getByRole('button', { name: /^retry$/i }));
+    await user.click(within(failedRow!).getByRole('button', { name: /^retry delivery /i }));
     expect(
       await within(deliveriesRegion).findByText(
         /replayed delivery to "pagerduty security webhook" \(http 200\)/i,
@@ -490,11 +626,15 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
 
-    // Error banner with Retry appears instead of None (unsigned) dropdown
+    // Error banner with Retry appears alongside a disabled labeled select instead of None (unsigned) dropdown
     expect(
       await within(formRegion).findByText(/could not load signing secrets/i),
     ).toBeInTheDocument();
-    expect(within(formRegion).queryByLabelText(/signing secret/i)).not.toBeInTheDocument();
+    const disabledSecretSelect = within(formRegion).getByLabelText(/signing secret/i);
+    expect(disabledSecretSelect).toBeDisabled();
+    expect(
+      within(disabledSecretSelect).queryByRole('option', { name: /none \(unsigned\)/i }),
+    ).not.toBeInTheDocument();
 
     // Retry recovers and renders the dropdown with the loaded webhook_signing key
     failKeys = false;
@@ -503,10 +643,11 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
       /signing secret \(hmac-sha256\)/i,
     );
     expect(
-      within(secretSelect).getByRole('option', {
+      await within(secretSelect).findByRole('option', {
         name: /webhook-hmac-key \(v1\)/i,
       }),
     ).toBeInTheDocument();
+    expect(secretSelect).toBeEnabled();
   });
 
   it('refreshes Configured Channels and Recent Deliveries automatically on remote realtime events', async () => {
@@ -966,15 +1107,20 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     expect(
       await within(smtpModal).findByText(/could not load smtp credential secrets/i),
     ).toBeInTheDocument();
-    expect(within(smtpModal).queryByLabelText(/smtp password secret/i)).not.toBeInTheDocument();
+    const disabledSmtpSelect = within(smtpModal).getByLabelText(/smtp password secret/i);
+    expect(disabledSmtpSelect).toBeDisabled();
+    expect(
+      within(disabledSmtpSelect).queryByRole('option', { name: /none \(unauthenticated relay\)/i }),
+    ).not.toBeInTheDocument();
 
     failKeys = false;
     await user.click(within(smtpModal).getByRole('button', { name: /^retry$/i }));
 
     const secretSelect = await within(smtpModal).findByLabelText(/smtp password secret/i);
     expect(
-      within(secretSelect).getByRole('option', { name: /smtp-prod-relay \(v1\)/i }),
+      await within(secretSelect).findByRole('option', { name: /smtp-prod-relay \(v1\)/i }),
     ).toBeInTheDocument();
+    expect(secretSelect).toBeEnabled();
   });
 
   it('locks SMTP host, port, and password secret controls for users without keys:manage when a secret is bound', async () => {
@@ -1570,6 +1716,258 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
         { name: 'X-Team-Key', value: 'text/plain', secret_id: null, value_prefix: null },
       ],
       payload_properties: [{ key: 'title', value_template: '{event_kind}: {summary}' }],
+    });
+  });
+
+  it('exposes keyboard-focusable delivery preview regions and unique delivery-scoped row action labels', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/notifications/deliveries`, () =>
+        HttpResponse.json([
+          {
+            id: 'a1b2c3d4-0000-4000-8021-000000000001',
+            channel_id: '00000000-0000-4000-8020-000000000002',
+            channel_name: 'PagerDuty Security Webhook',
+            channel_kind: 'generic_webhook',
+            event_id: 'evt-failed-001',
+            event_kind: 'run_failed',
+            status: 'failed',
+            http_status: 502,
+            attempts: 3,
+            is_test: false,
+            error_detail: 'Upstream receiver unavailable',
+            request_payload_preview: '{"event":"run_failed","run_id":"run-1"}',
+            response_body_snippet: '502 Bad Gateway',
+            attempted_at: '2026-12-20T12:00:00Z',
+          },
+          {
+            id: 'e5f60718-0000-4000-8021-000000000002',
+            channel_id: '00000000-0000-4000-8020-000000000001',
+            channel_name: 'Slack #data-platform-ops',
+            channel_kind: 'slack_webhook',
+            event_id: 'evt-ok-002',
+            event_kind: 'schema_drift_detected',
+            status: 'delivered',
+            http_status: 200,
+            attempts: 1,
+            is_test: false,
+            error_detail: null,
+            request_payload_preview: '{"event":"schema_drift_detected"}',
+            response_body_snippet: 'ok',
+            attempted_at: '2026-12-20T11:55:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const deliveriesRegion = await screen.findByRole('region', {
+      name: /^recent notification deliveries$/i,
+    });
+    const failedBadge = await within(deliveriesRegion).findByText('502 Failed');
+    const failedRow = failedBadge.closest('tr')!;
+
+    // Row Details buttons expose unique delivery-scoped accessible names starting with "Details".
+    const detailsButtons = within(deliveriesRegion).getAllByRole('button', {
+      name: /^details for delivery [0-9a-f]{8}$/i,
+    });
+    expect(detailsButtons).toHaveLength(2);
+    const uniqueNames = new Set(detailsButtons.map((btn) => btn.getAttribute('aria-label')));
+    expect(uniqueNames.size).toBe(2);
+
+    const failedDetailsBtn = within(failedRow).getByRole('button', {
+      name: /^Details for delivery a1b2c3d4$/,
+    });
+    expect(failedDetailsBtn).toHaveTextContent(/^Details$/);
+
+    const failedRetryBtn = within(failedRow).getByRole('button', {
+      name: /^Retry delivery a1b2c3d4$/,
+    });
+    expect(failedRetryBtn).toHaveTextContent(/^Retry$/);
+
+    // Expanding exposes Hide label and two keyboard-focusable ScrollableRegion preview landmarks.
+    await user.click(failedDetailsBtn);
+    const hideBtn = within(failedRow).getByRole('button', {
+      name: /^Hide delivery a1b2c3d4 details$/,
+    });
+    expect(hideBtn).toHaveTextContent(/^Hide$/);
+
+    const payloadRegion = await within(deliveriesRegion).findByRole('region', {
+      name: /^Request payload preview for delivery a1b2c3d4$/,
+    });
+    const responseRegion = within(deliveriesRegion).getByRole('region', {
+      name: /^Receiver response snippet for delivery a1b2c3d4$/,
+    });
+    expect(payloadRegion).toHaveAttribute('tabindex', '0');
+    expect(responseRegion).toHaveAttribute('tabindex', '0');
+    payloadRegion.focus();
+    expect(payloadRegion).toHaveFocus();
+    responseRegion.focus();
+    expect(responseRegion).toHaveFocus();
+  });
+
+  it('announces SMTP loading with role="status" and restores focus after SMTP Retry recovery', async () => {
+    const user = userEvent.setup();
+    let releaseInitialLoad!: () => void;
+    const initialLoadGate = new Promise<void>((resolve) => {
+      releaseInitialLoad = resolve;
+    });
+    let shouldFail = true;
+
+    server.use(
+      http.get(`${API_BASE}/notifications/smtp`, async () => {
+        if (shouldFail) {
+          await initialLoadGate;
+          return HttpResponse.json({ error: 'smtp store unavailable' }, { status: 500 });
+        }
+        return HttpResponse.json({
+          configured: true,
+          host: 'smtp.corp.example.com',
+          port: 587,
+          tls_mode: 'starttls',
+          from_address: 'alerts@unbak.example.com',
+          username: 'alerts-relay',
+          secret_id: null,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    const loadingStatus = await within(smtpRegion).findByText(/^Checking…$/);
+    expect(loadingStatus).toHaveAttribute('role', 'status');
+    expect(loadingStatus).toHaveAttribute('aria-live', 'polite');
+
+    // Transition to error state and activate Retry.
+    releaseInitialLoad();
+    const retryBtn = await within(smtpRegion).findByRole('button', { name: /^retry$/i });
+    const configureBtn = within(smtpRegion).getByRole('button', { name: /configure smtp/i });
+    expect(configureBtn).toBeDisabled();
+
+    shouldFail = false;
+    await user.click(retryBtn);
+
+    expect(await within(smtpRegion).findByText(/^configured$/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(configureBtn).toBeEnabled();
+      expect(configureBtn).toHaveFocus();
+    });
+  });
+
+  it('restores focus to the top Configure SMTP button when saving from the inline email warning banner', async () => {
+    const user = userEvent.setup();
+    let configured = false;
+
+    server.use(
+      http.get(`${API_BASE}/notifications/smtp`, () =>
+        HttpResponse.json(
+          configured
+            ? {
+                configured: true,
+                host: 'smtp.inline.example.com',
+                port: 587,
+                tls_mode: 'starttls',
+                from_address: 'alerts@unbak.example.com',
+                username: null,
+                secret_id: null,
+              }
+            : {
+                configured: false,
+                host: null,
+                port: null,
+                tls_mode: null,
+                from_address: null,
+                username: null,
+                secret_id: null,
+              },
+        ),
+      ),
+      http.put(`${API_BASE}/notifications/smtp`, () => {
+        configured = true;
+        return HttpResponse.json({
+          configured: true,
+          host: 'smtp.inline.example.com',
+          port: 587,
+          tls_mode: 'starttls',
+          from_address: 'alerts@unbak.example.com',
+          username: null,
+          secret_id: null,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+
+    const smtpRegion = await screen.findByRole('region', { name: /workspace smtp relay/i });
+    expect(await within(smtpRegion).findByText(/^not configured$/i)).toBeInTheDocument();
+    const topConfigureBtn = within(smtpRegion).getByRole('button', { name: /configure smtp/i });
+
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /^email$/i }));
+
+    const inlineConfigureBtn = await within(formRegion).findByRole('button', {
+      name: /^configure smtp$/i,
+    });
+    await user.click(inlineConfigureBtn);
+
+    const smtpModal = await screen.findByRole('dialog', {
+      name: /configure workspace smtp relay/i,
+    });
+    await user.type(within(smtpModal).getByLabelText(/smtp host/i), 'smtp.inline.example.com');
+    await user.type(within(smtpModal).getByLabelText(/from address/i), 'alerts@unbak.example.com');
+    await user.click(within(smtpModal).getByRole('button', { name: /save smtp settings/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(
+        within(formRegion).queryByRole('button', { name: /^configure smtp$/i }),
+      ).not.toBeInTheDocument();
+      expect(topConfigureBtn).toHaveFocus();
+    });
+  });
+
+  it('restores focus to the channel filter select when Clear filter unmounts the filtered empty state', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'security');
+
+    await user.click(await screen.findByRole('tab', { name: /alert channels & webhooks/i }));
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    const deliveriesRegion = screen.getByRole('region', {
+      name: /^recent notification deliveries$/i,
+    });
+    await within(channelsRegion).findByText('Slack #data-platform-ops');
+
+    // Create a channel with zero deliveries so filtering to it triggers the filtered EmptyState.
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Empty Filter Hook');
+    await user.type(
+      within(formRegion).getByLabelText(/endpoint url/i),
+      'https://hooks.slack.com/services/T111/B222/EMPTY',
+    );
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+    expect(await within(channelsRegion).findByText('Empty Filter Hook')).toBeInTheDocument();
+
+    const filterSelect = within(deliveriesRegion).getByLabelText(/filter deliveries by channel/i);
+    const emptyOption = within(filterSelect).getByRole<HTMLOptionElement>('option', {
+      name: 'Empty Filter Hook',
+    });
+    await user.selectOptions(filterSelect, emptyOption.value);
+
+    const clearFilterBtn = await within(deliveriesRegion).findByRole('button', {
+      name: /^clear filter$/i,
+    });
+    await user.click(clearFilterBtn);
+
+    await waitFor(() => {
+      expect(filterSelect).toHaveValue('');
+      expect(filterSelect).toHaveFocus();
     });
   });
 });

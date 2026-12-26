@@ -8,14 +8,16 @@ import { useModalFocusContext } from './ModalDialog';
 export type QueryErrorBannerTone = 'error' | 'warning';
 
 export interface QueryErrorBannerProps {
+  /** Optional DOM `id` applied to the `role="alert"` container (for `aria-describedby` wiring). */
+  id?: string;
   /** Query error object from TanStack Query. */
   error: unknown;
   /** Plain-language heading describing what failed to load. */
   title?: string;
   /** Fallback detail message when `error` has no readable message. */
   fallback?: string;
-  /** Callback invoked when the user clicks Retry (typically `() => void query.refetch()`). */
-  onRetry: () => void;
+  /** Optional callback invoked when the user clicks Retry (typically `() => void query.refetch()`). When omitted, no Retry button renders. */
+  onRetry?: () => void;
   /** True while the failed query is actively refetching. */
   isRetrying?: boolean;
   /** Semantic severity tone. Defaults to `'error'` (rose); use `'warning'` (amber) for partial-failure alerts. */
@@ -64,6 +66,7 @@ const BANNER_TONE_STYLES: Record<
  * and `OutlinedButton` (WCAG 2.2 SC 1.4.11 >= 3:1 border contrast in light and dark themes).
  */
 export function QueryErrorBanner({
+  id,
   error,
   title,
   fallback = 'The server did not respond. Your session is still active.',
@@ -84,7 +87,7 @@ export function QueryErrorBanner({
   });
 
   const handleRetryClick = () => {
-    if (isRetrying) return;
+    if (isRetrying || !onRetry) return;
     armFocusRestore();
     onRetry();
   };
@@ -95,6 +98,7 @@ export function QueryErrorBanner({
 
   return (
     <div
+      id={id}
       role="alert"
       data-testid={testId}
       className={`w-full rounded-lg border flex flex-wrap items-center justify-between gap-3 ${
@@ -122,21 +126,23 @@ export function QueryErrorBanner({
           </p>
         </div>
       </div>
-      <OutlinedButton
-        tone={styles.buttonTone}
-        aria-disabled={isRetrying || undefined}
-        aria-busy={isRetrying || undefined}
-        onClick={handleRetryClick}
-        className={`inline-flex items-center gap-1.5 rounded-lg text-xs font-medium shrink-0 transition-colors ${
-          compact ? 'px-2.5 py-1' : 'px-3 py-1.5'
-        }`}
-      >
-        <RefreshCw
-          className={`h-3.5 w-3.5 ${isRetrying ? 'animate-spin' : ''}`}
-          aria-hidden="true"
-        />
-        <span>{isRetrying ? 'Retrying…' : 'Retry'}</span>
-      </OutlinedButton>
+      {onRetry && (
+        <OutlinedButton
+          tone={styles.buttonTone}
+          aria-disabled={isRetrying || undefined}
+          aria-busy={isRetrying || undefined}
+          onClick={handleRetryClick}
+          className={`inline-flex items-center gap-1.5 rounded-lg text-xs font-medium shrink-0 transition-colors ${
+            compact ? 'px-2.5 py-1' : 'px-3 py-1.5'
+          }`}
+        >
+          <RefreshCw
+            className={`h-3.5 w-3.5 ${isRetrying ? 'animate-spin' : ''}`}
+            aria-hidden="true"
+          />
+          <span>{isRetrying ? 'Retrying…' : 'Retry'}</span>
+        </OutlinedButton>
+      )}
     </div>
   );
 }

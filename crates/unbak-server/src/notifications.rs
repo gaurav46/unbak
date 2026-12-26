@@ -846,6 +846,7 @@ async fn shared_webhook_client(
 
 type SharedSmtpTransport = Arc<AsyncSmtpTransport<Tokio1Executor>>;
 type SmtpTransportCacheEntry = (SmtpTransportCacheKey, Arc<OnceCell<SharedSmtpTransport>>);
+type SmtpCredentials = (String, Zeroizing<String>);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct SmtpTransportCacheKey {
@@ -867,6 +868,28 @@ fn hash_smtp_credentials(username: &str, password: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+fn build_smtp_transport_cache_key(
+    target_ip: IpAddr,
+    host: String,
+    port: u16,
+    tls_mode: SmtpTlsMode,
+    config: NotificationDispatcherConfig,
+    credentials: Option<&SmtpCredentials>,
+) -> SmtpTransportCacheKey {
+    let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
+    let credentials_digest =
+        credentials.map(|(username, password)| hash_smtp_credentials(username, password));
+    SmtpTransportCacheKey {
+        target_ip,
+        host,
+        port,
+        tls_mode,
+        per_attempt_timeout,
+        allow_insecure_smtp_tls_for_tests: config.allow_insecure_smtp_tls_for_tests,
+        credentials_digest,
+    }
+}
+
 static SHARED_SMTP_TRANSPORTS: OnceLock<StdMutex<VecDeque<SmtpTransportCacheEntry>>> =
     OnceLock::new();
 
@@ -876,7 +899,7 @@ fn smtp_transport_cache() -> &'static StdMutex<VecDeque<SmtpTransportCacheEntry>
 
 fn build_smtp_transport(
     key: &SmtpTransportCacheKey,
-    credentials: Option<(String, Zeroizing<String>)>,
+    credentials: Option<SmtpCredentials>,
 ) -> std::result::Result<SharedSmtpTransport, String> {
     let tls_builder = TlsParameters::builder(key.host.clone());
     let tls_builder = if key.allow_insecure_smtp_tls_for_tests {
@@ -921,7 +944,7 @@ fn build_smtp_transport(
 
 async fn shared_smtp_transport(
     key: SmtpTransportCacheKey,
-    credentials: Option<(String, Zeroizing<String>)>,
+    credentials: Option<SmtpCredentials>,
 ) -> std::result::Result<SharedSmtpTransport, String> {
     let cell = {
         let mut cache = smtp_transport_cache()
@@ -1087,6 +1110,127 @@ async fn resolve_and_validate_smtp_ip(
     Ok(resolved[0].ip())
 }
 
+struct ResolvedWorkspaceSmtpSettings {
+    host: String,
+    port: u16,
+    tls_mode: SmtpTlsMode,
+    from_address: String,
+    username: Option<String>,
+    secret_id: Option<Uuid>,
+}
+
+#[derive(Clone, Copy)]
+enum WorkspaceSmtpSettingsError {
+    LoadFailed,
+    NotConfigured,
+    Incomplete,
+}
+
+impl WorkspaceSmtpSettingsError {
+    const fn message(self) -> &'static str {
+        match self {
+            Self::LoadFailed => "failed to load workspace SMTP relay settings",
+            Self::NotConfigured => "workspace SMTP relay is not configured",
+            Self::Incomplete => "workspace SMTP relay configuration is incomplete",
+        }
+    }
+}
+
+async fn load_workspace_smtp_settings(
+    store: &dyn MetadataStore,
+) -> std::result::Result<ResolvedWorkspaceSmtpSettings, WorkspaceSmtpSettingsError> {
+    let smtp = store
+        .get_smtp_settings()
+        .await
+        .map_err(|_| WorkspaceSmtpSettingsError::LoadFailed)?;
+    if !smtp.configured {
+        return Err(WorkspaceSmtpSettingsError::NotConfigured);
+    }
+    let (Some(host), Some(port), Some(tls_mode), Some(from_address)) =
+        (smtp.host, smtp.port, smtp.tls_mode, smtp.from_address)
+    else {
+        return Err(WorkspaceSmtpSettingsError::Incomplete);
+    };
+    Ok(ResolvedWorkspaceSmtpSettings {
+        host,
+        port,
+        tls_mode,
+        from_address,
+        username: smtp.username,
+        secret_id: smtp.secret_id,
+    })
+}
+
+async fn unwrap_smtp_credentials(
+    store: &dyn MetadataStore,
+    username: Option<&str>,
+    secret_id: Option<Uuid>,
+) -> std::result::Result<Option<SmtpCredentials>, &'static str> {
+    match (username, secret_id) {
+        (username, Some(secret_id)) => {
+            let secret_bytes = store
+                .unwrap_smtp_credential_secret(secret_id)
+                .await
+                .map_err(|_| "SMTP credential secret unavailable or could not be unwrapped")?;
+            let password = std::str::from_utf8(secret_bytes.expose_secret())
+                .map(|s| Zeroizing::new(s.to_owned()))
+                .map_err(|_| "SMTP credential secret is not valid UTF-8")?;
+            Ok(Some((username.unwrap_or_default().to_owned(), password)))
+        }
+        (Some(username), None) => Ok(Some((username.to_owned(), Zeroizing::new(String::new())))),
+        (None, None) => Ok(None),
+    }
+}
+
+enum SmtpMessageBuildError {
+    InvalidSender,
+    InvalidRecipient,
+    BuildFailed,
+}
+
+fn build_smtp_message<R: AsRef<str>>(
+    from_address: &str,
+    recipients: &[R],
+    content: EmailAlertContent,
+) -> std::result::Result<Message, SmtpMessageBuildError> {
+    let from_mailbox: Mailbox = from_address
+        .parse()
+        .map_err(|_| SmtpMessageBuildError::InvalidSender)?;
+    let mut message_builder = Message::builder()
+        .from(from_mailbox)
+        .subject(&content.subject);
+    for recipient in recipients {
+        let to_mailbox: Mailbox = recipient
+            .as_ref()
+            .parse()
+            .map_err(|_| SmtpMessageBuildError::InvalidRecipient)?;
+        message_builder = message_builder.to(to_mailbox);
+    }
+    message_builder
+        .multipart(MultiPart::alternative_plain_html(
+            content.text_body,
+            content.html_body,
+        ))
+        .map_err(|_| SmtpMessageBuildError::BuildFailed)
+}
+
+fn format_smtp_response(
+    response: &lettre::transport::smtp::response::Response,
+) -> (u16, Option<String>) {
+    let code_str = response.code().to_string();
+    let smtp_code = code_str.parse::<u16>().unwrap_or(250);
+    let msg_text = response.message().collect::<Vec<_>>().join(" ");
+    let raw_snippet = if msg_text.trim().is_empty() {
+        code_str
+    } else {
+        format!("{code_str} {}", msg_text.trim())
+    };
+    let snippet =
+        sanitize_text_bounded_bytes(&raw_snippet, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES);
+    let response_snippet = (!snippet.is_empty()).then_some(snippet);
+    (smtp_code, response_snippet)
+}
+
 async fn send_email_attempt(
     store: &dyn MetadataStore,
     channel: &NotificationChannel,
@@ -1095,34 +1239,15 @@ async fn send_email_attempt(
     is_test: bool,
     config: NotificationDispatcherConfig,
 ) -> AttemptOutcome {
-    let smtp = match store.get_smtp_settings().await {
+    let smtp = match load_workspace_smtp_settings(store).await {
         Ok(settings) => settings,
-        Err(_) => {
+        Err(err) => {
             return AttemptOutcome::FailedPermanent {
                 http_status: None,
-                detail: "failed to load workspace SMTP relay settings".to_owned(),
+                detail: err.message().to_owned(),
                 response_snippet: None,
             };
         }
-    };
-    if !smtp.configured {
-        return AttemptOutcome::FailedPermanent {
-            http_status: None,
-            detail: "workspace SMTP relay is not configured".to_owned(),
-            response_snippet: None,
-        };
-    }
-    let (Some(host), Some(port), Some(tls_mode), Some(from_address)) = (
-        smtp.host.as_deref(),
-        smtp.port,
-        smtp.tls_mode,
-        smtp.from_address.as_deref(),
-    ) else {
-        return AttemptOutcome::FailedPermanent {
-            http_status: None,
-            detail: "workspace SMTP relay configuration is incomplete".to_owned(),
-            response_snippet: None,
-        };
     };
 
     if channel.recipients.is_empty() {
@@ -1133,7 +1258,7 @@ async fn send_email_attempt(
         };
     }
 
-    let target_ip = match resolve_and_validate_smtp_ip(host, config.probe_policy).await {
+    let target_ip = match resolve_and_validate_smtp_ip(&smtp.host, config.probe_policy).await {
         Ok(ip) => ip,
         Err(SsrfDnsError::Blocked(detail)) => {
             return AttemptOutcome::Blocked {
@@ -1151,91 +1276,46 @@ async fn send_email_attempt(
         }
     };
 
-    let from_mailbox: Mailbox = match from_address.parse() {
-        Ok(mb) => mb,
-        Err(_) => {
+    let email_content = build_email_alert_content(event, delivery_id, is_test);
+    let message = match build_smtp_message(&smtp.from_address, &channel.recipients, email_content) {
+        Ok(msg) => msg,
+        Err(err) => {
+            let detail = match err {
+                SmtpMessageBuildError::InvalidSender => "workspace SMTP sender address is invalid",
+                SmtpMessageBuildError::InvalidRecipient => {
+                    "email channel contains an invalid recipient address"
+                }
+                SmtpMessageBuildError::BuildFailed => "failed to construct outbound email message",
+            };
             return AttemptOutcome::FailedPermanent {
                 http_status: None,
-                detail: "workspace SMTP sender address is invalid".to_owned(),
+                detail: detail.to_owned(),
                 response_snippet: None,
             };
         }
     };
 
-    let email_content = build_email_alert_content(event, delivery_id, is_test);
-    let mut message_builder = Message::builder()
-        .from(from_mailbox)
-        .subject(&email_content.subject);
-    for recipient in &channel.recipients {
-        let to_mailbox: Mailbox = match recipient.parse() {
-            Ok(mb) => mb,
-            Err(_) => {
+    let credentials =
+        match unwrap_smtp_credentials(store, smtp.username.as_deref(), smtp.secret_id).await {
+            Ok(creds) => creds,
+            Err(detail) => {
                 return AttemptOutcome::FailedPermanent {
                     http_status: None,
-                    detail: "email channel contains an invalid recipient address".to_owned(),
+                    detail: detail.to_owned(),
                     response_snippet: None,
                 };
             }
         };
-        message_builder = message_builder.to(to_mailbox);
-    }
 
-    let message = match message_builder.multipart(MultiPart::alternative_plain_html(
-        email_content.text_body,
-        email_content.html_body,
-    )) {
-        Ok(msg) => msg,
-        Err(_) => {
-            return AttemptOutcome::FailedPermanent {
-                http_status: None,
-                detail: "failed to construct outbound email message".to_owned(),
-                response_snippet: None,
-            };
-        }
-    };
-
-    let credentials = match (smtp.username.as_deref(), smtp.secret_id) {
-        (username, Some(secret_id)) => {
-            let secret_bytes = match store.unwrap_smtp_credential_secret(secret_id).await {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    return AttemptOutcome::FailedPermanent {
-                        http_status: None,
-                        detail: "SMTP credential secret unavailable or could not be unwrapped"
-                            .to_owned(),
-                        response_snippet: None,
-                    };
-                }
-            };
-            let password = match std::str::from_utf8(secret_bytes.expose_secret()) {
-                Ok(s) => Zeroizing::new(s.to_owned()),
-                Err(_) => {
-                    return AttemptOutcome::FailedPermanent {
-                        http_status: None,
-                        detail: "SMTP credential secret is not valid UTF-8".to_owned(),
-                        response_snippet: None,
-                    };
-                }
-            };
-            Some((username.unwrap_or_default().to_owned(), password))
-        }
-        (Some(username), None) => Some((username.to_owned(), Zeroizing::new(String::new()))),
-        (None, None) => None,
-    };
-
-    let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
-    let credentials_digest = credentials
-        .as_ref()
-        .map(|(username, password)| hash_smtp_credentials(username, password));
-    let cache_key = SmtpTransportCacheKey {
+    let cache_key = build_smtp_transport_cache_key(
         target_ip,
-        host: host.to_owned(),
-        port,
-        tls_mode,
-        per_attempt_timeout,
-        allow_insecure_smtp_tls_for_tests: config.allow_insecure_smtp_tls_for_tests,
-        credentials_digest,
-    };
+        smtp.host,
+        smtp.port,
+        smtp.tls_mode,
+        config,
+        credentials.as_ref(),
+    );
+    let per_attempt_timeout = cache_key.per_attempt_timeout;
     let transport = match shared_smtp_transport(cache_key, credentials).await {
         Ok(transport) => transport,
         Err(detail) => {
@@ -1249,39 +1329,15 @@ async fn send_email_attempt(
 
     match timeout(per_attempt_timeout, transport.send(message)).await {
         Ok(Ok(response)) => {
-            let code_str = response.code().to_string();
-            let smtp_code = code_str.parse::<u16>().unwrap_or(250);
-            let msg_text = response.message().collect::<Vec<_>>().join(" ");
-            let raw_snippet = if msg_text.trim().is_empty() {
-                code_str
-            } else {
-                format!("{code_str} {}", msg_text.trim())
-            };
-            let snippet =
-                sanitize_text_bounded_bytes(&raw_snippet, MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES);
+            let (smtp_code, response_snippet) = format_smtp_response(&response);
             AttemptOutcome::Delivered {
                 http_status: smtp_code,
-                response_snippet: if snippet.is_empty() {
-                    None
-                } else {
-                    Some(snippet)
-                },
+                response_snippet,
             }
         }
         Ok(Err(err)) => {
-            let smtp_code = err
-                .status()
-                .and_then(|code| code.to_string().parse::<u16>().ok());
-            let detail = if err.is_timeout() {
-                format!(
-                    "SMTP request timed out after {} s",
-                    per_attempt_timeout.as_secs()
-                )
-            } else if let Some(code) = smtp_code {
-                format!("SMTP relay returned status {code}")
-            } else {
-                "outbound SMTP transport error".to_owned()
-            };
+            let (smtp_code, detail) =
+                classify_smtp_error(&err, SmtpErrorContext::Delivery, per_attempt_timeout);
             if err.is_permanent() {
                 AttemptOutcome::FailedPermanent {
                     http_status: smtp_code,
@@ -1326,105 +1382,50 @@ pub async fn send_transactional_email(
     content: EmailAlertContent,
     config: NotificationDispatcherConfig,
 ) -> TransactionalEmailOutcome {
-    let smtp = match store.get_smtp_settings().await {
+    let smtp = match load_workspace_smtp_settings(store).await {
         Ok(settings) => settings,
-        Err(_) => {
-            return TransactionalEmailOutcome::Failed(
-                "failed to load workspace SMTP relay settings".to_owned(),
-            );
+        Err(WorkspaceSmtpSettingsError::NotConfigured) => {
+            return TransactionalEmailOutcome::NotConfigured;
+        }
+        Err(err) => {
+            return TransactionalEmailOutcome::Failed(err.message().to_owned());
         }
     };
-    if !smtp.configured {
-        return TransactionalEmailOutcome::NotConfigured;
-    }
-    let (Some(host), Some(port), Some(tls_mode), Some(from_address)) = (
-        smtp.host.as_deref(),
-        smtp.port,
-        smtp.tls_mode,
-        smtp.from_address.as_deref(),
-    ) else {
-        return TransactionalEmailOutcome::Failed(
-            "workspace SMTP relay configuration is incomplete".to_owned(),
-        );
-    };
 
-    let target_ip = match resolve_and_validate_smtp_ip(host, config.probe_policy).await {
+    let target_ip = match resolve_and_validate_smtp_ip(&smtp.host, config.probe_policy).await {
         Ok(ip) => ip,
         Err(SsrfDnsError::Blocked(detail) | SsrfDnsError::Transient(detail)) => {
             return TransactionalEmailOutcome::Failed(detail);
         }
     };
 
-    let from_mailbox: Mailbox = match from_address.parse() {
-        Ok(mb) => mb,
-        Err(_) => {
-            return TransactionalEmailOutcome::Failed(
-                "workspace SMTP sender address is invalid".to_owned(),
-            );
-        }
-    };
-    let to_mailbox: Mailbox = match recipient.parse() {
-        Ok(mb) => mb,
-        Err(_) => {
-            return TransactionalEmailOutcome::Failed(
-                "recipient email address is invalid".to_owned(),
-            );
-        }
-    };
-
-    let message = match Message::builder()
-        .from(from_mailbox)
-        .to(to_mailbox)
-        .subject(&content.subject)
-        .multipart(MultiPart::alternative_plain_html(
-            content.text_body,
-            content.html_body,
-        )) {
+    let message = match build_smtp_message(&smtp.from_address, &[recipient], content) {
         Ok(msg) => msg,
-        Err(_) => {
-            return TransactionalEmailOutcome::Failed(
-                "failed to construct outbound email message".to_owned(),
-            );
+        Err(err) => {
+            let detail = match err {
+                SmtpMessageBuildError::InvalidSender => "workspace SMTP sender address is invalid",
+                SmtpMessageBuildError::InvalidRecipient => "recipient email address is invalid",
+                SmtpMessageBuildError::BuildFailed => "failed to construct outbound email message",
+            };
+            return TransactionalEmailOutcome::Failed(detail.to_owned());
         }
     };
 
-    let credentials = match (smtp.username.as_deref(), smtp.secret_id) {
-        (username, Some(secret_id)) => {
-            let secret_bytes = match store.unwrap_smtp_credential_secret(secret_id).await {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    return TransactionalEmailOutcome::Failed(
-                        "SMTP credential secret unavailable or could not be unwrapped".to_owned(),
-                    );
-                }
-            };
-            let password = match std::str::from_utf8(secret_bytes.expose_secret()) {
-                Ok(s) => Zeroizing::new(s.to_owned()),
-                Err(_) => {
-                    return TransactionalEmailOutcome::Failed(
-                        "SMTP credential secret is not valid UTF-8".to_owned(),
-                    );
-                }
-            };
-            Some((username.unwrap_or_default().to_owned(), password))
-        }
-        (Some(username), None) => Some((username.to_owned(), Zeroizing::new(String::new()))),
-        (None, None) => None,
-    };
+    let credentials =
+        match unwrap_smtp_credentials(store, smtp.username.as_deref(), smtp.secret_id).await {
+            Ok(creds) => creds,
+            Err(detail) => return TransactionalEmailOutcome::Failed(detail.to_owned()),
+        };
 
-    let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
-    let credentials_digest = credentials
-        .as_ref()
-        .map(|(username, password)| hash_smtp_credentials(username, password));
-    let cache_key = SmtpTransportCacheKey {
+    let cache_key = build_smtp_transport_cache_key(
         target_ip,
-        host: host.to_owned(),
-        port,
-        tls_mode,
-        per_attempt_timeout,
-        allow_insecure_smtp_tls_for_tests: config.allow_insecure_smtp_tls_for_tests,
-        credentials_digest,
-    };
+        smtp.host,
+        smtp.port,
+        smtp.tls_mode,
+        config,
+        credentials.as_ref(),
+    );
+    let per_attempt_timeout = cache_key.per_attempt_timeout;
     let transport = match shared_smtp_transport(cache_key, credentials).await {
         Ok(transport) => transport,
         Err(detail) => return TransactionalEmailOutcome::Failed(detail),
@@ -1433,19 +1434,8 @@ pub async fn send_transactional_email(
     match timeout(per_attempt_timeout, transport.send(message)).await {
         Ok(Ok(_)) => TransactionalEmailOutcome::Sent,
         Ok(Err(err)) => {
-            let smtp_code = err
-                .status()
-                .and_then(|code| code.to_string().parse::<u16>().ok());
-            let detail = if err.is_timeout() {
-                format!(
-                    "SMTP request timed out after {} s",
-                    per_attempt_timeout.as_secs()
-                )
-            } else if let Some(code) = smtp_code {
-                format!("SMTP relay returned status {code}")
-            } else {
-                "outbound SMTP transport error".to_owned()
-            };
+            let (_, detail) =
+                classify_smtp_error(&err, SmtpErrorContext::Delivery, per_attempt_timeout);
             TransactionalEmailOutcome::Failed(sanitize_error_detail(&detail))
         }
         Err(_) => TransactionalEmailOutcome::Failed(format!(
@@ -2002,9 +1992,15 @@ fn smtp_tls_mode_label(mode: SmtpTlsMode) -> &'static str {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SmtpErrorContext {
+    Delivery,
+    Probe(SmtpTlsMode),
+}
+
 fn classify_smtp_error(
     err: &lettre::transport::smtp::Error,
-    tls_mode: SmtpTlsMode,
+    context: SmtpErrorContext,
     per_attempt_timeout: Duration,
 ) -> (Option<u16>, String) {
     let smtp_code = err
@@ -2016,16 +2012,22 @@ fn classify_smtp_error(
             per_attempt_timeout.as_secs()
         )
     } else if let Some(code) = smtp_code {
-        if matches!(code, 530 | 534 | 535 | 538) {
-            format!("SMTP authentication failed (status {code})")
-        } else {
-            format!("SMTP relay returned status {code}")
+        match context {
+            SmtpErrorContext::Probe(_) if matches!(code, 530 | 534 | 535 | 538) => {
+                format!("SMTP authentication failed (status {code})")
+            }
+            SmtpErrorContext::Delivery | SmtpErrorContext::Probe(_) => {
+                format!("SMTP relay returned status {code}")
+            }
         }
     } else {
-        format!(
-            "SMTP {} connection/handshake error",
-            smtp_tls_mode_label(tls_mode)
-        )
+        match context {
+            SmtpErrorContext::Delivery => "outbound SMTP transport error".to_owned(),
+            SmtpErrorContext::Probe(tls_mode) => format!(
+                "SMTP {} connection/handshake error",
+                smtp_tls_mode_label(tls_mode)
+            ),
+        }
     };
     (smtp_code, detail)
 }
@@ -2100,61 +2102,34 @@ pub async fn test_workspace_smtp_settings(
         }
     };
 
-    let credentials = match (username.as_deref(), req.secret_id) {
-        (user, Some(secret_id)) => {
-            let secret_bytes = match store.unwrap_smtp_credential_secret(secret_id).await {
-                Ok(bytes) => bytes,
-                Err(_) => {
-                    return Ok(TestWorkspaceSmtpSettingsResponse {
-                        status: NotificationDeliveryStatus::Failed,
-                        mode,
-                        tls_mode,
-                        authenticated: false,
-                        latency_ms: elapsed_ms(started),
-                        smtp_status: None,
-                        detail: "SMTP credential secret unavailable or could not be unwrapped"
-                            .to_owned(),
-                        response_snippet: None,
-                        tested_at: Timestamp::now(),
-                    });
-                }
-            };
-            let password = match std::str::from_utf8(secret_bytes.expose_secret()) {
-                Ok(s) => Zeroizing::new(s.to_owned()),
-                Err(_) => {
-                    return Ok(TestWorkspaceSmtpSettingsResponse {
-                        status: NotificationDeliveryStatus::Failed,
-                        mode,
-                        tls_mode,
-                        authenticated: false,
-                        latency_ms: elapsed_ms(started),
-                        smtp_status: None,
-                        detail: "SMTP credential secret is not valid UTF-8".to_owned(),
-                        response_snippet: None,
-                        tested_at: Timestamp::now(),
-                    });
-                }
-            };
-            Some((user.unwrap_or_default().to_owned(), password))
+    let credentials = match unwrap_smtp_credentials(store, username.as_deref(), req.secret_id).await
+    {
+        Ok(creds) => creds,
+        Err(detail) => {
+            return Ok(TestWorkspaceSmtpSettingsResponse {
+                status: NotificationDeliveryStatus::Failed,
+                mode,
+                tls_mode,
+                authenticated: false,
+                latency_ms: elapsed_ms(started),
+                smtp_status: None,
+                detail: detail.to_owned(),
+                response_snippet: None,
+                tested_at: Timestamp::now(),
+            });
         }
-        (Some(user), None) => Some((user.to_owned(), Zeroizing::new(String::new()))),
-        (None, None) => None,
     };
     let authenticated = credentials.is_some();
 
-    let per_attempt_timeout = config.request_timeout.min(NOTIFICATION_HTTP_TIMEOUT);
-    let credentials_digest = credentials
-        .as_ref()
-        .map(|(u, p)| hash_smtp_credentials(u, p));
-    let transport_key = SmtpTransportCacheKey {
+    let transport_key = build_smtp_transport_cache_key(
         target_ip,
-        host: host.clone(),
+        host.clone(),
         port,
         tls_mode,
-        per_attempt_timeout,
-        allow_insecure_smtp_tls_for_tests: config.allow_insecure_smtp_tls_for_tests,
-        credentials_digest,
-    };
+        config,
+        credentials.as_ref(),
+    );
+    let per_attempt_timeout = transport_key.per_attempt_timeout;
 
     // Build a one-shot transport so experimental draft probes never pollute or evict the
     // production pooled SMTP transport cache.
@@ -2193,39 +2168,6 @@ pub async fn test_workspace_smtp_settings(
     };
 
     if let Some(recipient) = test_recipient {
-        let from_mailbox: Mailbox = match from_address.parse() {
-            Ok(mb) => mb,
-            Err(_) => {
-                return Ok(TestWorkspaceSmtpSettingsResponse {
-                    status: NotificationDeliveryStatus::Failed,
-                    mode,
-                    tls_mode,
-                    authenticated,
-                    latency_ms: elapsed_ms(started),
-                    smtp_status: None,
-                    detail: "workspace SMTP sender address is invalid".to_owned(),
-                    response_snippet: None,
-                    tested_at: Timestamp::now(),
-                });
-            }
-        };
-        let to_mailbox: Mailbox = match recipient.parse() {
-            Ok(mb) => mb,
-            Err(_) => {
-                return Ok(TestWorkspaceSmtpSettingsResponse {
-                    status: NotificationDeliveryStatus::Failed,
-                    mode,
-                    tls_mode,
-                    authenticated,
-                    latency_ms: elapsed_ms(started),
-                    smtp_status: None,
-                    detail: "SMTP test recipient address is invalid".to_owned(),
-                    response_snippet: None,
-                    tested_at: Timestamp::now(),
-                });
-            }
-        };
-
         let delivery_id = Uuid::new_v4();
         let synthetic_event = RealtimeEvent {
             id: Uuid::new_v4(),
@@ -2248,16 +2190,20 @@ pub async fn test_workspace_smtp_settings(
             severity: EventSeverity::Info,
         };
         let email_content = build_email_alert_content(&synthetic_event, delivery_id, true);
-        let message = match Message::builder()
-            .from(from_mailbox)
-            .to(to_mailbox)
-            .subject(&email_content.subject)
-            .multipart(MultiPart::alternative_plain_html(
-                email_content.text_body,
-                email_content.html_body,
-            )) {
+        let message = match build_smtp_message(&from_address, &[recipient], email_content) {
             Ok(msg) => msg,
-            Err(_) => {
+            Err(err) => {
+                let detail = match err {
+                    SmtpMessageBuildError::InvalidSender => {
+                        "workspace SMTP sender address is invalid"
+                    }
+                    SmtpMessageBuildError::InvalidRecipient => {
+                        "SMTP test recipient address is invalid"
+                    }
+                    SmtpMessageBuildError::BuildFailed => {
+                        "failed to construct outbound SMTP test message"
+                    }
+                };
                 return Ok(TestWorkspaceSmtpSettingsResponse {
                     status: NotificationDeliveryStatus::Failed,
                     mode,
@@ -2265,7 +2211,7 @@ pub async fn test_workspace_smtp_settings(
                     authenticated,
                     latency_ms: elapsed_ms(started),
                     smtp_status: None,
-                    detail: "failed to construct outbound SMTP test message".to_owned(),
+                    detail: detail.to_owned(),
                     response_snippet: None,
                     tested_at: Timestamp::now(),
                 });
@@ -2274,18 +2220,7 @@ pub async fn test_workspace_smtp_settings(
 
         match timeout(per_attempt_timeout, transport.send(message)).await {
             Ok(Ok(response)) => {
-                let code_str = response.code().to_string();
-                let smtp_code = code_str.parse::<u16>().unwrap_or(250);
-                let msg_text = response.message().collect::<Vec<_>>().join(" ");
-                let raw_snippet = if msg_text.trim().is_empty() {
-                    code_str
-                } else {
-                    format!("{code_str} {}", msg_text.trim())
-                };
-                let snippet = sanitize_text_bounded_bytes(
-                    &raw_snippet,
-                    MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES,
-                );
+                let (smtp_code, response_snippet) = format_smtp_response(&response);
                 let detail = if authenticated {
                     format!(
                         "{} handshake, AUTH, and test email delivery succeeded",
@@ -2305,16 +2240,16 @@ pub async fn test_workspace_smtp_settings(
                     latency_ms: elapsed_ms(started),
                     smtp_status: Some(smtp_code),
                     detail,
-                    response_snippet: if snippet.is_empty() {
-                        None
-                    } else {
-                        Some(snippet)
-                    },
+                    response_snippet,
                     tested_at: Timestamp::now(),
                 })
             }
             Ok(Err(err)) => {
-                let (smtp_code, detail) = classify_smtp_error(&err, tls_mode, per_attempt_timeout);
+                let (smtp_code, detail) = classify_smtp_error(
+                    &err,
+                    SmtpErrorContext::Probe(tls_mode),
+                    per_attempt_timeout,
+                );
                 Ok(TestWorkspaceSmtpSettingsResponse {
                     status: NotificationDeliveryStatus::Failed,
                     mode,
@@ -2377,7 +2312,11 @@ pub async fn test_workspace_smtp_settings(
                 tested_at: Timestamp::now(),
             }),
             Ok(Err(err)) => {
-                let (smtp_code, detail) = classify_smtp_error(&err, tls_mode, per_attempt_timeout);
+                let (smtp_code, detail) = classify_smtp_error(
+                    &err,
+                    SmtpErrorContext::Probe(tls_mode),
+                    per_attempt_timeout,
+                );
                 Ok(TestWorkspaceSmtpSettingsResponse {
                     status: NotificationDeliveryStatus::Failed,
                     mode,

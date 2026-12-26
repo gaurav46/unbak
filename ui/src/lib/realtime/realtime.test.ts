@@ -1,8 +1,15 @@
+import { QueryClient } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildWsUrl } from '../../api/client';
-import type { Permission, RealtimeEvent, UserProfile } from '../../api/types';
+import type {
+  Permission,
+  PolicyExport,
+  PolicyVersionState,
+  RealtimeEvent,
+  UserProfile,
+} from '../../api/types';
 import { deriveSessionKey, RealtimeClient, type SharedWorkerLike } from './client';
-import { resolveRealtimeInvalidations } from './invalidationCoalescer';
+import { InvalidationCoalescer, resolveRealtimeInvalidations } from './invalidationCoalescer';
 import { canUserReceiveEvent, emitSimulatedRemotePacket } from './mockRealtimeBus';
 import {
   WS_CLOSE_UNAUTHORIZED,
@@ -1210,5 +1217,169 @@ describe('canUserReceiveEvent RBAC parity', () => {
       }),
     );
     expect(schemaDrift.map((t) => t.filter.queryKey)).toContainEqual(['pipeline-timeline']);
+  });
+
+  it('invalidates both the approved version and cached approved predecessors on policy_version_approved while preserving terminal and other-policy caches', () => {
+    vi.useFakeTimers();
+    const policyId = '00000000-0000-4000-8008-000000000701';
+    const otherPolicyId = '00000000-0000-4000-8008-000000000702';
+
+    const makeCachedExport = (
+      pid: string,
+      version: number,
+      versionId: string,
+      state: PolicyVersionState,
+    ): PolicyExport => ({
+      export_version: '1',
+      policy: {
+        id: pid,
+        name: 'policy',
+        description: '',
+        environment: 'lower-env',
+        target_mode: 'lake',
+        connection_id: 'conn-1',
+        sink_id: 'sink-1',
+        latest_version: version,
+        latest_version_state: state,
+        created_by: 'user-steward',
+        created_at: '2026-12-14T00:00:00Z',
+      },
+      version: {
+        id: versionId,
+        policy_id: pid,
+        version,
+        state,
+        author_id: 'user-steward',
+        definition: { tables: [] },
+        definition_hash: `hash-${versionId}`,
+        created_at: '2026-12-14T00:00:00Z',
+        submitted_at: '2026-12-14T00:01:00Z',
+        finalized_at: '2026-12-14T00:02:00Z',
+      },
+      approvals: [],
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(
+      ['policies', policyId, 'versions', 1],
+      makeCachedExport(policyId, 1, 'ver-1', 'retired'),
+    );
+    qc.setQueryData(
+      ['policies', policyId, 'versions', 2],
+      makeCachedExport(policyId, 2, 'ver-2', 'rejected'),
+    );
+    qc.setQueryData(
+      ['policies', policyId, 'versions', 3],
+      makeCachedExport(policyId, 3, 'ver-3', 'approved'),
+    );
+    qc.setQueryData(
+      ['policies', policyId, 'versions', 4],
+      makeCachedExport(policyId, 4, 'ver-4', 'in_review'),
+    );
+    qc.setQueryData(
+      ['policies', otherPolicyId, 'versions', 1],
+      makeCachedExport(otherPolicyId, 1, 'other-ver-1', 'approved'),
+    );
+
+    const coalescer = new InvalidationCoalescer(qc);
+    coalescer.schedule(
+      resolveRealtimeInvalidations(
+        makeEvent({
+          kind: 'policy_version_approved',
+          screen: 'approvals',
+          resource_kind: 'policy_version',
+          resource_id: 'ver-4',
+          parent_id: policyId,
+        }),
+      ),
+    );
+    vi.advanceTimersByTime(250);
+
+    expect(qc.getQueryState(['policies', policyId, 'versions', 4])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies', policyId, 'versions', 3])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies', policyId, 'versions', 1])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['policies', policyId, 'versions', 2])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['policies', otherPolicyId, 'versions', 1])?.isInvalidated).toBe(false);
+
+    // Non-approval policy version events (e.g. rejection) must not invalidate cached approved versions.
+    const qcReject = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qcReject.setQueryData(
+      ['policies', policyId, 'versions', 3],
+      makeCachedExport(policyId, 3, 'ver-3', 'approved'),
+    );
+    qcReject.setQueryData(
+      ['policies', policyId, 'versions', 4],
+      makeCachedExport(policyId, 4, 'ver-4', 'in_review'),
+    );
+
+    const rejectCoalescer = new InvalidationCoalescer(qcReject);
+    rejectCoalescer.schedule(
+      resolveRealtimeInvalidations(
+        makeEvent({
+          kind: 'policy_version_rejected',
+          screen: 'approvals',
+          resource_kind: 'policy_version',
+          resource_id: 'ver-4',
+          parent_id: policyId,
+        }),
+      ),
+    );
+    vi.advanceTimersByTime(250);
+
+    expect(qcReject.getQueryState(['policies', policyId, 'versions', 4])?.isInvalidated).toBe(true);
+    expect(qcReject.getQueryState(['policies', policyId, 'versions', 3])?.isInvalidated).toBe(
+      false,
+    );
+  });
+
+  it('uses a distinct coalescer dedupe key for policy_version_approved so coalescing with prior events does not drop predecessor retirement invalidation', () => {
+    vi.useFakeTimers();
+    const policyId = '00000000-0000-4000-8008-000000000703';
+
+    const submittedTargets = resolveRealtimeInvalidations(
+      makeEvent({
+        kind: 'policy_version_submitted',
+        screen: 'policies',
+        resource_kind: 'policy_version',
+        resource_id: 'ver-2',
+        parent_id: policyId,
+      }),
+    );
+    const approvedTargets = resolveRealtimeInvalidations(
+      makeEvent({
+        kind: 'policy_version_approved',
+        screen: 'approvals',
+        resource_kind: 'policy_version',
+        resource_id: 'ver-2',
+        parent_id: policyId,
+      }),
+    );
+
+    const submittedVersionTarget = submittedTargets.find(
+      (t) => Array.isArray(t.filter.queryKey) && t.filter.queryKey[2] === 'versions',
+    );
+    const approvedVersionTarget = approvedTargets.find(
+      (t) => Array.isArray(t.filter.queryKey) && t.filter.queryKey[2] === 'versions',
+    );
+    expect(submittedVersionTarget).toBeDefined();
+    expect(approvedVersionTarget).toBeDefined();
+    expect(approvedVersionTarget?.dedupeKey).not.toBe(submittedVersionTarget?.dedupeKey);
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(['policies', policyId, 'versions', 1], {
+      version: { id: 'ver-1', state: 'approved' },
+    });
+    qc.setQueryData(['policies', policyId, 'versions', 2], {
+      version: { id: 'ver-2', state: 'in_review' },
+    });
+
+    const coalescer = new InvalidationCoalescer(qc);
+    coalescer.schedule(submittedTargets);
+    vi.advanceTimersByTime(50);
+    coalescer.schedule(approvedTargets);
+    vi.advanceTimersByTime(250);
+
+    expect(qc.getQueryState(['policies', policyId, 'versions', 2])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies', policyId, 'versions', 1])?.isInvalidated).toBe(true);
   });
 });

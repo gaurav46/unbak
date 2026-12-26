@@ -234,7 +234,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
         subsetting: Some(SubsettingConfig {
             targets: vec![SubsetTarget {
                 target_table: TableId::new("dbo", "customers"),
-                sample_percent: 10,
+                sample_percent: 10.0,
                 root_predicate: Some(RowPredicate::parse("region_code = 'US'").expect("pred")),
             }],
             seed_ref: "staging-seed-2026".to_owned(),
@@ -447,7 +447,7 @@ fn cyclic_foreign_keys_are_rejected_until_broken_by_edge_or_truncate() {
         subsetting: Some(SubsettingConfig {
             targets: vec![SubsetTarget {
                 target_table: TableId::new("dbo", "alpha"),
-                sample_percent: 25,
+                sample_percent: 25.0,
                 root_predicate: None,
             }],
             seed_ref: "seed-1".to_owned(),
@@ -491,17 +491,17 @@ fn invalid_subsetting_configs_are_rejected() {
     let catalog = ecommerce_catalog();
     let cls = ecommerce_classifications();
 
-    // sample_percent = 0
+    // sample_percent = 0.0
     let mut p0 = ecommerce_policy(LookupTableMode::Full);
-    p0.subsetting.as_mut().unwrap().targets[0].sample_percent = 0;
+    p0.subsetting.as_mut().unwrap().targets[0].sample_percent = 0.0;
     assert!(matches!(
         PolicyCompiler::compile_policy(&p0, &catalog, &cls),
         Err(PolicyError::InvalidSubsetting { .. })
     ));
 
-    // sample_percent = 101
+    // sample_percent = 101.0
     let mut p101 = ecommerce_policy(LookupTableMode::Full);
-    p101.subsetting.as_mut().unwrap().targets[0].sample_percent = 101;
+    p101.subsetting.as_mut().unwrap().targets[0].sample_percent = 101.0;
     assert!(matches!(
         PolicyCompiler::compile_policy(&p101, &catalog, &cls),
         Err(PolicyError::InvalidSubsetting { .. })
@@ -549,7 +549,7 @@ fn invalid_subsetting_configs_are_rejected() {
         .targets
         .push(SubsetTarget {
             target_table: TableId::new("dbo", "orders"),
-            sample_percent: 50,
+            sample_percent: 50.0,
             root_predicate: Some(RowPredicate::parse("nonexistent_col = 'x'").expect("pred")),
         });
     assert!(matches!(
@@ -730,7 +730,7 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
         subsetting: Some(SubsettingConfig {
             targets: vec![SubsetTarget {
                 target_table: TableId::new("dbo", "tenants_users"),
-                sample_percent: 10,
+                sample_percent: 10.0,
                 root_predicate: None,
             }],
             seed_ref: "seed-1".to_owned(),
@@ -1032,12 +1032,12 @@ fn multi_target_disconnected_roots_schedule_in_wave_zero_and_leave_unrelated_ful
             targets: vec![
                 SubsetTarget {
                     target_table: TableId::new("dbo", "customers"),
-                    sample_percent: 10,
+                    sample_percent: 10.0,
                     root_predicate: None,
                 },
                 SubsetTarget {
                     target_table: TableId::new("dbo", "support_tickets"),
-                    sample_percent: 5,
+                    sample_percent: 5.0,
                     root_predicate: Some(RowPredicate::parse("status = 'open'").expect("pred")),
                 },
             ],
@@ -1061,18 +1061,18 @@ fn multi_target_disconnected_roots_schedule_in_wave_zero_and_leave_unrelated_ful
     assert!(matches!(
         w0[&TableId::new("dbo", "customers")],
         SubsetTableRole::Root {
-            sample_percent: 10,
+            sample_percent,
             parent_filters,
             ..
-        } if parent_filters.is_empty()
+        } if (*sample_percent - 10.0).abs() < f64::EPSILON && parent_filters.is_empty()
     ));
     assert!(matches!(
         w0[&TableId::new("dbo", "support_tickets")],
         SubsetTableRole::Root {
-            sample_percent: 5,
+            sample_percent,
             parent_filters,
             ..
-        } if parent_filters.is_empty()
+        } if (*sample_percent - 5.0).abs() < f64::EPSILON && parent_filters.is_empty()
     ));
     assert_eq!(
         w0[&TableId::new("dbo", "app_config")],
@@ -1108,7 +1108,7 @@ fn related_parent_and_child_targets_schedule_child_in_later_wave_with_parent_fil
         .targets
         .push(SubsetTarget {
             target_table: TableId::new("dbo", "orders"),
-            sample_percent: 100,
+            sample_percent: 100.0,
             root_predicate: None,
         });
 
@@ -1129,7 +1129,7 @@ fn related_parent_and_child_targets_schedule_child_in_later_wave_with_parent_fil
             parent_filters,
             ..
         } => {
-            assert_eq!(*sample_percent, 100);
+            assert!((*sample_percent - 100.0).abs() < f64::EPSILON);
             assert_eq!(parent_filters.len(), 1);
             assert_eq!(
                 parent_filters[0].referenced_key_set.source_table,
@@ -1144,4 +1144,56 @@ fn related_parent_and_child_targets_schedule_child_in_later_wave_with_parent_fil
             .iter()
             .any(|s| s.table == TableId::new("dbo", "order_items"))
     );
+}
+
+#[test]
+fn decimal_and_sub_one_percent_sample_percent_validation() {
+    let catalog = ecommerce_catalog();
+    let cls = ecommerce_classifications();
+
+    for valid in [0.01, 0.25, 0.5, 33.33, 100.0] {
+        let mut policy = ecommerce_policy(LookupTableMode::Full);
+        policy.subsetting.as_mut().unwrap().targets[0].sample_percent = valid;
+        let plan = PolicyCompiler::compile_policy(&policy, &catalog, &cls)
+            .unwrap_or_else(|err| panic!("expected {valid} to compile, got {err:?}"));
+        let root_step = plan.waves[0]
+            .tables
+            .iter()
+            .find(|s| s.table == TableId::new("dbo", "customers"))
+            .expect("customers root step");
+        match &root_step.role {
+            SubsetTableRole::Root { sample_percent, .. } => {
+                assert!((*sample_percent - valid).abs() < f64::EPSILON);
+            }
+            other => panic!("expected Root role, got {other:?}"),
+        }
+
+        // JSON and YAML round-trip preserve fractional sample_percent.
+        let json = policy.to_json().expect("to_json");
+        let from_json = PolicySpec::from_json(&json).expect("from_json");
+        assert_eq!(from_json, policy);
+        let yaml = policy.to_yaml().expect("to_yaml");
+        let from_yaml = PolicySpec::from_yaml(&yaml).expect("from_yaml");
+        assert_eq!(from_yaml, policy);
+    }
+
+    for invalid in [
+        0.0,
+        0.009,
+        -1.0,
+        100.1,
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        let mut policy = ecommerce_policy(LookupTableMode::Full);
+        policy.subsetting.as_mut().unwrap().targets[0].sample_percent = invalid;
+        assert!(
+            matches!(
+                PolicyCompiler::compile_policy(&policy, &catalog, &cls),
+                Err(PolicyError::InvalidSubsetting { .. })
+            ),
+            "expected {invalid} to be rejected"
+        );
+    }
 }
