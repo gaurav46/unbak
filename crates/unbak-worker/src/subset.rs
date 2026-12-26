@@ -2373,7 +2373,7 @@ fn apply_fk_filters_all(
 /// Deterministic root-table percentage sampling transform that records kept keys into
 /// [`KeptKeyStore`] before downstream de-identification strips hidden helper columns.
 pub struct RootSampleTransform {
-    sample_percent: u8,
+    sample_percent: f64,
     base_hasher: Sha256,
     key_columns: Vec<String>,
     root_predicate: Option<RowPredicate>,
@@ -2390,7 +2390,7 @@ impl RootSampleTransform {
     #[expect(clippy::too_many_arguments)]
     pub fn new(
         table: TableId,
-        sample_percent: u8,
+        sample_percent: f64,
         seed_ref: String,
         key_columns: Vec<String>,
         root_predicate: Option<RowPredicate>,
@@ -2427,8 +2427,13 @@ impl RootSampleTransform {
         self
     }
 
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn row_in_sample(&self, key_bytes: &[u8]) -> bool {
-        if self.sample_percent >= 100 {
+        const BUCKETS: u64 = 1_000_000;
+        if !self.sample_percent.is_finite() || self.sample_percent <= 0.0 {
+            return false;
+        }
+        if self.sample_percent >= 100.0 {
             return true;
         }
         let mut hasher = self.base_hasher.clone();
@@ -2436,8 +2441,9 @@ impl RootSampleTransform {
         let digest = hasher.finalize();
         let mut prefix = [0_u8; 8];
         prefix.copy_from_slice(&digest[..8]);
-        let bucket = u64::from_le_bytes(prefix) % 100;
-        bucket < u64::from(self.sample_percent)
+        let bucket = u64::from_le_bytes(prefix) % BUCKETS;
+        let threshold = (self.sample_percent * 10_000.0).round() as u64;
+        bucket < threshold
     }
 }
 
@@ -2480,7 +2486,7 @@ impl Transform for RootSampleTransform {
             }
         }
 
-        if self.sample_percent < 100 {
+        if self.sample_percent < 100.0 {
             let schema = batch.schema();
             let key_indices = resolve_col_indices(&schema, &self.key_columns)?;
             let encoder = BatchKeyEncoder::try_new(&batch, &key_indices)?;
@@ -4893,7 +4899,7 @@ mod tests {
         let seed_ref = "seed-parity-v1".to_owned();
         let transform = RootSampleTransform::new(
             table.clone(),
-            37,
+            37.0,
             seed_ref.clone(),
             vec!["id".to_owned()],
             None,
@@ -4915,12 +4921,30 @@ mod tests {
             let ref_digest = ref_hasher.finalize();
             let mut prefix = [0_u8; 8];
             prefix.copy_from_slice(&ref_digest[..8]);
-            let ref_keep = (u64::from_le_bytes(prefix) % 100) < 37;
+            let ref_keep = (u64::from_le_bytes(prefix) % 1_000_000) < 370_000;
 
             assert_eq!(
                 transform.row_in_sample(&key_bytes),
                 ref_keep,
                 "RootSampleTransform midstate decision diverged at key {i}"
+            );
+        }
+
+        // Non-finite and non-positive sample percentages must always fail closed to false.
+        for bad_pct in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0.0, -5.0] {
+            let bad_transform = RootSampleTransform::new(
+                table.clone(),
+                bad_pct,
+                seed_ref.clone(),
+                vec!["id".to_owned()],
+                None,
+                Vec::new(),
+                Vec::new(),
+                Arc::new(KeptKeyStore::in_temp_dir(4096).expect("store")),
+            );
+            assert!(
+                !bad_transform.row_in_sample(&[1_u8, 42]),
+                "expected sample_percent={bad_pct} to fail closed"
             );
         }
     }
@@ -5229,7 +5253,7 @@ mod tests {
 
         let transform = RootSampleTransform::new(
             TableId::new("dbo", "child_root"),
-            100,
+            100.0,
             "seed".to_owned(),
             vec!["id".to_owned()],
             Some(RowPredicate::parse("id <= 2").expect("root pred")),
@@ -5509,7 +5533,7 @@ mod tests {
 
         let root_xform = RootSampleTransform::new(
             TableId::new("dbo", "patients"),
-            100,
+            100.0,
             "seed".to_owned(),
             vec!["id".to_owned()],
             Some(RowPredicate::parse("id >= 2").expect("root pred")),

@@ -9989,4 +9989,119 @@ describe('PipelinesRunsScreen', () => {
       within(createForm2).getByRole('radio', { name: 'Mirror source schema' }),
     ).toHaveAttribute('aria-checked', 'true');
   });
+
+  it('supports adding, editing, pausing, and removing multiple schedule configurations in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const editBtn = await screen.findByRole('button', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    await user.click(editBtn);
+
+    const form = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    expect(within(form).getByText('Schedule Configurations (1)')).toBeInTheDocument();
+
+    // Add a second schedule configuration.
+    await user.click(within(form).getByRole('button', { name: /add configuration/i }));
+    expect(within(form).getByText('Schedule Configurations (2)')).toBeInTheDocument();
+
+    // Row 0 is now collapsed; Row 1 is expanded.
+    const row0 = within(form).getByTestId('schedule-config-row-0');
+    expect(within(row0).getByText('Daily refresh')).toBeInTheDocument();
+    expect(within(row0).getByText('0 2 * * *')).toBeInTheDocument();
+
+    const row1 = within(form).getByTestId('schedule-config-row-1');
+    const labelInput = within(row1).getByLabelText(/configuration label for schedule 2/i);
+    await user.click(labelInput);
+    await user.paste('Weekend nightly');
+
+    await user.click(within(row1).getByRole('tab', { name: /^cron$/i }));
+    const cronInput = within(row1).getByLabelText(/cron expression/i);
+    await user.clear(cronInput);
+    await user.paste('0 2 * * 0,6');
+    await user.selectOptions(within(row1).getByLabelText(/time zone/i), 'America/New_York');
+
+    // Pause the first schedule row while keeping the second active.
+    const row0Switch = within(row0).getByRole('switch');
+    expect(row0Switch).toHaveAttribute('aria-checked', 'true');
+    await user.click(row0Switch);
+    expect(row0Switch).toHaveAttribute('aria-checked', 'false');
+
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('form', { name: /edit schedule for claims-to-iceberg-lake/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    // Pipeline card now projects the active schedule and shows +1 more badge.
+    expect(
+      await screen.findByTestId(`pipeline-extra-schedules-${PIPELINE_CLAIMS}`),
+    ).toHaveTextContent('+1 more');
+    expect(screen.getByText('0 2 * * 0,6 (America/New_York)')).toBeInTheDocument();
+
+    // Reopen editor, remove the second schedule, and verify +1 more disappears.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+    const reopened = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    expect(within(reopened).getByText('Schedule Configurations (2)')).toBeInTheDocument();
+    await user.click(within(reopened).getByRole('button', { name: /remove weekend nightly/i }));
+    expect(within(reopened).getByText('Schedule Configurations (1)')).toBeInTheDocument();
+    await user.click(within(reopened).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId(`pipeline-extra-schedules-${PIPELINE_CLAIMS}`),
+      ).not.toBeInTheDocument();
+    });
+  });
+
+  it('validates duplicate (cron, timezone) pairs and enforces the 10-schedule cap in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await user.click(
+      await screen.findByRole('button', { name: /edit schedule for claims-to-iceberg-lake/i }),
+    );
+
+    const form = await screen.findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+
+    // Add a second row and set its cron + timezone to match row 0 (0 2 * * * in UTC).
+    await user.click(within(form).getByRole('button', { name: /add configuration/i }));
+    const row1 = within(form).getByTestId('schedule-config-row-1');
+    await user.click(within(row1).getByRole('tab', { name: /^cron$/i }));
+    const cronInput = within(row1).getByLabelText(/cron expression/i);
+    await user.clear(cronInput);
+    await user.paste('0 2 * * *');
+
+    expect(
+      within(row1).getByText(/duplicate schedule for 0 2 \* \* \* \(UTC\)/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Changing timezone resolves the duplicate.
+    await user.selectOptions(within(row1).getByLabelText(/time zone/i), 'America/New_York');
+    expect(
+      within(row1).queryByText(/duplicate schedule for 0 2 \* \* \*/i),
+    ).not.toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeEnabled();
+
+    // Add rows up to the 10-configuration cap.
+    const addBtn = within(form).getByRole('button', { name: /add configuration/i });
+    for (let i = 0; i < 8; i++) {
+      await user.click(addBtn);
+    }
+    expect(within(form).getByText('Schedule Configurations (10)')).toBeInTheDocument();
+    expect(within(form).getByText(/max 10 reached/i)).toBeInTheDocument();
+    expect(addBtn).toBeDisabled();
+  });
 });

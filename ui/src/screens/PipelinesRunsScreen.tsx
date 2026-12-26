@@ -19,6 +19,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Clock,
   Copy,
   Download,
@@ -41,6 +42,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { ApiClientError, apiCall, errorMessage } from '../api/client';
@@ -67,6 +69,7 @@ import {
   useCreatePipeline,
   useDeletePipeline,
   useDryRunPipeline,
+  useExportPipeline,
   usePipelineSyncSummary,
   usePipelines,
   usePipelineTags,
@@ -94,6 +97,7 @@ import type {
   DryRunResponse,
   LineageEdge,
   Pipeline,
+  PipelineScheduleEntryInput,
   PipelineScheduleStatus,
   Run,
   RunDestinationTarget,
@@ -110,6 +114,7 @@ import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { DestinationNamingSection } from '../components/DestinationNamingSection';
 import { EmptyState } from '../components/EmptyState';
+import { ImportPipelineModal } from '../components/ImportPipelineModal';
 import {
   ActionButton,
   ClearableTextInput,
@@ -368,6 +373,9 @@ export function PipelinesRunsScreen({
     () => new Set(),
   );
   const [cloneSource, setCloneSource] = useState<Pipeline | null>(null);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [exportingPipelineId, setExportingPipelineId] = useState<string | null>(null);
+  const exportPipeline = useExportPipeline();
   const [runOptionsTarget, setRunOptionsTarget] = useState<{
     pipeline: Pipeline;
     initialSelectedTables?: readonly string[];
@@ -1130,6 +1138,18 @@ export function PipelinesRunsScreen({
                     onClear={() => setSelectedTagIds([])}
                     onOpenManage={() => setManageTagsOpen(true)}
                   />
+                  <OutlinedButton
+                    disabled={!canCreate}
+                    disabledReason="Importing pipelines requires the Operator or Admin role."
+                    onClick={() => {
+                      setActionError(null);
+                      setImportModalOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                  >
+                    <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                    Import JSON
+                  </OutlinedButton>
                   <ActionButton
                     {...triggerProps}
                     disabled={!canCreate}
@@ -1536,6 +1556,20 @@ export function PipelinesRunsScreen({
                                         />
                                         {pipe.schedule_cron} ({pipe.schedule_timezone ?? 'UTC'})
                                       </span>
+                                      {(pipe.schedules?.length ?? 0) > 1 && (
+                                        <span
+                                          data-testid={`pipeline-extra-schedules-${pipe.id}`}
+                                          title={pipe.schedules
+                                            ?.map(
+                                              (entry, idx) =>
+                                                `${entry.label || `Schedule ${idx + 1}`}: ${entry.cron} (${entry.timezone ?? 'UTC'})${entry.enabled ? '' : ' [paused]'}`,
+                                            )
+                                            .join('\n')}
+                                          className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700"
+                                        >
+                                          +{(pipe.schedules?.length ?? 1) - 1} more
+                                        </span>
+                                      )}
                                       {pipe.schedule_enabled && pipe.next_run_at ? (
                                         <span className="text-slate-500">
                                           · Next run:{' '}
@@ -1624,6 +1658,39 @@ export function PipelinesRunsScreen({
                               </div>
                             </div>
                             <div className="flex items-center gap-1.5 shrink-0">
+                              <OutlinedButton
+                                disabled={!canReadCatalog || exportingPipelineId === pipe.id}
+                                disabledReason="Exporting pipeline JSON requires catalog read access."
+                                onClick={() => {
+                                  setActionError(null);
+                                  setExportingPipelineId(pipe.id);
+                                  exportPipeline.mutate(pipe.id, {
+                                    onSuccess: (exported) => {
+                                      const slug =
+                                        pipe.name
+                                          .replace(/[^a-zA-Z0-9._-]+/g, '-')
+                                          .replace(/^-+|-+$/g, '') || 'pipeline';
+                                      triggerBlobDownload(
+                                        `${JSON.stringify(exported, null, 2)}\n`,
+                                        `${slug}.json`,
+                                        'application/json;charset=utf-8',
+                                      );
+                                      announce(`Exported pipeline "${pipe.name}" to ${slug}.json.`);
+                                    },
+                                    onError: (err) => {
+                                      setActionError(errorMessage(err));
+                                    },
+                                    onSettled: () => {
+                                      setExportingPipelineId((cur) => (cur === pipe.id ? null : cur));
+                                    },
+                                  });
+                                }}
+                                aria-label={`Export JSON for ${pipe.name}`}
+                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium"
+                              >
+                                <Download className="h-3 w-3" aria-hidden="true" />
+                                {exportingPipelineId === pipe.id ? 'Exporting…' : 'Export JSON'}
+                              </OutlinedButton>
                               <OutlinedButton
                                 disabled={!canCreate}
                                 disabledReason="Cloning pipelines requires the Operator or Admin role."
@@ -2336,6 +2403,22 @@ export function PipelinesRunsScreen({
         onCloned={(created) => {
           setCloneSource(null);
           announce(`Cloned pipeline "${created.name}".`);
+        }}
+      />
+
+      <ImportPipelineModal
+        key={importModalOpen ? 'import-open' : 'import-closed'}
+        open={importModalOpen}
+        pipelines={pipelines}
+        workspaceTags={workspaceTags}
+        onClose={() => setImportModalOpen(false)}
+        onImported={(imported, mode) => {
+          setImportModalOpen(false);
+          announce(
+            mode === 'create'
+              ? `Imported pipeline "${imported.name}".`
+              : `Updated pipeline "${imported.name}" from JSON import.`,
+          );
         }}
       />
 
@@ -4505,14 +4588,97 @@ function formatRetryCountdown(nextAttemptAt: string, nowMs: number | null): stri
   return `in ${hours}h ${mins}m`;
 }
 
+const MAX_PIPELINE_SCHEDULES = 10;
+
+const ADDITIONAL_SCHEDULE_DEFAULT_CRONS = [
+  '0 2 * * 0,6',
+  '0 */6 * * *',
+  '0 * * * *',
+  '*/15 * * * *',
+  '0 9 * * 1-5',
+  '0 0 * * 0',
+  '0 4 * * *',
+  '0 12 * * *',
+  '0 18 * * *',
+  '0 2 * * *',
+];
+
+interface ScheduleRowDraft {
+  key: string;
+  id: string | null;
+  label: string;
+  mode: ScheduleMode;
+  cron: string;
+  timezone: string;
+  enabled: boolean;
+}
+
+function normalizedSchedulePairKey(cron: string, timezone: string): string {
+  const normalizedCron = cron.trim().split(/\s+/).join(' ');
+  const normalizedTz = timezone.trim() || 'UTC';
+  return `${normalizedCron}|${normalizedTz}`;
+}
+
+function buildInitialScheduleRows(pipeline: Pipeline): ScheduleRowDraft[] {
+  if (pipeline.schedules && pipeline.schedules.length > 0) {
+    return pipeline.schedules.map((entry, idx) => ({
+      key: entry.id || `schedule-init-${idx}`,
+      id: entry.id,
+      label: entry.label ?? '',
+      mode: initialScheduleMode(entry.cron, 'scheduled'),
+      cron: entry.cron,
+      timezone: entry.timezone ?? 'UTC',
+      enabled: entry.enabled,
+    }));
+  }
+  if (pipeline.schedule_cron) {
+    return [
+      {
+        key: 'schedule-init-0',
+        id: null,
+        label: '',
+        mode: initialScheduleMode(pipeline.schedule_cron, 'scheduled'),
+        cron: pipeline.schedule_cron,
+        timezone: pipeline.schedule_timezone ?? 'UTC',
+        enabled: pipeline.schedule_enabled,
+      },
+    ];
+  }
+  return [
+    {
+      key: 'schedule-init-0',
+      id: null,
+      label: '',
+      mode: 'scheduled',
+      cron: DEFAULT_PRESET_CRON,
+      timezone: 'UTC',
+      enabled: true,
+    },
+  ];
+}
+
+function pickNextScheduleDefaultCron(rows: readonly ScheduleRowDraft[]): string {
+  const usedPairs = new Set(
+    rows
+      .filter((r) => r.mode !== 'manual')
+      .map((r) => normalizedSchedulePairKey(r.cron, r.timezone)),
+  );
+  for (const candidate of ADDITIONAL_SCHEDULE_DEFAULT_CRONS) {
+    if (!usedPairs.has(normalizedSchedulePairKey(candidate, 'UTC'))) {
+      return candidate;
+    }
+  }
+  return DEFAULT_PRESET_CRON;
+}
+
 function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClose: () => void }) {
   const updateSchedule = useUpdatePipelineSchedule();
-  const [mode, setMode] = useState<ScheduleMode>(() =>
-    initialScheduleMode(pipeline.schedule_cron, 'scheduled'),
-  );
-  const [cronInput, setCronInput] = useState(pipeline.schedule_cron ?? DEFAULT_PRESET_CRON);
-  const [timezone, setTimezone] = useState(pipeline.schedule_timezone ?? 'UTC');
-  const [enabled, setEnabled] = useState(pipeline.schedule_cron ? pipeline.schedule_enabled : true);
+  const nextRowKeyRef = useRef(1);
+  const [rows, setRows] = useState<ScheduleRowDraft[]>(() => buildInitialScheduleRows(pipeline));
+  const [expandedKey, setExpandedKey] = useState<string | null>(() => {
+    const initial = buildInitialScheduleRows(pipeline);
+    return initial[initial.length - 1]?.key ?? null;
+  });
   const [warnCountInput, setWarnCountInput] = useState(
     String(pipeline.failure_warning_count ?? 20),
   );
@@ -4543,9 +4709,40 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   );
   const [error, setError] = useState<string | null>(null);
 
-  const { trimmedCron, isCronInvalid } = validateScheduleCron(mode, cronInput, timezone);
-  const effectiveEnabled = trimmedCron !== '' && enabled;
-  const cronFieldId = `inline-schedule-cron-${pipeline.id}`;
+  const rowEvaluations = useMemo(() => {
+    const pairCounts = new Map<string, number>();
+    const validated = rows.map((row) => {
+      const check = validateScheduleCron(row.mode, row.cron, row.timezone);
+      const pairKey =
+        row.mode !== 'manual' && !check.isCronInvalid && check.trimmedCron !== ''
+          ? normalizedSchedulePairKey(check.trimmedCron, row.timezone)
+          : null;
+      if (pairKey) {
+        pairCounts.set(pairKey, (pairCounts.get(pairKey) ?? 0) + 1);
+      }
+      return { row, check, pairKey };
+    });
+    return validated.map((item) => {
+      const isDuplicate = item.pairKey !== null && (pairCounts.get(item.pairKey) ?? 0) > 1;
+      const duplicateError = isDuplicate
+        ? `Duplicate schedule for ${item.check.trimmedCron} (${item.row.timezone || 'UTC'}). Each schedule configuration must have a unique cron and timezone.`
+        : null;
+      return {
+        ...item,
+        isDuplicate,
+        duplicateError,
+      };
+    });
+  }, [rows]);
+
+  const firstInvalidRow = rowEvaluations.find(
+    (entry) => entry.check.isCronInvalid || entry.isDuplicate,
+  );
+  const scheduleListError =
+    rows.length > MAX_PIPELINE_SCHEDULES
+      ? `Pipelines support at most ${MAX_PIPELINE_SCHEDULES} schedule configurations.`
+      : (rowEvaluations.find((entry) => entry.duplicateError)?.duplicateError ?? null);
+  const hasInvalidCron = rowEvaluations.some((entry) => entry.check.isCronInvalid);
 
   const parsedWarnCount = Number.parseInt(warnCountInput, 10);
   const parsedWarnDays = Number.parseInt(warnDaysInput, 10);
@@ -4605,25 +4802,81 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     parsedRetryMultiplier,
   );
 
-  const validationError = guardrailError ?? retryPolicyError;
-  const canSave = !isCronInvalid && validationError === null;
+  const validationError = scheduleListError ?? guardrailError ?? retryPolicyError;
+  const canSave = !hasInvalidCron && validationError === null;
+
+  const updateRow = (key: string, updater: (row: ScheduleRowDraft) => ScheduleRowDraft) => {
+    setRows((prev) => prev.map((row) => (row.key === key ? updater(row) : row)));
+    setError(null);
+  };
+
+  const handleAddRow = () => {
+    if (rows.length >= MAX_PIPELINE_SCHEDULES) return;
+    const newKey = `schedule-new-${nextRowKeyRef.current++}`;
+    const defaultCron = pickNextScheduleDefaultCron(rows);
+    setRows((prev) => [
+      ...prev,
+      {
+        key: newKey,
+        id: null,
+        label: '',
+        mode: 'scheduled',
+        cron: defaultCron,
+        timezone: 'UTC',
+        enabled: true,
+      },
+    ]);
+    setExpandedKey(newKey);
+    setError(null);
+  };
+
+  const handleRemoveRow = (key: string) => {
+    setRows((prev) => {
+      const next = prev.filter((row) => row.key !== key);
+      if (expandedKey === key) {
+        setExpandedKey(next[next.length - 1]?.key ?? null);
+      }
+      return next;
+    });
+    setError(null);
+  };
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canSave) {
-      if (isCronInvalid) {
-        focusFieldById(cronFieldId);
+      if (firstInvalidRow) {
+        setExpandedKey(firstInvalidRow.row.key);
+        focusFieldById(`inline-schedule-cron-${pipeline.id}-${firstInvalidRow.row.key}`);
       }
       return;
     }
     setError(null);
+
+    const serializedSchedules: PipelineScheduleEntryInput[] = [];
+    for (const entry of rowEvaluations) {
+      if (entry.row.mode === 'manual' || entry.check.trimmedCron === '') {
+        continue;
+      }
+      serializedSchedules.push({
+        ...(entry.row.id ? { id: entry.row.id } : {}),
+        label: entry.row.label.trim() ? entry.row.label.trim() : null,
+        cron: entry.check.trimmedCron,
+        timezone: serializeScheduleTimezone(entry.row.mode, entry.row.timezone),
+        enabled: entry.row.enabled,
+      });
+    }
+
+    const enabledEntries = serializedSchedules.filter((s) => s.enabled);
+    const primaryProjected = enabledEntries[0] ?? serializedSchedules[0] ?? null;
+
     updateSchedule.mutate(
       {
         pipelineId: pipeline.id,
         body: {
-          schedule_cron: trimmedCron ? trimmedCron : null,
-          schedule_timezone: serializeScheduleTimezone(mode, timezone),
-          schedule_enabled: effectiveEnabled,
+          schedules: serializedSchedules,
+          schedule_cron: primaryProjected ? primaryProjected.cron : null,
+          schedule_timezone: primaryProjected ? (primaryProjected.timezone ?? null) : null,
+          schedule_enabled: enabledEntries.length > 0,
           failure_warning_count: parsedWarnCount,
           failure_warning_window_hours: parsedWarnDays * 24,
           failure_auto_disable_count: autoPauseEnabled ? parsedPauseCount : null,
@@ -4641,6 +4894,10 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     );
   };
 
+  const activeConfigurationCount = rowEvaluations.filter(
+    (entry) => entry.row.mode !== 'manual' && entry.check.trimmedCron !== '',
+  ).length;
+
   return (
     <form
       onSubmit={handleSubmit}
@@ -4648,37 +4905,226 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       aria-label={`Edit schedule for ${pipeline.name}`}
       className="rounded-lg border border-outline bg-slate-50 p-3.5 space-y-3 text-xs"
     >
-      <ScheduleEditorFields
-        cronFieldId={cronFieldId}
-        mode={mode}
-        cron={cronInput}
-        timezone={timezone}
-        onModeChange={(nextMode) => {
-          setMode(nextMode);
-          setError(null);
-        }}
-        onCronChange={(nextCron) => {
-          setCronInput(nextCron);
-          setError(null);
-        }}
-        onTimezoneChange={(nextTimezone) => {
-          setTimezone(nextTimezone);
-          setError(null);
-        }}
-      />
-
-      <div className="flex items-center justify-between gap-3 pt-1">
-        <span id={`schedule-active-label-${pipeline.id}`} className="font-medium text-slate-700">
-          Schedule active
-        </span>
-        <Switch
-          size="sm"
-          checked={effectiveEnabled}
-          aria-labelledby={`schedule-active-label-${pipeline.id}`}
-          disabled={trimmedCron === ''}
-          onClick={() => setEnabled((prev) => !prev)}
-        />
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+            Schedule Configurations ({activeConfigurationCount})
+          </span>
+          {rows.length >= MAX_PIPELINE_SCHEDULES && (
+            <span className="text-[11px] text-slate-500">Max {MAX_PIPELINE_SCHEDULES} reached</span>
+          )}
+        </div>
+        <OutlinedButton
+          type="button"
+          onClick={handleAddRow}
+          disabled={rows.length >= MAX_PIPELINE_SCHEDULES}
+          title={
+            rows.length >= MAX_PIPELINE_SCHEDULES
+              ? `Maximum of ${MAX_PIPELINE_SCHEDULES} schedule configurations reached`
+              : 'Add another schedule configuration'
+          }
+          className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+        >
+          <Plus className="h-3 w-3" aria-hidden="true" />
+          Add Configuration
+        </OutlinedButton>
       </div>
+
+      {rows.length === 0 ? (
+        <div className="rounded-md border border-dashed border-slate-300 bg-white px-3 py-3 text-center text-slate-600">
+          No recurring schedules configured. Saving will set this pipeline to Manual only.
+        </div>
+      ) : (
+        <div className="space-y-2.5">
+          {rowEvaluations.map((entry, idx) => {
+            const { row, check, isDuplicate, duplicateError } = entry;
+            const isExpanded = expandedKey === row.key;
+            const displayLabel = row.label.trim() || `Schedule ${idx + 1}`;
+            const effectiveRowEnabled =
+              row.mode !== 'manual' && check.trimmedCron !== '' && row.enabled;
+            const rowCronFieldId = `inline-schedule-cron-${pipeline.id}-${row.key}`;
+            const rowActiveLabelId = `schedule-active-label-${pipeline.id}-${row.key}`;
+            const hasRowError = check.isCronInvalid || isDuplicate;
+
+            if (!isExpanded) {
+              return (
+                <div
+                  key={row.key}
+                  data-testid={`schedule-config-row-${idx}`}
+                  className={`flex flex-wrap items-center justify-between gap-3 rounded-md border px-3 py-2.5 bg-white ${
+                    hasRowError ? 'border-rose-300 bg-rose-50/40' : 'border-slate-200'
+                  }`}
+                >
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <span
+                      className={`h-2 w-2 shrink-0 rounded-full ${
+                        hasRowError
+                          ? 'bg-rose-500'
+                          : effectiveRowEnabled
+                            ? 'bg-emerald-500'
+                            : 'bg-amber-400'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <span className="font-semibold text-slate-800 truncate">{displayLabel}</span>
+                    <span className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[11px] text-slate-700">
+                      {row.mode === 'manual' ? 'Manual only' : check.trimmedCron || '—'}
+                    </span>
+                    {row.mode !== 'manual' && (
+                      <span className="text-slate-500">{row.timezone || 'UTC'}</span>
+                    )}
+                    {hasRowError ? (
+                      <span className="text-rose-700 font-medium">
+                        · {duplicateError ?? check.cronError ?? 'Invalid cron'}
+                      </span>
+                    ) : effectiveRowEnabled && check.validation?.valid ? (
+                      <span className="text-slate-500">
+                        · Next: {formatScheduleTime(check.validation.nextRunAt, row.timezone)}
+                      </span>
+                    ) : row.mode !== 'manual' ? (
+                      <span className="text-slate-500">· Paused</span>
+                    ) : null}
+                  </div>
+
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        id={rowActiveLabelId}
+                        className="text-[11px] font-medium text-slate-600"
+                      >
+                        Active
+                      </span>
+                      <Switch
+                        size="sm"
+                        checked={effectiveRowEnabled}
+                        aria-labelledby={rowActiveLabelId}
+                        disabled={row.mode === 'manual' || check.trimmedCron === ''}
+                        onClick={() =>
+                          updateRow(row.key, (prev) => ({ ...prev, enabled: !prev.enabled }))
+                        }
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setExpandedKey(row.key)}
+                      aria-label={`Edit ${displayLabel}`}
+                      className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveRow(row.key)}
+                      aria-label={`Remove ${displayLabel}`}
+                      className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              );
+            }
+
+            return (
+              <div
+                key={row.key}
+                data-testid={`schedule-config-row-${idx}`}
+                className={`rounded-md border bg-white p-3 space-y-3 shadow-xs ${
+                  hasRowError ? 'border-rose-300' : 'border-indigo-200'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
+                  <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+                    <span
+                      className={`h-2 w-2 shrink-0 rounded-full ${
+                        hasRowError
+                          ? 'bg-rose-500'
+                          : effectiveRowEnabled
+                            ? 'bg-emerald-500'
+                            : 'bg-amber-400'
+                      }`}
+                      aria-hidden="true"
+                    />
+                    <TextInput
+                      type="text"
+                      value={row.label}
+                      maxLength={120}
+                      placeholder={`Schedule ${idx + 1} label (optional)`}
+                      aria-label={`Configuration label for Schedule ${idx + 1}`}
+                      onChange={(e) =>
+                        updateRow(row.key, (prev) => ({ ...prev, label: e.target.value }))
+                      }
+                      className="w-full max-w-xs rounded-md px-2.5 py-1 text-xs font-medium"
+                    />
+                  </div>
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <div className="flex items-center gap-1.5">
+                      <span
+                        id={rowActiveLabelId}
+                        className="text-[11px] font-medium text-slate-700"
+                      >
+                        {rows.length === 1 ? 'Schedule active' : 'Active'}
+                      </span>
+                      <Switch
+                        size="sm"
+                        checked={effectiveRowEnabled}
+                        aria-labelledby={rowActiveLabelId}
+                        disabled={row.mode === 'manual' || check.trimmedCron === ''}
+                        onClick={() =>
+                          updateRow(row.key, (prev) => ({ ...prev, enabled: !prev.enabled }))
+                        }
+                      />
+                    </div>
+                    {rows.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => setExpandedKey(null)}
+                        aria-label={`Collapse ${displayLabel}`}
+                        className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                      >
+                        <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleRemoveRow(row.key)}
+                      aria-label={`Remove ${displayLabel}`}
+                      className="inline-flex items-center justify-center rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+
+                <ScheduleEditorFields
+                  cronFieldId={rowCronFieldId}
+                  mode={row.mode}
+                  cron={row.cron}
+                  timezone={row.timezone}
+                  onModeChange={(nextMode) =>
+                    updateRow(row.key, (prev) => ({ ...prev, mode: nextMode }))
+                  }
+                  onCronChange={(nextCron) =>
+                    updateRow(row.key, (prev) => ({ ...prev, cron: nextCron }))
+                  }
+                  onTimezoneChange={(nextTimezone) =>
+                    updateRow(row.key, (prev) => ({ ...prev, timezone: nextTimezone }))
+                  }
+                />
+
+                {duplicateError && (
+                  <p
+                    role="alert"
+                    className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-700"
+                  >
+                    {duplicateError}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
         <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">

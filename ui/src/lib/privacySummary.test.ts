@@ -61,6 +61,7 @@ describe('privacySummary helpers', () => {
         {
           schema_name: 'dbo',
           table_name: 'Patients',
+          mode: 'de_identify',
           columns: [
             {
               column: 'mrn',
@@ -82,6 +83,49 @@ describe('privacySummary helpers', () => {
     expect('key_name' in projected.tables[0]!.columns[0]!).toBe(false);
     expect('transform_params' in projected.tables[0]!.columns[0]!).toBe(false);
     expect('preset_id' in projected.tables[0]!.columns[0]!).toBe(false);
+  });
+
+  it('defaults omitted table.mode to de_identify and changes request hash when mode toggles', () => {
+    const baseDef: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'AuditLogs',
+          columns: [{ column: 'actor_email', action: 'keep', classification: 'pii' }],
+        },
+      ],
+    };
+
+    const projectedDefault = projectPolicyDefinitionForPrivacySummary(baseDef);
+    expect(projectedDefault.tables[0]?.mode).toBe('de_identify');
+
+    const projectedTruncate = projectPolicyDefinitionForPrivacySummary({
+      tables: [{ ...baseDef.tables[0]!, mode: 'truncate' }],
+    });
+    expect(projectedTruncate.tables[0]?.mode).toBe('truncate');
+
+    const projectedPreserve = projectPolicyDefinitionForPrivacySummary({
+      tables: [{ ...baseDef.tables[0]!, mode: 'preserve_destination' }],
+    });
+    expect(projectedPreserve.tables[0]?.mode).toBe('preserve_destination');
+
+    const snapshotId = '00000000-0000-4000-8000-000000000002';
+    const hashDeIdentify = hashPolicyPrivacySummaryRequest({
+      snapshot_id: snapshotId,
+      definition: projectedDefault,
+    });
+    const hashTruncate = hashPolicyPrivacySummaryRequest({
+      snapshot_id: snapshotId,
+      definition: projectedTruncate,
+    });
+    const hashPreserve = hashPolicyPrivacySummaryRequest({
+      snapshot_id: snapshotId,
+      definition: projectedPreserve,
+    });
+
+    expect(hashDeIdentify).not.toBe(hashTruncate);
+    expect(hashDeIdentify).not.toBe(hashPreserve);
+    expect(hashTruncate).not.toBe(hashPreserve);
   });
 
   it('produces a deterministic 32-char hex hash without invoking JSON.stringify', () => {
