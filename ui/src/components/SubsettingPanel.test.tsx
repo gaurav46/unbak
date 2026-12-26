@@ -3488,4 +3488,92 @@ describe('SubsettingPanel', () => {
     );
     expect(searchInput).toHaveFocus();
   });
+
+  it('switches Out-of-subset tables between Full copy and Truncate (0 rows) and updates affected count and preview roles', async () => {
+    const user = userEvent.setup();
+    const oosTables: PolicyTableRule[] = [
+      { schema_name: 'dbo', table_name: 'Patients', mode: 'de_identify', columns: [], rows: [] },
+      { schema_name: 'dbo', table_name: 'Encounters', mode: 'de_identify', columns: [], rows: [] },
+      { schema_name: 'dbo', table_name: 'SessionLogs', mode: 'de_identify', columns: [], rows: [] },
+    ];
+    const oosCatalog: CatalogTable[] = [
+      {
+        id: 't-oos-1',
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        primary_key: ['patient_id'],
+        columns: [],
+        foreign_keys: [],
+      },
+      {
+        id: 't-oos-2',
+        schema_name: 'dbo',
+        table_name: 'Encounters',
+        primary_key: ['encounter_id'],
+        columns: [],
+        foreign_keys: [
+          {
+            constraint_name: 'fk_enc_pat',
+            columns: ['patient_id'],
+            referenced_schema: 'dbo',
+            referenced_table: 'Patients',
+            referenced_columns: ['patient_id'],
+          },
+        ],
+      },
+      {
+        id: 't-oos-3',
+        schema_name: 'dbo',
+        table_name: 'SessionLogs',
+        primary_key: ['log_id'],
+        columns: [],
+        foreign_keys: [],
+      },
+    ];
+
+    function ControlledPanel() {
+      const [sub, setSub] = useState<PolicySubsettingConfig | null>({
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
+        seed_ref: 'seed-oos-ui',
+        lookup_mode: 'full',
+        out_of_subset_mode: 'full',
+        cycle_break_edges: [],
+      });
+      return (
+        <SubsettingPanel
+          tables={oosTables}
+          catalogTables={oosCatalog}
+          subsetting={sub}
+          editable={true}
+          onChange={setSub}
+        />
+      );
+    }
+
+    render(<ControlledPanel />);
+
+    const oosSelect = screen.getByLabelText(/Out-of-subset tables/i);
+    expect(oosSelect).toHaveValue('full');
+    expect(screen.getByTestId('out-of-subset-count')).toHaveTextContent(
+      '1 unconnected table will copy all rows.',
+    );
+
+    const preview = screen.getByTestId('fk-cascade-preview');
+    expect(within(preview).getByRole('button', { name: 'Full copy (1)' })).toBeInTheDocument();
+
+    await user.selectOptions(oosSelect, 'truncate');
+
+    expect(oosSelect).toHaveValue('truncate');
+    expect(screen.getByTestId('out-of-subset-count')).toHaveTextContent(
+      '1 unconnected table will emit 0 rows (schemas preserved). Upstream lookups remain protected.',
+    );
+    expect(within(preview).getByRole('button', { name: 'Truncate (1)' })).toBeInTheDocument();
+  });
 });

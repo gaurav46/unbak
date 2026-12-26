@@ -369,6 +369,48 @@ async fn subset_estimate_rbac_stateless_and_dry_run_parity() {
     );
     assert_eq!(draft_est.total_estimated_output_rows, Some(570_000));
 
+    // Draft subsetting override with out_of_subset_mode = "truncate" zeroes unconnected tables.
+    let (st, trunc_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/subset-estimate"),
+        Some(&steward_tok),
+        Some(json!({
+            "snapshot_id": snap.id,
+            "subsetting": {
+                "targets": [{
+                    "target_schema": "dbo",
+                    "target_table": "Patients",
+                    "sample_percent": 10
+                }],
+                "seed_ref": "lower-env-seed-v1",
+                "lookup_mode": "full",
+                "out_of_subset_mode": "truncate",
+                "cycle_break_edges": [],
+                "virtual_foreign_keys": []
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "truncate out-of-subset estimate failed: {trunc_val}"
+    );
+    let trunc_est: PolicySubsetEstimateResponse =
+        serde_json::from_value(trunc_val).expect("parse trunc est");
+    let feature_keys = trunc_est
+        .tables
+        .iter()
+        .find(|t| t.table_ref == "dbo.FeatureKeys")
+        .expect("FeatureKeys table");
+    assert_eq!(
+        feature_keys.role,
+        unbak_server::models::SubsetEstimateRole::Truncate
+    );
+    assert_eq!(feature_keys.estimated_output_rows, Some(0));
+    assert_eq!(feature_keys.estimated_output_bytes, Some(0));
+
     // Verify policy still has only version 1 (stateless guarantee).
     let (st, versions_after) = send_json(
         &app,

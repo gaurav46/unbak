@@ -409,6 +409,38 @@ describe('parsePolicyImportJson', () => {
     expect(multiTarget.ok).toBe(true);
     if (multiTarget.ok) {
       expect(multiTarget.definition.subsetting?.targets).toHaveLength(2);
+      expect(multiTarget.definition.subsetting?.out_of_subset_mode).toBe('full');
+    }
+
+    const withOutOfSubsetTruncate = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [{ schema_name: 'dbo', table_name: 'customers', columns: [] }],
+        subsetting: {
+          targets: [{ target_schema: 'dbo', target_table: 'customers', sample_percent: 10 }],
+          seed_ref: 'seed-oos',
+          lookup_mode: 'full',
+          out_of_subset_mode: 'truncate',
+        },
+      }),
+    );
+    expect(withOutOfSubsetTruncate.ok).toBe(true);
+    if (withOutOfSubsetTruncate.ok) {
+      expect(withOutOfSubsetTruncate.definition.subsetting?.out_of_subset_mode).toBe('truncate');
+    }
+
+    const badOutOfSubset = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [{ schema_name: 'dbo', table_name: 'customers', columns: [] }],
+        subsetting: {
+          targets: [{ target_schema: 'dbo', target_table: 'customers', sample_percent: 10 }],
+          seed_ref: 'seed-bad-oos',
+          out_of_subset_mode: 'drop',
+        },
+      }),
+    );
+    expect(badOutOfSubset.ok).toBe(false);
+    if (!badOutOfSubset.ok) {
+      expect(badOutOfSubset.error).toContain('out_of_subset_mode');
     }
 
     for (const validPct of [0.01, 0.25, 0.5, 33.33, 100]) {

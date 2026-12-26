@@ -1,6 +1,7 @@
 import type {
   CatalogTable,
   LookupTableMode,
+  OutOfSubsetTableMode,
   PolicyCycleBreakEdge,
   PolicySubsettingConfig,
   PolicyTableRule,
@@ -65,6 +66,8 @@ export interface SubsetGraphPreview {
   cycleEdgeCandidates: SubsetCycleEdgeCandidate[];
   orphanedVirtualFks: SubsetOrphanedVirtualFk[];
   waves: SubsetPreviewWave[];
+  /** Number of active `de_identify` tables outside targets, downstream dependents, and upstream lookups. */
+  outOfSubsetCount?: number;
 }
 
 function tableKey(schema: string, table: string): string {
@@ -153,6 +156,7 @@ export function buildSubsetGraphPreview(
       cycleEdgeCandidates: [],
       orphanedVirtualFks: [],
       waves: [],
+      outOfSubsetCount: 0,
     };
   }
 
@@ -188,6 +192,7 @@ export function buildSubsetGraphPreview(
       cycleEdgeCandidates: [],
       orphanedVirtualFks,
       waves: [],
+      outOfSubsetCount: 0,
     };
   }
 
@@ -203,6 +208,7 @@ export function buildSubsetGraphPreview(
         cycleEdgeCandidates: [],
         orphanedVirtualFks,
         waves: [],
+        outOfSubsetCount: 0,
       };
     }
     const targetRule = policyMap.get(targetKey);
@@ -214,6 +220,7 @@ export function buildSubsetGraphPreview(
         cycleEdgeCandidates: [],
         orphanedVirtualFks,
         waves: [],
+        outOfSubsetCount: 0,
       };
     }
     if ((targetRule.mode ?? 'de_identify') === 'truncate') {
@@ -224,6 +231,7 @@ export function buildSubsetGraphPreview(
         cycleEdgeCandidates: [],
         orphanedVirtualFks,
         waves: [],
+        outOfSubsetCount: 0,
       };
     }
     if ((targetRule.mode ?? 'de_identify') === 'preserve_destination') {
@@ -234,6 +242,7 @@ export function buildSubsetGraphPreview(
         cycleEdgeCandidates: [],
         orphanedVirtualFks,
         waves: [],
+        outOfSubsetCount: 0,
       };
     }
     targetMap.set(targetKey, { samplePercent: target.sample_percent });
@@ -270,6 +279,7 @@ export function buildSubsetGraphPreview(
       cycleEdgeCandidates: [],
       orphanedVirtualFks,
       waves: [],
+      outOfSubsetCount: 0,
     };
   }
 
@@ -398,6 +408,7 @@ export function buildSubsetGraphPreview(
       cycleEdgeCandidates: candidates,
       orphanedVirtualFks: [],
       waves: [],
+      outOfSubsetCount: 0,
     };
   }
 
@@ -422,20 +433,28 @@ export function buildSubsetGraphPreview(
 
   const subsetted = new Set<string>([...targetKeys, ...downstream]);
   const lookupMode: LookupTableMode = subsetting.lookup_mode ?? 'full';
+  const outOfSubsetMode: OutOfSubsetTableMode = subsetting.out_of_subset_mode ?? 'full';
 
+  // Compute transitive upstream lookup tables for both lookup modes so upstream lookups remain
+  // protected even when `out_of_subset_mode` is `truncate`.
   const upstreamLookups = new Set<string>();
-  if (lookupMode === 'referenced_only') {
-    const upQueue: string[] = [...subsetted];
-    let upHead = 0;
-    while (upHead < upQueue.length) {
-      const curr = upQueue[upHead]!;
-      upHead += 1;
-      for (const edge of parentsOf.get(curr) ?? []) {
-        if (!subsetted.has(edge.parent) && !upstreamLookups.has(edge.parent)) {
-          upstreamLookups.add(edge.parent);
-          upQueue.push(edge.parent);
-        }
+  const upQueue: string[] = [...subsetted];
+  let upHead = 0;
+  while (upHead < upQueue.length) {
+    const curr = upQueue[upHead]!;
+    upHead += 1;
+    for (const edge of parentsOf.get(curr) ?? []) {
+      if (!subsetted.has(edge.parent) && !upstreamLookups.has(edge.parent)) {
+        upstreamLookups.add(edge.parent);
+        upQueue.push(edge.parent);
       }
+    }
+  }
+
+  let outOfSubsetCount = 0;
+  for (const k of activeTables) {
+    if (!subsetted.has(k) && !upstreamLookups.has(k)) {
+      outOfSubsetCount += 1;
     }
   }
 
@@ -517,8 +536,12 @@ export function buildSubsetGraphPreview(
         role = 'root';
       } else if (downstream.has(k)) {
         role = 'downstream';
-      } else if (upstreamLookups.has(k)) {
+      } else if (lookupMode === 'referenced_only' && upstreamLookups.has(k)) {
         role = 'upstream_lookup';
+      } else if (upstreamLookups.has(k)) {
+        role = 'full';
+      } else if (outOfSubsetMode === 'truncate') {
+        role = 'truncate';
       }
       for (const dependent of dependentsOf.get(k) ?? []) {
         const nextDegree = (inDegree.get(dependent) ?? 0) - 1;
@@ -573,6 +596,7 @@ export function buildSubsetGraphPreview(
       cycleEdgeCandidates: [],
       orphanedVirtualFks: [],
       waves: [],
+      outOfSubsetCount: 0,
     };
   }
 
@@ -583,5 +607,6 @@ export function buildSubsetGraphPreview(
     cycleEdgeCandidates: [],
     orphanedVirtualFks: [],
     waves,
+    outOfSubsetCount,
   };
 }

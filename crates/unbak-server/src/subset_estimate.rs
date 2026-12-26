@@ -16,16 +16,17 @@ use std::sync::Arc;
 use unbak_core::{Catalog, ColumnMeta, ForeignKeyMeta, TableId, TableMeta};
 use unbak_policy::{
     ClassificationLabel as PolicyClassificationLabel, ColumnPolicy, ColumnRule, CompiledPolicyPlan,
-    CycleBreakEdge, EnvironmentTag, LookupTableMode, PolicyCompiler, PolicySpec, PolicyState,
-    RowPredicate, SubsetTableRole, SubsetTarget, SubsettingConfig, TableMode as PolicyTableMode,
-    TablePolicy, VirtualForeignKey,
+    CycleBreakEdge, EnvironmentTag, LookupTableMode, OutOfSubsetTableMode, PolicyCompiler,
+    PolicySpec, PolicyState, RowPredicate, SubsetTableRole, SubsetTarget, SubsettingConfig,
+    TableMode as PolicyTableMode, TablePolicy, VirtualForeignKey,
 };
 use unbak_types::{LogicalType, NativeType};
 use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
 use crate::models::{
-    CatalogTableDto, LookupTableMode as ServerLookupTableMode, PolicyDefinition, PolicyEnvironment,
+    CatalogTableDto, LookupTableMode as ServerLookupTableMode,
+    OutOfSubsetTableMode as ServerOutOfSubsetTableMode, PolicyDefinition, PolicyEnvironment,
     PolicySubsetEstimateResponse, SubsetEstimateProvenance, SubsetEstimateRole,
     TableMode as ServerTableMode, TableSubsetEstimate,
 };
@@ -176,6 +177,14 @@ const fn map_lookup_mode(mode: ServerLookupTableMode) -> LookupTableMode {
     match mode {
         ServerLookupTableMode::Full => LookupTableMode::Full,
         ServerLookupTableMode::ReferencedOnly => LookupTableMode::ReferencedOnly,
+    }
+}
+
+#[must_use]
+const fn map_out_of_subset_mode(mode: ServerOutOfSubsetTableMode) -> OutOfSubsetTableMode {
+    match mode {
+        ServerOutOfSubsetTableMode::Full => OutOfSubsetTableMode::Full,
+        ServerOutOfSubsetTableMode::Truncate => OutOfSubsetTableMode::Truncate,
     }
 }
 
@@ -342,6 +351,7 @@ fn compile_subset_plan(
                 targets,
                 seed_ref: cfg.seed_ref.clone(),
                 lookup_mode: map_lookup_mode(cfg.lookup_mode),
+                out_of_subset_mode: map_out_of_subset_mode(cfg.out_of_subset_mode),
                 cycle_break_edges: cfg
                     .cycle_break_edges
                     .iter()
@@ -910,6 +920,7 @@ mod tests {
                 }],
                 seed_ref: "lower-env-seed-v1".to_owned(),
                 lookup_mode: ServerLookupTableMode::ReferencedOnly,
+                out_of_subset_mode: ServerOutOfSubsetTableMode::Full,
                 cycle_break_edges: Vec::new(),
                 virtual_foreign_keys: Vec::new(),
             }),
@@ -982,6 +993,7 @@ mod tests {
                 }],
                 seed_ref: "lower-env-seed-v1".to_owned(),
                 lookup_mode: ServerLookupTableMode::Full,
+                out_of_subset_mode: ServerOutOfSubsetTableMode::Full,
                 cycle_break_edges: Vec::new(),
                 virtual_foreign_keys: Vec::new(),
             }),
@@ -1028,6 +1040,7 @@ mod tests {
                 }],
                 seed_ref: "lower-env-seed-v1".to_owned(),
                 lookup_mode: ServerLookupTableMode::ReferencedOnly,
+                out_of_subset_mode: ServerOutOfSubsetTableMode::Full,
                 cycle_break_edges: Vec::new(),
                 virtual_foreign_keys: Vec::new(),
             }),
@@ -1156,6 +1169,7 @@ mod tests {
                 }],
                 seed_ref: "lower-env-seed-v1".to_owned(),
                 lookup_mode: ServerLookupTableMode::ReferencedOnly,
+                out_of_subset_mode: ServerOutOfSubsetTableMode::Full,
                 cycle_break_edges: Vec::new(),
                 virtual_foreign_keys: Vec::new(),
             }),
@@ -1227,6 +1241,62 @@ mod tests {
         assert_eq!(
             cal_by_ref["dbo.Encounters"].estimated_output_rows,
             Some(18_500)
+        );
+    }
+
+    #[test]
+    fn out_of_subset_mode_truncate_zeroes_unconnected_tables_and_protects_lookups() {
+        let catalog = sample_catalog();
+        let def = PolicyDefinition {
+            tables: vec![
+                rule("Patients", "patient_id", ServerTableMode::DeIdentify),
+                rule("Encounters", "encounter_id", ServerTableMode::DeIdentify),
+                rule("Regions", "region_code", ServerTableMode::DeIdentify),
+                rule("FeatureKeys", "key_id", ServerTableMode::DeIdentify),
+                rule("AuditLogs", "log_id", ServerTableMode::PreserveDestination),
+            ],
+            subsetting: Some(PolicySubsettingConfig {
+                targets: vec![crate::models::PolicySubsetTarget {
+                    target_schema: "dbo".to_owned(),
+                    target_table: "Patients".to_owned(),
+                    sample_percent: 10.0,
+                    root_predicate: None,
+                }],
+                seed_ref: "lower-env-seed-v1".to_owned(),
+                lookup_mode: ServerLookupTableMode::Full,
+                out_of_subset_mode: ServerOutOfSubsetTableMode::Truncate,
+                cycle_break_edges: Vec::new(),
+                virtual_foreign_keys: Vec::new(),
+            }),
+        };
+
+        let est = compute_policy_subset_estimate(&PolicySubsetEstimateInput {
+            policy_id: Uuid::new_v4(),
+            policy_version: 1,
+            snapshot_id: Some(Uuid::new_v4()),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &def,
+            catalog_tables: &catalog,
+            run_calibration: None,
+        })
+        .expect("estimate succeeds");
+
+        let by_ref: BTreeMap<&str, &TableSubsetEstimate> = est
+            .tables
+            .iter()
+            .map(|t| (t.table_ref.as_str(), t))
+            .collect();
+        // Unconnected DeIdentify table `dbo.FeatureKeys` is truncated to 0 rows / 0 bytes.
+        assert_eq!(by_ref["dbo.FeatureKeys"].role, SubsetEstimateRole::Truncate);
+        assert_eq!(by_ref["dbo.FeatureKeys"].estimated_output_rows, Some(0));
+        assert_eq!(by_ref["dbo.FeatureKeys"].estimated_output_bytes, Some(0));
+        // Upstream lookup `dbo.Regions` stays Full under lookup_mode=Full.
+        assert_eq!(by_ref["dbo.Regions"].role, SubsetEstimateRole::Full);
+        assert_eq!(by_ref["dbo.Regions"].estimated_output_rows, Some(100));
+        // Explicit PreserveDestination stays PreserveDestination.
+        assert_eq!(
+            by_ref["dbo.AuditLogs"].role,
+            SubsetEstimateRole::PreserveDestination
         );
     }
 }

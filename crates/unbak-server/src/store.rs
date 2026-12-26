@@ -7157,6 +7157,7 @@ mod tests {
                     }],
                     seed_ref: "staging-seed".to_owned(),
                     lookup_mode: LookupTableMode::Full,
+                    out_of_subset_mode: crate::models::OutOfSubsetTableMode::Full,
                     cycle_break_edges: vec![],
                     virtual_foreign_keys: vec![],
                 }),

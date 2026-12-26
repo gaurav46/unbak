@@ -899,6 +899,7 @@ const ApprovalCard = memo(function ApprovalCard({
                       <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px]">
                         <span>seed={subsetting.seed_ref}</span>
                         <span>lookup={subsetting.lookup_mode ?? 'full'}</span>
+                        <span>out_of_subset={subsetting.out_of_subset_mode ?? 'full'}</span>
                         {cycleBreaks.length > 0 && (
                           <span>
                             cycle_breaks=
