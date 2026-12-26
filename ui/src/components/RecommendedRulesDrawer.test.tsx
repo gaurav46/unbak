@@ -1,3 +1,4 @@
+import { useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -1336,5 +1337,72 @@ describe('RecommendedRulesDrawer', () => {
     expect(
       within(recoveredSelect).getByRole('option', { name: 'recovered-token-key' }),
     ).toBeInTheDocument();
+  });
+
+  it('restores focus to returnFocusRef when auto-opened without a connected trigger and falls back to #main-content when hidden or disabled', async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const session = issueMockSession('casey.admin');
+
+    function AutoOpenHarness({ triggerMode }: { triggerMode: 'enabled' | 'disabled' | 'hidden' }) {
+      const [open, setOpen] = useState(true);
+      const triggerRef = useRef<HTMLButtonElement | null>(null);
+
+      return (
+        <QueryClientProvider client={queryClient}>
+          <SessionProvider initialSession={session}>
+            <main id="main-content" tabIndex={-1}>
+              {triggerMode !== 'hidden' && (
+                <button
+                  ref={triggerRef}
+                  type="button"
+                  disabled={triggerMode === 'disabled'}
+                  onClick={() => setOpen(true)}
+                >
+                  Review &amp; Apply
+                </button>
+              )}
+              <RecommendedRulesDrawer
+                open={open}
+                openKey={1}
+                policy={SAMPLE_POLICY}
+                snapshotId="snap-1"
+                definition={SAMPLE_DEFINITION}
+                summary={SAMPLE_SUMMARY}
+                canAuthor={true}
+                editable={true}
+                canPreview={false}
+                onClose={() => setOpen(false)}
+                onApplyRules={() => setOpen(false)}
+                returnFocusRef={triggerRef}
+              />
+            </main>
+          </SessionProvider>
+        </QueryClientProvider>
+      );
+    }
+
+    const enabledCase = render(<AutoOpenHarness triggerMode="enabled" />);
+    expect(screen.getByTestId('recommended-rules-drawer')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('recommended-rules-drawer')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Review & Apply' })).toHaveFocus();
+    enabledCase.unmount();
+
+    const disabledCase = render(<AutoOpenHarness triggerMode="disabled" />);
+    expect(screen.getByTestId('recommended-rules-drawer')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('recommended-rules-drawer')).not.toBeInTheDocument();
+    expect(document.getElementById('main-content')).toHaveFocus();
+    disabledCase.unmount();
+
+    const hiddenCase = render(<AutoOpenHarness triggerMode="hidden" />);
+    expect(screen.getByTestId('recommended-rules-drawer')).toBeInTheDocument();
+    await user.click(screen.getByTestId('recommended-rules-apply-btn'));
+    expect(screen.queryByTestId('recommended-rules-drawer')).not.toBeInTheDocument();
+    expect(document.getElementById('main-content')).toHaveFocus();
+    hiddenCase.unmount();
   });
 });

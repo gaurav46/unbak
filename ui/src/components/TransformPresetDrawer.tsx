@@ -575,6 +575,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     restoreOnUnmount: docked,
   });
 
+  const armBlockedPresetFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(activePresetBlockReason),
+    returnFocusRef: presetSelectRef,
+    fallbackRef: closeButtonRef,
+    fallbackToMainContent: false,
+  });
+
   const handleRequestClose = useCallback(() => {
     if (isOverrideMode && isOverrideDirty) {
       setIsConfirmingDiscard(true);
@@ -2056,7 +2063,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             {editable && (
               <button
                 type="button"
-                onClick={() => handleActionChange(safeReplacementAction)}
+                onClick={() => {
+                  armBlockedPresetFocusRestore();
+                  handleActionChange(safeReplacementAction);
+                }}
                 className="shrink-0 rounded-md border border-indigo-600 bg-white px-2 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 whitespace-nowrap"
               >
                 Use {safeReplacementAction}

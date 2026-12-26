@@ -5763,4 +5763,92 @@ describe('TransformPresetDrawer', () => {
     });
     expect(dialog.contains(document.activeElement)).toBe(true);
   });
+
+  it('restores focus to presetSelectRef after activating Use safeReplacementAction on a blocked preset alert', async () => {
+    const user = userEvent.setup();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+
+    const jsonNoisePreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000908',
+      name: 'JSON Noise Leaf Focus Test',
+      description: 'Adds noise to JSON leaf',
+      action: 'json_mask',
+      key_name: null,
+      transform_params: {
+        path_rules: [{ path: '$.patient.ssn', action: 'noise' }],
+        on_parse_error: 'null',
+      },
+      built_in: false,
+      created_by: 'alex.steward',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+
+    const initialBlockedRule: PolicyColumnRule = {
+      column: 'patient_ssn',
+      action: 'json_mask',
+      classification: 'phi.direct',
+      key_name: null,
+      preset_id: jsonNoisePreset.id,
+      transform_params: {
+        path_rules: [{ path: '$.patient.ssn', action: 'noise' }],
+        on_parse_error: 'null',
+      },
+    };
+
+    function BlockedPresetFocusHarness() {
+      const [columnRule, setColumnRule] = useState<PolicyColumnRule>(initialBlockedRule);
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="lower-env"
+            tableRule={{ ...SAMPLE_TABLE_RULE, columns: [columnRule] }}
+            columnRule={columnRule}
+            presets={[...SAMPLE_PRESETS, jsonNoisePreset]}
+            editable
+            canAuthor
+            canPreview={false}
+            onUpdateColumn={(patch) => setColumnRule((prev) => ({ ...prev, ...patch }))}
+            onClose={vi.fn()}
+          />
+        </main>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <BlockedPresetFocusHarness />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const presetSelect = within(dialog).getByLabelText(/workspace preset/i);
+    const alerts = within(dialog).getAllByRole('alert');
+    const presetAlert = alerts.find((el) =>
+      /blocked in lower-env: path rule action `noise` is not allowed for phi\.direct/i.test(
+        el.textContent ?? '',
+      ),
+    );
+    expect(presetAlert).toBeDefined();
+
+    const safeButton = within(presetAlert!).getByRole('button', { name: 'Use tokenize' });
+    safeButton.focus();
+    expect(safeButton).toHaveFocus();
+
+    await user.click(safeButton);
+
+    await waitFor(() => {
+      expect(screen.queryByRole('button', { name: 'Use tokenize' })).not.toBeInTheDocument();
+    });
+    expect(presetSelect).toHaveFocus();
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    expect(document.getElementById('main-content')).not.toHaveFocus();
+  });
 });
