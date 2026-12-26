@@ -7,10 +7,15 @@ use std::borrow::Cow;
 
 use ruzstd::encoding::{CompressionLevel, compress_to_vec};
 use source_mssql_bak::container::CHUNK_HEADER_SIZE;
-use source_mssql_bak::differential::{BOOT_CHECKPT_LSN_OFFSET, BOOT_DIFF_BASE_LSN_OFFSET};
 use source_mssql_bak::lob::BLOB_FRAGMENT_HEADER_SIZE;
 use source_mssql_bak::page::{PAGE_HEADER_SIZE, PAGE_SIZE, PageLsn};
 use source_mssql_bak::selective::PFS_FLAG_ALLOCATED;
+
+/// Boot page `(file_id = 1, page_id = 9)` offset of `dbi_checkptLSN` relative to slot 0.
+const BOOT_CHECKPT_LSN_OFFSET: usize = 348;
+
+/// Boot page `(file_id = 1, page_id = 9)` offset of `dbi_diffBaseLSN` relative to slot 0.
+const BOOT_DIFF_BASE_LSN_OFFSET: usize = 372;
 
 /// Encode a UTF-8 string as little-endian UTF-16 bytes.
 pub fn encode_utf16le(s: &str) -> Vec<u8> {
@@ -125,7 +130,7 @@ pub fn build_data_page(
 }
 
 /// Build an 8 KiB SQL Server boot page (`m_type == 13`, page 9) with checkpoint LSN and optional
-/// differential base LSN.
+/// `dbi_diffBaseLSN`.
 pub fn build_boot_page(
     db_name: &str,
     checkpt_lsn: PageLsn,

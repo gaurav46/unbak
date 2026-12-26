@@ -1,11 +1,10 @@
-//! Fuzz target for MSSQL PAGE compression, DCM pages, ZSTD decoding, and columnstore segments.
+//! Fuzz target for MSSQL PAGE compression, ZSTD decoding, and columnstore segments.
 
 #![no_main]
 #![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
 use source_mssql_bak::columnstore::{ColumnstoreDictionary, ColumnstoreSegment};
-use source_mssql_bak::differential::DiffMapPage;
 use source_mssql_bak::page::{PAGE_SIZE, Page};
 use source_mssql_bak::page_compression::{
     PageCompressionInfoRef, PageDictionary, resolve_page_cd_column_ref,
@@ -56,10 +55,9 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // 3. Fuzz full 8 KiB PAGE-compressed pages (slot 0 CI + slots 1..N) and DCM pages.
+    // 3. Fuzz full 8 KiB PAGE-compressed pages (slot 0 CI + slots 1..N).
     for page_bytes in data.as_chunks::<PAGE_SIZE>().0.iter().take(4) {
         if let Ok(page) = Page::parse(page_bytes) {
-            let _ = DiffMapPage::parse(&page);
             let hdr = page.header();
             for max_col_idx in [None, bounded_col] {
                 if let Ok(ci) = PageCompressionInfoRef::parse_into(

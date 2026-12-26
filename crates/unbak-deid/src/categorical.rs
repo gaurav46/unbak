@@ -375,15 +375,10 @@ fn resample_categorical_array<'a, F>(
 where
     F: Fn(u64) -> &'a str,
 {
-    if let Some(keys) = entity_keys {
-        let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
-        if row_indices.is_none() && keys.len() != expected_len {
-            return Err(DeidError::LengthMismatch {
-                column: column.to_owned(),
-                expected: expected_len,
-                actual: keys.len(),
-            });
-        }
+    if row_indices.is_none()
+        && let Some(keys) = entity_keys
+    {
+        keys.validate_len(column, array.len(), None)?;
     }
     match array.data_type() {
         DataType::Utf8 => {

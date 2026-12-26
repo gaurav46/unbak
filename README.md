@@ -87,7 +87,7 @@ The console uses a Material 3 theme seeded from teal. It opens in light mode; th
 | Path | Purpose |
 |---|---|
 | [crates/unbak-types](crates/unbak-types/README.md) | 19 canonical `LogicalType`s, Arrow schema mapping, `TypeMapper` trait & `MssqlTypeMapper` |
-| [crates/unbak-core](crates/unbak-core/README.md) | Frozen v0 traits (`Source`, `Sink`, `Transform`, `TypeMapper`, `KeyProvider`), FIFO `ByteBudget`, `SecretBytes`, `Projection`, `PartitionId`, `ConnectorRegistry` |
+| [crates/unbak-core](crates/unbak-core/README.md) | Frozen v0 traits (`Source`, `Sink`, `Transform`, `TypeMapper`, `KeyProvider`), FIFO `ByteBudget`, `SecretBytes`, `Projection`, `PartitionId` |
 | [crates/source-mssql-bak](crates/source-mssql-bak/README.md) | Clean-room SQL Server `.bak` decoder (MTF/MSSQLBAK v2, XPRESS, ZSTD, Differential DCM, AES-256/TDE, `ROW`/`PAGE` compression, LOBs, Selective `IAM`/`PFS`, Columnstore, fuzzy LSN) |
 | [crates/source-postgres](crates/source-postgres/README.md) | PostgreSQL `COPY ... FORMAT binary` (`PGCOPY`) source, type mapper, SQL-injection-safe pushdown, key-range partitions (proves Goal G5 with zero core edits) |
 | [crates/sink-clickhouse](crates/sink-clickhouse/README.md) | Pure-Rust ClickHouse `FORMAT Native` encoder, RAW & LAKE DDL, least-privilege insert vs commit credentials, dedup tokens, atomic `EXCHANGE TABLES` |
