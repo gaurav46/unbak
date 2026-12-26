@@ -1,9 +1,8 @@
-//! Comprehensive unit & integration tests for `lob`, `selective`, `differential`, and `fuzzy`.
+//! Comprehensive unit & integration tests for `lob`, `selective`, and `fuzzy`.
 //!
 //! Exercises complex LOB pointers (`0x01`/`0x02`/`0x04`/`0x05`), multi-level `Internal` /
 //! `LargeRoot` / `SmallRoot` LOB trees, depth/node/size bomb caps, IAM/PFS/Selective chunk
-//! decompression runs, DCM/Boot LSN differential overlay validation, and fuzzy-backup LOB AU
-//! tracking.
+//! decompression runs, and fuzzy-backup LOB AU tracking.
 
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used)]
@@ -14,10 +13,6 @@ use source_mssql_bak::catalog::{DiscoveredBackup, TablePhysicalLayout};
 use source_mssql_bak::container::{
     BakContainer, ChunkKind, CompressedChunkDesc, CompressionAlgorithm, ContainerFormat,
     SeekIndexEntry,
-};
-use source_mssql_bak::differential::{
-    BOOT_CHECKPT_LSN_OFFSET, BOOT_DIFF_BASE_LSN_OFFSET, DCM_FIRST_PAGE_ID, DiffMapIndex,
-    DiffMapPage, DifferentialOverlay, parse_boot_lsn_info,
 };
 use source_mssql_bak::error::BakError;
 use source_mssql_bak::fuzzy::measure_fuzzy_backup;
@@ -552,141 +547,13 @@ fn selective_iam_pfs_page_set_and_chunk_runs_edge_cases() {
 }
 
 #[test]
-fn differential_and_fuzzy_edge_cases() {
-    let mut wrong_boot = [0u8; PAGE_SIZE];
-    wrong_boot[0] = 1;
-    wrong_boot[1] = 1;
-    assert!(matches!(
-        parse_boot_lsn_info(&Page::parse(&wrong_boot).expect("p")),
-        Err(BakError::InvalidPage { .. })
-    ));
-    let mut empty_boot = [0u8; PAGE_SIZE];
-    empty_boot[0] = 1;
-    empty_boot[1] = 13;
-    empty_boot[32..36].copy_from_slice(&9i32.to_le_bytes());
-    empty_boot[36..38].copy_from_slice(&1i16.to_le_bytes());
-    assert!(matches!(
-        parse_boot_lsn_info(&Page::parse(&empty_boot).expect("p")),
-        Err(BakError::InvalidPage { .. })
-    ));
-
-    assert!(matches!(
-        DiffMapPage::parse(&Page::parse(&wrong_boot).expect("p")),
-        Err(BakError::InvalidPage { .. })
-    ));
-    let mut dcm_bad_id = [0u8; PAGE_SIZE];
-    dcm_bad_id[0] = 1;
-    dcm_bad_id[1] = 16;
-    dcm_bad_id[32..36].copy_from_slice(&2i32.to_le_bytes());
-    dcm_bad_id[36..38].copy_from_slice(&1i16.to_le_bytes());
-    assert!(matches!(
-        DiffMapPage::parse(&Page::parse(&dcm_bad_id).expect("p")),
-        Err(BakError::InvalidPage { .. })
-    ));
-    let mut dcm_1slot = [0u8; PAGE_SIZE];
-    dcm_1slot[0] = 1;
-    dcm_1slot[1] = 16;
-    dcm_1slot[22..24].copy_from_slice(&1u16.to_le_bytes());
-    dcm_1slot[32..36].copy_from_slice(&DCM_FIRST_PAGE_ID.to_le_bytes());
-    dcm_1slot[36..38].copy_from_slice(&1i16.to_le_bytes());
-    assert!(matches!(
-        DiffMapPage::parse(&Page::parse(&dcm_1slot).expect("p")),
-        Err(BakError::InvalidPage { .. })
-    ));
-
-    let mut dcm_empty = dcm_1slot;
-    dcm_empty[22..24].copy_from_slice(&2u16.to_le_bytes());
-    dcm_empty[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
-    assert!(matches!(
-        DiffMapPage::parse(&Page::parse(&dcm_empty).expect("p")),
-        Err(BakError::InvalidPage { .. })
-    ));
-    // Point slot 1 at offset 200 with a 4-byte header (0 bitmap bytes)
-    dcm_empty[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&200u16.to_le_bytes());
-    dcm_empty[202..204].copy_from_slice(&4u16.to_le_bytes());
-    let parsed_dcm = DiffMapPage::parse(&Page::parse(&dcm_empty).expect("p")).expect("dcm");
-    assert!(!parsed_dcm.is_page_changed(-1));
-    let mut dcm_index = DiffMapIndex::default();
-    dcm_index.insert(parsed_dcm);
-    assert_eq!(dcm_index.page_count(), 1);
-    assert!(dcm_index.covers_page(PageId::new(1, 16)));
-    assert!(!dcm_index.covers_page(PageId::new(1, -5)));
-
-    let make_boot_page = |ckpt: PageLsn, diff_base: PageLsn| {
-        let mut p = [0u8; PAGE_SIZE];
-        p[0] = 1;
-        p[1] = 13;
-        p[22..24].copy_from_slice(&1u16.to_le_bytes());
-        p[32..36].copy_from_slice(&9i32.to_le_bytes());
-        p[36..38].copy_from_slice(&1i16.to_le_bytes());
-        p[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
-        let rec_off = 96;
-        let write_lsn = |buf: &mut [u8], off: usize, lsn: PageLsn| {
-            buf[off..off + 4].copy_from_slice(&lsn.vlf_seq.to_le_bytes());
-            buf[off + 4..off + 8].copy_from_slice(&lsn.block_offset.to_le_bytes());
-            buf[off + 8..off + 10].copy_from_slice(&lsn.slot_number.to_le_bytes());
-        };
-        write_lsn(&mut p, rec_off + BOOT_CHECKPT_LSN_OFFSET, ckpt);
-        write_lsn(&mut p, rec_off + BOOT_DIFF_BASE_LSN_OFFSET, diff_base);
-        p
-    };
-
-    let lsn_zero = PageLsn {
-        vlf_seq: 0,
-        block_offset: 0,
-        slot_number: 0,
-    };
+fn fuzzy_backup_lob_au_and_zero_page_edge_cases() {
     let lsn_base = PageLsn {
         vlf_seq: 10,
         block_offset: 1,
         slot_number: 1,
     };
-    let lsn_diff = PageLsn {
-        vlf_seq: 11,
-        block_offset: 1,
-        slot_number: 1,
-    };
-
-    let boot_zero_base = make_boot_page(lsn_zero, lsn_zero);
-    let boot_valid_base = make_boot_page(lsn_base, lsn_zero);
-    let boot_zero_diff = make_boot_page(lsn_diff, lsn_zero);
-    let boot_valid_diff = make_boot_page(lsn_diff, lsn_base);
-
-    assert!(matches!(
-        DifferentialOverlay::from_pages(
-            &[boot_zero_base.as_slice()],
-            &[boot_valid_diff.as_slice()],
-        ),
-        Err(BakError::LsnChainMismatch { .. })
-    ));
-    assert!(matches!(
-        DifferentialOverlay::from_pages(
-            &[boot_valid_base.as_slice()],
-            &[boot_zero_diff.as_slice()],
-        ),
-        Err(BakError::LsnChainMismatch { .. })
-    ));
-
     let zero_page = [0u8; PAGE_SIZE];
-    let mut bad_fid_page = [0u8; PAGE_SIZE];
-    bad_fid_page[0] = 1;
-    bad_fid_page[1] = 1;
-    bad_fid_page[36..38].copy_from_slice(&0i16.to_le_bytes());
-    let overlay = DifferentialOverlay::from_pages(
-        &[
-            zero_page.as_slice(),
-            bad_fid_page.as_slice(),
-            boot_valid_base.as_slice(),
-        ],
-        &[
-            zero_page.as_slice(),
-            bad_fid_page.as_slice(),
-            boot_valid_diff.as_slice(),
-            dcm_empty.as_slice(),
-        ],
-    )
-    .expect("valid overlay");
-    assert_eq!(overlay.dcm_index().page_count(), 1);
 
     // Fuzzy backup measurement: LOB AU mapping + skipping zeroed page + affected table detection
     let tbl_id = TableId::new("dbo", "notes");

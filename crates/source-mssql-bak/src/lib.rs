@@ -7,7 +7,6 @@
 //! # Capabilities (P0 / P1 / P2 / P3)
 //! - Uncompressed MTF (`TAPE`), XPRESS (`3`), and SQL Server 2025 ZSTD (`4`) `MSSQLBAK` v2
 //!   containers with strict bomb limits and [`unbak_core::ByteBudget`] accounting.
-//! - Differential backup overlay (`DCM` `m_type == 16` + fail-closed `diff_base_lsn` validation).
 //! - Pure-Rust AES-256-CBC/CTR backup stream & TDE 8 KiB page decryption consuming keys strictly
 //!   as [`unbak_core::SecretBytes`] via [`unbak_core::KeyProvider`] (refusing EKM keys upfront).
 //! - Uncompressed (`NONE`), `ROW`-compressed (`CD`), and `PAGE`-compressed (`CI` Anchor + Column
@@ -36,7 +35,6 @@ pub mod catalog;
 pub mod columnstore;
 pub mod container;
 pub mod crypto;
-pub mod differential;
 pub mod error;
 pub mod fuzzy;
 pub mod lob;
@@ -68,11 +66,6 @@ pub use crypto::{
     AES_256_KEY_LEN, AES_BLOCK_LEN, BackupCipherMode, BackupStreamDecryptor,
     EKM_UNSUPPORTED_DETAIL, EncryptionKeySource, PAGE_FLAG_CHECKSUM, TDE_PAGE_BODY_LEN,
     TdePageDecryptor, compute_page_checksum, decrypt_backup_stream, derive_tde_page_iv,
-};
-pub use differential::{
-    BOOT_CHECKPT_LSN_OFFSET, BOOT_DIFF_BASE_LSN_OFFSET, BootLsnInfo, DCM_BITMAP_MAX_BYTES,
-    DCM_EXTENTS_PER_PAGE, DCM_FIRST_PAGE_ID, DCM_INTERVAL_PAGES, DiffMapIndex, DiffMapPage,
-    DifferentialOverlay, DifferentialOverlayStats, parse_boot_lsn_info,
 };
 pub use error::{BakError, BakResult};
 pub use fuzzy::{FuzzyBackupReport, StreamingFuzzyLsnAccumulator};
