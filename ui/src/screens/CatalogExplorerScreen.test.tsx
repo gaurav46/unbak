@@ -1,10 +1,12 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { delay, http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import type { DiscoveryJob } from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
-import { CONN_CLAIMS, SNAP_CLINICAL_FULL } from '../mocks/data';
+import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
+import { CONN_CLAIMS, CONN_CLINICAL, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import { CatalogColumnPanel } from './CatalogColumnPanel';
@@ -1137,5 +1139,701 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     });
     expect(screen.getByLabelText(/filter columns by name, type, or label/i)).toHaveValue('');
     expect(screen.getByLabelText(/unsupported types only/i)).not.toBeChecked();
+  });
+
+  it('filters columns with single and multi-facet AND/OR combinations, live match counts, and popover search', async () => {
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/catalog`, ({ params }) =>
+        HttpResponse.json({
+          snapshot_id: String(params.id),
+          tables: [
+            {
+              id: '00000000-0000-4000-8005-000000000951',
+              schema_name: 'dbo',
+              table_name: 'Encounters',
+              description: 'Clinical encounter records',
+              estimated_rows: 1000,
+              estimated_bytes: 65536,
+              primary_key: ['encounter_id'],
+              foreign_keys: [
+                {
+                  constraint_name: 'fk_encounters_patient',
+                  columns: ['patient_id'],
+                  referenced_schema: 'dbo',
+                  referenced_table: 'Patients',
+                  referenced_columns: ['patient_id'],
+                },
+              ],
+              columns: [
+                {
+                  id: '00000000-0000-4000-8006-000000000951',
+                  name: 'encounter_id',
+                  ordinal: 1,
+                  logical_type: 'int64',
+                  native_type: 'bigint',
+                  nullable: false,
+                  is_primary_key: true,
+                  classification_label: 'public',
+                  description: 'Encounter PK',
+                  unsupported_reason: null,
+                },
+                {
+                  id: '00000000-0000-4000-8006-000000000952',
+                  name: 'patient_id',
+                  ordinal: 2,
+                  logical_type: 'int64',
+                  native_type: 'bigint',
+                  nullable: false,
+                  is_primary_key: false,
+                  classification_label: 'phi.direct',
+                  description: 'Patient FK',
+                  unsupported_reason: null,
+                },
+                {
+                  id: '00000000-0000-4000-8006-000000000953',
+                  name: 'ssn_snapshot',
+                  ordinal: 3,
+                  logical_type: 'string',
+                  native_type: 'varchar(11)',
+                  nullable: true,
+                  is_primary_key: false,
+                  classification_label: 'phi.direct',
+                  description: 'Captured SSN',
+                  unsupported_reason: null,
+                },
+                {
+                  id: '00000000-0000-4000-8006-000000000954',
+                  name: 'admit_zip',
+                  ordinal: 4,
+                  logical_type: 'string',
+                  native_type: 'varchar(10)',
+                  nullable: true,
+                  is_primary_key: false,
+                  classification_label: 'phi.quasi',
+                  description: 'Admission ZIP',
+                  unsupported_reason: null,
+                },
+                {
+                  id: '00000000-0000-4000-8006-000000000955',
+                  name: 'legacy_blob',
+                  ordinal: 5,
+                  logical_type: 'unsupported',
+                  native_type: 'xml',
+                  nullable: true,
+                  is_primary_key: false,
+                  classification_label: null,
+                  description: 'Unclassified XML payload',
+                  unsupported_reason: 'xml is not supported',
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Encounters' })).toBeInTheDocument();
+    expect(screen.getByText('Showing 5 of 5 columns')).toBeInTheDocument();
+
+    const filtersButton = screen.getByRole('button', { name: /^filters$/i });
+    expect(filtersButton).toHaveAttribute('aria-expanded', 'false');
+
+    await user.click(filtersButton);
+    expect(filtersButton).toHaveAttribute('aria-expanded', 'true');
+
+    const popover = screen.getByRole('dialog', { name: /filter columns/i });
+    const facetSearch = within(popover).getByLabelText(/search filters/i);
+    expect(facetSearch).toHaveFocus();
+
+    // Missing classification_label is mapped to Unclassified.
+    const classificationGroup = within(popover).getByRole('group', { name: /^classification$/i });
+    expect(within(classificationGroup).getByLabelText(/unclassified/i)).toHaveAccessibleDescription(
+      '1',
+    );
+    expect(within(classificationGroup).getByLabelText(/direct phi/i)).toHaveAccessibleDescription(
+      '2',
+    );
+
+    // Single-facet selection: Direct PHI (2 columns: patient_id, ssn_snapshot).
+    await user.click(within(classificationGroup).getByLabelText(/direct phi/i));
+    expect(screen.getByText('Showing 2 of 5 columns')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /filters 1 active filter/i })).toBeInTheDocument();
+
+    // Live match counts in other groups reflect the active Classification filter.
+    const keyRoleGroup = within(popover).getByRole('group', { name: /^key role$/i });
+    expect(within(keyRoleGroup).getByLabelText(/foreign key/i)).toHaveAccessibleDescription('1');
+    expect(within(keyRoleGroup).getByLabelText(/non-key/i)).toHaveAccessibleDescription('1');
+    expect(within(keyRoleGroup).getByLabelText(/primary key/i)).toHaveAccessibleDescription('0');
+
+    // Within-group OR: add Quasi-Identifier -> 3 columns (patient_id, ssn_snapshot, admit_zip).
+    await user.click(within(classificationGroup).getByLabelText(/quasi-identifier/i));
+    expect(screen.getByText('Showing 3 of 5 columns')).toBeInTheDocument();
+    expect(within(keyRoleGroup).getByLabelText(/non-key/i)).toHaveAccessibleDescription('2');
+
+    // Across-group AND: add Nullability = NULL -> 2 columns (ssn_snapshot, admit_zip).
+    const nullabilityGroup = within(popover).getByRole('group', { name: /^nullability$/i });
+    await user.click(within(nullabilityGroup).getByLabelText(/^null$/i));
+    expect(screen.getByText('Showing 2 of 5 columns')).toBeInTheDocument();
+
+    // Popover search narrows visible facet options and restores when cleared.
+    await user.type(facetSearch, 'foreign');
+    expect(within(popover).getByLabelText(/foreign key/i)).toBeInTheDocument();
+    expect(within(popover).queryByLabelText(/direct phi/i)).not.toBeInTheDocument();
+    await user.clear(facetSearch);
+    await user.type(facetSearch, 'nonexistent-facet-xyz');
+    expect(within(popover).getByText(/no filters match/i)).toBeInTheDocument();
+    await user.clear(facetSearch);
+
+    // Escape closes the popover and restores focus to the Filters button.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /filter columns/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /filters 3 active filters/i })).toHaveFocus();
+  });
+
+  it('syncs Unsupported types only with Compatibility facet, removes chips, and clears all filters', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    // Checking Unsupported types only activates Compatibility: Unsupported chip and Filters count.
+    const unsupportedCheckbox = screen.getByLabelText(/unsupported types only/i);
+    await user.click(unsupportedCheckbox);
+    expect(unsupportedCheckbox).toBeChecked();
+
+    const chipsRegion = screen.getByRole('region', { name: /active column filters/i });
+    expect(within(chipsRegion).getByText('Compatibility: Unsupported')).toBeInTheDocument();
+    const filtersButton = screen.getByRole('button', { name: /filters 1 active filter/i });
+
+    // Opening Filters popover shows Compatibility -> Unsupported checked.
+    await user.click(filtersButton);
+    const popover = screen.getByRole('dialog', { name: /filter columns/i });
+    const compatibilityGroup = within(popover).getByRole('group', { name: /^compatibility$/i });
+    expect(within(compatibilityGroup).getByLabelText(/^unsupported$/i)).toBeChecked();
+
+    // Add a Classification filter too, then close via Done button (restoring focus to Filters).
+    const classificationGroup = within(popover).getByRole('group', { name: /^classification$/i });
+    await user.click(within(classificationGroup).getByLabelText(/direct phi/i));
+    await user.click(within(popover).getByRole('button', { name: /^done$/i }));
+    expect(screen.queryByRole('dialog', { name: /filter columns/i })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /filters 2 active filters/i })).toHaveFocus();
+
+    // Remove the Compatibility chip -> Unsupported types only unchecks automatically.
+    await user.click(screen.getByRole('button', { name: /remove compatibility: unsupported/i }));
+    expect(unsupportedCheckbox).not.toBeChecked();
+    expect(screen.getByText('Showing 2 of 9 columns')).toBeInTheDocument();
+
+    // Clear all filters removes remaining chips and restores focus to Filters button.
+    await user.click(screen.getByRole('button', { name: /clear all filters/i }));
+    expect(
+      screen.queryByRole('region', { name: /active column filters/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 9 of 9 columns')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^filters$/i })).toHaveFocus();
+  });
+
+  it('filters by foreign key and classification in All Tables mode and resets facets on mode switch', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const treeAside = screen.getByRole('complementary', { name: /schema and table tree/i });
+    await user.click(within(treeAside).getByRole('button', { name: /^all tables$/i }));
+    expect(screen.getByRole('heading', { name: 'All Tables' })).toBeInTheDocument();
+
+    // Open Filters in All Tables mode and filter to Foreign key columns.
+    await user.click(screen.getByRole('button', { name: /^filters$/i }));
+    const popover = screen.getByRole('dialog', { name: /filter columns/i });
+    const keyRoleGroup = within(popover).getByRole('group', { name: /^key role$/i });
+    await user.click(within(keyRoleGroup).getByLabelText(/foreign key/i));
+    await user.keyboard('{Escape}');
+
+    const table = screen.getByRole('table', { name: 'All Tables' });
+    expect(within(table).getByText('patient_id')).toBeInTheDocument();
+    expect(screen.getByText('Key Role: Foreign key')).toBeInTheDocument();
+
+    // Switching back to a single table resets active facets automatically.
+    await user.click(within(treeAside).getByRole('button', { name: /Patients/i }));
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('region', { name: /active column filters/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^filters$/i })).toBeInTheDocument();
+  });
+
+  it('uses a keyboard-scrollable options region, returns focus on Clear all, and repositions on nested scroll', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const filtersButton = screen.getByRole('button', { name: /^filters$/i });
+    let triggerTop = 100;
+    vi.spyOn(filtersButton, 'getBoundingClientRect').mockImplementation(() => ({
+      top: triggerTop,
+      bottom: triggerTop + 32,
+      left: 200,
+      right: 290,
+      width: 90,
+      height: 32,
+      x: 200,
+      y: triggerTop,
+      toJSON: () => ({}),
+    }));
+
+    await user.click(filtersButton);
+    const popover = screen.getByRole('dialog', { name: /filter columns/i });
+
+    // Popover options list is rendered as a keyboard-focusable ScrollableRegion.
+    const optionsRegion = within(popover).getByRole('region', { name: /filter options/i });
+    expect(optionsRegion).toHaveAttribute('tabindex', '0');
+
+    // Capture-phase scroll listener repositions the popover when a nested container scrolls.
+    expect(popover.style.top).toBe('140px');
+    triggerTop = 180;
+    const nestedScroller = screen.getByTestId('virtualized-column-grid');
+    fireEvent.scroll(nestedScroller);
+    expect(popover.style.top).toBe('220px');
+
+    // Clear all inside the popover disables itself and returns focus to Search filters.
+    const classificationGroup = within(popover).getByRole('group', { name: /^classification$/i });
+    await user.click(within(classificationGroup).getByLabelText(/direct phi/i));
+    const clearAllButton = within(popover).getByRole('button', { name: /^clear all$/i });
+    expect(clearAllButton).toBeEnabled();
+
+    await user.click(clearAllButton);
+    expect(clearAllButton).toBeDisabled();
+    expect(within(popover).getByLabelText(/search filters/i)).toHaveFocus();
+  });
+
+  it('triggers inline source schema refresh, monitors active status, prevents duplicate triggers, and loads the completed snapshot in place', async () => {
+    const user = userEvent.setup();
+    let discoverCount = 0;
+    const freshSnapshotId = '00000000-0000-4000-8004-000000000777';
+    const freshJobId = '00000000-0000-4000-8019-000000000777';
+    let currentJob: DiscoveryJob | null = null;
+    let includeFreshSnapshot = false;
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json(currentJob ? [currentJob] : []),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () => {
+        discoverCount += 1;
+        currentJob = {
+          id: freshJobId,
+          connection_id: CONN_CLINICAL,
+          status: 'leased',
+          trigger_source: 'manual',
+          requested_by: '00000000-0000-4000-8001-000000000002',
+          lease_owner: 'worker-01',
+          lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+          snapshot_id: null,
+          tables_discovered: 0,
+          suggestions_registered: 0,
+          error_detail: null,
+          created_at: new Date().toISOString(),
+          started_at: new Date().toISOString(),
+          finished_at: null,
+        };
+        return HttpResponse.json(currentJob, { status: 202 });
+      }),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () => {
+        if (!includeFreshSnapshot) return undefined;
+        return HttpResponse.json([
+          {
+            id: freshSnapshotId,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'snap-2026-12-25-fresh.bak',
+            database_name: 'ClinicalDB',
+            discovered_at: '2026-12-25T16:00:00Z',
+          },
+          {
+            id: SNAP_CLINICAL_FULL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'full-2026-12-01.bak',
+            database_name: 'ClinicalDB',
+            discovered_at: '2026-12-01T02:00:00Z',
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/snapshots/${freshSnapshotId}/catalog`, () =>
+        HttpResponse.json({
+          snapshot: {
+            id: freshSnapshotId,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'snap-2026-12-25-fresh.bak',
+            database_name: 'ClinicalDB',
+            discovered_at: '2026-12-25T16:00:00Z',
+          },
+          tables: [
+            {
+              id: '00000000-0000-4000-8005-000000000777',
+              schema_name: 'dbo',
+              table_name: 'FreshAdmissions',
+              description: 'Newly discovered admissions table',
+              row_count_estimate: 42,
+              primary_key: ['admission_id'],
+              foreign_keys: [],
+              columns: [
+                {
+                  id: '00000000-0000-4000-8006-000000000777',
+                  name: 'admission_id',
+                  ordinal: 1,
+                  logical_type: 'int64',
+                  native_type: 'bigint',
+                  nullable: false,
+                  is_primary_key: true,
+                  classification_label: 'public',
+                  description: null,
+                  unsupported_reason: null,
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+
+    renderAppAs('riley.operator', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const refreshButton = screen.getByRole('button', { name: /refresh source schema/i });
+    expect(refreshButton).toBeEnabled();
+
+    await user.click(refreshButton);
+    expect(discoverCount).toBe(1);
+
+    // Active leased status strip renders with Cancel Scan and disables duplicate triggers.
+    const statusStrip = await screen.findByTestId('catalog-discovery-status-strip');
+    expect(within(statusStrip).getByRole('status')).toHaveTextContent(
+      /scanning source via worker-01/i,
+    );
+    expect(within(statusStrip).getByRole('button', { name: /cancel scan/i })).toBeEnabled();
+
+    const refreshingButton = screen.getByRole('button', { name: /refreshing…/i });
+    expect(refreshingButton).toBeDisabled();
+    expect(refreshingButton).toHaveAttribute('aria-busy', 'true');
+    await user.click(refreshingButton);
+    expect(discoverCount).toBe(1);
+
+    // Complete the job and deliver the realtime discovery_job_updated event to trigger in-place snapshot load.
+    includeFreshSnapshot = true;
+    currentJob = {
+      ...currentJob!,
+      status: 'completed',
+      snapshot_id: freshSnapshotId,
+      tables_discovered: 1,
+      suggestions_registered: 2,
+      finished_at: new Date().toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000777',
+          seq: 9777,
+          occurred_at: new Date().toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000002',
+          actor_username: 'riley.operator',
+          actor_role: 'operator',
+          resource_kind: 'discovery_job',
+          resource_id: freshJobId,
+          parent_id: CONN_CLINICAL,
+          summary: 'Discovery job completed',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    expect(await screen.findByRole('heading', { name: 'dbo.FreshAdmissions' })).toBeInTheDocument();
+    expect(screen.getByLabelText(/^snapshot$/i)).toHaveValue(freshSnapshotId);
+    expect(
+      within(screen.getByTestId('catalog-discovery-status-strip')).getByRole('status'),
+    ).toHaveTextContent(
+      /last scan completed by worker-01 · 1 table discovered · 2 classification suggestions ready/i,
+    );
+  });
+
+  it('cancels an active inline discovery scan and allows restarting via Scan Again', async () => {
+    const user = userEvent.setup();
+    const activeJobId = '00000000-0000-4000-8019-000000000801';
+    let cancelCalls = 0;
+    let currentJob: DiscoveryJob = {
+      id: activeJobId,
+      connection_id: CONN_CLINICAL,
+      status: 'leased',
+      trigger_source: 'manual',
+      requested_by: '00000000-0000-4000-8001-000000000002',
+      lease_owner: 'worker-02',
+      lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: new Date().toISOString(),
+      started_at: new Date().toISOString(),
+      finished_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json([currentJob]),
+      ),
+      http.post(
+        `${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs/${activeJobId}/cancel`,
+        () => {
+          cancelCalls += 1;
+          currentJob = {
+            ...currentJob,
+            status: 'cancelled',
+            lease_expires_at: null,
+            finished_at: new Date().toISOString(),
+          };
+          return HttpResponse.json(currentJob);
+        },
+      ),
+    );
+
+    renderAppAs('riley.operator', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const statusStrip = await screen.findByTestId('catalog-discovery-status-strip');
+    await user.click(within(statusStrip).getByRole('button', { name: /cancel scan/i }));
+
+    await waitFor(() => {
+      expect(cancelCalls).toBe(1);
+    });
+    expect(await within(statusStrip).findByText(/discovery scan cancelled\./i)).toBeInTheDocument();
+    expect(within(statusStrip).getByRole('button', { name: /scan again/i })).toBeEnabled();
+  });
+
+  it('shows failure alert with Retry Scan and worker timeout state when discovery fails or stalls', async () => {
+    const user = userEvent.setup();
+    let discoverCount = 0;
+    let currentJob: DiscoveryJob = {
+      id: '00000000-0000-4000-8019-000000000802',
+      connection_id: CONN_CLINICAL,
+      status: 'failed',
+      trigger_source: 'manual',
+      requested_by: '00000000-0000-4000-8001-000000000002',
+      lease_owner: 'worker-01',
+      lease_expires_at: null,
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: 'backup header checksum mismatch',
+      created_at: new Date().toISOString(),
+      started_at: new Date().toISOString(),
+      finished_at: new Date().toISOString(),
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json([currentJob]),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () => {
+        discoverCount += 1;
+        currentJob = {
+          ...currentJob,
+          id: '00000000-0000-4000-8019-000000000803',
+          status: 'pending',
+          lease_owner: null,
+          error_detail: null,
+          // Created 30s ago so the pending worker-timeout warning triggers immediately.
+          created_at: new Date(Date.now() - 30_000).toISOString(),
+          started_at: null,
+          finished_at: null,
+        };
+        return HttpResponse.json(currentJob, { status: 202 });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    const statusStrip = await screen.findByTestId('catalog-discovery-status-strip');
+    expect(within(statusStrip).getByRole('alert')).toHaveTextContent(
+      /discovery scan failed:\s*backup header checksum mismatch/i,
+    );
+
+    await user.click(within(statusStrip).getByRole('button', { name: /retry scan/i }));
+    await waitFor(() => {
+      expect(discoverCount).toBe(1);
+    });
+
+    expect(await within(statusStrip).findByRole('status')).toHaveTextContent(
+      /no active unbak-worker has picked up this scan yet/i,
+    );
+    const queuedBtn = screen.getByRole('button', { name: /queued \(no worker\)/i });
+    expect(queuedBtn).toBeDisabled();
+    expect(queuedBtn).toHaveAccessibleDescription(
+      /scan is queued waiting for an active unbak-worker/i,
+    );
+  });
+
+  it('ignores auto-selection when the operator switches connections while a scan runs', async () => {
+    const user = userEvent.setup();
+    const staleJobId = '00000000-0000-4000-8019-000000000804';
+    const staleSnapshotId = '00000000-0000-4000-8004-000000000804';
+    let clinicalJob: DiscoveryJob | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json(clinicalJob ? [clinicalJob] : []),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () => {
+        clinicalJob = {
+          id: staleJobId,
+          connection_id: CONN_CLINICAL,
+          status: 'leased',
+          trigger_source: 'manual',
+          requested_by: '00000000-0000-4000-8001-000000000002',
+          lease_owner: 'worker-01',
+          lease_expires_at: new Date(Date.now() + 60_000).toISOString(),
+          snapshot_id: null,
+          tables_discovered: 0,
+          suggestions_registered: 0,
+          error_detail: null,
+          created_at: new Date().toISOString(),
+          started_at: new Date().toISOString(),
+          finished_at: null,
+        };
+        return HttpResponse.json(clinicalJob, { status: 202 });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /refresh source schema/i }));
+    await screen.findByTestId('catalog-discovery-status-strip');
+
+    // Switch connection to claims-postgres while the clinical scan is running.
+    const connSelect = screen.getByLabelText(/^connection$/i);
+    await user.selectOptions(connSelect, CONN_CLAIMS);
+    expect(await screen.findByRole('heading', { name: 'public.claims' })).toBeInTheDocument();
+
+    // Mark the previous connection's job completed; the active view must stay on claims-postgres.
+    clinicalJob = {
+      ...clinicalJob!,
+      status: 'completed',
+      snapshot_id: staleSnapshotId,
+      tables_discovered: 2,
+      finished_at: new Date().toISOString(),
+    };
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/^connection$/i)).toHaveValue(CONN_CLAIMS);
+    });
+    expect(screen.getByRole('heading', { name: 'public.claims' })).toBeInTheDocument();
+  });
+
+  it('disables Refresh Source Schema with explanatory reasons for sample connections, read-only roles, and empty deployments', async () => {
+    // 1. Read-only role (pat.viewer)
+    const { unmount: unmountViewer } = renderAppAs('pat.viewer', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    const viewerRefreshBtn = screen.getByRole('button', { name: /refresh source schema/i });
+    expect(viewerRefreshBtn).toBeDisabled();
+    expect(viewerRefreshBtn).toHaveAccessibleDescription(
+      /refreshing source schemas requires the operator or admin role/i,
+    );
+    unmountViewer();
+
+    // 2. Sample connection (is_sample: true) even for an operator
+    server.use(
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: CONN_CLINICAL,
+            name: 'sample-clinical',
+            kind: 'mssql-bak',
+            config: { bucket: 'sample://' },
+            secret_id: null,
+            is_sample: true,
+            created_at: '2026-12-01T00:00:00Z',
+            latest_snapshot_id: SNAP_CLINICAL_FULL,
+          },
+        ]),
+      ),
+    );
+    const { unmount: unmountSample } = renderAppAs('riley.operator', 'catalog');
+    expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
+    const sampleRefreshBtn = screen.getByRole('button', { name: /refresh source schema/i });
+    expect(sampleRefreshBtn).toBeDisabled();
+    expect(sampleRefreshBtn).toHaveAccessibleDescription(
+      /sample dataset snapshots are pre-populated locally and do not run worker discovery/i,
+    );
+    unmountSample();
+
+    // 3. No connections selected
+    server.use(http.get(`${API_BASE}/connections`, () => HttpResponse.json([])));
+    renderAppAs('riley.operator', 'catalog');
+    expect(
+      await screen.findByRole('heading', { name: /no snapshot selected/i }),
+    ).toBeInTheDocument();
+    const noConnRefreshBtn = screen.getByRole('button', { name: /refresh source schema/i });
+    expect(noConnRefreshBtn).toBeDisabled();
+    expect(noConnRefreshBtn).toHaveAccessibleDescription(
+      /select a source connection before refreshing its schema/i,
+    );
+  });
+
+  it('renders Refresh Source Schema as the primary CTA in SchemaChangesPanel no-snapshots empty state and triggers discovery inline', async () => {
+    const user = userEvent.setup();
+    let discoverCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () => {
+        discoverCount += 1;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8019-000000000805',
+            connection_id: CONN_CLINICAL,
+            status: 'pending',
+            trigger_source: 'manual',
+            requested_by: '00000000-0000-4000-8001-000000000002',
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: new Date().toISOString(),
+            started_at: null,
+            finished_at: null,
+          },
+          { status: 202 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'catalog');
+    expect(
+      await screen.findByRole('heading', { name: /no snapshot selected/i }),
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: /schema changes/i }));
+    const changesPanel = screen.getByRole('tabpanel', { name: /schema changes/i });
+
+    const inlineRefreshBtn = await within(changesPanel).findByRole('button', {
+      name: /refresh source schema/i,
+    });
+    expect(
+      within(changesPanel).queryByRole('button', { name: /go to connections & snapshots/i }),
+    ).not.toBeInTheDocument();
+
+    await user.click(inlineRefreshBtn);
+    await waitFor(() => {
+      expect(discoverCount).toBe(1);
+    });
   });
 });

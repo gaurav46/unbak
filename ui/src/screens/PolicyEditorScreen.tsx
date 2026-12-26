@@ -2,6 +2,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -10,7 +11,6 @@ import {
   type SubmitEvent,
 } from 'react';
 import {
-  AlertCircle,
   AlertTriangle,
   Archive,
   ArchiveRestore,
@@ -40,7 +40,11 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
-import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import {
+  restoreFocusOrFallback,
+  useDismissFocusRestore,
+  useListRemovalFocus,
+} from '../lib/useDismissFocusRestore';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -92,6 +96,7 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  FieldError,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -1884,6 +1889,15 @@ function PolicyVersionEditor({
     [livePrivacySummaryRequest],
   );
   const privacySummaryImmediateScope = `${policy.id}|${isViewingHistory ? 'history' : 'live'}|${viewedVersionNumber ?? ''}|${snapshot?.id ?? ''}`;
+  const [lastSimilarityFilterScope, setLastSimilarityFilterScope] = useState(
+    privacySummaryImmediateScope,
+  );
+  if (lastSimilarityFilterScope !== privacySummaryImmediateScope) {
+    setLastSimilarityFilterScope(privacySummaryImmediateScope);
+    if (activeSimilarityFilter !== null) {
+      setActiveSimilarityFilter(null);
+    }
+  }
 
   const [debouncedPrivacySummary, setDebouncedPrivacySummary] = useState(() => ({
     scope: privacySummaryImmediateScope,
@@ -2195,6 +2209,7 @@ function PolicyVersionEditor({
 
   const handleSelectTable = useCallback(
     (key: string) => {
+      setActiveSimilarityFilter(null);
       setEditorViewMode('table');
       if (onSelectTable) {
         onSelectTable(policy.id, key);
@@ -3069,6 +3084,7 @@ function PolicyVersionEditor({
                   value={String(isViewingHistory ? selectedVersionNumber : policy.latest_version)}
                   onChange={(e) => {
                     const next = Number(e.target.value);
+                    setActiveSimilarityFilter(null);
                     setSelectedVersionNumber(next === policy.latest_version ? null : next);
                   }}
                   className="rounded-md px-2 py-1 text-xs font-medium"
@@ -3972,9 +3988,10 @@ function PolicyVersionEditor({
                 <button
                   type="button"
                   aria-pressed={editorViewMode === 'all-columns'}
-                  onClick={() =>
-                    setEditorViewMode((m) => (m === 'all-columns' ? 'table' : 'all-columns'))
-                  }
+                  onClick={() => {
+                    setActiveSimilarityFilter(null);
+                    setEditorViewMode((m) => (m === 'all-columns' ? 'table' : 'all-columns'));
+                  }}
                   className={`shrink-0 rounded-md px-2.5 py-1 text-xs font-semibold transition-colors cursor-pointer ${
                     editorViewMode === 'all-columns'
                       ? 'bg-indigo-600 text-white hover:bg-indigo-700'
@@ -4557,8 +4574,14 @@ function TableRuleEditor({
   const [ruleExpr, setRuleExpr] = useState('');
   const [ruleColumn, setRuleColumn] = useState('');
   const [ruleAction, setRuleAction] = useState<ColumnAction>('null');
-  const [ruleError, setRuleError] = useState<string | null>(null);
+  const [ruleError, setRuleError] = useState<{
+    field: 'expr' | 'column';
+    message: string;
+  } | null>(null);
+  const ruleErrorId = useId();
   const rowRuleKindSelectRef = useRef<HTMLSelectElement | null>(null);
+  const rowRuleExprInputRef = useRef<HTMLInputElement | null>(null);
+  const rowRuleColumnSelectRef = useRef<HTMLSelectElement | null>(null);
   const { armRemovalFocus: armRowRuleRemovalFocus, getItemRef: getRowRuleDeleteBtnRef } =
     useListRemovalFocus({
       itemCount: (rule.rows ?? []).length,
@@ -4884,11 +4907,13 @@ function TableRuleEditor({
   const addRowRule = () => {
     const expr = ruleExpr.trim();
     if (!expr) {
-      setRuleError('Enter a row rule expression.');
+      setRuleError({ field: 'expr', message: 'Enter a row rule expression.' });
+      rowRuleExprInputRef.current?.focus();
       return;
     }
     if (ruleKind === 'when' && !effectiveRuleColumn) {
-      setRuleError('Select an allowed column to override.');
+      setRuleError({ field: 'column', message: 'Select an allowed column to override.' });
+      rowRuleColumnSelectRef.current?.focus();
       return;
     }
     setRuleError(null);
@@ -5485,7 +5510,10 @@ function TableRuleEditor({
                       <option value="when">override a column when</option>
                     </Select>
                     <TextInput
+                      ref={rowRuleExprInputRef}
                       aria-label="Row rule expression"
+                      invalid={ruleError?.field === 'expr'}
+                      aria-describedby={ruleError?.field === 'expr' ? ruleErrorId : undefined}
                       value={ruleExpr}
                       onChange={(e) => {
                         setRuleExpr(e.target.value);
@@ -5497,7 +5525,10 @@ function TableRuleEditor({
                     {ruleKind === 'when' && (
                       <>
                         <Select
+                          ref={rowRuleColumnSelectRef}
                           aria-label="Override column"
+                          invalid={ruleError?.field === 'column'}
+                          aria-describedby={ruleError?.field === 'column' ? ruleErrorId : undefined}
                           value={effectiveRuleColumn}
                           onChange={(e) => {
                             setRuleColumn(e.target.value);
@@ -5534,18 +5565,7 @@ function TableRuleEditor({
                       Add Rule
                     </button>
                   </div>
-                  {ruleError && (
-                    <div
-                      role="alert"
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-600 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-900"
-                    >
-                      <AlertCircle
-                        className="h-3.5 w-3.5 shrink-0 text-rose-700"
-                        aria-hidden="true"
-                      />
-                      <span>{ruleError}</span>
-                    </div>
-                  )}
+                  <FieldError id={ruleErrorId} error={ruleError?.message} />
                 </div>
               )}
             </section>
@@ -5673,6 +5693,8 @@ function AllColumnsRuleEditor({
 }: AllColumnsRuleEditorProps) {
   const announce = useLiveAnnounce();
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const similarityFilterClearRef = useRef<HTMLButtonElement | null>(null);
+  const lastFocusedPivotVersionRef = useRef(0);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
@@ -5709,6 +5731,23 @@ function AllColumnsRuleEditor({
     setHasCommentOnly(false);
     setSelectedRowKeys(new Set());
   }
+
+  useEffect(() => {
+    if (
+      similarityPivotVersion === 0 ||
+      activeSimilarityFilter === null ||
+      lastFocusedPivotVersionRef.current === similarityPivotVersion
+    ) {
+      return;
+    }
+    lastFocusedPivotVersionRef.current = similarityPivotVersion;
+    const clearBtn = similarityFilterClearRef.current;
+    if (clearBtn && clearBtn.isConnected && !clearBtn.disabled) {
+      clearBtn.focus();
+      if (document.activeElement === clearBtn) return;
+    }
+    restoreFocusOrFallback(filterInputRef);
+  }, [similarityPivotVersion, activeSimilarityFilter]);
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
   const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
   const [bulkKeyName, setBulkKeyName] = useState('');
@@ -6381,9 +6420,13 @@ function AllColumnsRuleEditor({
                     ({activeSimilarityFilter.matchCount})
                   </span>
                   <button
+                    ref={similarityFilterClearRef}
                     type="button"
                     aria-label="Clear similar columns filter"
-                    onClick={() => onClearSimilarityFilter?.()}
+                    onClick={() => {
+                      onClearSimilarityFilter?.();
+                      restoreFocusOrFallback(filterInputRef);
+                    }}
                     className="inline-flex h-4 w-4 items-center justify-center rounded-full text-sky-700 hover:bg-sky-200/70 hover:text-sky-950 focus-visible:outline-2 focus-visible:outline-offset-1 focus-visible:outline-sky-600 cursor-pointer"
                   >
                     <X className="h-3 w-3" aria-hidden="true" />

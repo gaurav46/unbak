@@ -4971,4 +4971,264 @@ describe('PolicyEditorScreen', () => {
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
     expect(await screen.findByText('v4')).toBeInTheDocument();
   });
+
+  it('supports Noise Mode radiogroup arrow-key navigation, single Tab stop, and linked noise bounds FieldError', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    await user.selectOptions(screen.getByLabelText('Action for mrn'), 'noise');
+    await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
+
+    const dialog = await screen.findByRole('dialog');
+    const radiogroup = within(dialog).getByRole('radiogroup', { name: 'Noise Mode' });
+    const labelId = radiogroup.getAttribute('aria-labelledby');
+    expect(labelId).toBeTruthy();
+    expect(document.getElementById(labelId ?? '')).toHaveTextContent('Noise Mode');
+
+    const additiveRadio = within(radiogroup).getByRole('radio', { name: 'Additive' });
+    const multiplicativeRadio = within(radiogroup).getByRole('radio', { name: 'Multiplicative' });
+
+    expect(additiveRadio).toHaveAttribute('aria-checked', 'true');
+    expect(additiveRadio).toHaveAttribute('tabindex', '0');
+    expect(multiplicativeRadio).toHaveAttribute('aria-checked', 'false');
+    expect(multiplicativeRadio).toHaveAttribute('tabindex', '-1');
+
+    additiveRadio.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(multiplicativeRadio).toHaveFocus();
+    expect(multiplicativeRadio).toHaveAttribute('aria-checked', 'true');
+    expect(multiplicativeRadio).toHaveAttribute('tabindex', '0');
+    expect(additiveRadio).toHaveAttribute('aria-checked', 'false');
+    expect(additiveRadio).toHaveAttribute('tabindex', '-1');
+
+    await user.keyboard('{ArrowLeft}');
+    expect(additiveRadio).toHaveFocus();
+    expect(additiveRadio).toHaveAttribute('aria-checked', 'true');
+    expect(additiveRadio).toHaveAttribute('tabindex', '0');
+    expect(multiplicativeRadio).toHaveAttribute('aria-checked', 'false');
+    expect(multiplicativeRadio).toHaveAttribute('tabindex', '-1');
+
+    await user.keyboard('{ArrowDown}');
+    expect(multiplicativeRadio).toHaveFocus();
+    expect(multiplicativeRadio).toHaveAttribute('aria-checked', 'true');
+
+    await user.keyboard('{ArrowUp}');
+    expect(additiveRadio).toHaveFocus();
+    expect(additiveRadio).toHaveAttribute('aria-checked', 'true');
+
+    const minInput = within(dialog).getByLabelText('Min bound');
+    const maxInput = within(dialog).getByLabelText('Max bound');
+    expect(minInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(minInput).not.toHaveAttribute('aria-describedby');
+    expect(maxInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(maxInput).not.toHaveAttribute('aria-describedby');
+
+    await user.click(minInput);
+    await user.paste('100');
+    await user.click(maxInput);
+    await user.paste('10');
+
+    const boundsMessage = within(dialog).getByText('Min bound cannot exceed max bound.');
+    const liveContainer = boundsMessage.closest('[aria-live="polite"]');
+    expect(liveContainer).not.toBeNull();
+    const errorId = liveContainer?.getAttribute('id');
+    expect(errorId).toBeTruthy();
+
+    expect(minInput).toHaveAttribute('aria-invalid', 'true');
+    expect(minInput).toHaveAttribute('aria-describedby', errorId);
+    expect(maxInput).toHaveAttribute('aria-invalid', 'true');
+    expect(maxInput).toHaveAttribute('aria-describedby', errorId);
+
+    await user.clear(maxInput);
+    await user.click(maxInput);
+    await user.paste('200');
+
+    expect(
+      within(dialog).queryByText('Min bound cannot exceed max bound.'),
+    ).not.toBeInTheDocument();
+    expect(minInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(minInput).not.toHaveAttribute('aria-describedby');
+    expect(maxInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(maxInput).not.toHaveAttribute('aria-describedby');
+  });
+
+
+  it('links row-rule validation errors to the invalid control and moves focus on submit failure', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    const kindSelect = within(rowRulesSection).getByLabelText(/row rule kind/i);
+    const exprInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
+    const addButton = within(rowRulesSection).getByRole('button', { name: /^add rule$/i });
+
+    await user.click(addButton);
+    const exprAlert = within(rowRulesSection).getByRole('alert');
+    expect(exprAlert).toHaveTextContent(/enter a row rule expression/i);
+    const exprErrorId = exprAlert.getAttribute('id');
+    expect(exprErrorId).toBeTruthy();
+    expect(exprInput).toHaveFocus();
+    expect(exprInput).toHaveAttribute('aria-invalid', 'true');
+    expect(exprInput).toHaveAttribute('aria-describedby', exprErrorId);
+
+    await user.paste("status = 'archived'");
+    expect(within(rowRulesSection).queryByRole('alert')).not.toBeInTheDocument();
+    expect(exprInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(exprInput).not.toHaveAttribute('aria-describedby');
+
+    await user.selectOptions(kindSelect, 'when');
+    const overrideColumn = within(rowRulesSection).getByLabelText(/override column/i);
+    await user.click(addButton);
+
+    const columnAlert = within(rowRulesSection).getByRole('alert');
+    expect(columnAlert).toHaveTextContent(/select an allowed column to override/i);
+    const columnErrorId = columnAlert.getAttribute('id');
+    expect(columnErrorId).toBeTruthy();
+    expect(overrideColumn).toHaveFocus();
+    expect(overrideColumn).toHaveAttribute('aria-invalid', 'true');
+    expect(overrideColumn).toHaveAttribute('aria-describedby', columnErrorId);
+    expect(exprInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(exprInput).not.toHaveAttribute('aria-describedby');
+
+    await user.selectOptions(overrideColumn, 'zip_code');
+    expect(within(rowRulesSection).queryByRole('alert')).not.toBeInTheDocument();
+    expect(overrideColumn).not.toHaveAttribute('aria-invalid', 'true');
+    expect(overrideColumn).not.toHaveAttribute('aria-describedby');
+
+    // Trigger column error again, then switch kind back to exclude_when -> error clears.
+    await user.selectOptions(overrideColumn, '');
+    await user.click(addButton);
+    expect(within(rowRulesSection).getByRole('alert')).toHaveTextContent(
+      /select an allowed column to override/i,
+    );
+    await user.selectOptions(kindSelect, 'exclude_when');
+    expect(within(rowRulesSection).queryByRole('alert')).not.toBeInTheDocument();
+    expect(exprInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(exprInput).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('hands focus to the active similarity filter chip after pivoting and restores focus to the filter input when cleared', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/privacy-summary`, ({ params }) => {
+        const response: PolicyPrivacySummaryResponse = {
+          policy_id: String(params.id),
+          snapshot_id: SNAP_CLINICAL_FULL,
+          environment: 'lower-env',
+          total_columns: 16,
+          at_risk_columns: 2,
+          protected_columns: 8,
+          not_sensitive_columns: 6,
+          at_risk_pct: 12.5,
+          protected_pct: 50,
+          not_sensitive_pct: 37.5,
+          total_recommendations: 1,
+          tables: [],
+          columns: [],
+          recommendation_groups: [],
+          similar_column_groups: [
+            {
+              group_id: 'sim-test-dob-focus',
+              match_reason: 'Matched by token synonym, date32 type, and phi.quasi classification',
+              members: [
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Encounters',
+                  table_ref: 'dbo.Encounters',
+                  column_name: 'admit_date',
+                  logical_type: 'timestamp[us]',
+                  table_included: true,
+                  label: 'phi.quasi',
+                  current_action: 'date_shift',
+                  detector: 'hipaa18.date',
+                  similarity_score: 0.94,
+                  match_reasons: ['token synonym', 'temporal type'],
+                },
+                {
+                  schema_name: 'dbo',
+                  table_name: 'Patients',
+                  table_ref: 'dbo.Patients',
+                  column_name: 'date_of_birth',
+                  logical_type: 'date32',
+                  table_included: true,
+                  label: 'phi.quasi',
+                  current_action: 'date_shift',
+                  detector: 'hipaa18.date',
+                  similarity_score: 0.94,
+                  match_reasons: ['token synonym', 'temporal type'],
+                },
+              ],
+            },
+          ],
+        };
+        return HttpResponse.json(response);
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const pivotFromTable = async () => {
+      const dobBadge = await screen.findByTestId(
+        'similar-columns-badge-dbo.Patients.date_of_birth',
+      );
+      dobBadge.focus();
+      await user.keyboard('{Enter}');
+
+      const popover = screen.getByTestId('similar-columns-popover');
+      // Tab from the scrollable region to "Filter similar columns" and activate via keyboard.
+      await user.tab();
+      const filterBtn = within(popover).getByRole('button', { name: 'Filter similar columns' });
+      expect(filterBtn).toHaveFocus();
+      await user.keyboard('{Enter}');
+
+      expect(await screen.findByRole('heading', { name: /all columns/i })).toBeInTheDocument();
+      expect(screen.getByTestId('active-similarity-filter-chip')).toBeInTheDocument();
+    };
+
+    // 1. Pivot focuses the chip clear button; clearing it via keyboard restores focus to the filter input.
+    await pivotFromTable();
+    const chip = screen.getByTestId('active-similarity-filter-chip');
+    const clearChipBtn = within(chip).getByRole('button', {
+      name: 'Clear similar columns filter',
+    });
+    expect(clearChipBtn).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText(/filter columns/i)).toHaveFocus();
+
+    // 2. Selecting a table in the sidebar clears the active similarity filter.
+    const tableSidebar = screen.getByRole('region', { name: 'Table allow-list' });
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    await pivotFromTable();
+    await user.click(within(tableSidebar).getByRole('button', { name: /dbo\.Encounters/i }));
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    expect(await screen.findByRole('heading', { name: /all columns/i })).toBeInTheDocument();
+    expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
+
+    // 3. Toggling the All Columns header button clears the active similarity filter.
+    await user.click(within(tableSidebar).getByRole('button', { name: /dbo\.Patients/i }));
+    await pivotFromTable();
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    expect(await screen.findByRole('heading', { name: /all columns/i })).toBeInTheDocument();
+    expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
+
+    // 4. Switching the policy version selector clears the active similarity filter and does not resurrect it.
+    await user.click(within(tableSidebar).getByRole('button', { name: /dbo\.Patients/i }));
+    await pivotFromTable();
+    const versionSelect = screen.getByLabelText<HTMLSelectElement>('Policy version');
+    const versionOptions = within(versionSelect).getAllByRole<HTMLOptionElement>('option');
+    const otherVersion = versionOptions.find((opt) => opt.value !== versionSelect.value);
+    expect(otherVersion).toBeDefined();
+    const originalVersion = versionSelect.value;
+    await user.selectOptions(versionSelect, otherVersion!.value);
+    expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
+    await user.selectOptions(versionSelect, originalVersion);
+    expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
+  });
 });

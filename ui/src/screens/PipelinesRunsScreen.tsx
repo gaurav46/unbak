@@ -53,6 +53,7 @@ import {
   PipelineTagPill,
   PipelineTagSelector,
   PipelineTagsFilterPopover,
+  useReconciledPipelineTagIds,
 } from '../components/PipelineTagControls';
 import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
 import { RunTimelinePanel } from '../components/RunTimelinePanel';
@@ -366,6 +367,11 @@ export function PipelinesRunsScreen({
   );
   const [selectedTagIds, setSelectedTagIds] = useState<string[]>([]);
   const [manageTagsOpen, setManageTagsOpen] = useState(false);
+  const manageTagsReturnFocusRef = useRef<HTMLElement | null>(null);
+  const handleOpenManageTags = useCallback((returnFocusTo?: HTMLElement | null) => {
+    manageTagsReturnFocusRef.current = returnFocusTo ?? null;
+    setManageTagsOpen(true);
+  }, []);
   const [pendingTagPipelineIds, setPendingTagPipelineIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -1136,7 +1142,7 @@ export function PipelinesRunsScreen({
                     canManage={canCreate}
                     onToggleTag={handleToggleTagFilter}
                     onClear={() => setSelectedTagIds([])}
-                    onOpenManage={() => setManageTagsOpen(true)}
+                    onOpenManage={handleOpenManageTags}
                   />
                   <OutlinedButton
                     disabled={!canCreate}
@@ -1222,7 +1228,8 @@ export function PipelinesRunsScreen({
                     initialPolicyId={selectedPolicyId}
                     hasApprover={governanceReadiness.hasApprover}
                     workspaceTags={workspaceTags}
-                    onOpenManageTags={canCreate ? () => setManageTagsOpen(true) : undefined}
+                    workspaceTagsReady={pipelineTagsQuery.isSuccess}
+                    onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
                     onNavigate={onNavigate}
                     onSelectScreen={onSelectScreen}
                     onDone={() => setShowCreate(false)}
@@ -1645,7 +1652,7 @@ export function PipelinesRunsScreen({
                                     onSaveTagIds={(nextTagIds) =>
                                       handleSavePipelineTags(pipe.id, nextTagIds)
                                     }
-                                    onOpenManage={() => setManageTagsOpen(true)}
+                                    onOpenManage={handleOpenManageTags}
                                   />
                                 </div>
                                 {pipe.pending_freshness_discovery_job_id && (
@@ -1888,9 +1895,8 @@ export function PipelinesRunsScreen({
                                 key={pipe.id}
                                 pipeline={pipe}
                                 workspaceTags={workspaceTags}
-                                onOpenManageTags={
-                                  canCreate ? () => setManageTagsOpen(true) : undefined
-                                }
+                                workspaceTagsReady={pipelineTagsQuery.isSuccess}
+                                onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
                                 onDone={() => setEditingPipelineId(null)}
                               />
                             </div>
@@ -2398,7 +2404,8 @@ export function PipelinesRunsScreen({
         key={cloneSource ? `clone-${cloneSource.id}` : 'clone-closed'}
         source={cloneSource}
         workspaceTags={workspaceTags}
-        onOpenManageTags={canCreate ? () => setManageTagsOpen(true) : undefined}
+        workspaceTagsReady={pipelineTagsQuery.isSuccess}
+        onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
         onClose={() => setCloneSource(null)}
         onCloned={(created) => {
           setCloneSource(null);
@@ -2426,6 +2433,7 @@ export function PipelinesRunsScreen({
         open={manageTagsOpen}
         tags={workspaceTags}
         usageCounts={tagUsageCounts}
+        returnFocusRef={manageTagsReturnFocusRef}
         onClose={() => setManageTagsOpen(false)}
       />
 
@@ -3748,13 +3756,15 @@ const EMPTY_PIPELINES: readonly Pipeline[] = [];
 function ClonePipelineModal({
   source,
   workspaceTags,
+  workspaceTagsReady,
   onOpenManageTags,
   onClose,
   onCloned,
 }: {
   source: Pipeline | null;
   workspaceTags: readonly Pipeline['tags'][number][];
-  onOpenManageTags?: () => void;
+  workspaceTagsReady: boolean;
+  onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
   onClose: () => void;
   onCloned: (created: Pipeline) => void;
 }) {
@@ -3791,7 +3801,12 @@ function ClonePipelineModal({
     format: source?.destination_namespace_format ?? '',
     tablePrefix: source?.destination_table_prefix ?? '',
   }));
-  const [tagIds, setTagIds] = useState<string[]>(() => (source?.tags ?? []).map((t) => t.id));
+  const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
+    useReconciledPipelineTagIds({
+      initialTagIds: (source?.tags ?? []).map((t) => t.id),
+      workspaceTags,
+      workspaceTagsReady,
+    });
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -4162,6 +4177,8 @@ function ClonePipelineModal({
             onChange={setTagIds}
             onOpenManage={onOpenManageTags}
             disabled={clonePipeline.isPending}
+            removedDeletedTagCount={removedDeletedTagCount}
+            onDismissRemovedDeletedTagNotice={dismissRemovedDeletedTagNotice}
           />
         </div>
 
@@ -4191,12 +4208,14 @@ function ClonePipelineModal({
 function EditPipelineForm({
   pipeline,
   workspaceTags,
+  workspaceTagsReady,
   onOpenManageTags,
   onDone,
 }: {
   pipeline: Pipeline;
   workspaceTags: readonly Pipeline['tags'][number][];
-  onOpenManageTags?: () => void;
+  workspaceTagsReady: boolean;
+  onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
   onDone: () => void;
 }) {
   const update = useUpdatePipeline();
@@ -4229,7 +4248,12 @@ function EditPipelineForm({
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>(() =>
     postJobScriptsToDrafts(pipeline.post_job_scripts ?? []),
   );
-  const [tagIds, setTagIds] = useState<string[]>(() => (pipeline.tags ?? []).map((t) => t.id));
+  const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
+    useReconciledPipelineTagIds({
+      initialTagIds: (pipeline.tags ?? []).map((t) => t.id),
+      workspaceTags,
+      workspaceTagsReady,
+    });
   const [postJobValidation, setPostJobValidation] = useState<PostJobScriptsValidationResult | null>(
     null,
   );
@@ -4476,6 +4500,8 @@ function EditPipelineForm({
             onChange={setTagIds}
             onOpenManage={onOpenManageTags}
             disabled={update.isPending}
+            removedDeletedTagCount={removedDeletedTagCount}
+            onDismissRemovedDeletedTagNotice={dismissRemovedDeletedTagNotice}
           />
         </div>
       </div>
@@ -5308,6 +5334,7 @@ function CreatePipelineForm({
   initialPolicyId = null,
   hasApprover,
   workspaceTags,
+  workspaceTagsReady,
   onOpenManageTags,
   onNavigate,
   onSelectScreen,
@@ -5316,7 +5343,8 @@ function CreatePipelineForm({
   initialPolicyId?: string | null;
   hasApprover?: boolean;
   workspaceTags: readonly Pipeline['tags'][number][];
-  onOpenManageTags?: () => void;
+  workspaceTagsReady: boolean;
+  onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
   onNavigate?: (route: AppRoute) => boolean;
   onSelectScreen?: (screen: ScreenId) => void;
   onDone: () => void;
@@ -5360,7 +5388,12 @@ function CreatePipelineForm({
   const [namingFormat, setNamingFormat] = useState('');
   const [tablePrefix, setTablePrefix] = useState('');
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>([]);
-  const [tagIds, setTagIds] = useState<string[]>([]);
+  const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
+    useReconciledPipelineTagIds({
+      initialTagIds: [],
+      workspaceTags,
+      workspaceTagsReady,
+    });
   const [postJobValidation, setPostJobValidation] = useState<PostJobScriptsValidationResult | null>(
     null,
   );
@@ -5774,6 +5807,8 @@ function CreatePipelineForm({
           onChange={setTagIds}
           onOpenManage={onOpenManageTags}
           disabled={create.isPending}
+          removedDeletedTagCount={removedDeletedTagCount}
+          onDismissRemovedDeletedTagNotice={dismissRemovedDeletedTagNotice}
         />
       </div>
       <p className="sm:col-span-2 text-slate-500">

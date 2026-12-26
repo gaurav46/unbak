@@ -219,4 +219,21 @@ describe('QueryErrorBanner', () => {
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
+
+  it('omits the Retry button when onRetry is undefined and forwards optional id', () => {
+    render(
+      <QueryErrorBanner
+        id="secret-lookup-error"
+        compact
+        error={new Error('Lookup failed')}
+        title="Could not load secrets"
+      />,
+    );
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveAttribute('id', 'secret-lookup-error');
+    expect(alert).toHaveTextContent('Could not load secrets');
+    expect(alert).toHaveTextContent('Lookup failed');
+    expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+  });
 });
