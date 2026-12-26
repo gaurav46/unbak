@@ -9,26 +9,26 @@ import {
   type SubmitEvent,
 } from 'react';
 import {
-  AlertTriangle,
   Bell,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
-  Code2,
-  Edit3,
-  Filter,
+  CircleCheck,
+  CodeXml,
+  Funnel,
   Globe,
   Info,
   Lock,
   Mail,
   MessageSquare,
+  PenLine,
   Plus,
   RefreshCw,
   RotateCcw,
   Send,
   Server,
-  ShieldAlert,
-  Trash2,
+  ShieldExclamationPoint,
+  Trash,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
@@ -577,7 +577,7 @@ function maskUrlForDisplay(url: string): string {
 function deliveryStatusBadge(delivery: NotificationDelivery): {
   label: string;
   className: string;
-  Icon: typeof CheckCircle2;
+  Icon: typeof CircleCheck;
 } {
   const status: NotificationDeliveryStatus = delivery.status;
   if (status === 'delivered') {
@@ -585,20 +585,20 @@ function deliveryStatusBadge(delivery: NotificationDelivery): {
     return {
       label: `${code} OK`,
       className: 'border-emerald-200 bg-emerald-50 text-emerald-800',
-      Icon: CheckCircle2,
+      Icon: CircleCheck,
     };
   }
   if (status === 'blocked') {
     return {
       label: delivery.http_status ? `Blocked (${delivery.http_status})` : 'Blocked (SSRF)',
       className: 'border-amber-200 bg-amber-50 text-amber-900',
-      Icon: ShieldAlert,
+      Icon: ShieldExclamationPoint,
     };
   }
   return {
     label: delivery.http_status ? `${delivery.http_status} Failed` : 'Failed',
     className: 'border-rose-200 bg-rose-50 text-rose-800',
-    Icon: AlertTriangle,
+    Icon: TriangleExclamationPoint,
   };
 }
 
@@ -2066,7 +2066,7 @@ export function NotificationChannelsPanel({
             ) : showSmtpError ? (
               <div role="alert" className="flex flex-wrap items-center gap-2">
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-semibold text-rose-800">
-                  <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+                  <TriangleExclamationPoint className="h-3 w-3" aria-hidden="true" />
                   Could not load SMTP relay
                 </span>
                 <ActionButton
@@ -2256,7 +2256,10 @@ export function NotificationChannelsPanel({
                           {!channel.enabled &&
                             channel.auto_paused_reason === 'scoped_pipeline_deleted' && (
                               <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900">
-                                <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <TriangleExclamationPoint
+                                  className="h-3 w-3 shrink-0"
+                                  aria-hidden="true"
+                                />
                                 Auto-paused: scoped pipeline deleted
                               </span>
                             )}
@@ -2300,7 +2303,7 @@ export function NotificationChannelsPanel({
 
                         <div className="flex flex-wrap items-center gap-1.5 pt-1">
                           <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600">
-                            <Filter className="h-3 w-3" aria-hidden="true" />
+                            <Funnel className="h-3 w-3" aria-hidden="true" />
                             Scope:
                           </span>
                           {(channel.environments?.length ?? 0) === 0 &&
@@ -2341,7 +2344,7 @@ export function NotificationChannelsPanel({
                                       key={pid}
                                       className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900"
                                     >
-                                      <AlertTriangle
+                                      <TriangleExclamationPoint
                                         className="h-3 w-3 shrink-0"
                                         aria-hidden="true"
                                       />
@@ -2402,7 +2405,7 @@ export function NotificationChannelsPanel({
                           disabled={isRowLockedForDelete}
                           onClick={() => loadChannelForEdit(channel)}
                         >
-                          <Edit3 className="h-3 w-3" aria-hidden="true" />
+                          <PenLine className="h-3 w-3" aria-hidden="true" />
                           Edit
                         </OutlinedButton>
                         <InlineConfirmAction
@@ -2412,7 +2415,7 @@ export function NotificationChannelsPanel({
                           }
                           triggerLabel="Delete"
                           triggerIcon={
-                            <Trash2 className="h-3 w-3 text-rose-600" aria-hidden="true" />
+                            <Trash className="h-3 w-3 text-rose-600" aria-hidden="true" />
                           }
                           triggerDisabled={isTesting || isToggling || isDeleting}
                           confirmLabel="Confirm delete"
@@ -2831,7 +2834,7 @@ export function NotificationChannelsPanel({
                                         onClick={() => removeCustomHeaderRow(headerRow.id)}
                                         className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-outline bg-white text-slate-600 hover:bg-slate-100 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-white disabled:hover:text-slate-600 focus-ring-visible"
                                       >
-                                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                        <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                                       </button>
                                     </div>
 
@@ -3154,7 +3157,7 @@ export function NotificationChannelsPanel({
                                         onClick={() => removePayloadPropertyRow(propRow.id)}
                                         className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-outline bg-white text-slate-600 hover:bg-slate-100 hover:text-rose-700 focus-ring-visible"
                                       >
-                                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                                        <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                                       </button>
                                     </div>
                                     <FieldError
@@ -3267,7 +3270,7 @@ export function NotificationChannelsPanel({
                                 className="flex w-full items-center justify-between gap-2 px-3 py-2.5 text-left text-xs font-semibold text-slate-800 hover:bg-slate-100/80 focus-ring-visible"
                               >
                                 <span className="inline-flex items-center gap-1.5">
-                                  <Code2
+                                  <CodeXml
                                     className="h-3.5 w-3.5 text-slate-600"
                                     aria-hidden="true"
                                   />
@@ -3519,7 +3522,10 @@ export function NotificationChannelsPanel({
                           }`}
                         >
                           {canReadCatalog ? (
-                            <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <TriangleExclamationPoint
+                              className="h-3.5 w-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
                           ) : (
                             <Info
                               className="h-3.5 w-3.5 shrink-0 text-slate-600"
@@ -3748,7 +3754,7 @@ export function NotificationChannelsPanel({
           empty={
             effectiveDeliveryChannelFilter ? (
               <EmptyState
-                icon={Filter}
+                icon={Funnel}
                 title="No deliveries match this channel filter"
                 description={
                   filteredChannelName

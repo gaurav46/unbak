@@ -1,5 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from 'react';
-import { AlertCircle, RefreshCw } from 'lucide-react';
+import { CircleExclamationPoint, RefreshCw } from 'lucide-react';
 import { OutlinedButton } from './FormControls';
 
 export interface ErrorBoundaryProps {
@@ -88,7 +88,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         className="w-full max-w-xl rounded-xl border border-rose-200 bg-rose-50 p-6 text-rose-900"
       >
         <div className="flex items-start gap-3.5">
-          <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-rose-600" aria-hidden="true" />
+          <CircleExclamationPoint
+            className="mt-0.5 h-5 w-5 shrink-0 text-rose-600"
+            aria-hidden="true"
+          />
           <div className="min-w-0 flex-1 space-y-2">
             <Heading className="text-base font-semibold text-rose-900">{title}</Heading>
             <p className="text-sm text-rose-700 leading-relaxed">{effectiveDescription}</p>

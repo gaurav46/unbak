@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { CheckCircle2, Lock } from 'lucide-react';
+import { CircleCheck, Lock } from 'lucide-react';
 import {
   hasPemCertificateBlock,
   hasTlsPrivateKeyBlock,
@@ -190,7 +190,7 @@ export function TlsClientCertFields({
           </label>
           {certDetected && (
             <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-              <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
               <span>Certificate block detected</span>
             </span>
           )}
@@ -218,7 +218,7 @@ export function TlsClientCertFields({
           </label>
           {keyDetected && (
             <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
-              <CheckCircle2 className="h-3 w-3 shrink-0" aria-hidden="true" />
+              <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
               <span>Private key block detected</span>
             </span>
           )}

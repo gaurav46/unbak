@@ -1,15 +1,15 @@
 import { useCallback, useMemo, useRef, useState, type RefObject, type SubmitEvent } from 'react';
 import {
-  AlertTriangle,
   Check,
+  CircleX,
   Clock,
   Copy,
-  Link2,
+  LinkHorizontal,
   Mail,
   RefreshCw,
   Send,
+  TriangleExclamationPoint,
   X,
-  XCircle,
 } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import type {
@@ -265,12 +265,15 @@ export function PendingInvitationsCard({
           <div className="flex items-start justify-between gap-3">
             <div className="flex items-start gap-2 min-w-0">
               {latestFreshLink.deliveryStatus === 'email_failed' ? (
-                <AlertTriangle
+                <TriangleExclamationPoint
                   className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
                   aria-hidden="true"
                 />
               ) : (
-                <Link2 className="mt-0.5 h-4 w-4 shrink-0 text-indigo-700" aria-hidden="true" />
+                <LinkHorizontal
+                  className="mt-0.5 h-4 w-4 shrink-0 text-indigo-700"
+                  aria-hidden="true"
+                />
               )}
               <div className="min-w-0 space-y-0.5">
                 <div className="font-semibold">
@@ -340,7 +343,7 @@ export function PendingInvitationsCard({
 
           {latestFreshCopyFailed && (
             <p role="alert" className="flex items-center gap-1.5 text-xs font-medium text-rose-700">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <TriangleExclamationPoint className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>Clipboard blocked. Select and copy the link above.</span>
             </p>
           )}
@@ -402,7 +405,7 @@ export function PendingInvitationsCard({
                   </div>
                   {inv.delivery_error && (
                     <p className="flex items-start gap-1.5 text-xs text-rose-800 wrap-break-word">
-                      <AlertTriangle
+                      <TriangleExclamationPoint
                         className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
                         aria-hidden="true"
                       />
@@ -424,7 +427,10 @@ export function PendingInvitationsCard({
                         role="alert"
                         className="flex items-center gap-1.5 text-xs font-medium text-rose-700"
                       >
-                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                        <TriangleExclamationPoint
+                          className="h-3.5 w-3.5 shrink-0"
+                          aria-hidden="true"
+                        />
                         <span>Clipboard blocked. Select and copy the link above.</span>
                       </p>
                     </div>
@@ -471,7 +477,7 @@ export function PendingInvitationsCard({
                     confirming={isConfirmingRevoke}
                     onConfirmingChange={(next) => setRowConfirmingRevoke(inv.id, next)}
                     triggerLabel="Revoke"
-                    triggerIcon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+                    triggerIcon={<CircleX className="h-3.5 w-3.5" aria-hidden="true" />}
                     triggerDisabled={isBusy}
                     confirmLabel="Confirm revoke"
                     confirmPendingLabel="Revoking…"

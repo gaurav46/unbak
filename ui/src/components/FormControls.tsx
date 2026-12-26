@@ -8,7 +8,7 @@ import {
   type ComponentPropsWithRef,
   type ReactNode,
 } from 'react';
-import { AlertCircle, Loader2, X } from 'lucide-react';
+import { CircleExclamationPoint, LoaderCircle, X } from 'lucide-react';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 function cx(...classes: readonly (string | false | null | undefined)[]): string {
@@ -152,7 +152,10 @@ export function FieldError({ id, error, children, live = 'alert', className }: F
       >
         {hasContent && (
           <>
-            <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
+            <CircleExclamationPoint
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+              aria-hidden="true"
+            />
             <span>{content}</span>
           </>
         )}
@@ -168,7 +171,10 @@ export function FieldError({ id, error, children, live = 'alert', className }: F
       role="alert"
       className={cx('mt-1.5 flex items-start gap-1.5 text-xs font-medium text-rose-700', className)}
     >
-      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
+      <CircleExclamationPoint
+        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+        aria-hidden="true"
+      />
       <span>{content}</span>
     </p>
   );
@@ -199,7 +205,10 @@ export function FormErrorSummary({ id, error, children, className }: FormErrorSu
         className,
       )}
     >
-      <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600" aria-hidden="true" />
+      <CircleExclamationPoint
+        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+        aria-hidden="true"
+      />
       <span className="min-w-0 wrap-break-word">{content}</span>
     </div>
   );
@@ -780,7 +789,7 @@ export function ActionButton({
       )}
     >
       {pending ? (
-        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+        <LoaderCircle className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
       ) : (
         icon
       )}

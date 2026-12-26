@@ -10,14 +10,14 @@ import {
   type SubmitEvent,
 } from 'react';
 import {
-  AlertCircle,
-  AlertTriangle,
   ChevronUp,
+  CircleExclamationPoint,
+  EllipsisVertical,
   KeyRound,
   Mail,
-  MoreVertical,
   Pin,
   Search,
+  TriangleExclamationPoint,
   UserPlus,
   Users,
 } from 'lucide-react';
@@ -680,7 +680,7 @@ export function UsersTab({
                             data-testid="role-filter-error-controls"
                             className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-900"
                           >
-                            <AlertCircle
+                            <CircleExclamationPoint
                               className="h-3.5 w-3.5 text-rose-700 shrink-0"
                               aria-hidden="true"
                             />
@@ -1239,7 +1239,7 @@ function UserRowActionMenu({
         onKeyDown={handleTriggerKeyDown}
         className={`${open ? 'bg-slate-100!' : ''}`}
       >
-        <MoreVertical className="h-3.5 w-3.5" aria-hidden="true" />
+        <EllipsisVertical className="h-3.5 w-3.5" aria-hidden="true" />
         More
       </OutlinedButton>
 
@@ -2115,7 +2115,7 @@ function EditUserAccessPanel({
           className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950"
         >
           <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
-            <AlertTriangle
+            <TriangleExclamationPoint
               className="h-4 w-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0"
               aria-hidden="true"
             />
