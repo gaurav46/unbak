@@ -37,9 +37,9 @@ use crate::models::{
     ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse, ApprovalDecisionRequest,
     ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
     BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogResponse,
-    ChangePasswordRequest, ChangePasswordResponse, ClassificationRecord,
-    ClassificationRulePackRecord, ClassificationSuggestion, ClearPipelineRequest,
-    ClonePipelineRequest, ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
+    ChangePasswordRequest, ChangePasswordResponse, ClassificationLabel, ClassificationListResponse,
+    ClassificationRecord, ClassificationRulePackRecord, ClearPipelineRequest, ClonePipelineRequest,
+    ClonePolicyRequest, CommitRunRequest, CompleteDiscoveryJobRequest,
     CompleteDiscoveryJobResponse, CompletePartitionRequest, CompleteProbeJobRequest,
     ComplianceReport, ConfirmPasswordResetRequest, ConfirmPasswordResetResponse, Connection,
     ConnectionOverview, ConnectionTestResponse, CreateApiTokenRequest, CreateApiTokenResponse,
@@ -76,17 +76,18 @@ use crate::models::{
     RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
     SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
     SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SystemStatusResponse, TestConnectionRequest,
-    TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
-    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
-    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    StartPostJobRequest, StartRunRequest, SuggestionStatus, SystemStatusResponse,
+    TestConnectionRequest, TestNotificationChannelDraftRequest,
+    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
+    TestWorkspaceSmtpSettingsResponse, TransformPresetExportBundle, TransformPresetRecord,
+    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse,
+    WorkerActivityKind, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -103,11 +104,12 @@ use crate::probes::{
 use crate::sample_dataset::{SAMPLE_CONNECTION_ID, SAMPLE_SINK_ID};
 use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
-    AuditListParams, AuditSortOrder, ConnectionsOverviewParams, MAX_AUDIT_EXPORT_BYTES,
-    MAX_AUDIT_EXPORT_LIMIT, MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore, PipelineListParams,
-    PipelineTimelineParams, RunListParams, RunLogListParams, SchemaChangeListParams,
-    SchemaChangesSummaryParams, SessionClientMetadata, extract_secret_target_binding,
-    extract_tls_client_secret_id, parse_ssh_tunnel_config, validate_password_strength,
+    AuditListParams, AuditSortOrder, ClassificationListParams, ConnectionsOverviewParams,
+    MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore,
+    PipelineListParams, PipelineTimelineParams, RunListParams, RunLogListParams,
+    SchemaChangeListParams, SchemaChangesSummaryParams, SessionClientMetadata,
+    extract_secret_target_binding, extract_tls_client_secret_id, parse_ssh_tunnel_config,
+    validate_password_strength,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -3041,18 +3043,42 @@ async fn upsert_doc(
     Ok(Json(saved))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ClassificationsQuery {
+    status: Option<SuggestionStatus>,
+    table_ref: Option<String>,
+    label: Option<ClassificationLabel>,
+    min_score: Option<u32>,
+    search: Option<String>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
 async fn list_classifications(
     user: AuthUser,
     State(state): State<AppState>,
     ApiPath(snapshot_id): ApiPath<Uuid>,
-) -> Result<Json<Vec<ClassificationSuggestion>>> {
+    ApiQuery(query): ApiQuery<ClassificationsQuery>,
+) -> Result<Json<ClassificationListResponse>> {
     user.require_permission(Permission::CatalogRead)?;
     // Viewers cannot see sample values (docs/plan/01-goals.md).
     let include_masked_samples = user.has_permission(Permission::SamplesViewMasked);
     Ok(Json(
         state
             .store
-            .list_classifications(snapshot_id, include_masked_samples)
+            .list_classifications(
+                snapshot_id,
+                include_masked_samples,
+                ClassificationListParams {
+                    status: query.status,
+                    table_ref: query.table_ref,
+                    label: query.label,
+                    min_score: query.min_score,
+                    search: query.search,
+                    limit: query.limit,
+                    offset: query.offset,
+                },
+            )
             .await?,
     ))
 }

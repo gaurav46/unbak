@@ -28,11 +28,3 @@ export function matchesSuggestionFilters(
   }
   return true;
 }
-
-export function filterSuggestions(
-  all: readonly ClassificationSuggestion[],
-  filters: QueueFilters,
-): ClassificationSuggestion[] {
-  const term = filters.searchText.trim().toLowerCase();
-  return all.filter((s) => matchesSuggestionFilters(s, filters, term));
-}
