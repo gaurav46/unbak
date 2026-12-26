@@ -441,7 +441,7 @@ describe('TransformPresetsScreen', () => {
 
     // Catalog table cells render unavailable placeholders instead of 0
     await waitFor(() => {
-      expect(within(row!).getAllByLabelText(/usage unavailable/i)).toHaveLength(2);
+      expect(within(row!).getAllByRole('img', { name: /usage unavailable/i })).toHaveLength(2);
     });
 
     // Inspector shows unavailable warning with retry instead of zero-match empty lists

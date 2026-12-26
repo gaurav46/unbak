@@ -1055,7 +1055,8 @@ export function TransformPresetsScreen({
                         <td className="px-3 py-3 text-right tabular-nums text-slate-700">
                           {usageUnavailable ? (
                             <span
-                              className="text-slate-400"
+                              role="img"
+                              className="text-slate-600"
                               aria-label={
                                 usageQuery.isLoading ? 'Loading usage' : 'Usage unavailable'
                               }
@@ -1069,7 +1070,8 @@ export function TransformPresetsScreen({
                         <td className="px-4 py-3 text-right tabular-nums">
                           {usageUnavailable ? (
                             <span
-                              className="text-slate-400"
+                              role="img"
+                              className="text-slate-600"
                               aria-label={
                                 usageQuery.isLoading ? 'Loading usage' : 'Usage unavailable'
                               }
