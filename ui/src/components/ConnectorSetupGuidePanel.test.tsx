@@ -106,16 +106,26 @@ describe('ConnectorSetupGuidePanel', () => {
     );
 
     const guide = screen.getByRole('complementary', { name: /setup guide: postgresql/i });
-    expect(within(guide).getByRole('button', { name: /^tls$/i })).toHaveAttribute(
-      'aria-pressed',
-      'true',
-    );
+    const tlsPill = within(guide).getByRole('button', { name: /^tls$/i });
+    expect(tlsPill).toHaveAttribute('aria-current', 'location');
+    expect(tlsPill).not.toHaveAttribute('aria-pressed');
 
-    // Keyboard activation of jump pill selects Permissions section
+    // Keyboard activation of jump pill selects Permissions section and focuses its heading
     const permissionsPill = within(guide).getByRole('button', { name: /^permissions$/i });
+    expect(permissionsPill).not.toHaveAttribute('aria-current');
+    expect(permissionsPill).not.toHaveAttribute('aria-pressed');
+    const permissionsHeading = within(guide).getByRole('heading', {
+      level: 4,
+      name: /^required permissions$/i,
+    });
+    expect(permissionsHeading).toHaveAttribute('tabindex', '-1');
+    const focusSpy = vi.spyOn(permissionsHeading, 'focus');
+
     permissionsPill.focus();
     await user.keyboard('{Enter}');
     expect(onSelectSection).toHaveBeenCalledWith('permissions');
+    expect(focusSpy).toHaveBeenCalledWith({ preventScroll: true });
+    expect(permissionsHeading).toHaveFocus();
 
     rerender(
       <LiveAnnouncerProvider>
@@ -133,8 +143,11 @@ describe('ConnectorSetupGuidePanel', () => {
       </LiveAnnouncerProvider>,
     );
     expect(within(guide).getByRole('button', { name: /^permissions$/i })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+      'aria-current',
+      'location',
+    );
+    expect(within(guide).getByRole('button', { name: /^tls$/i })).not.toHaveAttribute(
+      'aria-current',
     );
 
     // Copy PostgreSQL SQL grant snippet
@@ -195,26 +208,28 @@ describe('ConnectorSetupGuidePanel', () => {
     // Change SSL Mode to verify-full -> highlights TLS section and updates guidance
     await user.selectOptions(within(connForm).getByLabelText(/ssl mode/i), 'verify-full');
     expect(within(pgGuide).getByRole('button', { name: /^tls$/i })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+      'aria-current',
+      'location',
     );
     expect(pgGuide).toHaveTextContent(/required for verify-full/i);
 
-    // Focus SSH Tunnel Method -> syncs highlight to SSH Tunnel section
+    // Focus SSH Tunnel Method -> syncs highlight to SSH Tunnel section without stealing focus
     const sshMethodSelect = within(connForm).getByLabelText(/ssh tunnel method/i);
     await user.click(sshMethodSelect);
     expect(within(pgGuide).getByRole('button', { name: /ssh tunnel/i })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+      'aria-current',
+      'location',
     );
+    expect(sshMethodSelect).toHaveFocus();
 
-    // Focus Secret Key -> syncs highlight to Permissions section
+    // Focus Secret Key -> syncs highlight to Permissions section without stealing focus
     const secretSelect = within(connForm).getByLabelText(/^secret key$/i);
     await user.click(secretSelect);
     expect(within(pgGuide).getByRole('button', { name: /^permissions$/i })).toHaveAttribute(
-      'aria-pressed',
-      'true',
+      'aria-current',
+      'location',
     );
+    expect(secretSelect).toHaveFocus();
 
     // Hide Guide collapses the panel and persists in localStorage
     const hideBtn = within(sourcesSection).getByRole('button', { name: /hide guide/i });
@@ -258,7 +273,7 @@ describe('ConnectorSetupGuidePanel', () => {
     await user.click(within(sinkForm).getByLabelText(/object store url/i));
     expect(
       within(icebergGuide).getByRole('button', { name: /storage & catalog/i }),
-    ).toHaveAttribute('aria-pressed', 'true');
+    ).toHaveAttribute('aria-current', 'location');
     await user.click(within(sinkForm).getByRole('button', { name: /^cancel$/i }));
 
     // Opening Edit on an existing sink displays the Setup Guide side by side
@@ -270,5 +285,43 @@ describe('ConnectorSetupGuidePanel', () => {
     expect(
       within(sinksSection).getByRole('complementary', { name: /setup guide:/i }),
     ).toBeInTheDocument();
+  });
+
+  it('exposes checklist completion status to assistive technology while keeping status icons decorative', () => {
+    const context = {
+      kind: 'postgres' as const,
+      host: 'pg.synthetic.example',
+      sslMode: 'verify-full',
+      sshTunnelMethod: 'ssh_key' as const,
+    };
+    const guideData = getConnectorSetupGuide(context);
+    const expectedChecklist = guideData.sections.flatMap((section) => section.checklist ?? []);
+    expect(expectedChecklist.some((item) => item.checked)).toBe(true);
+    expect(expectedChecklist.some((item) => !item.checked)).toBe(true);
+
+    render(
+      <LiveAnnouncerProvider>
+        <ConnectorSetupGuidePanel
+          id="checklist-a11y-guide"
+          context={context}
+          activeSection={null}
+          onSelectSection={vi.fn()}
+        />
+      </LiveAnnouncerProvider>,
+    );
+
+    const guide = screen.getByRole('complementary', { name: /setup guide: postgresql/i });
+    const listItems = within(guide).getAllByRole('listitem');
+
+    for (const item of expectedChecklist) {
+      const matchingLi = listItems.find((li) => li.textContent?.includes(item.label));
+      expect(matchingLi).toBeDefined();
+      const statusText = matchingLi?.querySelector('.sr-only');
+      expect(statusText).not.toBeNull();
+      expect(statusText?.textContent).toBe(item.checked ? 'Completed: ' : 'Pending: ');
+
+      const icon = matchingLi?.querySelector('svg');
+      expect(icon).toHaveAttribute('aria-hidden', 'true');
+    }
   });
 });
