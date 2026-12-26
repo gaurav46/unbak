@@ -93,6 +93,20 @@ const PG_NUMERIC_NINF: u16 = 0xF000;
 /// Maximum valid display scale bitmask in PostgreSQL `numeric` (`NUMERIC_DSCALE_MASK`).
 const PG_NUMERIC_DSCALE_MAX: u16 = 0x3FFF;
 
+/// Compile-time powers of 10 from `10^0` through `10^38` for `Decimal128` scaling.
+const POW10_U128: [u128; 39] = {
+    let mut table = [1_u128; 39];
+    let mut i = 1;
+    while i < 39 {
+        table[i] = table[i - 1] * 10;
+        i += 1;
+    }
+    table
+};
+
+/// Compile-time powers of 10 from `10^0` through `10^3` for base-10000 fractional divisors.
+const POW10_U16: [u16; 4] = [1, 10, 100, 1_000];
+
 /// Tuning and safety-cap configuration for decoding `PGCOPY` binary streams.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CopyBinaryConfig {
@@ -907,6 +921,40 @@ pub fn decode_pg_numeric(
     column: &str,
     offset: usize,
 ) -> PgResult<i128> {
+    let max_magnitude =
+        max_decimal128_magnitude(precision).ok_or_else(|| PgSourceError::MalformedField {
+            row_index,
+            col_index,
+            column: column.to_owned(),
+            offset,
+            reason: format!("invalid Decimal128 precision ({precision})"),
+        })?;
+    decode_pg_numeric_with_max(
+        payload,
+        precision,
+        scale,
+        max_magnitude,
+        row_index,
+        col_index,
+        column,
+        offset,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal numeric decoder mirrors decode_pg_numeric metadata plus cached precision bound"
+)]
+fn decode_pg_numeric_with_max(
+    payload: &[u8],
+    precision: u8,
+    scale: i8,
+    max_magnitude: u128,
+    row_index: usize,
+    col_index: usize,
+    column: &str,
+    offset: usize,
+) -> PgResult<i128> {
     let field_err = |reason: String| PgSourceError::MalformedField {
         row_index,
         col_index,
@@ -917,12 +965,12 @@ pub fn decode_pg_numeric(
 
     let (ndigits, weight, is_negative) =
         parse_numeric_header(payload, row_index, col_index, column, offset)?;
-
     if ndigits == 0 {
         return Ok(0);
     }
 
     let mut acc: u128 = 0;
+    let mut last_exp10: Option<usize> = None;
     let target_scale = i32::from(scale);
 
     for i in 0..usize::from(ndigits) {
@@ -947,51 +995,59 @@ pub fn decode_pg_numeric(
             .and_then(|w| w.checked_add(target_scale))
             .ok_or_else(|| field_err("numeric exponent overflow".to_owned()))?;
 
-        if digit == 0 {
-            continue;
-        }
-
         if exp10 >= 0 {
-            let exp_u32 = u32::try_from(exp10)
+            let exp_usize = usize::try_from(exp10)
                 .map_err(|_| field_err("numeric exponent conversion failed".to_owned()))?;
-            if exp_u32 > 38 {
-                return Err(field_err(
-                    "numeric value overflows Decimal128 precision".to_owned(),
-                ));
+            if last_exp10.is_none() {
+                if digit == 0 {
+                    continue;
+                }
+                if exp_usize > 38 {
+                    return Err(field_err(
+                        "numeric value overflows Decimal128 precision".to_owned(),
+                    ));
+                }
+                acc = u128::from(digit);
+            } else {
+                acc = acc
+                    .checked_mul(10_000)
+                    .and_then(|v| v.checked_add(u128::from(digit)))
+                    .ok_or_else(|| field_err("numeric accumulation overflowed u128".to_owned()))?;
             }
-            let factor = 10_u128
-                .checked_pow(exp_u32)
-                .ok_or_else(|| field_err("numeric power-of-10 overflowed u128".to_owned()))?;
-            let term = u128::from(digit)
-                .checked_mul(factor)
-                .ok_or_else(|| field_err("numeric digit scaling overflowed u128".to_owned()))?;
-            acc = acc
-                .checked_add(term)
-                .ok_or_else(|| field_err("numeric accumulation overflowed u128".to_owned()))?;
+            last_exp10 = Some(exp_usize);
         } else if exp10 > -4 {
-            let shift = u32::try_from(-exp10)
+            if digit == 0 {
+                continue;
+            }
+            if let Some(rem_exp) = last_exp10.take() {
+                acc = acc
+                    .checked_mul(POW10_U128[rem_exp])
+                    .ok_or_else(|| field_err("numeric digit scaling overflowed u128".to_owned()))?;
+            }
+            let shift = usize::try_from(-exp10)
                 .map_err(|_| field_err("numeric fractional shift failed".to_owned()))?;
-            let divisor = 10_u16
-                .checked_pow(shift)
-                .ok_or_else(|| field_err("numeric fractional divisor overflow".to_owned()))?;
+            let divisor = POW10_U16[shift];
             if digit % divisor != 0 {
                 return Err(field_err(format!(
                     "numeric value has non-zero fractional digits beyond target scale ({scale})"
                 )));
             }
-            let contribution = u128::from(digit / divisor);
             acc = acc
-                .checked_add(contribution)
+                .checked_add(u128::from(digit / divisor))
                 .ok_or_else(|| field_err("numeric accumulation overflowed u128".to_owned()))?;
-        } else {
+        } else if digit != 0 {
             return Err(field_err(format!(
                 "numeric value has non-zero fractional digits beyond target scale ({scale})"
             )));
         }
     }
 
-    let max_magnitude = max_decimal128_magnitude(precision)
-        .ok_or_else(|| field_err(format!("invalid Decimal128 precision ({precision})")))?;
+    if let Some(rem_exp) = last_exp10 {
+        acc = acc
+            .checked_mul(POW10_U128[rem_exp])
+            .ok_or_else(|| field_err("numeric digit scaling overflowed u128".to_owned()))?;
+    }
+
     if acc > max_magnitude {
         return Err(field_err(format!(
             "numeric magnitude exceeds Decimal128({precision}, {scale}) bounds"
@@ -1204,9 +1260,7 @@ fn max_decimal128_magnitude(precision: u8) -> Option<u128> {
     if precision == 0 || precision > 38 {
         return None;
     }
-    10_u128
-        .checked_pow(u32::from(precision))
-        .and_then(|v| v.checked_sub(1))
+    Some(POW10_U128[usize::from(precision)] - 1)
 }
 
 fn write_pgcopy_header(out: &mut Vec<u8>) {
@@ -1294,6 +1348,7 @@ enum ColumnBuilder {
         builder: Decimal128Builder,
         precision: u8,
         scale: i8,
+        max_magnitude: u128,
     },
     Utf8(StringBuilder),
     LargeUtf8(LargeStringBuilder),
@@ -1521,9 +1576,17 @@ impl ColumnBuilders {
                 builder: b,
                 precision,
                 scale,
+                max_magnitude,
             } => {
-                let val = decode_pg_numeric(
-                    payload, *precision, *scale, row_index, col_idx, col_name, offset,
+                let val = decode_pg_numeric_with_max(
+                    payload,
+                    *precision,
+                    *scale,
+                    *max_magnitude,
+                    row_index,
+                    col_idx,
+                    col_name,
+                    offset,
                 )?;
                 b.append_value(val);
             }
@@ -1632,6 +1695,7 @@ impl ColumnBuilders {
                     builder: b,
                     precision,
                     scale,
+                    ..
                 } => {
                     let arr = b
                         .finish()
@@ -1810,11 +1874,20 @@ fn make_builder(
         LogicalType::Float64 => Ok(ColumnBuilder::Float64(Float64Builder::with_capacity(
             row_capacity,
         ))),
-        LogicalType::Decimal { precision, scale } => Ok(ColumnBuilder::Decimal128 {
-            builder: Decimal128Builder::with_capacity(row_capacity),
-            precision,
-            scale,
-        }),
+        LogicalType::Decimal { precision, scale } => {
+            let max_magnitude = max_decimal128_magnitude(precision).ok_or_else(|| {
+                PgSourceError::UnsupportedArrowType {
+                    column: column.to_owned(),
+                    arrow_type: format!("Decimal128({precision}, {scale})"),
+                }
+            })?;
+            Ok(ColumnBuilder::Decimal128 {
+                builder: Decimal128Builder::with_capacity(row_capacity),
+                precision,
+                scale,
+                max_magnitude,
+            })
+        }
         LogicalType::Utf8 => Ok(ColumnBuilder::Utf8(StringBuilder::with_capacity(
             row_capacity,
             data_capacity,
@@ -2152,6 +2225,90 @@ mod tests {
         }
         assert!(matches!(
             decode_pg_numeric(&lossy, 10, 2, 0, 0, "lossy", 0),
+            Err(PgSourceError::MalformedField { .. })
+        ));
+    }
+
+    fn pg_numeric_wire(weight: i16, sign: u16, dscale: u16, digits: &[u16]) -> Vec<u8> {
+        let mut wire = Vec::with_capacity(8 + digits.len() * 2);
+        let ndigits = u16::try_from(digits.len()).expect("ndigits");
+        wire.extend_from_slice(&ndigits.to_be_bytes());
+        wire.extend_from_slice(&weight.to_be_bytes());
+        wire.extend_from_slice(&sign.to_be_bytes());
+        wire.extend_from_slice(&dscale.to_be_bytes());
+        for &d in digits {
+            wire.extend_from_slice(&d.to_be_bytes());
+        }
+        wire
+    }
+
+    #[test]
+    fn numeric_horner_scaling_leading_zeros_negative_scales_and_bounds() {
+        // Leading zero digits at high weight (exp10 = 80..40 > 38) must not overflow.
+        let lead_zeros =
+            pg_numeric_wire(20, PG_NUMERIC_POS, 0, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        assert_eq!(
+            decode_pg_numeric(&lead_zeros, 38, 0, 0, 0, "lead", 0).expect("leading zeros"),
+            1_000_000_000_000_000_000_000_000_000_000_000_000_i128
+        );
+        let all_zeros_high = pg_numeric_wire(20, PG_NUMERIC_NEG, 0, &[0, 0, 0]);
+        assert_eq!(
+            decode_pg_numeric(&all_zeros_high, 10, 0, 0, 0, "zero", 0).expect("all zeros"),
+            0
+        );
+
+        // Multi-group Horner scaling: trailing zero group, middle zero + fractional, trailing zero frac.
+        let trail_zero = pg_numeric_wire(2, PG_NUMERIC_POS, 0, &[12, 0]);
+        assert_eq!(
+            decode_pg_numeric(&trail_zero, 18, 0, 0, 0, "tz", 0).expect("trailing zero group"),
+            1_200_000_000
+        );
+        let mid_zero_frac = pg_numeric_wire(2, PG_NUMERIC_POS, 2, &[1, 0, 2345, 6700]);
+        assert_eq!(
+            decode_pg_numeric(&mid_zero_frac, 18, 2, 0, 0, "mzf", 0).expect("mid zero + frac"),
+            10_000_234_567
+        );
+        let trail_zero_frac = pg_numeric_wire(1, PG_NUMERIC_POS, 2, &[1, 2345, 0]);
+        assert_eq!(
+            decode_pg_numeric(&trail_zero_frac, 10, 2, 0, 0, "tzf", 0).expect("trailing zero frac"),
+            1_234_500
+        );
+
+        // Negative target scale: 123400 at scale -2 => 1234; 123450 => fractional loss error.
+        let neg_scale_pos = pg_numeric_wire(1, PG_NUMERIC_POS, 0, &[12, 3400]);
+        assert_eq!(
+            decode_pg_numeric(&neg_scale_pos, 10, -2, 0, 0, "ns", 0).expect("neg scale pos"),
+            1234
+        );
+        let neg_scale_neg = pg_numeric_wire(1, PG_NUMERIC_NEG, 0, &[12, 3400]);
+        assert_eq!(
+            decode_pg_numeric(&neg_scale_neg, 10, -2, 0, 0, "ns", 0).expect("neg scale neg"),
+            -1234
+        );
+        let neg_scale_lossy = pg_numeric_wire(1, PG_NUMERIC_POS, 0, &[12, 3450]);
+        assert!(matches!(
+            decode_pg_numeric(&neg_scale_lossy, 10, -2, 0, 0, "ns", 0),
+            Err(PgSourceError::MalformedField { .. })
+        ));
+
+        // Boundary Decimal128(38, s) magnitudes and 10^38 rejection.
+        let max_38 = 99_999_999_999_999_999_999_999_999_999_999_999_999_i128;
+        for scale in [0_i8, 10, 38] {
+            for val in [max_38, -max_38] {
+                let wire = encode_pg_numeric(val, scale).expect("encode max 38");
+                let decoded =
+                    decode_pg_numeric(&wire, 38, scale, 0, 0, "max38", 0).expect("decode max 38");
+                assert_eq!(decoded, val);
+            }
+        }
+        let exact_10_pow_38 = pg_numeric_wire(9, PG_NUMERIC_POS, 0, &[100]);
+        assert!(matches!(
+            decode_pg_numeric(&exact_10_pow_38, 38, 0, 0, 0, "over38", 0),
+            Err(PgSourceError::MalformedField { .. })
+        ));
+        let multi_digit_u128_overflow = pg_numeric_wire(9, PG_NUMERIC_POS, 2, &[9999, 1]);
+        assert!(matches!(
+            decode_pg_numeric(&multi_digit_u128_overflow, 38, 2, 0, 0, "over128", 0),
             Err(PgSourceError::MalformedField { .. })
         ));
     }
@@ -2561,6 +2718,66 @@ mod tests {
         assert!(decode_pg_numeric(&thousand, 0, 0, 0, 0, "n", 0).is_err());
         assert!(decode_pg_numeric(&thousand, 39, 0, 0, 0, "n", 0).is_err());
         assert!(decode_pg_numeric(&thousand, 3, 0, 0, 0, "n", 0).is_err());
+    }
+
+    #[test]
+    fn decimal128_builder_rejects_invalid_precision_at_setup() {
+        assert_eq!(max_decimal128_magnitude(0), None);
+        assert_eq!(max_decimal128_magnitude(1), Some(9));
+        assert_eq!(
+            max_decimal128_magnitude(38),
+            Some(99_999_999_999_999_999_999_999_999_999_999_999_999)
+        );
+        assert_eq!(max_decimal128_magnitude(39), None);
+
+        assert!(matches!(
+            make_builder(
+                &LogicalType::Decimal {
+                    precision: 0,
+                    scale: 0
+                },
+                "bad0",
+                8,
+                0
+            ),
+            Err(PgSourceError::UnsupportedArrowType { .. })
+        ));
+        assert!(matches!(
+            make_builder(
+                &LogicalType::Decimal {
+                    precision: 39,
+                    scale: 2
+                },
+                "bad39",
+                8,
+                0
+            ),
+            Err(PgSourceError::UnsupportedArrowType { .. })
+        ));
+        assert!(
+            make_builder(
+                &LogicalType::Decimal {
+                    precision: 1,
+                    scale: 0
+                },
+                "ok1",
+                8,
+                0
+            )
+            .is_ok()
+        );
+        assert!(
+            make_builder(
+                &LogicalType::Decimal {
+                    precision: 38,
+                    scale: 10
+                },
+                "ok38",
+                8,
+                0
+            )
+            .is_ok()
+        );
     }
 
     #[test]

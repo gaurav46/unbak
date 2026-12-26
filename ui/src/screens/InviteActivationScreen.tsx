@@ -1,13 +1,5 @@
 import { useEffect, useRef, useState, type SubmitEvent } from 'react';
-import {
-  AlertTriangle,
-  ArrowLeft,
-  CheckCircle2,
-  KeyRound,
-  Loader2,
-  Mail,
-  Shield,
-} from 'lucide-react';
+import { AlertTriangle, ArrowLeft, CheckCircle2, Loader2, Mail, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useAcceptInvitation, useValidateInvitation } from '../api/hooks';
 import { usePqcKeys } from '../api/pqcKeys';
@@ -20,7 +12,7 @@ import {
   focusFieldById,
 } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
-import { SecureContextBanner } from '../components/SecureContextBanner';
+import { PqcKeyStatusBanner } from '../components/PqcKeyStatusBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { formatRoleLabel, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
@@ -31,14 +23,19 @@ import { useDocumentTitle } from '../lib/useDocumentTitle';
 export interface InviteActivationScreenProps {
   token: string;
   onBackToSignIn: () => void;
+  onActivated?: () => void;
 }
 
-export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivationScreenProps) {
+export function InviteActivationScreen({
+  token,
+  onBackToSignIn,
+  onActivated,
+}: InviteActivationScreenProps) {
   useDocumentTitle('Activate account');
   const { activateSession } = useSession();
   const inviteQuery = useValidateInvitation(token);
   const acceptMutation = useAcceptInvitation();
-  const pqcKeysQuery = usePqcKeys({ retry: false });
+  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true, retry: false });
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -54,7 +51,8 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
   const kemKey = pqcKeysQuery.data?.credential_kem;
   const invite = inviteQuery.data;
   const isInvalidLink = !inviteQuery.isLoading && (inviteQuery.isError || !invite);
-  const canSubmit = webCryptoAvailable && Boolean(kemKey) && Boolean(invite) && !pending;
+  const canSubmit =
+    webCryptoAvailable && Boolean(kemKey) && !pqcKeysQuery.isError && Boolean(invite) && !pending;
 
   useEffect(() => {
     if (wasValidatingRef.current && isInvalidLink) {
@@ -97,6 +95,7 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
         body: { pqc_encrypted_password: pqcEncryptedPassword },
       });
       window.history.replaceState(null, '', '/');
+      onActivated?.();
       activateSession(loginResponse);
     } catch (err) {
       setSubmitError(errorMessage(err, 'Unable to activate account.'));
@@ -124,7 +123,17 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
           </div>
         </div>
 
-        {!webCryptoAvailable && <SecureContextBanner ariaLabel="Activation security status" />}
+        <PqcKeyStatusBanner
+          ariaLabel="Activation security status"
+          webCryptoAvailable={webCryptoAvailable}
+          isError={pqcKeysQuery.isError}
+          error={pqcKeysQuery.error}
+          isRetrying={pqcKeysQuery.isFetching}
+          onRetry={() => void pqcKeysQuery.refetch()}
+          kemKey={kemKey}
+          readyLabel="Password encrypted with ML-KEM-768 before leaving your browser."
+          loadingLabel="Preparing encrypted account activation…"
+        />
 
         {inviteQuery.isLoading ? (
           <section
@@ -209,13 +218,6 @@ export function InviteActivationScreen({ token, onBackToSignIn }: InviteActivati
                 Invitation expires {formatTimestamp(invite.expires_at)}.
               </p>
             </div>
-
-            {kemKey && (
-              <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Password encrypted with ML-KEM-768 before leaving your browser.</span>
-              </div>
-            )}
 
             <FormField
               id="invite-password"

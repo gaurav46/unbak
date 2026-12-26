@@ -1,4 +1,4 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -301,5 +301,374 @@ describe('Email invitations, activation, and password reset flows', () => {
 
     await user.tab();
     expect(screen.getByRole('button', { name: /sign in with new password/i })).toHaveFocus();
+  });
+
+  it('shows loading, 503 Server unreachable alert with Retry, preserves typed passwords, and recovers on InviteActivationScreen', async () => {
+    const user = userEvent.setup();
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => {
+      releaseInitial = resolve;
+    });
+    let failKeys = true;
+    let pqcKeyCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, async () => {
+        pqcKeyCalls += 1;
+        if (pqcKeyCalls === 1) {
+          await initialGate;
+        }
+        if (failKeys) {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-invite-recovered',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-invite-recovered',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /activation security status/i });
+    expect(statusRegion).toHaveClass('bg-slate-50');
+    expect(within(statusRegion).getByRole('status')).toHaveTextContent(
+      /connecting to unbak-server/i,
+    );
+    expect(statusRegion).toHaveTextContent(/preparing encrypted account activation/i);
+
+    await screen.findByText(/elena\.rostova@acme\.io/i);
+    expect(screen.getByRole('button', { name: /activate account & sign in/i })).toBeDisabled();
+
+    releaseInitial();
+
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(statusRegion).toHaveClass('bg-rose-50');
+    expect(screen.getByRole('button', { name: /activate account & sign in/i })).toBeDisabled();
+
+    // Enter passwords while server is unreachable; Retry must preserve them.
+    const newPasswordInput = screen.getByLabelText(/^new password$/i);
+    const confirmPasswordInput = screen.getByLabelText(/^confirm password$/i);
+    await user.click(newPasswordInput);
+    await user.paste('ElenaStrongPass!2026');
+    await user.click(confirmPasswordInput);
+    await user.paste('ElenaStrongPass!2026');
+
+    failKeys = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveClass('bg-emerald-50');
+    });
+    expect(statusRegion).toHaveTextContent(
+      /password encrypted with ml-kem-768 before leaving your browser/i,
+    );
+    expect(screen.getByRole('button', { name: /activate account & sign in/i })).toBeEnabled();
+    expect(newPasswordInput).toHaveValue('ElenaStrongPass!2026');
+    expect(confirmPasswordInput).toHaveValue('ElenaStrongPass!2026');
+    expect(pqcKeyCalls).toBe(2);
+  });
+
+  it('shows loading, 503 Server unreachable alert with Retry, preserves typed passwords, and recovers on PasswordResetScreen', async () => {
+    const user = userEvent.setup();
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => {
+      releaseInitial = resolve;
+    });
+    let failKeys = true;
+    let pqcKeyCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/crypto/pqc-keys`, async () => {
+        pqcKeyCalls += 1;
+        if (pqcKeyCalls === 1) {
+          await initialGate;
+        }
+        if (failKeys) {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-reset-recovered',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-reset-recovered',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+    );
+
+    window.history.pushState({}, '', '/reset-password/unbak_rst_seed_casey_demo');
+    render(<App />);
+
+    const statusRegion = screen.getByRole('region', { name: /password reset security status/i });
+    expect(statusRegion).toHaveClass('bg-slate-50');
+    expect(within(statusRegion).getByRole('status')).toHaveTextContent(
+      /connecting to unbak-server/i,
+    );
+    expect(statusRegion).toHaveTextContent(/preparing encrypted password reset/i);
+
+    await screen.findByRole('form', { name: /confirm password reset/i });
+    expect(screen.getByRole('button', { name: /update password/i })).toBeDisabled();
+
+    releaseInitial();
+
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    expect(statusRegion).toHaveClass('bg-rose-50');
+    expect(screen.getByRole('button', { name: /update password/i })).toBeDisabled();
+
+    // Enter passwords while server is unreachable; Retry must preserve them.
+    const newPasswordInput = screen.getByLabelText(/^new password$/i);
+    const confirmPasswordInput = screen.getByLabelText(/^confirm password$/i);
+    await user.click(newPasswordInput);
+    await user.paste('CaseyResetPass!2026');
+    await user.click(confirmPasswordInput);
+    await user.paste('CaseyResetPass!2026');
+
+    failKeys = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveClass('bg-emerald-50');
+    });
+    expect(statusRegion).toHaveTextContent(
+      /new password encrypted with ml-kem-768 before transmission/i,
+    );
+    expect(screen.getByRole('button', { name: /update password/i })).toBeEnabled();
+    expect(newPasswordInput).toHaveValue('CaseyResetPass!2026');
+    expect(confirmPasswordInput).toHaveValue('CaseyResetPass!2026');
+    expect(pqcKeyCalls).toBe(2);
+  });
+
+  it('lands on LoginScreen at / when signing out after activating an invitation', async () => {
+    const user = userEvent.setup();
+    window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
+
+    render(<App />);
+
+    expect(
+      await screen.findByRole('heading', { name: /activate your unbak account/i }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /activate account/i })).toBeEnabled();
+    });
+
+    await user.type(screen.getByLabelText(/^new password$/i), 'ElenaStrongPass!2026');
+    await user.type(screen.getByLabelText(/confirm password/i), 'ElenaStrongPass!2026');
+    await user.click(screen.getByRole('button', { name: /activate account/i }));
+
+    const userPanel = await screen.findByRole('region', { name: /signed-in user/i });
+    expect(within(userPanel).getByText('elena.rostova')).toBeInTheDocument();
+
+    await user.click(within(userPanel).getByRole('button', { name: /account menu$/i }));
+    await user.click(
+      within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+        name: /sign out/i,
+      }),
+    );
+
+    expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/');
+    expect(
+      screen.queryByRole('heading', { name: /invitation link is no longer valid/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('shows active-session conflict dialog on popstate, restores workspace URL on Stay signed in or Escape, and signs out cleanly to /', async () => {
+    const user = userEvent.setup();
+    let inviteValidationCalls = 0;
+    let resetValidationCalls = 0;
+    const onRequestStart = ({ request }: { request: Request }) => {
+      const { pathname } = new URL(request.url);
+      if (request.method === 'GET' && pathname.startsWith(`${API_BASE}/invitations/`)) {
+        inviteValidationCalls += 1;
+      } else if (
+        request.method === 'GET' &&
+        pathname.startsWith(`${API_BASE}/auth/password-reset/`) &&
+        pathname !== `${API_BASE}/auth/password-reset/status`
+      ) {
+        resetValidationCalls += 1;
+      }
+    };
+    server.events.on('request:start', onRequestStart);
+
+    try {
+      renderAppAs('casey.admin');
+      const nav = await screen.findByRole('navigation', { name: /primary navigation/i });
+      await user.click(within(nav).getByRole('link', { name: /users & access/i }));
+      expect(
+        await screen.findByRole('heading', { name: 'Users & Access', level: 1 }),
+      ).toBeInTheDocument();
+
+      // Navigate in-tab via popstate to an invite link while signed in.
+      act(() => {
+        window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+
+      const inviteDialog = await screen.findByRole('dialog', {
+        name: /you are already signed in/i,
+      });
+      expect(inviteDialog).toHaveTextContent(/@casey\.admin/i);
+      expect(inviteDialog).toHaveTextContent(/account invitation link/i);
+      expect(within(inviteDialog).getByRole('button', { name: /stay signed in/i })).toHaveFocus();
+      expect(inviteValidationCalls).toBe(0);
+      // Workspace stays on Users & Access rather than falling back to connections.
+      expect(screen.getByRole('heading', { name: 'Users & Access', level: 1 })).toBeInTheDocument();
+
+      await user.click(within(inviteDialog).getByRole('button', { name: /stay signed in/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(window.location.pathname).toBe('/users');
+
+      // Navigate in-tab via popstate to a password reset link and dismiss with Escape.
+      act(() => {
+        window.history.pushState({}, '', '/reset-password/unbak_rst_seed_casey_demo');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+
+      const resetDialog = await screen.findByRole('dialog', {
+        name: /you are already signed in/i,
+      });
+      expect(resetDialog).toHaveTextContent(/@casey\.admin/i);
+      expect(resetDialog).toHaveTextContent(/password reset link/i);
+      expect(resetValidationCalls).toBe(0);
+
+      await user.keyboard('{Escape}');
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(window.location.pathname).toBe('/users');
+
+      // Later voluntary sign-out lands on LoginScreen at / with no stale invite or reset error.
+      const userPanel = screen.getByRole('region', { name: /signed-in user/i });
+      await user.click(within(userPanel).getByRole('button', { name: /account menu$/i }));
+      await user.click(
+        within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+          name: /sign out/i,
+        }),
+      );
+
+      expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
+      expect(window.location.pathname).toBe('/');
+      expect(inviteValidationCalls).toBe(0);
+      expect(resetValidationCalls).toBe(0);
+    } finally {
+      server.events.removeListener('request:start', onRequestStart);
+    }
+  });
+
+  it('signs out and opens InviteActivationScreen when choosing Sign out and continue on an invite route', async () => {
+    const user = userEvent.setup();
+    let inviteValidationCalls = 0;
+    const onRequestStart = ({ request }: { request: Request }) => {
+      const { pathname } = new URL(request.url);
+      if (request.method === 'GET' && pathname.startsWith(`${API_BASE}/invitations/`)) {
+        inviteValidationCalls += 1;
+      }
+    };
+    server.events.on('request:start', onRequestStart);
+
+    try {
+      renderAppAs('casey.admin');
+      const nav = await screen.findByRole('navigation', { name: /primary navigation/i });
+      await user.click(within(nav).getByRole('link', { name: /users & access/i }));
+      expect(
+        await screen.findByRole('heading', { name: 'Users & Access', level: 1 }),
+      ).toBeInTheDocument();
+
+      act(() => {
+        window.history.pushState({}, '', '/invite/unbak_inv_seed_elena_demo');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+
+      const dialog = await screen.findByRole('dialog', { name: /you are already signed in/i });
+      expect(dialog).toHaveTextContent(/@casey\.admin/i);
+      expect(inviteValidationCalls).toBe(0);
+
+      await user.click(within(dialog).getByRole('button', { name: /sign out and continue/i }));
+
+      expect(
+        await screen.findByRole('heading', { name: /activate your unbak account/i }),
+      ).toBeInTheDocument();
+      expect(await screen.findByText(/elena\.rostova@acme\.io/i)).toBeInTheDocument();
+      expect(window.location.pathname).toBe('/invite/unbak_inv_seed_elena_demo');
+      expect(inviteValidationCalls).toBeGreaterThan(0);
+    } finally {
+      server.events.removeListener('request:start', onRequestStart);
+    }
+  });
+
+  it('signs out and opens PasswordResetScreen when choosing Sign out and continue on a reset route', async () => {
+    const user = userEvent.setup();
+    let resetValidationCalls = 0;
+    const onRequestStart = ({ request }: { request: Request }) => {
+      const { pathname } = new URL(request.url);
+      if (
+        request.method === 'GET' &&
+        pathname.startsWith(`${API_BASE}/auth/password-reset/`) &&
+        pathname !== `${API_BASE}/auth/password-reset/status`
+      ) {
+        resetValidationCalls += 1;
+      }
+    };
+    server.events.on('request:start', onRequestStart);
+
+    try {
+      renderAppAs('casey.admin');
+      const nav = await screen.findByRole('navigation', { name: /primary navigation/i });
+      await user.click(within(nav).getByRole('link', { name: /users & access/i }));
+      expect(
+        await screen.findByRole('heading', { name: 'Users & Access', level: 1 }),
+      ).toBeInTheDocument();
+
+      act(() => {
+        window.history.pushState({}, '', '/reset-password/unbak_rst_seed_casey_demo');
+        window.dispatchEvent(new PopStateEvent('popstate'));
+      });
+
+      const dialog = await screen.findByRole('dialog', { name: /you are already signed in/i });
+      expect(dialog).toHaveTextContent(/@casey\.admin/i);
+      expect(dialog).toHaveTextContent(/password reset link/i);
+      expect(resetValidationCalls).toBe(0);
+
+      await user.click(within(dialog).getByRole('button', { name: /sign out and continue/i }));
+
+      expect(
+        await screen.findByRole('form', { name: /confirm password reset/i }),
+      ).toBeInTheDocument();
+      expect(window.location.pathname).toBe('/reset-password/unbak_rst_seed_casey_demo');
+      expect(resetValidationCalls).toBeGreaterThan(0);
+    } finally {
+      server.events.removeListener('request:start', onRequestStart);
+    }
   });
 });

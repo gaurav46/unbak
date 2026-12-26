@@ -10,8 +10,6 @@ import {
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
-  ChevronRight,
-  KeyRound,
   Loader2,
   LogIn,
   Mail,
@@ -29,25 +27,26 @@ import {
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
-import { SecureContextBanner } from '../components/SecureContextBanner';
+import { OFFLINE_KEY_FETCH_MESSAGE, PqcKeyStatusBanner } from '../components/PqcKeyStatusBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { getUserPolicyDraftSummary, subscribePolicyDrafts } from '../lib/policyDraftStorage';
-import { isWebCryptoAvailable, shortFingerprint } from '../lib/pqcCommon';
+import { isWebCryptoAvailable } from '../lib/pqcCommon';
 import { getScreenMeta, type ScreenId } from '../lib/screenMeta';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
-const OFFLINE_KEY_FETCH_MESSAGE = 'Cannot reach unbak-server to fetch the encryption key.';
+const RESET_STATUS_UNREACHABLE_MESSAGE =
+  'Cannot reach unbak-server to check password reset availability.';
 
-function offlineKeyErrorDetail(error: unknown): string {
+function resetStatusErrorDetail(error: unknown): string {
   if (
     error instanceof ApiClientError &&
     (error.code === 'SERVER_UNREACHABLE' || error.code === 'NETWORK_ERROR')
   ) {
-    return OFFLINE_KEY_FETCH_MESSAGE;
+    return RESET_STATUS_UNREACHABLE_MESSAGE;
   }
-  return errorMessage(error, OFFLINE_KEY_FETCH_MESSAGE);
+  return errorMessage(error, RESET_STATUS_UNREACHABLE_MESSAGE);
 }
 
 export interface LoginScreenProps {
@@ -73,7 +72,6 @@ export function LoginScreen({
   const [fieldErrors, setFieldErrors] = useState<{ username?: string; password?: string }>({});
   const [error, setError] = useState<string | null>(null);
   const [retryingError, setRetryingError] = useState<unknown>(null);
-  const [securityDetailsOpen, setSecurityDetailsOpen] = useState(false);
   const [forgotPasswordOpen, setForgotPasswordOpen] = useState(false);
   const [resetIdentifier, setResetIdentifier] = useState('');
   const [resetFieldError, setResetFieldError] = useState<string | undefined>(undefined);
@@ -216,92 +214,19 @@ export function LoginScreen({
           </div>
         </div>
 
-        {!webCryptoAvailable ? (
-          <SecureContextBanner ariaLabel="Sign-in security status" />
-        ) : isOffline ? (
-          <section
-            aria-label="Sign-in security status"
-            className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
-          >
-            <div role="alert" className="flex items-start gap-2.5 min-w-0">
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
-              <div className="min-w-0">
-                <div className="font-semibold leading-snug text-rose-900">Server unreachable</div>
-                <div className="mt-0.5 text-[11px] leading-tight text-rose-700">
-                  {offlineKeyErrorDetail(offlineError)}
-                </div>
-              </div>
-            </div>
-            <OutlinedButton
-              tone="danger"
-              disabled={isRetrying}
-              onClick={() => void handleRetry()}
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors"
-            >
-              <RefreshCw
-                className={`h-3 w-3 ${isRetrying ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              <span>{isRetrying ? 'Retrying…' : 'Retry'}</span>
-            </OutlinedButton>
-          </section>
-        ) : kemKey ? (
-          <section
-            aria-label="Sign-in security status"
-            className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900 space-y-2"
-          >
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <KeyRound className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <div className="font-semibold">Encrypted sign-in active</div>
-              </div>
-              <button
-                type="button"
-                aria-expanded={securityDetailsOpen}
-                aria-controls={securityDetailsOpen ? 'login-security-details' : undefined}
-                onClick={() => setSecurityDetailsOpen((prev) => !prev)}
-                className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-emerald-900 hover:bg-emerald-100"
-              >
-                <ChevronRight
-                  className={`h-3 w-3 transition-transform ${securityDetailsOpen ? 'rotate-90' : ''}`}
-                  aria-hidden="true"
-                />
-                Security details
-              </button>
-            </div>
-            {securityDetailsOpen && (
-              <div
-                id="login-security-details"
-                className="rounded-lg border border-emerald-200/80 bg-white/75 px-2.5 py-1.5 text-[11px] text-emerald-950 space-y-0.5"
-              >
-                <div className="font-medium">
-                  Post-quantum key encapsulation (ML-KEM-768 + ML-DSA-65)
-                </div>
-                <div className="truncate font-mono opacity-85">
-                  {`${kemKey.key_id} · ${shortFingerprint(kemKey.fingerprint_sha256)}`}
-                </div>
-              </div>
-            )}
-          </section>
-        ) : (
-          <section
-            aria-label="Sign-in security status"
-            className="flex items-center gap-2.5 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
-          >
-            <div role="status" className="flex items-center gap-2.5 min-w-0">
-              <Loader2
-                className="h-4 w-4 shrink-0 animate-spin text-slate-500"
-                aria-hidden="true"
-              />
-              <div className="min-w-0">
-                <div className="font-semibold text-slate-800">Connecting to unbak-server…</div>
-                <div className="truncate text-[11px] text-slate-500">
-                  Preparing encrypted sign-in…
-                </div>
-              </div>
-            </div>
-          </section>
-        )}
+        <PqcKeyStatusBanner
+          ariaLabel="Sign-in security status"
+          webCryptoAvailable={webCryptoAvailable}
+          isError={isOffline}
+          error={offlineError}
+          isRetrying={isRetrying}
+          onRetry={() => void handleRetry()}
+          kemKey={kemKey}
+          readyLabel="Encrypted sign-in active"
+          loadingLabel="Preparing encrypted sign-in…"
+          showSecurityDetails
+          detailsId="login-security-details"
+        />
 
         {sessionEndedReason && (
           <section
@@ -342,9 +267,38 @@ export function LoginScreen({
             </div>
 
             {resetStatusQuery.isLoading ? (
-              <div className="flex items-center gap-2 text-xs text-slate-600 py-2">
+              <div role="status" className="flex items-center gap-2 text-xs text-slate-600 py-2">
                 <Loader2 className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
                 <span>Checking workspace email configuration…</span>
+              </div>
+            ) : resetStatusQuery.isError ? (
+              <div className="flex items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900">
+                <div role="alert" className="flex items-start gap-2.5 min-w-0">
+                  <AlertTriangle
+                    className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                    aria-hidden="true"
+                  />
+                  <div className="min-w-0">
+                    <div className="font-semibold leading-snug text-rose-900">
+                      Server unreachable
+                    </div>
+                    <div className="mt-0.5 text-[11px] leading-tight text-rose-700">
+                      {resetStatusErrorDetail(resetStatusQuery.error)}
+                    </div>
+                  </div>
+                </div>
+                <OutlinedButton
+                  tone="danger"
+                  disabled={resetStatusQuery.isFetching}
+                  onClick={() => void resetStatusQuery.refetch()}
+                  className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium transition-colors"
+                >
+                  <RefreshCw
+                    className={`h-3 w-3 ${resetStatusQuery.isFetching ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  <span>{resetStatusQuery.isFetching ? 'Retrying…' : 'Retry'}</span>
+                </OutlinedButton>
               </div>
             ) : resetStatusQuery.data && !resetStatusQuery.data.smtp_configured ? (
               <div className="rounded-lg border border-amber-200 bg-amber-50 p-3.5 text-xs text-amber-900 space-y-1.5">

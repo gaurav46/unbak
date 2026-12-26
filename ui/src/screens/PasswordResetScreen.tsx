@@ -12,7 +12,7 @@ import {
   focusFieldById,
 } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
-import { SecureContextBanner } from '../components/SecureContextBanner';
+import { PqcKeyStatusBanner } from '../components/PqcKeyStatusBanner';
 import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { formatTimestamp } from '../lib/format';
 import { sealChallengedPassword } from '../lib/pqcChallenge';
@@ -28,7 +28,7 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   useDocumentTitle('Reset password');
   const resetQuery = useValidatePasswordReset(token);
   const confirmMutation = useConfirmPasswordReset();
-  const pqcKeysQuery = usePqcKeys({ retry: false });
+  const pqcKeysQuery = usePqcKeys({ refetchOnWindowFocus: true, retry: false });
 
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -47,7 +47,12 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   const resetInfo = resetQuery.data;
   const isInvalidLink =
     !completedUsername && !resetQuery.isLoading && (resetQuery.isError || !resetInfo);
-  const canSubmit = webCryptoAvailable && Boolean(kemKey) && Boolean(resetInfo) && !pending;
+  const canSubmit =
+    webCryptoAvailable &&
+    Boolean(kemKey) &&
+    !pqcKeysQuery.isError &&
+    Boolean(resetInfo) &&
+    !pending;
 
   useEffect(() => {
     if (completedUsername) {
@@ -121,7 +126,19 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
           </div>
         </div>
 
-        {!webCryptoAvailable && <SecureContextBanner ariaLabel="Password reset security status" />}
+        {!completedUsername && (
+          <PqcKeyStatusBanner
+            ariaLabel="Password reset security status"
+            webCryptoAvailable={webCryptoAvailable}
+            isError={pqcKeysQuery.isError}
+            error={pqcKeysQuery.error}
+            isRetrying={pqcKeysQuery.isFetching}
+            onRetry={() => void pqcKeysQuery.refetch()}
+            kemKey={kemKey}
+            readyLabel="New password encrypted with ML-KEM-768 before transmission."
+            loadingLabel="Preparing encrypted password reset…"
+          />
+        )}
 
         {completedUsername ? (
           <section
@@ -219,13 +236,6 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
                 Link expires {formatTimestamp(resetInfo.expires_at)}.
               </p>
             </div>
-
-            {kemKey && (
-              <div className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
-                <KeyRound className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>New password encrypted with ML-KEM-768 before transmission.</span>
-              </div>
-            )}
 
             <FormField
               id="reset-password"

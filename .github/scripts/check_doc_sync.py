@@ -43,8 +43,24 @@ NUMBER_WORDS: dict[str, int] = {
 }
 
 SCREEN_COUNT_RE = re.compile(
-    r"\b(?:all\s+)?(?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(?:authenticated\s+)?screens\b",
+    r"(?<![/\w-])(?:\*{0,2})(?:all\s+)?(?:\*{0,2})(?P<count>\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)(?:\*{0,2})\s+(?:authenticated\s+)?screens\b",
     re.IGNORECASE,
+)
+WORKSPACE_LAZY_SCREEN_RE = re.compile(
+    r"\bconst\s+(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*=\s*lazyWithRetry\s*\([^;]*?import\s*\(\s*['\"]\./screens/(?P<screen>[A-Za-z0-9_]+Screen)['\"]\s*\)",
+    re.DOTALL,
+)
+STATIC_SCREEN_IMPORT_RE = re.compile(
+    r"\bimport\s*\{(?P<names>[^}]+)\}\s*from\s*['\"]\./screens/(?P<screen>[A-Za-z0-9_]+Screen)['\"]",
+    re.DOTALL,
+)
+ANY_SCREEN_IMPORT_RE = re.compile(r"['\"]\./screens/(?P<screen>[A-Za-z0-9_]+Screen)['\"]")
+SCREEN_LOADERS_BLOCK_RE = re.compile(
+    r"\bconst\s+SCREEN_LOADERS\b[^=]*=\s*\{(?P<body>.*?)\}\s*;",
+    re.DOTALL,
+)
+SCREEN_LOADER_ENTRY_RE = re.compile(
+    r"(?:['\"][^'\"]+['\"]|[A-Za-z_][A-Za-z0-9_]*)\s*:\s*(?P<var>[A-Za-z_][A-Za-z0-9_]*)\s*(?:,|$)"
 )
 DECK_TABLE_DATA_ROW_RE = re.compile(
     r"<tr(?![^>]*\bclass\s*=\s*[\"'][^\"']*\bhd\b)[^>]*>\s*<td\b",
@@ -336,45 +352,168 @@ def _screen_matches_entry(screen_file: str, entry_line: str) -> bool:
     return bool(non_generic) and all(tok in title_tokens for tok in non_generic)
 
 
-def _check_screen_count_mentions(rel_path: str, text: str, expected: int) -> list[str]:
-    """Check all `<N> [authenticated] screens` prose mentions in a file against expected count."""
+def _check_screen_count_mentions_in_lines(
+    rel_path: str, numbered_lines: list[tuple[int, str]], expected: int
+) -> list[str]:
+    """Check `<N> [authenticated] screens` prose mentions in numbered lines against expected count."""
     errors: list[str] = []
-    for lineno, line in enumerate(text.splitlines(), start=1):
+    for lineno, line in numbered_lines:
         for match in SCREEN_COUNT_RE.finditer(line):
             raw_count = match.group("count").lower()
             claimed = int(raw_count) if raw_count.isdigit() else NUMBER_WORDS[raw_count]
             if claimed != expected:
                 errors.append(
                     f"{rel_path}:{lineno}: mentions '{match.group(0)}' "
-                    f"but ui/src/screens/ has {expected} authenticated screen components"
+                    f"but ui/src/AuthenticatedWorkspace.tsx wires {expected} authenticated screen components"
                 )
     return errors
 
 
+def _check_screen_count_mentions(rel_path: str, text: str, expected: int) -> list[str]:
+    """Check all `<N> [authenticated] screens` prose mentions in a file against expected count."""
+    numbered_lines = list(enumerate(text.splitlines(), start=1))
+    return _check_screen_count_mentions_in_lines(rel_path, numbered_lines, expected)
+
+
+def extract_authenticated_screens_from_source(
+    source: str, source_label: str = "ui/src/AuthenticatedWorkspace.tsx"
+) -> list[str]:
+    """Parse authenticated `*Screen.tsx` components wired into SCREEN_LOADERS in AuthenticatedWorkspace.tsx."""
+    cleaned = _strip_js_comments(source)
+    var_to_screen: dict[str, str] = {}
+    for match in WORKSPACE_LAZY_SCREEN_RE.finditer(cleaned):
+        var_to_screen[match.group("var")] = f"{match.group('screen')}.tsx"
+    for match in STATIC_SCREEN_IMPORT_RE.finditer(cleaned):
+        screen_file = f"{match.group('screen')}.tsx"
+        for raw_spec in match.group("names").split(","):
+            spec = raw_spec.strip()
+            if not spec or spec.startswith("type "):
+                continue
+            parts = re.split(r"\s+as\s+", spec)
+            local_name = parts[-1].strip()
+            if local_name:
+                var_to_screen[local_name] = screen_file
+
+    all_imported_screens = {
+        f"{match.group('screen')}.tsx" for match in ANY_SCREEN_IMPORT_RE.finditer(cleaned)
+    }
+
+    loaders_match = SCREEN_LOADERS_BLOCK_RE.search(cleaned)
+    if not loaders_match:
+        raise ValueError(f"could not locate SCREEN_LOADERS in {source_label}")
+
+    authenticated: set[str] = set()
+    for line in loaders_match.group("body").splitlines():
+        entry_match = SCREEN_LOADER_ENTRY_RE.search(line.strip())
+        if not entry_match:
+            continue
+        var_name = entry_match.group("var")
+        if var_name not in var_to_screen:
+            raise ValueError(
+                f"{source_label}: SCREEN_LOADERS entry '{var_name}' does not reference a ./screens/*Screen import"
+            )
+        authenticated.add(var_to_screen[var_name])
+
+    if not authenticated:
+        raise ValueError(f"no authenticated screen loaders found in SCREEN_LOADERS in {source_label}")
+
+    unregistered = sorted(all_imported_screens - authenticated)
+    if unregistered:
+        raise ValueError(
+            f"{source_label}: ./screens/*Screen import(s) not registered in SCREEN_LOADERS: {', '.join(unregistered)}"
+        )
+
+    return sorted(authenticated)
+
+
+def extract_public_auth_screens_from_source(
+    source: str, source_label: str = "ui/src/App.tsx"
+) -> list[str]:
+    """Parse public pre-auth `*Screen.tsx` components imported by ui/src/App.tsx."""
+    cleaned = _strip_js_comments(source)
+    public_screens = {
+        f"{match.group('screen')}.tsx" for match in ANY_SCREEN_IMPORT_RE.finditer(cleaned)
+    }
+    if not public_screens:
+        raise ValueError(f"no public auth ./screens/*Screen imports found in {source_label}")
+    return sorted(public_screens)
+
+
 def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
-    """Verify UI screen inventory and counts across ui/README.md, plan docs, and deck slides."""
+    """Verify UI screen inventory and counts across README.md, ui/README.md, plan docs, status snapshot, and deck slides."""
     screens_dir = repo_root / "ui" / "src" / "screens"
+    workspace_path = repo_root / "ui" / "src" / "AuthenticatedWorkspace.tsx"
+    app_path = repo_root / "ui" / "src" / "App.tsx"
     readme_path = repo_root / "ui" / "README.md"
+    root_readme_path = repo_root / "README.md"
     plan_path = repo_root / "docs" / "plan" / "03-governance-deid.md"
+    status_path = repo_root / "docs" / "plan" / "status.md"
     deck_screens_path = repo_root / "docs" / "deck" / "source" / "slides" / "screens.html"
     errors: list[str] = []
 
     if not screens_dir.is_dir():
         return 0, [f"{screens_dir}: directory does not exist"]
+    if not workspace_path.is_file():
+        return 0, [f"{workspace_path}: file does not exist"]
+    if not app_path.is_file():
+        return 0, [f"{app_path}: file does not exist"]
     if not readme_path.is_file():
         return 0, [f"{readme_path}: file does not exist"]
 
-    screen_files = sorted(
+    discovered_screens = sorted(
         p.name
         for p in screens_dir.iterdir()
         if p.is_file()
         and p.name.endswith("Screen.tsx")
         and not p.name.endswith(".test.tsx")
         and not p.name.endswith(".spec.tsx")
-        and p.name != "LoginScreen.tsx"
     )
-    if not screen_files:
+    if not discovered_screens:
         return 0, [f"{screens_dir}: no *Screen.tsx components found"]
+
+    try:
+        screen_files = extract_authenticated_screens_from_source(
+            workspace_path.read_text(encoding="utf-8"),
+            "ui/src/AuthenticatedWorkspace.tsx",
+        )
+        public_auth_screens = extract_public_auth_screens_from_source(
+            app_path.read_text(encoding="utf-8"),
+            "ui/src/App.tsx",
+        )
+    except (OSError, ValueError) as exc:
+        return 0, [str(exc)]
+
+    discovered_set = set(discovered_screens)
+    auth_set = set(screen_files)
+    public_set = set(public_auth_screens)
+
+    overlap = sorted(auth_set & public_set)
+    if overlap:
+        errors.append(
+            "ui/src/AuthenticatedWorkspace.tsx and ui/src/App.tsx both wire screen component(s): "
+            + ", ".join(overlap)
+        )
+
+    missing_auth = sorted(auth_set - discovered_set)
+    if missing_auth:
+        errors.append(
+            "ui/src/AuthenticatedWorkspace.tsx references missing screen file(s) in ui/src/screens/: "
+            + ", ".join(missing_auth)
+        )
+
+    missing_public = sorted(public_set - discovered_set)
+    if missing_public:
+        errors.append(
+            "ui/src/App.tsx references missing public auth screen file(s) in ui/src/screens/: "
+            + ", ".join(missing_public)
+        )
+
+    unaccounted = sorted(discovered_set - auth_set - public_set)
+    if unaccounted:
+        errors.append(
+            "ui/src/screens/ has screen component(s) not wired in ui/src/AuthenticatedWorkspace.tsx "
+            "or ui/src/App.tsx: " + ", ".join(unaccounted)
+        )
 
     readme_text = readme_path.read_text(encoding="utf-8")
     section = _extract_markdown_section(readme_text, "Screens")
@@ -391,7 +530,7 @@ def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
         if len(entries) != len(screen_files):
             errors.append(
                 f"ui/README.md: '## Screens' lists {len(entries)} screen(s), "
-                f"but ui/src/screens/ defines {len(screen_files)} authenticated screen component(s) "
+                f"but ui/src/AuthenticatedWorkspace.tsx wires {len(screen_files)} authenticated screen component(s) "
                 f"({', '.join(screen_files)})"
             )
 
@@ -402,6 +541,12 @@ def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
                 )
 
     errors.extend(_check_screen_count_mentions("ui/README.md", readme_text, len(screen_files)))
+
+    if not root_readme_path.is_file():
+        errors.append("README.md: file does not exist")
+    else:
+        root_readme_text = root_readme_path.read_text(encoding="utf-8")
+        errors.extend(_check_screen_count_mentions("README.md", root_readme_text, len(screen_files)))
 
     if not plan_path.is_file():
         errors.append("docs/plan/03-governance-deid.md: file does not exist")
@@ -427,7 +572,7 @@ def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
             if len(plan_entries) != len(screen_files):
                 errors.append(
                     f"docs/plan/03-governance-deid.md: '## 3.6 UI surfaces (React)' lists "
-                    f"{len(plan_entries)} screen(s), but ui/src/screens/ defines "
+                    f"{len(plan_entries)} screen(s), but ui/src/AuthenticatedWorkspace.tsx wires "
                     f"{len(screen_files)} authenticated screen component(s) "
                     f"({', '.join(screen_files)})"
                 )
@@ -437,6 +582,21 @@ def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
                         f"docs/plan/03-governance-deid.md: missing '## 3.6 UI surfaces (React)' "
                         f"entry for ui/src/screens/{screen_file}"
                     )
+
+    if not status_path.is_file():
+        errors.append("docs/plan/status.md: file does not exist")
+    else:
+        snapshot_lines = _lines_in_status_snapshot(status_path.read_text(encoding="utf-8"))
+        if snapshot_lines is None:
+            errors.append(
+                "docs/plan/status.md: missing '## Final Verified Workspace Snapshot' section"
+            )
+        else:
+            errors.extend(
+                _check_screen_count_mentions_in_lines(
+                    "docs/plan/status.md", snapshot_lines, len(screen_files)
+                )
+            )
 
     if not deck_screens_path.is_file():
         errors.append("docs/deck/source/slides/screens.html: file does not exist")
@@ -451,7 +611,7 @@ def check_ui_screens(repo_root: Path) -> tuple[int, list[str]]:
         if len(deck_rows) != len(screen_files):
             errors.append(
                 f"docs/deck/source/slides/screens.html: lists {len(deck_rows)} screen row(s), "
-                f"but ui/src/screens/ defines {len(screen_files)} authenticated screen component(s) "
+                f"but ui/src/AuthenticatedWorkspace.tsx wires {len(screen_files)} authenticated screen component(s) "
                 f"({', '.join(screen_files)})"
             )
 
