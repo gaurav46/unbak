@@ -186,6 +186,9 @@ Enforce server runtime guards while InMemoryStore is the active backend:
 {{- fail "server.publicUrl must not be whitespace-only (leave empty to unset)" -}}
 {{- end -}}
 {{- $publicUrl := include "unbak.server.publicUrl" . -}}
+{{- if gt (len $publicUrl) 256 -}}
+{{- fail (printf "Invalid server.publicUrl %q: exceeds maximum length of 256 bytes" .Values.server.publicUrl) -}}
+{{- end -}}
 {{- if not (regexMatch "^https?://(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?$" $publicUrl) -}}
 {{- fail (printf "Invalid server.publicUrl %q: expected an http:// or https:// origin (host or [ipv6] with optional :port) without path, query, fragment, userinfo, whitespace, or backslash (e.g. https://console.example.com)" .Values.server.publicUrl) -}}
 {{- end -}}
