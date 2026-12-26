@@ -31,6 +31,7 @@ import {
 } from 'react';
 import { useSchemaChanges, useSystemStatus } from '../api/hooks';
 import { CountBadge } from './CountBadge';
+import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
@@ -803,36 +804,57 @@ export function AppShell({
       </div>
 
       {changePasswordOpen && (
-        <Suspense fallback={null}>
-          <ChangePasswordDialog
-            open={true}
-            returnFocusRef={
-              changePasswordOrigin === 'mobile'
-                ? mobileMenuButtonRef
-                : changePasswordOrigin === 'desktop'
-                  ? desktopMenuButtonRef
-                  : undefined
-            }
-            onClose={() => {
-              setChangePasswordOpen(false);
-              setChangePasswordOrigin(null);
-            }}
-            onSuccess={({ revokedSessions, revokedApiTokens, revokeApiTokensRequested }) => {
-              const otherCount = Math.max(0, revokedSessions - 1);
-              const sessionSummary =
-                otherCount > 0
-                  ? `${otherCount} other active session${otherCount === 1 ? '' : 's'} signed out.`
-                  : 'Your current session remains active.';
-              const tokenSummary =
-                revokedApiTokens > 0
-                  ? `${revokedApiTokens} personal API token${revokedApiTokens === 1 ? '' : 's'} revoked.`
-                  : revokeApiTokensRequested
-                    ? 'No active personal API tokens were revoked.'
-                    : 'Personal API tokens remain active.';
-              setPasswordNotice(`Password updated. ${sessionSummary} ${tokenSummary}`);
-            }}
-          />
-        </Suspense>
+        <DialogErrorBoundary
+          title="Unable to open Change Password"
+          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact."
+          description="Something went wrong while opening this dialog. Your current screen and session are still intact."
+          dismissLabel="Close"
+          returnFocusRef={
+            changePasswordOrigin === 'mobile'
+              ? mobileMenuButtonRef
+              : changePasswordOrigin === 'desktop'
+                ? desktopMenuButtonRef
+                : undefined
+          }
+          onReset={() => {
+            ChangePasswordDialog.reset();
+          }}
+          onDismiss={() => {
+            setChangePasswordOpen(false);
+            setChangePasswordOrigin(null);
+          }}
+        >
+          <Suspense fallback={null}>
+            <ChangePasswordDialog
+              open={true}
+              returnFocusRef={
+                changePasswordOrigin === 'mobile'
+                  ? mobileMenuButtonRef
+                  : changePasswordOrigin === 'desktop'
+                    ? desktopMenuButtonRef
+                    : undefined
+              }
+              onClose={() => {
+                setChangePasswordOpen(false);
+                setChangePasswordOrigin(null);
+              }}
+              onSuccess={({ revokedSessions, revokedApiTokens, revokeApiTokensRequested }) => {
+                const otherCount = Math.max(0, revokedSessions - 1);
+                const sessionSummary =
+                  otherCount > 0
+                    ? `${otherCount} other active session${otherCount === 1 ? '' : 's'} signed out.`
+                    : 'Your current session remains active.';
+                const tokenSummary =
+                  revokedApiTokens > 0
+                    ? `${revokedApiTokens} personal API token${revokedApiTokens === 1 ? '' : 's'} revoked.`
+                    : revokeApiTokensRequested
+                      ? 'No active personal API tokens were revoked.'
+                      : 'Personal API tokens remain active.';
+                setPasswordNotice(`Password updated. ${sessionSummary} ${tokenSummary}`);
+              }}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
       )}
 
       <RealtimeToastStack onNavigate={handleRouteNavigate} />
