@@ -192,10 +192,22 @@ export function useConnectionsOverview(options?: {
         overview.map((entry) => entry.connection),
       );
       for (const entry of overview) {
-        queryClient.setQueryData(
-          ['connections', entry.connection.id, 'snapshots'],
-          entry.snapshots,
-        );
+        const snapshotsKey = ['connections', entry.connection.id, 'snapshots'] as const;
+        if (!entry.has_more_snapshots) {
+          queryClient.setQueryData(snapshotsKey, entry.snapshots);
+        } else {
+          const existing = queryClient.getQueryData<SourceSnapshot[]>(snapshotsKey);
+          if (existing) {
+            const mergedById = new Map(existing.map((snapshot) => [snapshot.id, snapshot]));
+            for (const snapshot of entry.snapshots) {
+              mergedById.set(snapshot.id, snapshot);
+            }
+            const merged = [...mergedById.values()].sort(
+              (a, b) => a.discovered_at.localeCompare(b.discovered_at) || a.id.localeCompare(b.id),
+            );
+            queryClient.setQueryData(snapshotsKey, merged);
+          }
+        }
         queryClient.setQueryData(
           ['connections', entry.connection.id, 'discovery-jobs'],
           entry.discovery_jobs,
@@ -438,10 +450,10 @@ export function useProbeJob(jobId: string | null) {
 }
 
 /** Snapshots are listed per connection: the server has no global snapshot list. */
-export function useSnapshots(connectionId: string | null) {
+export function useSnapshots(connectionId: string | null, options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['connections', connectionId, 'snapshots'],
-    enabled: Boolean(connectionId),
+    enabled: Boolean(connectionId) && (options?.enabled ?? true),
     staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
     queryFn: ({ signal }) =>
       apiCall('get', '/connections/{id}/snapshots', {

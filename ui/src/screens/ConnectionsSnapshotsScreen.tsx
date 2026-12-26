@@ -42,7 +42,7 @@ import {
   useUpdateConnection,
   useUpdateSink,
 } from '../api/hooks';
-import type { Connection, SecretRef } from '../api/types';
+import type { Connection, SecretRef, SourceSnapshot } from '../api/types';
 import { useLiveClock } from '../lib/useLiveClock';
 import type { ScreenId } from '../components/AppShell';
 import type { PickerQueryStatus } from '../components/PickerQueryState';
@@ -214,11 +214,13 @@ export function ConnectionsSnapshotsScreen({
   const pipelines = useMemo(() => pipelinesQuery.data ?? [], [pipelinesQuery.data]);
 
   // Reuse the exact per-connection snapshot query keys used by ConnectionSnapshots so we reflect
-  // live discovery progress without duplicate network requests.
+  // live discovery progress without duplicate network requests. Skip fetching when the overview
+  // already returned a bounded slice (`has_more_snapshots`) so mount stays single-request.
   const snapshotQueries = useQueries({
     queries: canReadCatalog
       ? connections.map((conn) => ({
           queryKey: ['connections', conn.id, 'snapshots'] as const,
+          enabled: overviewByConnectionId.get(conn.id)?.has_more_snapshots !== true,
           staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
           queryFn: ({ signal }: { signal: AbortSignal }) =>
             apiCall('get', '/connections/{id}/snapshots', {
@@ -303,10 +305,10 @@ export function ConnectionsSnapshotsScreen({
   }, [canAuthorPolicies, canManagePipelines]);
   const sampleSourceCount = sampleConnections.length;
   const sampleSinkCount = sampleSinks.length;
-  const sampleSnapshotCount = snapshotQueries.reduce(
-    (total, query) => total + (query.data?.filter((snap) => snap.is_sample === true).length ?? 0),
-    0,
-  );
+  const sampleSnapshotCount = connections.reduce((total, conn, idx) => {
+    const snaps = snapshotQueries[idx]?.data ?? overviewByConnectionId.get(conn.id)?.snapshots;
+    return total + (snaps?.filter((snap) => snap.is_sample === true).length ?? 0);
+  }, 0);
   const hasSampleData = sampleSourceCount > 0 || sampleSinkCount > 0;
   const isSampleBusy = seedSampleDataset.isPending || deleteSampleDataset.isPending;
 
@@ -384,7 +386,15 @@ export function ConnectionsSnapshotsScreen({
       },
     });
   };
-  const hasSnapshots = snapshotQueries.some((q) => (q.data?.length ?? 0) > 0);
+  const hasSnapshots = connections.some((conn, idx) => {
+    const overviewEntry = overviewByConnectionId.get(conn.id);
+    const count =
+      snapshotQueries[idx]?.data?.length ??
+      overviewEntry?.total_snapshot_count ??
+      overviewEntry?.snapshots.length ??
+      0;
+    return count > 0;
+  });
   const hasPolicies = policies.length > 0;
   const hasPipelines = pipelines.length > 0;
   const snapshotsSettled = snapshotQueries.every((q) => !q.isLoading);
@@ -450,7 +460,9 @@ export function ConnectionsSnapshotsScreen({
   let firstDiscoveredSnapshot: SnapshotSelection | null = null;
   for (let i = 0; i < connections.length; i += 1) {
     const conn = connections[i];
-    const snaps = snapshotQueries[i]?.data;
+    const snaps =
+      snapshotQueries[i]?.data ??
+      (conn ? overviewByConnectionId.get(conn.id)?.snapshots : undefined);
     if (conn && snaps && snaps.length > 0) {
       const newest = [...snaps].sort((a, b) => b.discovered_at.localeCompare(a.discovered_at))[0];
       if (newest) {
@@ -1541,6 +1553,7 @@ export function ConnectionsSnapshotsScreen({
                 <ConnectionSnapshots
                   key={conn.id}
                   connection={conn}
+                  overviewSnapshots={overviewEntry?.snapshots}
                   overviewTotalSnapshotCount={overviewEntry?.total_snapshot_count}
                   overviewHasMoreSnapshots={overviewEntry?.has_more_snapshots}
                   canScan={canRegister}
@@ -1652,6 +1665,7 @@ export function ConnectionsSnapshotsScreen({
 
 function ConnectionSnapshots({
   connection,
+  overviewSnapshots,
   overviewTotalSnapshotCount,
   overviewHasMoreSnapshots,
   canScan,
@@ -1659,6 +1673,7 @@ function ConnectionSnapshots({
   onReviewClassifications,
 }: {
   connection: Connection;
+  overviewSnapshots?: SourceSnapshot[];
   overviewTotalSnapshotCount?: number;
   overviewHasMoreSnapshots?: boolean;
   canScan: boolean;
@@ -1666,28 +1681,28 @@ function ConnectionSnapshots({
   onReviewClassifications?: (selection: SnapshotSelection) => void;
 }) {
   const queryClient = useQueryClient();
-  const snapshotsQuery = useSnapshots(connection.id);
-  const discoveryJobsQuery = useDiscoveryJobs(connection.id);
-  const triggerDiscovery = useTriggerDiscovery(connection.id);
-  const cancelDiscovery = useCancelDiscovery(connection.id);
   const [loadingAllSnapshots, setLoadingAllSnapshots] = useState(false);
   const [fullHistoryLoaded, setFullHistoryLoaded] = useState(false);
   const [loadAllError, setLoadAllError] = useState<unknown>(null);
+  const deferFullSnapshots = overviewHasMoreSnapshots === true && !fullHistoryLoaded;
+  const snapshotsQuery = useSnapshots(connection.id, { enabled: !deferFullSnapshots });
+  const discoveryJobsQuery = useDiscoveryJobs(connection.id);
+  const triggerDiscovery = useTriggerDiscovery(connection.id);
+  const cancelDiscovery = useCancelDiscovery(connection.id);
 
+  const hasFullSnapshots = fullHistoryLoaded || snapshotsQuery.data !== undefined;
   const snapshots = useMemo(
     () =>
-      [...(snapshotsQuery.data ?? [])].sort((a, b) =>
+      [...(snapshotsQuery.data ?? overviewSnapshots ?? [])].sort((a, b) =>
         b.discovered_at.localeCompare(a.discovered_at),
       ),
-    [snapshotsQuery.data],
+    [overviewSnapshots, snapshotsQuery.data],
   );
-  const totalSnapshotCount = fullHistoryLoaded
+  const totalSnapshotCount = hasFullSnapshots
     ? snapshots.length
     : Math.max(snapshots.length, overviewTotalSnapshotCount ?? snapshots.length);
   const hasMoreSnapshots =
-    !fullHistoryLoaded &&
-    overviewHasMoreSnapshots === true &&
-    totalSnapshotCount > snapshots.length;
+    !hasFullSnapshots && overviewHasMoreSnapshots === true && totalSnapshotCount > snapshots.length;
 
   const handleShowAllSnapshots = async () => {
     setLoadingAllSnapshots(true);
@@ -1710,15 +1725,21 @@ function ConnectionSnapshots({
 
   const lastCompletedIdRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!snapshotsQuery.isSuccess) return;
+    if (!snapshotsQuery.isSuccess && !overviewSnapshots) return;
     if (latestJob?.status === 'completed' && latestJob.id !== lastCompletedIdRef.current) {
       const hadPrevious = lastCompletedIdRef.current !== null;
       lastCompletedIdRef.current = latestJob.id;
       if (hadPrevious || !snapshots.some((s) => s.id === latestJob.snapshot_id)) {
-        void queryClient.invalidateQueries({
-          queryKey: ['connections', connection.id, 'snapshots'],
-          exact: true,
-        });
+        if (deferFullSnapshots && !hasFullSnapshots) {
+          void queryClient.invalidateQueries({
+            queryKey: ['connections', 'overview'],
+          });
+        } else {
+          void queryClient.invalidateQueries({
+            queryKey: ['connections', connection.id, 'snapshots'],
+            exact: true,
+          });
+        }
         if (latestJob.snapshot_id) {
           void queryClient.invalidateQueries({
             queryKey: ['snapshots', latestJob.snapshot_id],
@@ -1728,9 +1749,12 @@ function ConnectionSnapshots({
     }
   }, [
     connection.id,
+    deferFullSnapshots,
+    hasFullSnapshots,
     latestJob?.id,
     latestJob?.snapshot_id,
     latestJob?.status,
+    overviewSnapshots,
     queryClient,
     snapshots,
     snapshotsQuery.isSuccess,
@@ -1838,8 +1862,8 @@ function ConnectionSnapshots({
         )
       )}
       <AsyncSection
-        isLoading={snapshotsQuery.isLoading}
-        error={snapshotsQuery.error}
+        isLoading={!overviewSnapshots && snapshotsQuery.isLoading}
+        error={overviewSnapshots && snapshotsQuery.data === undefined ? null : snapshotsQuery.error}
         isEmpty={snapshots.length === 0}
         onRetry={() => void snapshotsQuery.refetch()}
         isRetrying={snapshotsQuery.isFetching}

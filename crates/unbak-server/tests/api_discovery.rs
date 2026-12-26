@@ -925,6 +925,21 @@ async fn connections_overview_endpoint_respects_default_and_explicit_limits() {
     assert_eq!(full[0].total_snapshot_count, 25);
     assert!(!full[0].has_more_snapshots);
     assert_eq!(full[0].discovery_jobs.len(), 10);
+
+    // Zero and non-numeric limit values are rejected with 422 (matching OpenAPI minimum: 1).
+    for invalid_url in [
+        "/api/connections/overview?snapshot_limit=0",
+        "/api/connections/overview?discovery_job_limit=0",
+        "/api/connections/overview?snapshot_limit=abc",
+        "/api/connections/overview?discovery_job_limit=-1",
+    ] {
+        let (status, _) = send_json(&app, Method::GET, invalid_url, Some(&viewer_tok), None).await;
+        assert_eq!(
+            status,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "expected 422 for {invalid_url}"
+        );
+    }
 }
 
 #[tokio::test]

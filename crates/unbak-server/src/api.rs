@@ -1998,9 +1998,10 @@ async fn list_connections(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ConnectionsOverviewQuery {
-    snapshot_limit: Option<usize>,
-    discovery_job_limit: Option<usize>,
+    snapshot_limit: Option<std::num::NonZeroUsize>,
+    discovery_job_limit: Option<std::num::NonZeroUsize>,
 }
 
 async fn list_connections_overview(
@@ -2013,8 +2014,8 @@ async fn list_connections_overview(
         state
             .store
             .list_connections_overview(ConnectionsOverviewParams {
-                snapshot_limit: query.snapshot_limit,
-                discovery_job_limit: query.discovery_job_limit,
+                snapshot_limit: query.snapshot_limit.map(std::num::NonZeroUsize::get),
+                discovery_job_limit: query.discovery_job_limit.map(std::num::NonZeroUsize::get),
             })
             .await?,
     ))

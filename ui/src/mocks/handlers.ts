@@ -4537,20 +4537,35 @@ export const handlers: HttpHandler[] = [
   route('get', '/connections/overview', ({ request, caller }) => {
     requirePermission(caller, 'catalog:read');
     const url = new URL(request.url);
-    const parseLimit = (raw: string | null, fallback: number, max: number) => {
+    const parseLimit = (raw: string | null, fallback: number, max: number, name: string) => {
       if (raw === null) return fallback;
+      if (!/^[0-9]+$/.test(raw)) {
+        throw validation(`invalid query parameter format for \`${name}\``);
+      }
       const parsed = Number.parseInt(raw, 10);
-      if (!Number.isFinite(parsed)) return fallback;
-      return Math.min(Math.max(parsed, 1), max);
+      if (!Number.isSafeInteger(parsed) || parsed < 1) {
+        throw validation(`\`${name}\` must be a positive integer`);
+      }
+      return Math.min(parsed, max);
     };
-    const snapshotLimit = parseLimit(url.searchParams.get('snapshot_limit'), 20, 100);
-    const discoveryJobLimit = parseLimit(url.searchParams.get('discovery_job_limit'), 5, 100);
+    const snapshotLimit = parseLimit(
+      url.searchParams.get('snapshot_limit'),
+      20,
+      100,
+      'snapshot_limit',
+    );
+    const discoveryJobLimit = parseLimit(
+      url.searchParams.get('discovery_job_limit'),
+      5,
+      100,
+      'discovery_job_limit',
+    );
     return state.connections.map((connection) => {
       const allSnapshots = state.snapshots
         .filter((s) => s.connection_id === connection.id)
         .sort((a, b) => a.discovered_at.localeCompare(b.discovered_at) || a.id.localeCompare(b.id));
       const snapshots = allSnapshots.slice(-snapshotLimit);
-      const latest = allSnapshots[allSnapshots.length - 1];
+      const latest = allSnapshots.at(-1);
       const discoveryJobs = state.discoveryJobs
         .filter((j) => j.connection_id === connection.id)
         .sort((a, b) => b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id))
