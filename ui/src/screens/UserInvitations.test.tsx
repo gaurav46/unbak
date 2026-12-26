@@ -1,7 +1,7 @@
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
 import { server } from '../mocks/server';
@@ -9,6 +9,7 @@ import { renderAppAs } from '../test/renderApp';
 
 afterEach(() => {
   window.history.pushState({}, '', '/');
+  vi.restoreAllMocks();
 });
 
 describe('Email invitations, activation, and password reset flows', () => {
@@ -205,5 +206,246 @@ describe('Email invitations, activation, and password reset flows', () => {
 
     expect(await screen.findByRole('heading', { name: /password updated/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /sign in with new password/i })).toBeInTheDocument();
+  });
+
+  it('binds aria-invalid and aria-describedby on Assign roles fieldset and enabled checkboxes', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    await screen.findByRole('region', { name: /^invitations$/i });
+    await user.click(screen.getByRole('button', { name: /^invite user$/i }));
+
+    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const emailInput = within(inviteForm).getByLabelText(/email address/i);
+    await user.click(emailInput);
+    await user.paste('roles.check@acme.example');
+    const displayNameInput = within(inviteForm).getByLabelText(/display name/i);
+    await user.click(displayNameInput);
+    await user.paste('Roles Check');
+
+    const rolesFieldset = within(inviteForm).getByRole('group', { name: /assign roles/i });
+    const viewerCheckbox = within(rolesFieldset).getByRole('checkbox', { name: /viewer/i });
+    expect(viewerCheckbox).toBeChecked();
+    await user.click(viewerCheckbox);
+    expect(viewerCheckbox).not.toBeChecked();
+
+    await user.click(within(inviteForm).getByRole('button', { name: /send invitation/i }));
+
+    expect(within(rolesFieldset).getByRole('alert')).toHaveAttribute(
+      'id',
+      'invite-user-roles-error',
+    );
+    expect(rolesFieldset).toHaveAttribute('aria-invalid', 'true');
+    expect(rolesFieldset).toHaveAttribute('aria-describedby', 'invite-user-roles-error');
+
+    const checkboxes = within(rolesFieldset).getAllByRole('checkbox');
+    const enabledCheckboxes = checkboxes.filter((cb) => !cb.hasAttribute('disabled'));
+    expect(enabledCheckboxes.length).toBeGreaterThan(0);
+    for (const cb of enabledCheckboxes) {
+      expect(cb).toHaveAttribute('aria-invalid', 'true');
+      expect(cb).toHaveAttribute('aria-describedby', 'invite-user-roles-error');
+    }
+    expect(enabledCheckboxes[0]).toHaveFocus();
+
+    // Selecting a role clears the validation bindings.
+    await user.click(viewerCheckbox);
+    expect(rolesFieldset).not.toHaveAttribute('aria-invalid');
+    expect(rolesFieldset).not.toHaveAttribute('aria-describedby');
+    for (const cb of enabledCheckboxes) {
+      expect(cb).not.toHaveAttribute('aria-invalid');
+      expect(cb).not.toHaveAttribute('aria-describedby');
+    }
+  });
+
+  it('renders SMTP delivery_error inline without hover title and announces clipboard copy status', async () => {
+    const user = userEvent.setup();
+    const deliveryErrorText = 'SMTP 550 5.7.1 relay access denied for recipient domain';
+    server.use(
+      http.get(`${API_BASE}/users/invitations`, () =>
+        HttpResponse.json({
+          invitations: [
+            {
+              id: 'inv-failed-smtp',
+              email: 'failed.smtp@acme.example',
+              username: 'failed.smtp',
+              display_name: 'Failed Smtp',
+              roles: ['viewer'],
+              permission_overrides: [],
+              status: 'pending',
+              delivery_status: 'email_failed',
+              delivery_error: deliveryErrorText,
+              invited_by: 'casey.admin',
+              created_at: new Date().toISOString(),
+              expires_at: new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
+              last_sent_at: null,
+              resend_count: 0,
+            },
+          ],
+          smtp_configured: true,
+        }),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'users');
+
+    const invitationsSection = await screen.findByRole('region', { name: /^invitations$/i });
+    const failedRow = within(invitationsSection).getByText('Failed Smtp').closest('li');
+    expect(failedRow).not.toBeNull();
+    expect(within(failedRow!).getByText(deliveryErrorText)).toBeVisible();
+    const deliveryBadge = within(failedRow!).getByText('Delivery failed');
+    expect(deliveryBadge).not.toHaveAttribute('title');
+
+    // Create a fresh invitation link to test live announcer on copy success and failure.
+    await user.click(screen.getByRole('button', { name: /^invite user$/i }));
+    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const emailInput = within(inviteForm).getByLabelText(/email address/i);
+    await user.click(emailInput);
+    await user.paste('copy.status@acme.example');
+    const displayNameInput = within(inviteForm).getByLabelText(/display name/i);
+    await user.click(displayNameInput);
+    await user.paste('Copy Status');
+    await user.click(within(inviteForm).getByRole('button', { name: /send invitation/i }));
+
+    const banner = await screen.findByTestId('fresh-invite-link-banner');
+    const writeText = vi.fn<(text: string) => Promise<void>>().mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    await user.click(within(banner).getByRole('button', { name: /copy link/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        /copied activation link for copy\.status@acme\.example to clipboard/i,
+      );
+    });
+
+    writeText.mockRejectedValueOnce(new Error('Clipboard blocked'));
+    await user.click(within(banner).getByRole('button', { name: /copied|copy link/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        /unable to copy activation link for copy\.status@acme\.example/i,
+      );
+    });
+  });
+
+  it('restores focus on InviteUserForm Escape/Cancel, keeps feedback focus on submit, and restores focus on banner dismiss', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    await screen.findByRole('region', { name: /^invitations$/i });
+    const inviteTrigger = screen.getByRole('button', { name: /^invite user$/i });
+    expect(inviteTrigger).toHaveAttribute('aria-expanded', 'false');
+
+    // Opening focuses first input; Escape closes and restores focus to trigger.
+    await user.click(inviteTrigger);
+    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    expect(inviteTrigger).toHaveAttribute('aria-expanded', 'true');
+    expect(inviteTrigger).toHaveAttribute('aria-controls');
+    expect(within(inviteForm).getByLabelText(/email address/i)).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('form', { name: /invite user/i })).not.toBeInTheDocument();
+    expect(inviteTrigger).toHaveFocus();
+
+    // Clicking Cancel closes and restores focus to trigger.
+    await user.click(inviteTrigger);
+    const reopenedForm = screen.getByRole('form', { name: /invite user/i });
+    await user.click(within(reopenedForm).getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByRole('form', { name: /invite user/i })).not.toBeInTheDocument();
+    expect(inviteTrigger).toHaveFocus();
+
+    // Submitting moves focus to the status feedback region (not overridden by disclosure trigger).
+    await user.click(inviteTrigger);
+    const submitForm = screen.getByRole('form', { name: /invite user/i });
+    const emailInput = within(submitForm).getByLabelText(/email address/i);
+    await user.click(emailInput);
+    await user.paste('focus.check@acme.example');
+    const displayNameInput = within(submitForm).getByLabelText(/display name/i);
+    await user.click(displayNameInput);
+    await user.paste('Focus Check');
+    await user.click(within(submitForm).getByRole('button', { name: /send invitation/i }));
+
+    const statusRegion = await screen.findByTestId('users-status-region');
+    await waitFor(() => {
+      expect(statusRegion).toHaveFocus();
+    });
+
+    // Dismissing the fresh link banner while invitations exist focuses the heading.
+    const banner = screen.getByTestId('fresh-invite-link-banner');
+    await user.click(
+      within(banner).getByRole('button', { name: /dismiss activation link banner/i }),
+    );
+    expect(screen.queryByTestId('fresh-invite-link-banner')).not.toBeInTheDocument();
+    const invitationsHeading = screen.getByRole('heading', { name: /^invitations$/i });
+    expect(invitationsHeading).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('falls back focus to #main-content when dismissing the fresh link banner hides PendingInvitationsCard', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/users/invitations`, () =>
+        HttpResponse.json({
+          invitations: [],
+          smtp_configured: false,
+        }),
+      ),
+      http.post(`${API_BASE}/users/invitations`, async ({ request }) => {
+        const body = (await request.json()) as {
+          email: string;
+          display_name: string;
+          username?: string | null;
+          roles?: string[];
+        };
+        return HttpResponse.json(
+          {
+            invitation: {
+              id: 'inv-empty-list-test',
+              email: body.email,
+              username: body.username ?? 'empty.list',
+              display_name: body.display_name,
+              roles: body.roles ?? ['viewer'],
+              permission_overrides: [],
+              status: 'pending',
+              delivery_status: 'manual_link',
+              delivery_error: null,
+              invited_by: 'casey.admin',
+              created_at: new Date().toISOString(),
+              expires_at: new Date(Date.now() + 72 * 3600 * 1000).toISOString(),
+              last_sent_at: null,
+              resend_count: 0,
+            },
+            invite_path: '/invite/unbak_inv_empty_list_token',
+            invite_url: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    await screen.findByText('Casey Morales');
+
+    await user.click(screen.getByRole('button', { name: /^invite user$/i }));
+    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const emailInput = within(inviteForm).getByLabelText(/email address/i);
+    await user.click(emailInput);
+    await user.paste('solo.invite@acme.example');
+    const displayNameInput = within(inviteForm).getByLabelText(/display name/i);
+    await user.click(displayNameInput);
+    await user.paste('Solo Invite');
+    await user.click(within(inviteForm).getByRole('button', { name: /create invite link/i }));
+
+    const banner = await screen.findByTestId('fresh-invite-link-banner');
+    await user.click(
+      within(banner).getByRole('button', { name: /dismiss activation link banner/i }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByRole('region', { name: /^invitations$/i })).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(document.getElementById('main-content'));
   });
 });
