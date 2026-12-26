@@ -1541,4 +1541,165 @@ describe('PipelineSyncStatusPanel', () => {
     ).toBeInTheDocument();
     expect(screen.getByTestId(`pipeline-timeline-empty-${PIPELINE_ID}`)).toBeInTheDocument();
   });
+
+  it('virtualizes large table freshness lists while preserving aria-rowcount, scroll updates, and row actions', async () => {
+    const totalTables = 500;
+    const runIdForIndex = (i: number) => `00000000-0000-4000-8040-${String(i).padStart(12, '0')}`;
+    const largeSummary: PipelineSyncSummaryResponse = {
+      ...PARTIAL_SYNC_SUMMARY,
+      tables: Array.from({ length: totalTables }, (_, i) => ({
+        table_schema: 'dbo',
+        table_name: `Table_${String(i).padStart(3, '0')}`,
+        latest_status: 'committed' as const,
+        last_committed_at: '2026-12-20T10:00:30Z',
+        latest_run_id: runIdForIndex(i),
+        rows_out: 1000 + i,
+        bytes_written: 65536,
+        error_kind: null,
+      })),
+    };
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(largeSummary),
+      ),
+    );
+
+    const onSelectRun = vi.fn();
+    const onClearTable = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <PipelineSyncStatusPanel
+          pipelineId={PIPELINE_ID}
+          pipelineName="clinical-warehouse-sync"
+          selectedRunId={null}
+          onSelectRun={onSelectRun}
+          canClear={true}
+          onClearTable={onClearTable}
+        />
+      </QueryClientProvider>,
+    );
+
+    const table = await screen.findByRole('table', {
+      name: 'Table freshness for clinical-warehouse-sync',
+    });
+    expect(table).toHaveAttribute('aria-rowcount', String(totalTables + 1));
+    expect(table.querySelector('thead')).toHaveClass('sticky', 'top-0');
+    expect(table.querySelector('thead tr')).toHaveAttribute('aria-rowindex', '1');
+
+    const initialDataRows = table.querySelectorAll('tbody tr:not([aria-hidden="true"])');
+    expect(initialDataRows.length).toBeGreaterThan(0);
+    expect(initialDataRows.length).toBeLessThan(50);
+    initialDataRows.forEach((row, idx) => {
+      expect(row).toHaveAttribute('aria-rowindex', String(idx + 2));
+    });
+
+    const initialSpacers = table.querySelectorAll('tbody tr[aria-hidden="true"] td');
+    expect(initialSpacers.length).toBeGreaterThan(0);
+    initialSpacers.forEach((td) => {
+      expect(td).toHaveAttribute('colspan', '6');
+    });
+
+    expect(within(table).getByText('dbo.Table_000')).toBeInTheDocument();
+    expect(within(table).queryByText('dbo.Table_250')).not.toBeInTheDocument();
+
+    // Row actions work on initial visible rows.
+    fireEvent.click(within(table).getByRole('button', { name: /open run .* for dbo\.Table_000/i }));
+    expect(onSelectRun).toHaveBeenCalledWith(runIdForIndex(0));
+
+    fireEvent.click(screen.getByTestId('clear-table-btn-dbo.Table_000'));
+    expect(onClearTable).toHaveBeenCalledWith('dbo.Table_000');
+
+    // Scroll down to row 250 and confirm virtualized window updates and callbacks work.
+    const scrollRegion = screen.getByRole('region', {
+      name: 'Table freshness for clinical-warehouse-sync',
+    });
+    scrollRegion.scrollTop = 250 * 44;
+    fireEvent.scroll(scrollRegion);
+
+    await waitFor(() => {
+      expect(within(table).getByText('dbo.Table_250')).toBeInTheDocument();
+    });
+    expect(within(table).queryByText('dbo.Table_000')).not.toBeInTheDocument();
+
+    const scrolledDataRows = table.querySelectorAll('tbody tr:not([aria-hidden="true"])');
+    expect(scrolledDataRows.length).toBeGreaterThan(0);
+    expect(scrolledDataRows.length).toBeLessThan(50);
+
+    const row250 = within(table).getByText('dbo.Table_250').closest('tr');
+    expect(row250).toHaveAttribute('aria-rowindex', '252');
+
+    const scrolledSpacers = table.querySelectorAll('tbody tr[aria-hidden="true"] td');
+    expect(scrolledSpacers).toHaveLength(2);
+    scrolledSpacers.forEach((td) => {
+      expect(td).toHaveAttribute('colspan', '6');
+    });
+
+    fireEvent.click(within(table).getByRole('button', { name: /open run .* for dbo\.Table_250/i }));
+    expect(onSelectRun).toHaveBeenCalledWith(runIdForIndex(250));
+
+    fireEvent.click(screen.getByTestId('clear-table-btn-dbo.Table_250'));
+    expect(onClearTable).toHaveBeenCalledWith('dbo.Table_250');
+  });
+
+  it('uses colSpan=5 for virtualization spacers when onClearTable is omitted and renders empty state when tables is empty', async () => {
+    const largeSummary: PipelineSyncSummaryResponse = {
+      ...PARTIAL_SYNC_SUMMARY,
+      tables: Array.from({ length: 100 }, (_, i) => ({
+        table_schema: 'dbo',
+        table_name: `Table_${String(i).padStart(3, '0')}`,
+        latest_status: 'committed' as const,
+        last_committed_at: '2026-12-20T10:00:30Z',
+        latest_run_id: RUN_ID,
+        rows_out: 100 + i,
+        bytes_written: 4096,
+        error_kind: null,
+      })),
+    };
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json(largeSummary),
+      ),
+    );
+
+    const { unmount } = renderPanel();
+
+    const table = await screen.findByRole('table', {
+      name: 'Table freshness for clinical-warehouse-sync',
+    });
+    expect(table).toHaveAttribute('aria-rowcount', '101');
+    expect(within(table).getAllByRole('columnheader')).toHaveLength(5);
+    const spacers = table.querySelectorAll('tbody tr[aria-hidden="true"] td');
+    expect(spacers.length).toBeGreaterThan(0);
+    spacers.forEach((td) => {
+      expect(td).toHaveAttribute('colspan', '5');
+    });
+
+    unmount();
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json({
+          ...PARTIAL_SYNC_SUMMARY,
+          tables: [],
+        } satisfies PipelineSyncSummaryResponse),
+      ),
+    );
+
+    renderPanel();
+
+    expect(
+      await screen.findByText(
+        'No table partitions were recorded in the recent runs for this pipeline.',
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('table', { name: 'Table freshness for clinical-warehouse-sync' }),
+    ).not.toBeInTheDocument();
+  });
 });
