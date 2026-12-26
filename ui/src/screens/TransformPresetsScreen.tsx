@@ -22,7 +22,7 @@ import {
   useRef,
   useState,
   type ChangeEvent,
-  type FormEvent,
+  type SubmitEvent,
 } from 'react';
 import { errorMessage } from '../api/client';
 import {
@@ -510,7 +510,7 @@ export function TransformPresetsScreen({
     setDraftParams(sanitizeTransformParamsForAction(nextAction, draftParams));
   };
 
-  const handleSubmitEditor = async (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     setEditorError(null);
     const trimmedName = draftName.trim();
@@ -611,7 +611,7 @@ export function TransformPresetsScreen({
     event.target.value = '';
   };
 
-  const handleRunImport = async (event: FormEvent<HTMLFormElement>) => {
+  const handleRunImport = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     setImportError(null);
     setImportResult(null);
