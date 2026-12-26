@@ -9,6 +9,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
+import { getFocusableElements, isElementFocusable, trapTabFocus } from '../lib/focusTrap';
 import { ScrollableRegion } from './ScrollableRegion';
 
 export interface ModalFocusContextValue {
@@ -23,39 +24,10 @@ export function useModalFocusContext(): ModalFocusContextValue | null {
   return useContext(ModalFocusContext);
 }
 
-const FOCUSABLE_SELECTOR =
-  'a[href], area[href], button:not([disabled]), input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), iframe, [contenteditable]:not([contenteditable="false"]), [tabindex]:not([tabindex="-1"])';
-
 const openDialogStack: symbol[] = [];
 
 function isTopmostDialog(id: symbol): boolean {
   return openDialogStack.length > 0 && openDialogStack[openDialogStack.length - 1] === id;
-}
-
-function isElementFocusable(el: HTMLElement, boundary: HTMLElement): boolean {
-  if (el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true') {
-    return false;
-  }
-  if (el.hidden || el.closest('[hidden], [inert]')) {
-    return false;
-  }
-
-  let current: HTMLElement | null = el;
-  while (current && current !== boundary) {
-    const style = window.getComputedStyle(current);
-    if (style.display === 'none' || style.visibility === 'hidden') {
-      return false;
-    }
-    current = current.parentElement;
-  }
-
-  return true;
-}
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter((el) =>
-    isElementFocusable(el, container),
-  );
 }
 
 export interface ModalDialogProps {
@@ -222,55 +194,7 @@ export function ModalDialog({
       if (event.key === 'Tab') {
         const currentDialog = dialogRef.current;
         if (!currentDialog) return;
-
-        const focusable = getFocusableElements(currentDialog);
-        if (focusable.length === 0) {
-          event.preventDefault();
-          currentDialog.focus();
-          return;
-        }
-
-        const first = focusable[0]!;
-        const last = focusable[focusable.length - 1]!;
-        const active = document.activeElement;
-        const activeIndex = active instanceof HTMLElement ? focusable.indexOf(active) : -1;
-
-        if (
-          activeIndex === -1 &&
-          active instanceof HTMLElement &&
-          active !== currentDialog &&
-          currentDialog.contains(active)
-        ) {
-          event.preventDefault();
-          if (event.shiftKey) {
-            let prevTarget: HTMLElement | undefined;
-            for (let i = focusable.length - 1; i >= 0; i -= 1) {
-              if (
-                active.compareDocumentPosition(focusable[i]!) & Node.DOCUMENT_POSITION_PRECEDING
-              ) {
-                prevTarget = focusable[i];
-                break;
-              }
-            }
-            (prevTarget ?? last).focus();
-          } else {
-            const nextTarget = focusable.find((el) =>
-              Boolean(active.compareDocumentPosition(el) & Node.DOCUMENT_POSITION_FOLLOWING),
-            );
-            (nextTarget ?? first).focus();
-          }
-          return;
-        }
-
-        if (event.shiftKey) {
-          if (activeIndex <= 0) {
-            event.preventDefault();
-            last.focus();
-          }
-        } else if (activeIndex === -1 || activeIndex === focusable.length - 1) {
-          event.preventDefault();
-          first.focus();
-        }
+        trapTabFocus(event, currentDialog);
       }
     };
 
