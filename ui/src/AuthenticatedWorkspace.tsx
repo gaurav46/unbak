@@ -12,6 +12,8 @@ import { lazyWithRetry, type ResettableLazyHandle } from './lib/lazyWithRetry';
 import {
   parsePublicAuthRoute,
   parseRoute,
+  patchRouteParams,
+  resolveHistoryMode,
   resolveInitialRoute,
   routesEqual,
   serializeRoute,
@@ -21,6 +23,9 @@ import {
   type ClassificationTab,
   type KeysTab,
   type PublicAuthRoute,
+  type RouteHistoryMode,
+  type RouteParamsPatch,
+  type RouteTransitionKind,
 } from './lib/router';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import type { WorkspaceDirtyGuard } from './lib/dirtyGuard';
@@ -320,11 +325,43 @@ function AuthenticatedWorkspaceContent({
         return true;
       }
       return requestNavigation(() => {
-        commitRoute(nextRoute, options);
+        const mode = resolveHistoryMode(
+          routeRef.current,
+          nextRoute,
+          'screen',
+          options?.replace ? 'replace' : undefined,
+        );
+        commitRoute(nextRoute, { replace: mode === 'replace' });
         options?.onComplete?.();
       });
     },
     [commitRoute, requestNavigation],
+  );
+
+  const updateScreenParams = useCallback(
+    (
+      screen: ScreenId,
+      patch: RouteParamsPatch,
+      options?: {
+        transition?: RouteTransitionKind;
+        history?: RouteHistoryMode;
+        onlyIfActive?: boolean;
+      },
+    ) => {
+      const current = routeRef.current;
+      if (options?.onlyIfActive && current.screen !== screen) return;
+      const baseRoute: AppRoute = current.screen === screen ? current : { screen, params: {} };
+      const nextRoute = patchRouteParams(baseRoute, patch);
+      if (routesEqual(nextRoute, current)) return;
+      const mode = resolveHistoryMode(
+        current,
+        nextRoute,
+        options?.transition ?? 'filter',
+        options?.history,
+      );
+      commitRoute(nextRoute, { replace: mode === 'replace' });
+    },
+    [commitRoute],
   );
 
   // Sync browser Back/Forward (popstate) into React state, guarding unsaved drafts.
@@ -418,31 +455,22 @@ function AuthenticatedWorkspaceContent({
           !hadFullSelection ||
           Boolean(options?.replace) ||
           next.snapshotId === current.params.snapshotId;
-        commitRoute(
+        const shouldReplace = options?.replace ?? !hadFullSelection;
+        updateScreenParams(
+          current.screen,
           {
-            screen: current.screen,
-            params: {
-              ...(current.screen === 'classifications' && current.params.tab
-                ? { tab: current.params.tab }
-                : {}),
-              ...(next.connectionId ? { connectionId: next.connectionId } : {}),
-              ...(next.snapshotId ? { snapshotId: next.snapshotId } : {}),
-              ...(current.screen === 'catalog' && current.params.view
-                ? { view: current.params.view }
-                : {}),
-              ...(preserveDeepLinkFilters && current.params.table
-                ? { table: current.params.table }
-                : {}),
-              ...(preserveDeepLinkFilters && current.params.column
-                ? { column: current.params.column }
-                : {}),
-            },
+            connectionId: next.connectionId,
+            snapshotId: next.snapshotId,
+            ...(!preserveDeepLinkFilters ? { table: null, column: null } : {}),
           },
-          { replace: options?.replace ?? !hadFullSelection },
+          {
+            transition: 'filter',
+            history: shouldReplace ? 'replace' : 'push',
+          },
         );
       }
     },
-    [commitRoute],
+    [updateScreenParams],
   );
 
   const handleInspectClassification = useCallback(
@@ -466,20 +494,12 @@ function AuthenticatedWorkspaceContent({
   );
 
   const handleClearClassificationDeepLink = useCallback(() => {
-    const current = routeRef.current;
-    if (current.screen !== 'classifications') return;
-    if (!current.params.table && !current.params.column) return;
-    commitRoute(
-      {
-        screen: 'classifications',
-        params: {
-          ...(current.params.connectionId ? { connectionId: current.params.connectionId } : {}),
-          ...(current.params.snapshotId ? { snapshotId: current.params.snapshotId } : {}),
-        },
-      },
-      { replace: true },
+    updateScreenParams(
+      'classifications',
+      { table: null, column: null },
+      { transition: 'clear', onlyIfActive: true },
     );
-  }, [commitRoute]);
+  }, [updateScreenParams]);
 
   const handleOpenPolicy = useCallback(
     (policyId: string) => {
@@ -501,25 +521,44 @@ function AuthenticatedWorkspaceContent({
     [navigate],
   );
 
+  const handleSelectConnection = useCallback(
+    (connectionId: string | null) => {
+      updateScreenParams(
+        'connections',
+        { connectionId, ...(connectionId ? { sinkId: null } : {}) },
+        { transition: connectionId ? 'filter' : 'clear', onlyIfActive: true },
+      );
+    },
+    [updateScreenParams],
+  );
+
+  const handleSelectSink = useCallback(
+    (sinkId: string | null) => {
+      updateScreenParams(
+        'connections',
+        { sinkId, ...(sinkId ? { connectionId: null } : {}) },
+        { transition: sinkId ? 'filter' : 'clear', onlyIfActive: true },
+      );
+    },
+    [updateScreenParams],
+  );
+
   const handleSelectCatalogView = useCallback(
     (view: CatalogView) => {
       const current = routeRef.current;
       const connectionId = current.params.connectionId ?? snapshotSelection.connectionId;
       const snapshotId = current.params.snapshotId ?? snapshotSelection.snapshotId;
-      commitRoute(
+      updateScreenParams(
+        'catalog',
         {
-          screen: 'catalog',
-          params: {
-            ...(connectionId ? { connectionId } : {}),
-            ...(snapshotId ? { snapshotId } : {}),
-            ...(current.params.table ? { table: current.params.table } : {}),
-            ...(view === 'changes' ? { view: 'changes' } : {}),
-          },
+          connectionId,
+          snapshotId,
+          view: view === 'changes' ? 'changes' : null,
         },
-        { replace: current.screen === 'catalog' },
+        { transition: 'tab' },
       );
     },
-    [commitRoute, snapshotSelection.connectionId, snapshotSelection.snapshotId],
+    [updateScreenParams, snapshotSelection.connectionId, snapshotSelection.snapshotId],
   );
 
   const handleSelectCatalogTable = useCallback(
@@ -527,20 +566,13 @@ function AuthenticatedWorkspaceContent({
       const current = routeRef.current;
       const connectionId = current.params.connectionId ?? snapshotSelection.connectionId;
       const snapshotId = current.params.snapshotId ?? snapshotSelection.snapshotId;
-      commitRoute(
-        {
-          screen: 'catalog',
-          params: {
-            ...(connectionId ? { connectionId } : {}),
-            ...(snapshotId ? { snapshotId } : {}),
-            ...(table ? { table } : {}),
-            ...(current.params.view ? { view: current.params.view } : {}),
-          },
-        },
-        { replace: true },
+      updateScreenParams(
+        'catalog',
+        { connectionId, snapshotId, table },
+        { transition: table ? 'filter' : 'clear' },
       );
     },
-    [commitRoute, snapshotSelection.connectionId, snapshotSelection.snapshotId],
+    [updateScreenParams, snapshotSelection.connectionId, snapshotSelection.snapshotId],
   );
 
   const handleOpenPolicyFromDrift = useCallback(
@@ -558,96 +590,136 @@ function AuthenticatedWorkspaceContent({
 
   const handleSelectPolicy = useCallback(
     (policyId: string) => {
-      commitRoute({ screen: 'policies', params: { policyId } });
+      updateScreenParams(
+        'policies',
+        { policyId, table: null, panel: null },
+        { transition: 'detail' },
+      );
     },
-    [commitRoute],
+    [updateScreenParams],
   );
 
   const handleSelectPolicyTable = useCallback(
     (policyId: string, tableKey: string | null) => {
-      commitRoute(
-        {
-          screen: 'policies',
-          params: { policyId, ...(tableKey ? { table: tableKey } : {}) },
-        },
-        { replace: true },
+      updateScreenParams(
+        'policies',
+        { policyId, table: tableKey },
+        { transition: tableKey ? 'filter' : 'clear' },
       );
     },
-    [commitRoute],
+    [updateScreenParams],
   );
+
+  const handleConsumePolicyPanel = useCallback(() => {
+    updateScreenParams('policies', { panel: null }, { transition: 'clear', onlyIfActive: true });
+  }, [updateScreenParams]);
 
   const handleSelectPreset = useCallback(
     (presetId: string | null) => {
-      commitRoute(
-        {
-          screen: 'presets',
-          params: presetId ? { presetId } : {},
-        },
-        { replace: true },
+      updateScreenParams('presets', { presetId }, { transition: presetId ? 'filter' : 'clear' });
+    },
+    [updateScreenParams],
+  );
+
+  const handleSelectApprovalTarget = useCallback(
+    (target: { policyId: string; versionId: string } | null) => {
+      updateScreenParams(
+        'approvals',
+        target
+          ? { policyId: target.policyId, versionId: target.versionId }
+          : { policyId: null, versionId: null },
+        { transition: target ? 'filter' : 'clear', onlyIfActive: true },
       );
     },
-    [commitRoute],
+    [updateScreenParams],
   );
 
   const handleSelectRun = useCallback(
     (runId: string | null) => {
-      const current = routeRef.current;
-      commitRoute({
-        screen: 'pipelines',
-        params: {
-          ...(runId ? { runId } : {}),
-          ...(current.params.pipelineId ? { pipelineId: current.params.pipelineId } : {}),
-        },
-      });
+      updateScreenParams('pipelines', { runId }, { transition: runId ? 'detail' : 'clear' });
     },
-    [commitRoute],
+    [updateScreenParams],
   );
 
   const handleSelectPipeline = useCallback(
     (pipelineId: string | null) => {
-      const current = routeRef.current;
-      commitRoute(
-        {
-          screen: 'pipelines',
-          params: {
-            ...(current.params.runId ? { runId: current.params.runId } : {}),
-            ...(pipelineId ? { pipelineId } : {}),
-          },
-        },
-        { replace: true },
+      updateScreenParams(
+        'pipelines',
+        { pipelineId },
+        { transition: pipelineId ? 'filter' : 'clear' },
       );
     },
-    [commitRoute],
+    [updateScreenParams],
   );
+
+  const handleClearPipelinePolicy = useCallback(() => {
+    updateScreenParams(
+      'pipelines',
+      { policyId: null },
+      { transition: 'clear', onlyIfActive: true },
+    );
+  }, [updateScreenParams]);
 
   const handleSelectAccessTab = useCallback(
     (tab: AccessTab) => {
-      commitRoute({ screen: 'users', params: { tab } }, { replace: true });
+      updateScreenParams('users', { tab, userId: null, roleId: null }, { transition: 'tab' });
     },
-    [commitRoute],
+    [updateScreenParams],
+  );
+
+  const handleSelectUser = useCallback(
+    (userId: string | null) => {
+      updateScreenParams(
+        'users',
+        {
+          ...(routeRef.current.params.tab === 'roles' ? { tab: 'users' } : {}),
+          userId,
+          roleId: null,
+        },
+        { transition: userId ? 'filter' : 'clear', onlyIfActive: true },
+      );
+    },
+    [updateScreenParams],
   );
 
   const handleSelectRole = useCallback(
     (roleId: string | null) => {
-      commitRoute(
-        {
-          screen: 'users',
-          params: { tab: 'roles', ...(roleId ? { roleId } : {}) },
-        },
-        { replace: true },
+      updateScreenParams(
+        'users',
+        { tab: 'roles', roleId, userId: null },
+        { transition: roleId ? 'filter' : 'clear' },
       );
     },
-    [commitRoute],
+    [updateScreenParams],
   );
 
   const handleSelectKeysTab = useCallback(
     (tab: KeysTab) => {
-      commitRoute({
-        screen: 'keys',
-        params: tab === 'pqc' ? { tab } : {},
-      });
+      updateScreenParams(
+        'keys',
+        tab === 'pqc' ? { tab: 'pqc', secretId: null, purpose: null, unused: null } : { tab: null },
+        { transition: 'tab' },
+      );
     },
-    [commitRoute],
+    [updateScreenParams],
+  );
+
+  const handleSelectSecret = useCallback(
+    (secretId: string | null) => {
+      updateScreenParams(
+        'keys',
+        { secretId },
+        { transition: secretId ? 'filter' : 'clear', onlyIfActive: true },
+      );
+    },
+    [updateScreenParams],
+  );
+
+  const handleUpdateKeysFilterParams = useCallback(
+    (patch: RouteParamsPatch) => {
+      updateScreenParams('keys', patch, { transition: 'filter', onlyIfActive: true });
+    },
+    [updateScreenParams],
   );
 
   const handleSelectClassificationTab = useCallback(
@@ -655,19 +727,19 @@ function AuthenticatedWorkspaceContent({
       const current = routeRef.current;
       const connectionId = current.params.connectionId ?? savedSnapshot.connectionId;
       const snapshotId = current.params.snapshotId ?? savedSnapshot.snapshotId;
-      commitRoute(
+      updateScreenParams(
+        'classifications',
         {
-          screen: 'classifications',
-          params: {
-            ...(tab === 'rules' ? { tab } : {}),
-            ...(connectionId ? { connectionId } : {}),
-            ...(snapshotId ? { snapshotId } : {}),
-          },
+          tab: tab === 'rules' ? 'rules' : null,
+          connectionId,
+          snapshotId,
+          table: null,
+          column: null,
         },
-        { replace: true },
+        { transition: 'tab' },
       );
     },
-    [commitRoute, savedSnapshot.connectionId, savedSnapshot.snapshotId],
+    [updateScreenParams, savedSnapshot.connectionId, savedSnapshot.snapshotId],
   );
 
   return (
@@ -693,6 +765,8 @@ function AuthenticatedWorkspaceContent({
             <ConnectionsSnapshotsScreen
               selectedConnectionId={route.params.connectionId ?? null}
               selectedSinkId={route.params.sinkId ?? null}
+              onSelectConnection={handleSelectConnection}
+              onSelectSink={handleSelectSink}
               onInspectSnapshot={handleInspectSnapshot}
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
@@ -738,19 +812,7 @@ function AuthenticatedWorkspaceContent({
               initialPanel={route.params.panel ?? null}
               onSelectPolicy={handleSelectPolicy}
               onSelectTable={handleSelectPolicyTable}
-              onConsumePanel={() => {
-                if (!route.params.panel) return;
-                commitRoute(
-                  {
-                    screen: 'policies',
-                    params: {
-                      ...(route.params.policyId ? { policyId: route.params.policyId } : {}),
-                      ...(route.params.table ? { table: route.params.table } : {}),
-                    },
-                  },
-                  { replace: true },
-                );
-              }}
+              onConsumePanel={handleConsumePolicyPanel}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
               onOpenKeys={(secretId) =>
@@ -776,6 +838,7 @@ function AuthenticatedWorkspaceContent({
             <ApprovalsScreen
               selectedPolicyId={route.params.policyId ?? null}
               selectedVersionId={route.params.versionId ?? null}
+              onSelectTarget={handleSelectApprovalTarget}
               onOpenPolicy={handleOpenPolicy}
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
@@ -788,6 +851,7 @@ function AuthenticatedWorkspaceContent({
               selectedPolicyId={route.params.policyId ?? null}
               onSelectRun={handleSelectRun}
               onSelectPipeline={handleSelectPipeline}
+              onClearPolicy={handleClearPipelinePolicy}
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
             />
@@ -801,11 +865,10 @@ function AuthenticatedWorkspaceContent({
               }
               onSelectTab={handleSelectKeysTab}
               selectedSecretId={route.params.secretId ?? null}
+              onSelectSecret={handleSelectSecret}
               selectedPurpose={route.params.purpose ?? null}
               selectedUnused={route.params.unused === 'true'}
-              onUpdateFilterParams={(nextParams) => {
-                commitRoute({ screen: 'keys', params: nextParams }, { replace: true });
-              }}
+              onUpdateFilterParams={handleUpdateKeysFilterParams}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
               onNavigate={navigate}
@@ -821,6 +884,7 @@ function AuthenticatedWorkspaceContent({
               selectedUserId={route.params.userId ?? null}
               selectedRoleId={route.params.roleId ?? null}
               onSelectTab={handleSelectAccessTab}
+              onSelectUser={handleSelectUser}
               onSelectRole={handleSelectRole}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}

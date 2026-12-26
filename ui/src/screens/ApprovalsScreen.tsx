@@ -106,6 +106,7 @@ function tableModeBadgeClass(mode: TableMode): string {
 export interface ApprovalsScreenProps {
   selectedPolicyId?: string | null;
   selectedVersionId?: string | null;
+  onSelectTarget?: (target: { policyId: string; versionId: string } | null) => void;
   onOpenPolicy?: (policyId: string) => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
@@ -114,6 +115,7 @@ export interface ApprovalsScreenProps {
 export function ApprovalsScreen({
   selectedPolicyId = null,
   selectedVersionId = null,
+  onSelectTarget,
   onOpenPolicy,
   onSelectScreen,
   onNavigate,
@@ -422,6 +424,36 @@ export function ApprovalsScreen({
           />
         )}
 
+        {(selectedPolicyId || selectedVersionId) && onSelectTarget && (
+          <div
+            data-testid="approvals-focus-banner"
+            className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs text-indigo-950"
+          >
+            <span>
+              {matchedEntry ? (
+                <>
+                  Focused on{' '}
+                  <strong>
+                    {matchedEntry.policy.name} v{matchedEntry.current.version.version}
+                  </strong>
+                </>
+              ) : (
+                'Focused on deep-linked approval target.'
+              )}
+            </span>
+            <OutlinedButton
+              tone="primary"
+              size="sm"
+              onClick={() => {
+                onSelectTarget(null);
+                focusHandoff.requestFocus(['approvals-notice']);
+              }}
+            >
+              Clear focus
+            </OutlinedButton>
+          </div>
+        )}
+
         <LiveStatusRegion
           message={statusMessage}
           tone="success"
@@ -471,6 +503,7 @@ export function ApprovalsScreen({
               entry={entry}
               currentUserId={user.id}
               highlighted={matchedEntry?.current.version.id === entry.current.version.id}
+              onSelectTarget={onSelectTarget}
               exportAuthorized={lazyExportQueue.authorized.has(entry.current.version.id)}
               onRequestExportSlot={handleRequestExportSlot}
               onReleaseExportSlot={handleReleaseExportSlot}
@@ -525,6 +558,7 @@ interface ApprovalCardProps {
   entry: ApprovalQueueEntry;
   currentUserId: string;
   highlighted?: boolean;
+  onSelectTarget?: (target: { policyId: string; versionId: string } | null) => void;
   exportAuthorized: boolean;
   onRequestExportSlot: (cardId: string, priority: boolean) => void;
   onReleaseExportSlot: (cardId: string) => void;
@@ -549,6 +583,7 @@ const ApprovalCard = memo(function ApprovalCard({
   entry,
   currentUserId,
   highlighted = false,
+  onSelectTarget,
   exportAuthorized,
   onRequestExportSlot,
   onReleaseExportSlot,
@@ -837,6 +872,24 @@ const ApprovalCard = memo(function ApprovalCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+          {onSelectTarget && (
+            <OutlinedButton
+              tone={highlighted ? 'primary' : 'neutral'}
+              aria-pressed={highlighted}
+              aria-label={
+                highlighted
+                  ? `Clear focus on ${policy.name} v${version.version}`
+                  : `Focus ${policy.name} v${version.version}`
+              }
+              onClick={() =>
+                onSelectTarget(highlighted ? null : { policyId: policy.id, versionId: version.id })
+              }
+              size="sm"
+              className={highlighted ? 'bg-indigo-50 text-indigo-800' : undefined}
+            >
+              {highlighted ? 'Focused' : 'Focus'}
+            </OutlinedButton>
+          )}
           <OutlinedButton
             tone={linkCopied ? 'primary' : 'neutral'}
             onClick={() => onCopyLink(shareUrl, `${policy.name} v${version.version}`)}

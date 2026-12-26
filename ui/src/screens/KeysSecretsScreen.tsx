@@ -141,10 +141,10 @@ function UsageChip({ usage, onNavigate, onBeforeNavigate }: UsageChipProps) {
   );
 }
 
-interface KeysFilterParams {
-  secretId?: string;
-  purpose?: string;
-  unused?: KeysUnusedParam;
+interface KeysFilterParamsPatch {
+  secretId?: string | null;
+  purpose?: string | null;
+  unused?: KeysUnusedParam | null;
 }
 
 type ActiveSecretModal =
@@ -156,9 +156,10 @@ export interface KeysSecretsScreenProps {
   selectedTab?: KeysTab | null;
   onSelectTab?: (tab: KeysTab) => void;
   selectedSecretId?: string | null;
+  onSelectSecret?: (secretId: string | null) => void;
   selectedPurpose?: string | null;
   selectedUnused?: boolean;
-  onUpdateFilterParams?: (params: KeysFilterParams) => void;
+  onUpdateFilterParams?: (params: KeysFilterParamsPatch) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
   onNavigate?: (route: AppRoute) => boolean | void;
@@ -191,6 +192,7 @@ export function KeysSecretsScreen({
   selectedTab: routeTab = null,
   onSelectTab,
   selectedSecretId = null,
+  onSelectSecret,
   selectedPurpose = null,
   selectedUnused = false,
   onUpdateFilterParams,
@@ -253,29 +255,25 @@ export function KeysSecretsScreen({
     (nextPurpose: string) => {
       if (onUpdateFilterParams) {
         onUpdateFilterParams({
-          ...(selectedSecretId ? { secretId: selectedSecretId } : {}),
-          ...(nextPurpose !== 'all' ? { purpose: nextPurpose } : {}),
-          ...(unusedOnly ? { unused: 'true' } : {}),
+          purpose: nextPurpose !== 'all' ? nextPurpose : null,
         });
       } else {
         setLocalPurposeFilter(nextPurpose);
       }
     },
-    [onUpdateFilterParams, selectedSecretId, unusedOnly],
+    [onUpdateFilterParams],
   );
 
   const toggleUnusedOnly = useCallback(() => {
     const nextUnused = !unusedOnly;
     if (onUpdateFilterParams) {
       onUpdateFilterParams({
-        ...(selectedSecretId ? { secretId: selectedSecretId } : {}),
-        ...(purposeFilter !== 'all' ? { purpose: purposeFilter } : {}),
-        ...(nextUnused ? { unused: 'true' } : {}),
+        unused: nextUnused ? 'true' : null,
       });
     } else {
       setLocalUnusedOnly(nextUnused);
     }
-  }, [onUpdateFilterParams, purposeFilter, selectedSecretId, unusedOnly]);
+  }, [onUpdateFilterParams, unusedOnly]);
 
   const normalizedSearch = searchQuery.trim().toLowerCase();
   const hasActiveFilters = normalizedSearch.length > 0 || purposeFilter !== 'all' || unusedOnly;
@@ -291,13 +289,19 @@ export function KeysSecretsScreen({
     setSearchQuery('');
     if (onUpdateFilterParams) {
       onUpdateFilterParams({
-        ...(selectedSecretId ? { secretId: selectedSecretId } : {}),
+        purpose: null,
+        unused: null,
       });
     } else {
       setLocalPurposeFilter('all');
       setLocalUnusedOnly(false);
     }
-  }, [armFilterClearFocus, onUpdateFilterParams, selectedSecretId]);
+  }, [armFilterClearFocus, onUpdateFilterParams]);
+
+  const handleClearSelectedSecret = useCallback(() => {
+    onSelectSecret?.(null);
+    searchInputRef.current?.focus();
+  }, [onSelectSecret]);
 
   const keysData = keysQuery.data;
   const secrets = useMemo(
@@ -387,6 +391,9 @@ export function KeysSecretsScreen({
       onSuccess: () => {
         deleteRestoreTriggerFocusRef.current = false;
         setCreatedSecretBanner(null);
+        if (targetSecret.id === selectedSecretId) {
+          onSelectSecret?.(null);
+        }
         setStatusMessage(`Deleted "${targetSecret.name}".`);
         setActiveModal(null);
         keysHeadingRef.current?.focus();
@@ -713,9 +720,18 @@ export function KeysSecretsScreen({
                     <button
                       type="button"
                       onClick={handleClearFilters}
-                      className="text-xs font-semibold text-indigo-700 hover:text-indigo-900 hover:underline focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-indigo-700 whitespace-nowrap"
+                      className="text-xs font-semibold text-indigo-700 hover:text-indigo-900 hover:underline focus-ring-visible rounded-sm whitespace-nowrap cursor-pointer"
                     >
                       Clear filters
+                    </button>
+                  )}
+                  {selectedSecretId && onSelectSecret && (
+                    <button
+                      type="button"
+                      onClick={handleClearSelectedSecret}
+                      className="text-xs font-semibold text-indigo-700 hover:text-indigo-900 hover:underline focus-ring-visible rounded-sm whitespace-nowrap cursor-pointer"
+                    >
+                      Clear selection
                     </button>
                   )}
                 </div>
@@ -731,14 +747,26 @@ export function KeysSecretsScreen({
                       active filters.
                     </span>
                   </div>
-                  <OutlinedButton
-                    tone="primary"
-                    onClick={handleClearFilters}
-                    size="sm"
-                    className="whitespace-nowrap"
-                  >
-                    Show secret
-                  </OutlinedButton>
+                  <div className="flex items-center gap-2">
+                    <OutlinedButton
+                      tone="primary"
+                      onClick={handleClearFilters}
+                      size="sm"
+                      className="whitespace-nowrap"
+                    >
+                      Show secret
+                    </OutlinedButton>
+                    {onSelectSecret && (
+                      <OutlinedButton
+                        tone="neutral"
+                        onClick={handleClearSelectedSecret}
+                        size="sm"
+                        className="whitespace-nowrap"
+                      >
+                        Clear selection
+                      </OutlinedButton>
+                    )}
+                  </div>
                 </div>
               )}
 
@@ -812,7 +840,18 @@ export function KeysSecretsScreen({
                             }
                           >
                             <td className="px-3 py-3 font-mono font-semibold text-slate-900">
-                              {secret.name}
+                              {onSelectSecret ? (
+                                <button
+                                  type="button"
+                                  aria-pressed={isSelected}
+                                  onClick={() => onSelectSecret(isSelected ? null : secret.id)}
+                                  className="text-left hover:text-indigo-700 focus-ring-visible rounded-sm transition-colors cursor-pointer"
+                                >
+                                  {secret.name}
+                                </button>
+                              ) : (
+                                secret.name
+                              )}
                             </td>
                             <td className="px-3 py-3 whitespace-nowrap">
                               <div className="inline-flex items-center gap-1.5">

@@ -1468,14 +1468,32 @@ export function ClassificationQueueScreen({
         ariaLabel="Classification sections"
         renderPanel={(tabId) =>
           tabId === 'rules' ? (
-            <CustomRulePacksPanel
-              canManageRules={canManageRules}
-              activeConnection={activeConnection}
-              isScanPending={isScanPending}
-              rescanDisabled={rescanDisabled}
-              rescanDisabledReason={rescanDisabledReason}
-              onRescan={triggerRescan}
-            />
+            <div className="space-y-4">
+              {(selectedTable || selectedColumn) && onClearDeepLinkFilter && (
+                <div
+                  data-testid="classification-deeplink-banner"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs text-indigo-950"
+                >
+                  <span>
+                    Filtered by deep link:{' '}
+                    <strong className="font-mono">
+                      {[selectedTable, selectedColumn].filter(Boolean).join('.')}
+                    </strong>
+                  </span>
+                  <OutlinedButton tone="primary" size="sm" onClick={onClearDeepLinkFilter}>
+                    Clear deep link
+                  </OutlinedButton>
+                </div>
+              )}
+              <CustomRulePacksPanel
+                canManageRules={canManageRules}
+                activeConnection={activeConnection}
+                isScanPending={isScanPending}
+                rescanDisabled={rescanDisabled}
+                rescanDisabledReason={rescanDisabledReason}
+                onRescan={triggerRescan}
+              />
+            </div>
           ) : (
             <div className="space-y-5">
               <div>

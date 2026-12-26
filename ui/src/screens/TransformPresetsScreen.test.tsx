@@ -1545,4 +1545,373 @@ describe('TransformPresetsScreen', () => {
     expect(window.location.pathname).toBe('/policies');
     expect(window.location.search).toContain('policyId=pol-0');
   });
+
+  it('resets Import JSON modal state on close and reopen across all close paths while blocking close during pending import', async () => {
+    const user = userEvent.setup();
+    let resolvePendingImport!: () => void;
+    let importAttempts = 0;
+
+    server.use(
+      http.post(`${API_BASE}/transform-presets/import`, async () => {
+        importAttempts += 1;
+        if (importAttempts === 2) {
+          await new Promise<void>((resolve) => {
+            resolvePendingImport = resolve;
+          });
+        }
+        return HttpResponse.json({
+          created_count: 1,
+          renamed_count: 0,
+          skipped_count: 0,
+          error_count: 0,
+          results: [
+            {
+              index: 0,
+              original_name: 'Clean Reopen Preset',
+              final_name: 'Clean Reopen Preset',
+              status: 'created',
+              error: null,
+            },
+          ],
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'presets');
+    await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+    const samplePayload = JSON.stringify({
+      schema_version: 1,
+      presets: [{ name: 'Clean Reopen Preset', action: 'redact', description: '' }],
+    });
+
+    // 1. Submit an import, verify result stays visible, then close via footer Close button
+    await user.click(screen.getByRole('button', { name: /import json/i }));
+    let dialog = await screen.findByRole('dialog');
+    fireEvent.change(within(dialog).getByLabelText(/preset bundle json/i), {
+      target: { value: samplePayload },
+    });
+    await user.selectOptions(within(dialog).getByLabelText(/on name collision/i), 'rename');
+    await user.click(within(dialog).getByRole('button', { name: /import presets/i }));
+
+    expect(
+      await within(dialog).findByText(/1 created · 0 renamed · 0 skipped · 0 failed/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: /^close$/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // Reopen -> textarea, conflict mode, and previous result are reset
+    await user.click(screen.getByRole('button', { name: /import json/i }));
+    dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByLabelText(/preset bundle json/i)).toHaveValue('');
+    expect(within(dialog).getByLabelText(/on name collision/i)).toHaveValue('skip');
+    expect(within(dialog).queryByText(/import summary:/i)).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /import presets/i })).toBeDisabled();
+
+    // 2. Populate state and close via header close button
+    fireEvent.change(within(dialog).getByLabelText(/preset bundle json/i), {
+      target: { value: samplePayload },
+    });
+    await user.selectOptions(within(dialog).getByLabelText(/on name collision/i), 'rename');
+    await user.click(within(dialog).getByRole('button', { name: /close import dialog/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: /import json/i }));
+    dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByLabelText(/preset bundle json/i)).toHaveValue('');
+    expect(within(dialog).getByLabelText(/on name collision/i)).toHaveValue('skip');
+
+    // 3. Populate state and close via Escape (ModalDialog onClose)
+    fireEvent.change(within(dialog).getByLabelText(/preset bundle json/i), {
+      target: { value: samplePayload },
+    });
+    await user.selectOptions(within(dialog).getByLabelText(/on name collision/i), 'rename');
+    await user.keyboard('{Escape}');
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    await user.click(screen.getByRole('button', { name: /import json/i }));
+    dialog = await screen.findByRole('dialog');
+    expect(within(dialog).getByLabelText(/preset bundle json/i)).toHaveValue('');
+    expect(within(dialog).getByLabelText(/on name collision/i)).toHaveValue('skip');
+
+    // 4. While import is pending, Escape cannot dismiss or clear the dialog
+    fireEvent.change(within(dialog).getByLabelText(/preset bundle json/i), {
+      target: { value: samplePayload },
+    });
+    await user.selectOptions(within(dialog).getByLabelText(/on name collision/i), 'rename');
+    await user.click(within(dialog).getByRole('button', { name: /import presets/i }));
+    await waitFor(() => {
+      expect(within(dialog).getByRole('button', { name: /importing…/i })).toHaveAttribute(
+        'aria-busy',
+        'true',
+      );
+    });
+
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(within(dialog).getByLabelText(/preset bundle json/i)).toHaveValue(samplePayload);
+    expect(within(dialog).getByLabelText(/on name collision/i)).toHaveValue('rename');
+
+    resolvePendingImport();
+    expect(
+      await within(dialog).findByText(/1 created · 0 renamed · 0 skipped · 0 failed/i),
+    ).toBeInTheDocument();
+  });
+
+  it('surfaces FileReader error and abort failures in the Import JSON modal alert', async () => {
+    const user = userEvent.setup();
+    let mode: 'error' | 'abort' = 'error';
+    const readAsTextSpy = vi.spyOn(FileReader.prototype, 'readAsText').mockImplementation(function (
+      this: FileReader,
+    ) {
+      this.dispatchEvent(new Event(mode));
+    });
+
+    try {
+      renderAppAs('alex.steward', 'presets');
+      await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+      await user.click(screen.getByRole('button', { name: /import json/i }));
+      const dialog = await screen.findByRole('dialog');
+      const fileInput = dialog.querySelector('input[type="file"]');
+      expect(fileInput).not.toBeNull();
+
+      // Run a successful import first so we can verify failed file reads clear importResult
+      fireEvent.change(within(dialog).getByLabelText(/preset bundle json/i), {
+        target: {
+          value: JSON.stringify({
+            schema_version: 1,
+            presets: [{ name: 'Pre-Error Preset', action: 'redact', description: '' }],
+          }),
+        },
+      });
+      await user.click(within(dialog).getByRole('button', { name: /import presets/i }));
+      expect(await within(dialog).findByText(/import summary:/i)).toBeInTheDocument();
+
+      // Trigger FileReader error
+      mode = 'error';
+      const unreadableFile = new File(['{}'], 'broken.json', { type: 'application/json' });
+      fireEvent.change(fileInput!, { target: { files: [unreadableFile] } });
+
+      const errorAlert = await within(dialog).findByRole('alert');
+      expect(errorAlert).toHaveTextContent(/could not read the selected file/i);
+      expect(within(dialog).queryByText(/import summary:/i)).not.toBeInTheDocument();
+
+      // Trigger FileReader abort
+      mode = 'abort';
+      const abortedFile = new File(['{}'], 'aborted.json', { type: 'application/json' });
+      fireEvent.change(fileInput!, { target: { files: [abortedFile] } });
+
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+        /reading the selected file was cancelled/i,
+      );
+    } finally {
+      readAsTextSpy.mockRestore();
+    }
+  });
+
+  it('scopes propagation override checkbox count and include_overrides flag to selected policies', async () => {
+    const user = userEvent.setup();
+    const preset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000988',
+      name: 'Scoped Override Preset',
+      description: 'Preset with overrides across a subset of policies',
+      action: 'tokenize',
+      key_name: 'patient-token-key',
+      transform_params: { format_preserving: false },
+      built_in: false,
+      created_by: 'alex.steward',
+      updated_by: 'alex.steward',
+      created_at: '2026-01-01T00:00:00Z',
+      updated_at: '2026-01-01T00:00:00Z',
+    };
+
+    const occurrences: TransformPresetOccurrence[] = [
+      // Policy A: 1 baseline, 2 overrides
+      {
+        policy_id: 'pol-a',
+        policy_name: 'Policy Alpha',
+        policy_version: 1,
+        policy_version_state: 'approved',
+        schema: 'dbo',
+        table: 'patients',
+        column: 'mrn',
+        is_row_override: false,
+        row_rule_when: null,
+        is_override: false,
+        action: 'tokenize',
+        key_name: 'patient-token-key',
+        transform_params: { format_preserving: false },
+      },
+      {
+        policy_id: 'pol-a',
+        policy_name: 'Policy Alpha',
+        policy_version: 1,
+        policy_version_state: 'approved',
+        schema: 'dbo',
+        table: 'patients',
+        column: 'ssn',
+        is_row_override: false,
+        row_rule_when: null,
+        is_override: true,
+        action: 'redact',
+        key_name: null,
+        transform_params: null,
+      },
+      {
+        policy_id: 'pol-a',
+        policy_name: 'Policy Alpha',
+        policy_version: 1,
+        policy_version_state: 'approved',
+        schema: 'dbo',
+        table: 'patients',
+        column: 'email',
+        is_row_override: false,
+        row_rule_when: null,
+        is_override: true,
+        action: 'redact',
+        key_name: null,
+        transform_params: null,
+      },
+      // Policy B: 1 baseline, 1 override
+      {
+        policy_id: 'pol-b',
+        policy_name: 'Policy Beta',
+        policy_version: 2,
+        policy_version_state: 'approved',
+        schema: 'dbo',
+        table: 'members',
+        column: 'member_id',
+        is_row_override: false,
+        row_rule_when: null,
+        is_override: false,
+        action: 'tokenize',
+        key_name: 'patient-token-key',
+        transform_params: { format_preserving: false },
+      },
+      {
+        policy_id: 'pol-b',
+        policy_name: 'Policy Beta',
+        policy_version: 2,
+        policy_version_state: 'approved',
+        schema: 'dbo',
+        table: 'members',
+        column: 'phone',
+        is_row_override: false,
+        row_rule_when: null,
+        is_override: true,
+        action: 'redact',
+        key_name: null,
+        transform_params: null,
+      },
+      // Policy C: 1 baseline, 0 overrides
+      {
+        policy_id: 'pol-c',
+        policy_name: 'Policy Gamma',
+        policy_version: 1,
+        policy_version_state: 'approved',
+        schema: 'dbo',
+        table: 'claims',
+        column: 'claim_ref',
+        is_row_override: false,
+        row_rule_when: null,
+        is_override: false,
+        action: 'tokenize',
+        key_name: 'patient-token-key',
+        transform_params: { format_preserving: false },
+      },
+    ];
+
+    const capturedBodies: Array<{ policy_ids: string[]; include_overrides: boolean }> = [];
+
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([preset])),
+      http.get(`${API_BASE}/transform-presets/usage`, () =>
+        HttpResponse.json([
+          {
+            preset_id: preset.id,
+            baseline_count: 3,
+            override_count: 3,
+            affected_policy_count: 3,
+            occurrences,
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/transform-presets/:id/propagate`, async ({ request }) => {
+        const body = (await request.json()) as {
+          policy_ids: string[];
+          include_overrides: boolean;
+        };
+        capturedBodies.push(body);
+        return HttpResponse.json({
+          preset_id: preset.id,
+          preset_name: preset.name,
+          drafts_created: 1,
+          drafts_updated: 0,
+          total_columns_updated: 1,
+          policies: [
+            {
+              policy_id: 'pol-c',
+              policy_name: 'Policy Gamma',
+              outcome: 'created_draft',
+              version: 2,
+              version_id: 'ver-c2',
+              updated_columns: 1,
+            },
+          ],
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'presets');
+    await screen.findByRole('button', { name: /Scoped Override Preset/i });
+
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+
+    // Initially all 3 policies selected -> 3 overrides in both Usage Audit and Propagation Bar
+    expect(await within(inspector).findByText(/Overrides \(3\)/i)).toBeInTheDocument();
+    expect(
+      within(inspector).getByRole('checkbox', { name: /include 3 overridden columns/i }),
+    ).toBeInTheDocument();
+
+    // Uncheck Policy Alpha (2 overrides) -> Propagation Bar shows 1 override, Usage Audit stays at 3
+    await user.click(within(inspector).getByRole('checkbox', { name: /Policy Alpha/i }));
+    expect(within(inspector).getByText(/Overrides \(3\)/i)).toBeInTheDocument();
+    const overrideCheckbox = within(inspector).getByRole('checkbox', {
+      name: /^include 1 overridden column$/i,
+    });
+    expect(overrideCheckbox).toBeInTheDocument();
+
+    // Check includeOverrides, then uncheck Policy Beta (the last policy with overrides)
+    await user.click(overrideCheckbox);
+    expect(overrideCheckbox).toBeChecked();
+    await user.click(within(inspector).getByRole('checkbox', { name: /Policy Beta/i }));
+
+    // Usage Audit still shows preset-wide Overrides (3), while Propagation Bar hides the checkbox
+    expect(within(inspector).getByText(/Overrides \(3\)/i)).toBeInTheDocument();
+    expect(
+      within(inspector).queryByRole('checkbox', { name: /include \d+ overridden column/i }),
+    ).not.toBeInTheDocument();
+
+    // Propagate remaining Policy Gamma -> sends include_overrides: false
+    await user.click(
+      within(inspector).getByRole('button', { name: /propagate to 1 policy draft/i }),
+    );
+    await waitFor(() => {
+      expect(capturedBodies).toHaveLength(1);
+    });
+    expect(capturedBodies[0]).toEqual({
+      policy_ids: ['pol-c'],
+      include_overrides: false,
+    });
+  });
 });
