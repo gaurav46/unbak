@@ -245,6 +245,65 @@ describe('LiveStatusRegion', () => {
     expect(screen.getByRole('button', { name: /queue controls/i })).toHaveFocus();
     third.unmount();
   });
+
+  it('renders a persistent inline role="status" without banner chrome or icons when variant="inline"', () => {
+    const statusRef = createRef<HTMLDivElement>();
+    const { container, rerender } = render(
+      <LiveStatusRegion
+        variant="inline"
+        tone="info"
+        message={null}
+        className="ml-auto text-[11px] font-medium text-slate-600"
+        testId="inline-live-status"
+        statusRef={statusRef}
+      />,
+    );
+
+    const status = screen.getByTestId('inline-live-status');
+    expect(statusRef.current).toBe(status);
+    expect(status).toHaveAttribute('role', 'status');
+    expect(status).toHaveAttribute('aria-live', 'polite');
+    expect(status).toHaveAttribute('aria-atomic', 'true');
+    expect(status).toHaveAttribute('tabindex', '-1');
+    expect(status).toBeEmptyDOMElement();
+    expect(status).toHaveClass('sr-only');
+    expect(status).not.toHaveClass('ml-auto');
+    expect(container.querySelector('svg')).toBeNull();
+
+    rerender(
+      <LiveStatusRegion
+        variant="inline"
+        tone="info"
+        message="Updating (previous estimate)…"
+        className="ml-auto text-[11px] font-medium text-slate-600"
+        testId="inline-live-status"
+        statusRef={statusRef}
+      />,
+    );
+
+    expect(screen.getByTestId('inline-live-status')).toBe(status);
+    expect(status).toHaveTextContent('Updating (previous estimate)…');
+    expect(status).toHaveClass('ml-auto', 'text-[11px]', 'font-medium', 'text-slate-600');
+    expect(status).not.toHaveClass('sr-only');
+    expect(status).not.toHaveClass('rounded-xl');
+    expect(container.querySelector('svg')).toBeNull();
+
+    rerender(
+      <LiveStatusRegion
+        variant="inline"
+        tone="info"
+        message={null}
+        className="ml-auto text-[11px] font-medium text-slate-600"
+        testId="inline-live-status"
+        statusRef={statusRef}
+      />,
+    );
+
+    expect(screen.getByTestId('inline-live-status')).toBe(status);
+    expect(status).toBeEmptyDOMElement();
+    expect(status).toHaveClass('sr-only');
+    expect(status).not.toHaveClass('ml-auto');
+  });
 });
 
 describe('LoadingStatus', () => {
