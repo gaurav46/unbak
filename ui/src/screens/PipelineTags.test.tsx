@@ -452,8 +452,8 @@ describe('Pipeline tags and multi-tag filtering', () => {
     await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
     await waitFor(() => {
       expect(getEditButtons()).toHaveLength(initialCount - 1);
+      expect(document.activeElement).toBe(getEditButtons()[0]);
     });
-    expect(document.activeElement).toBe(getEditButtons()[0]);
 
     // Delete remaining tags from the end -> focuses previous tag, and on last tag focuses New tag name
     while (getEditButtons().length > 0) {
@@ -463,13 +463,13 @@ describe('Pipeline tags and multi-tag filtering', () => {
       await user.click(within(modal).getByRole('button', { name: /^delete$/i }));
       await waitFor(() => {
         expect(getEditButtons()).toHaveLength(remaining - 1);
+        if (remaining - 1 > 0) {
+          const nextEdits = getEditButtons();
+          expect(document.activeElement).toBe(nextEdits.at(-1));
+        } else {
+          expect(document.activeElement).toBe(within(modal).getByLabelText(/new tag name/i));
+        }
       });
-      if (remaining - 1 > 0) {
-        const nextEdits = getEditButtons();
-        expect(document.activeElement).toBe(nextEdits.at(-1));
-      } else {
-        expect(document.activeElement).toBe(within(modal).getByLabelText(/new tag name/i));
-      }
     }
   });
 

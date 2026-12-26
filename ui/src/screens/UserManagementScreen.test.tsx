@@ -2814,6 +2814,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     });
     expect(roleFilter).toBeEnabled();
     expect(roleFilter).toHaveFocus();
+  });
 
   it('CreateUserForm and EditUserAccessPanel omit fieldset aria-invalid, focus the first enabled role checkbox, and bind aria-invalid/aria-describedby only on enabled checkboxes', async () => {
     const user = userEvent.setup();

@@ -221,6 +221,7 @@ export interface FormFieldProps {
   srOnlyLabel?: boolean;
   /** Optional helper text linked via `aria-describedby`. */
   hint?: ReactNode;
+  hintClassName?: string;
   /** Optional inline validation error linked via `aria-describedby` and rendered below the control. */
   error?: string | null;
   /** Live-region politeness for `FieldError` (`'alert'` for submit-time, `'polite'` for keystroke-time). */
@@ -241,6 +242,7 @@ export function FormField({
   labelClassName,
   srOnlyLabel = false,
   hint,
+  hintClassName,
   error,
   errorLive = 'alert',
   extraDescribedBy,
@@ -277,7 +279,7 @@ export function FormField({
       })}
       <FieldError id={errorId} error={error} live={errorLive} />
       {hint && (
-        <p id={hintId} className="mt-1 text-[11px] text-slate-500">
+        <p id={hintId} className={cx('mt-1 text-[11px] text-slate-500', hintClassName)}>
           {hint}
         </p>
       )}
