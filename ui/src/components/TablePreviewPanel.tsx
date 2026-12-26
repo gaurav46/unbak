@@ -745,6 +745,7 @@ export function TablePreviewPanel({
           key={`${policyId}:${tableRef}:${activeColumnRule.column}`}
           docked
           previewStatus={status}
+          dockedPreviewColumnResult={columnResultByName.get(activeColumnRule.column) ?? null}
           policyId={policyId}
           snapshotId={snapshotId}
           environment={environment}

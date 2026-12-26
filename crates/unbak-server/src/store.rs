@@ -4521,7 +4521,10 @@ pub fn validate_transform_params(
         ),
         (
             ParamGroup::Categorical,
-            params.max_categories.is_some().then_some("max_categories"),
+            (params.max_categories.is_some()
+                || params.partition_by.is_some()
+                || params.max_partitions.is_some())
+            .then_some("max_categories/partition_by/max_partitions"),
         ),
         (
             ParamGroup::CustomCategorical,
@@ -4677,6 +4680,27 @@ pub fn validate_transform_params(
 
     if let Err(reason) = unbak_policy::validate_max_categories(params.max_categories) {
         return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if let Err(reason) = unbak_policy::validate_max_partitions(params.max_partitions) {
+        return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if let Some(partition_cols) = params.partition_by.as_ref() {
+        let mut seen = BTreeSet::new();
+        for raw_col in partition_cols {
+            let trimmed = raw_col.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "{target_desc} `partition_by` cannot contain empty column names"
+                )));
+            }
+            if !seen.insert(trimmed) {
+                return Err(ServerError::Validation(format!(
+                    "{target_desc} `partition_by` contains duplicate column `{trimmed}`"
+                )));
+            }
+        }
     }
 
     if action == ColumnAction::CustomCategorical {
@@ -6956,8 +6980,40 @@ pub fn action_supports_consistent_with(
     }
 }
 
-/// Clone `params` with any top-level or nested `consistent_with` column bindings removed,
-/// returning `None` if the resulting [`TransformParams`] is empty.
+/// Returns `true` if `params` (or any nested `path_rules` / `regex_rules` sub-rule) contains
+/// a table-scoped `partition_by` column binding.
+#[must_use]
+pub fn transform_params_has_partition_by(params: &TransformParams) -> bool {
+    if params
+        .partition_by
+        .as_ref()
+        .is_some_and(|cols| !cols.is_empty())
+    {
+        return true;
+    }
+    if params.path_rules.as_ref().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule.transform_params
+                .as_deref()
+                .is_some_and(transform_params_has_partition_by)
+        })
+    }) {
+        return true;
+    }
+    params.regex_rules.as_ref().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule.groups.iter().any(|group| {
+                group
+                    .transform_params
+                    .as_deref()
+                    .is_some_and(transform_params_has_partition_by)
+            })
+        })
+    })
+}
+
+/// Clone `params` with any top-level or nested table-scoped column bindings (`consistent_with`,
+/// `partition_by`) removed, returning `None` if the resulting [`TransformParams`] is empty.
 #[must_use]
 pub fn strip_consistent_with_from_params(
     params: Option<&TransformParams>,
@@ -6965,6 +7021,7 @@ pub fn strip_consistent_with_from_params(
     let params = params?;
     let mut cleaned = params.clone();
     cleaned.consistent_with = None;
+    cleaned.partition_by = None;
     if let Some(rules) = cleaned.path_rules.as_mut() {
         for rule in rules {
             rule.transform_params =
@@ -6984,8 +7041,9 @@ pub fn strip_consistent_with_from_params(
 }
 
 /// Apply a workspace preset's `transform_params` onto a target column rule without ever copying
-/// a legacy `consistent_with` value from the preset, while preserving the target column's
-/// existing `consistent_with` binding when `action` and the preset parameters support it.
+/// legacy table-scoped bindings (`consistent_with`, `partition_by`) from the preset, while
+/// preserving the target column's existing bindings when `action` and the preset parameters
+/// support them.
 #[must_use]
 pub fn apply_preset_params_preserving_consistent_with(
     action: ColumnAction,
@@ -7002,6 +7060,19 @@ pub fn apply_preset_params_preserving_consistent_with(
     {
         let target = next.get_or_insert_with(TransformParams::default);
         target.consistent_with = Some(binding.to_owned());
+    }
+    if action == ColumnAction::Categorical
+        && let Some(existing_partitions) = existing_params.and_then(|p| p.partition_by.as_ref())
+    {
+        let cleaned_partitions: Vec<String> = existing_partitions
+            .iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !cleaned_partitions.is_empty() {
+            let target = next.get_or_insert_with(TransformParams::default);
+            target.partition_by = Some(cleaned_partitions);
+        }
     }
     next.filter(|p| !p.is_empty())
 }
@@ -7068,6 +7139,12 @@ pub fn validate_custom_transform_preset(
         if transform_params_has_consistent_with(params) {
             return Err(ServerError::Validation(
                 "workspace transform presets cannot store table-scoped `consistent_with` column bindings"
+                    .to_owned(),
+            ));
+        }
+        if transform_params_has_partition_by(params) {
+            return Err(ServerError::Validation(
+                "workspace transform presets cannot store table-scoped `partition_by` column bindings"
                     .to_owned(),
             ));
         }
@@ -9963,6 +10040,8 @@ mod tests {
             preserve_nulls: None,
             values: None,
             max_categories: None,
+            partition_by: None,
+            max_partitions: None,
             consistent_with: None,
         };
 
@@ -10875,5 +10954,118 @@ mod tests {
             Some(&target_existing),
         );
         assert_eq!(applied_redact, Some(redact_preset));
+    }
+
+    #[test]
+    fn validate_categorical_partition_params_and_preset_stripping() {
+        let valid = TransformParams {
+            max_categories: Some(128),
+            partition_by: Some(vec!["department".to_owned(), "age_band".to_owned()]),
+            max_partitions: Some(512),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Categorical,
+                &valid,
+                None,
+                None,
+                "column `diagnosis_code`"
+            )
+            .is_ok()
+        );
+
+        // Out-of-range max_partitions rejected.
+        for bad_cap in [0usize, 10_001] {
+            let bad = TransformParams {
+                max_partitions: Some(bad_cap),
+                ..Default::default()
+            };
+            assert!(
+                validate_transform_params(
+                    ColumnAction::Categorical,
+                    &bad,
+                    None,
+                    None,
+                    "column `diagnosis_code`"
+                )
+                .is_err()
+            );
+        }
+
+        // Duplicate or empty partition_by entries rejected.
+        let dup = TransformParams {
+            partition_by: Some(vec!["department".to_owned(), "department".to_owned()]),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Categorical,
+                &dup,
+                None,
+                None,
+                "column `diagnosis_code`"
+            )
+            .is_err()
+        );
+        let empty = TransformParams {
+            partition_by: Some(vec!["   ".to_owned()]),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Categorical,
+                &empty,
+                None,
+                None,
+                "column `diagnosis_code`"
+            )
+            .is_err()
+        );
+
+        // Non-categorical actions reject partition_by and max_partitions.
+        assert!(
+            validate_transform_params(ColumnAction::Noise, &valid, None, None, "column `amount`")
+                .is_err()
+        );
+
+        // Workspace custom presets reject partition_by.
+        assert!(
+            validate_custom_transform_preset(
+                "Partitioned Diag",
+                "desc",
+                ColumnAction::Categorical,
+                None,
+                Some(&valid),
+            )
+            .is_err()
+        );
+
+        // Stripping removes partition_by while keeping max_categories and max_partitions.
+        let stripped = strip_consistent_with_from_params(Some(&valid)).expect("non-empty");
+        assert_eq!(stripped.partition_by, None);
+        assert_eq!(stripped.max_categories, Some(128));
+        assert_eq!(stripped.max_partitions, Some(512));
+
+        // Applying a categorical preset preserves the active column's partition_by binding.
+        let preset_params = TransformParams {
+            max_categories: Some(256),
+            max_partitions: Some(1024),
+            partition_by: Some(vec!["legacy_col".to_owned()]),
+            ..Default::default()
+        };
+        let existing_col = TransformParams {
+            partition_by: Some(vec!["department".to_owned()]),
+            ..Default::default()
+        };
+        let applied = apply_preset_params_preserving_consistent_with(
+            ColumnAction::Categorical,
+            Some(&preset_params),
+            Some(&existing_col),
+        )
+        .expect("applied");
+        assert_eq!(applied.max_categories, Some(256));
+        assert_eq!(applied.max_partitions, Some(1024));
+        assert_eq!(applied.partition_by, Some(vec!["department".to_owned()]));
     }
 }

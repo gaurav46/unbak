@@ -348,4 +348,77 @@ describe('LeafTransformParamsEditor', () => {
       },
     );
   });
+
+  describe('categorical partition_by, max_partitions, and cardinality preview', () => {
+    it('allows adding/removing eligible sibling columns, editing max_partitions, and displays scrubbed cardinality preview', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+      const columns = [
+        { name: 'diagnosis_code', dataType: 'utf8', action: 'categorical' as const },
+        { name: 'department', dataType: 'utf8', action: 'keep' as const },
+        { name: 'age_band', dataType: 'utf8', action: 'categorical' as const },
+        { name: 'hidden_region', dataType: 'utf8' },
+        { name: 'patient_ssn', dataType: 'utf8', action: 'redact' as const },
+      ];
+
+      const { rerender } = render(
+        <LeafTransformParamsEditor
+          action="categorical"
+          params={null}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="cat-part-test"
+          tableColumns={columns}
+          currentColumnName="diagnosis_code"
+          onChange={onChange}
+        />,
+      );
+
+      // Select dropdown should include Keep, Categorical, and hidden columns, excluding self and redact.
+      const addSelect = screen.getByLabelText('Add partition column');
+      const optionValues = Array.from(addSelect.querySelectorAll('option')).map((o) =>
+        o.getAttribute('value'),
+      );
+      expect(optionValues).toEqual(['', 'department', 'age_band', 'hidden_region']);
+
+      await user.selectOptions(addSelect, 'department');
+      expect(onChange).toHaveBeenLastCalledWith({ partition_by: ['department'] });
+
+      // Rerender with selected partition_by and live partitionSummary.
+      rerender(
+        <LeafTransformParamsEditor
+          action="categorical"
+          params={{ partition_by: ['department'], max_partitions: 20 }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="cat-part-test"
+          tableColumns={columns}
+          currentColumnName="diagnosis_code"
+          partitionSummary={{
+            observed_partitions: 18,
+            max_partitions: 20,
+            largest_group_size: 412,
+            smallest_group_size: 3,
+          }}
+          onChange={onChange}
+        />,
+      );
+
+      const previewCard = screen.getByTestId('partition-cardinality-preview');
+      expect(previewCard).toHaveTextContent('18 / 20');
+      expect(previewCard).toHaveTextContent('412 rows');
+      expect(previewCard).toHaveTextContent('3 rows');
+      expect(previewCard).toHaveTextContent(/Approaching max_partitions cap/i);
+
+      // Validate max_partitions bounds error.
+      const maxPartInput = screen.getByLabelText('Max partitions');
+      await user.clear(maxPartInput);
+      await user.type(maxPartInput, '10001');
+      expect(screen.getByRole('alert')).toHaveTextContent(/between 1 and 10000/i);
+
+      // Removing chip clears partition_by.
+      await user.click(screen.getByLabelText('Remove partition column department'));
+      expect(onChange).toHaveBeenLastCalledWith({ max_partitions: 20 });
+    });
+  });
 });

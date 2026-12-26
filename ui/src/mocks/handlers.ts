@@ -7406,6 +7406,53 @@ export const handlers: HttpHandler[] = [
       auditEntryId = entry.id;
     }
 
+    const responseColumns = results.map((colRes) => {
+      const colRule = tableRule.columns.find((c) => c.column === colRes.column);
+      const partitionBy = colRule?.transform_params?.partition_by?.filter(
+        (c) => c.trim().length > 0,
+      );
+      if (colRule?.action !== 'categorical' || !partitionBy || partitionBy.length === 0) {
+        return colRes;
+      }
+      const maxPartitions = colRule.transform_params?.max_partitions ?? 1024;
+      const counts = new Map<string, number>();
+      for (const row of sourceRows) {
+        const keyParts = partitionBy.map((partCol) => {
+          const val = row[partCol];
+          return val === undefined || val === null ? '\0NULL' : `\x01${val.length}:${val}`;
+        });
+        const tupleKey = keyParts.join('|');
+        counts.set(tupleKey, (counts.get(tupleKey) ?? 0) + 1);
+      }
+      let largest = 0;
+      let smallest = counts.size > 0 ? Number.MAX_SAFE_INTEGER : 0;
+      for (const count of counts.values()) {
+        if (count > largest) largest = count;
+        if (count < smallest) smallest = count;
+      }
+      const observedPartitions = counts.size;
+      const warnings = [...colRes.warnings];
+      if (observedPartitions > maxPartitions) {
+        warnings.push(
+          `categorical partition limit exceeded on column \`${colRes.column}\` (max_partitions = ${maxPartitions})`,
+        );
+      } else if (observedPartitions * 10 >= maxPartitions * 8) {
+        warnings.push(
+          `preview observed ${observedPartitions} of ${maxPartitions} max_partitions on column \`${colRes.column}\`; consider reducing partition columns or increasing max_partitions`,
+        );
+      }
+      return {
+        ...colRes,
+        warnings,
+        partition_summary: {
+          observed_partitions: observedPartitions,
+          max_partitions: maxPartitions,
+          largest_group_size: largest,
+          smallest_group_size: smallest,
+        },
+      };
+    });
+
     const response: PolicyPreviewResponse = {
       policy_id: policy.id,
       snapshot_id: snapshotId,
@@ -7415,7 +7462,7 @@ export const handlers: HttpHandler[] = [
       total_cached_rows: totalCachedRows,
       matched_rows: matchedRows,
       rows: previewRows,
-      columns: results,
+      columns: responseColumns,
       audit_entry_id: auditEntryId,
     };
     return response;

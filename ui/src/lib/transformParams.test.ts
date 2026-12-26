@@ -1335,4 +1335,43 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(validateRustRegexPattern('[[broken')).toMatch(/unclosed bracket/i);
     expect(validateRustRegexPattern('member_mrn)')).toMatch(/unmatched closing parenthesis/i);
   });
+
+  it('sanitizes, strips for presets, and preserves active column partition_by for categorical', () => {
+    expect(
+      sanitizeTransformParamsForAction('categorical', {
+        max_categories: 256,
+        partition_by: [' department ', 'age_band', 'department', '  '],
+        max_partitions: 512,
+      }),
+    ).toEqual({
+      max_categories: 256,
+      partition_by: ['department', 'age_band'],
+      max_partitions: 512,
+    });
+
+    // Presets strip table-scoped partition_by while keeping max_categories and max_partitions.
+    expect(
+      stripConsistentWithFromParams({
+        max_categories: 256,
+        partition_by: ['department', 'age_band'],
+        max_partitions: 512,
+      }),
+    ).toEqual({
+      max_categories: 256,
+      max_partitions: 512,
+    });
+
+    // Applying a categorical preset preserves the active column's partition_by binding.
+    expect(
+      applyPresetTransformParams(
+        'categorical',
+        { max_categories: 128, max_partitions: 1024, partition_by: ['legacy_col'] },
+        { partition_by: ['department'] },
+      ),
+    ).toEqual({
+      max_categories: 128,
+      max_partitions: 1024,
+      partition_by: ['department'],
+    });
+  });
 });
