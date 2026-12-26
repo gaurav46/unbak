@@ -103,6 +103,7 @@ export function SimilarColumnsPopover({
   const reasonId = useId();
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const popoverRef = useRef<HTMLDivElement | null>(null);
+  const primaryActionRef = useRef<HTMLButtonElement | null>(null);
   const [isOpen, setIsOpen] = useState(false);
 
   const count = similarity.similarColumns.length;
@@ -286,6 +287,7 @@ export function SimilarColumnsPopover({
             id={popoverId}
             tabIndex={-1}
             role="dialog"
+            tabIndex={-1}
             aria-labelledby={headingId}
             aria-describedby={reasonId}
             data-testid="similar-columns-popover"
@@ -348,6 +350,7 @@ export function SimilarColumnsPopover({
             <div className="flex items-center gap-2 pt-0.5">
               {onFilterSimilarColumns && (
                 <button
+                  ref={primaryActionRef}
                   type="button"
                   onClick={() => {
                     close(false);
