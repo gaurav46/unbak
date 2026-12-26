@@ -47,8 +47,8 @@ All plugin traits are `Send + Sync` and use Apache Arrow (`arrow_array::RecordBa
   - `to_logical(&self, native: &NativeType) -> Result<LogicalType, TypeError>`
   - `to_sink_ddl(&self, logical: &LogicalType, nullable: bool) -> Result<String, TypeError>`
 
-Connectors register in-process via `ConnectorRegistry` (sources and sinks; `register_source`
-enforces `capabilities().projection_pushdown == true`) and `TypeMapperRegistry` (type mappers).
+Type mappers register in-process via `TypeMapperRegistry` (`ConnectorRegistry` and
+`register_source` were later removed; see Implementation Updates below).
 
 ### 2. Versioning and change rules
 
@@ -180,3 +180,7 @@ Explicitly unsupported in P0 (`TypeError::Unsupported`): `datetimeoffset`, `xml`
   `PostCommitSqlOutcome`, `MAX_SANITIZED_SQL_ERROR_LEN` (`256` bytes), and `sanitize_sql_error`
   (scrubbing single-quoted SQL literals, control characters, and credential-bearing tokens before
   surfacing diagnostics).
+- **Removed `ConnectorRegistry` (`unbak-core`, Wave 50):** Wave 50 (`4186ade`) removed
+  `crates/unbak-core/src/registry.rs` (`ConnectorRegistry` and `register_source`) and its
+  re-exports from `crates/unbak-core/src/lib.rs`, leaving connectors to be wired directly
+  in-process while keeping `TypeMapperRegistry` active in `crates/unbak-types`.
