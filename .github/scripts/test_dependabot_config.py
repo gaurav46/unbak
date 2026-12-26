@@ -156,6 +156,7 @@ class DependabotConfigTest(unittest.TestCase):
         data = self._load_dependabot_config()
         action_dirs = discover_composite_action_dirs(REPO_ROOT)
         self.assertIn("/.github/actions/stage-release-dist", action_dirs)
+        self.assertIn("/.github/actions/run-fuzz-target", action_dirs)
         self.assertEqual(validate_dependabot_config(data, action_dirs), [])
 
     def test_missing_composite_action_coverage_rejected(self) -> None:
