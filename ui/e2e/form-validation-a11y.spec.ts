@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { waitForTransitionsSettled } from './helpers/waitForTransitionsSettled';
 
 const PASSWORD = 'demo-password';
@@ -193,14 +193,33 @@ test.describe('Form validation accessibility (WCAG 2.2)', () => {
     page,
   }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
+    // Strip `keys:read` client-side while keeping `keys:manage` and `notifications:manage`
+    // so NotificationChannelsPanel renders the editable ClearableTextInput UUID field.
+    const stripKeysRead = async (route: Route) => {
+      const response = await route.fetch();
+      const body = (await response.json()) as {
+        permissions?: string[];
+        user?: { permissions?: string[] };
+      };
+      if (Array.isArray(body.permissions)) {
+        body.permissions = body.permissions.filter((perm) => perm !== 'keys:read');
+      }
+      if (body.user && Array.isArray(body.user.permissions)) {
+        body.user.permissions = body.user.permissions.filter((perm) => perm !== 'keys:read');
+      }
+      await route.fulfill({ response, json: body });
+    };
+    await page.route('**/api/auth/login', stripKeysRead);
+    await page.route('**/api/auth/me', stripKeysRead);
     await page.goto('/');
-    await signIn(page, 'riley.operator');
+    await signIn(page, 'casey.admin');
 
     await page
       .getByRole('navigation', { name: 'Primary navigation' })
       .getByRole('link', { name: /security/i })
       .click();
     await expect(page).toHaveURL(/\/security$/);
+    await page.getByRole('tab', { name: /alert channels/i }).click();
 
     const formRegion = page.getByRole('region', { name: /new alert channel/i });
     await formRegion.getByRole('button', { name: /generic https/i }).click();

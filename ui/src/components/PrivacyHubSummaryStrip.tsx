@@ -105,11 +105,7 @@ export function PrivacyHubSummaryStrip({
               )}
             </span>
           </div>
-          <div
-            className={`flex flex-wrap items-center gap-4 text-xs font-medium tabular-nums transition-opacity ${
-              isSyncing ? 'opacity-60' : ''
-            }`}
-          >
+          <div className="flex flex-wrap items-center gap-4 text-xs font-medium tabular-nums">
             <button
               type="button"
               onClick={onToggleAtRiskOnly}

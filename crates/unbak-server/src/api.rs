@@ -4156,20 +4156,25 @@ fn sanitize_import_deser_error(err: &serde_json::Error) -> String {
     "request body does not match the v1 pipeline import JSON schema".to_owned()
 }
 
-fn parse_import_pipeline_request(value: serde_json::Value) -> Result<ImportPipelineRequest> {
-    let Some(obj) = value.as_object() else {
+fn parse_import_pipeline_bytes(bytes: &[u8]) -> Result<ImportPipelineRequest> {
+    if bytes.len() > PIPELINE_IMPORT_MAX_BODY_BYTES {
         return Err(ServerError::BadRequest(
-            "pipeline import payload must be a JSON object".to_owned(),
+            "pipeline import payload exceeds the 1 MiB limit".to_owned(),
         ));
-    };
-    if let Some(export_val) = obj.get("export") {
-        let Some(export_obj) = export_val.as_object() else {
-            return Err(ServerError::BadRequest(
-                "export: must be a JSON object".to_owned(),
-            ));
-        };
-        match export_obj.get("export_version") {
-            Some(serde_json::Value::String(v)) if v == PIPELINE_EXPORT_VERSION => {}
+    }
+    #[derive(serde::Deserialize)]
+    struct ExportVersionHeader {
+        export: Option<ExportVersionInner>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ExportVersionInner {
+        export_version: Option<String>,
+    }
+    if let Ok(header) = serde_json::from_slice::<ExportVersionHeader>(bytes)
+        && let Some(export) = header.export
+    {
+        match export.export_version.as_deref() {
+            Some(v) if v == PIPELINE_EXPORT_VERSION => {}
             Some(_) => {
                 return Err(ServerError::BadRequest(format!(
                     "export_version: unsupported pipeline export version (expected \"{PIPELINE_EXPORT_VERSION}\")"
@@ -4182,17 +4187,17 @@ fn parse_import_pipeline_request(value: serde_json::Value) -> Result<ImportPipel
             }
         }
     }
-    serde_json::from_value::<ImportPipelineRequest>(value)
+    serde_json::from_slice::<ImportPipelineRequest>(bytes)
         .map_err(|err| ServerError::BadRequest(sanitize_import_deser_error(&err)))
 }
 
 async fn import_pipeline(
     user: AuthUser,
     State(state): State<AppState>,
-    ApiJson(raw): ApiJson<serde_json::Value>,
+    body: axum::body::Bytes,
 ) -> Result<(StatusCode, Json<Pipeline>)> {
     user.require_permission(Permission::PipelinesManage)?;
-    let req = parse_import_pipeline_request(raw)?;
+    let req = parse_import_pipeline_bytes(&body)?;
     let mode = req.mode;
     let imported = state.store.import_pipeline(&user, req).await?;
     match mode {

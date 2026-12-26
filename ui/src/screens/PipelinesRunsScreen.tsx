@@ -1568,8 +1568,8 @@ export function PipelinesRunsScreen({
                               : 'border-slate-200'
                           }`}
                         >
-                          <div className="flex items-start justify-between gap-3">
-                            <div className="flex items-start gap-2.5 min-w-0">
+                          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                            <div className="flex items-start gap-2.5 min-w-0 flex-1">
                               <input
                                 type="checkbox"
                                 checked={isSelected}
@@ -1770,7 +1770,7 @@ export function PipelinesRunsScreen({
                                 )}
                               </div>
                             </div>
-                            <div className="flex items-center gap-1.5 shrink-0">
+                            <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
                               <OutlinedButton
                                 disabled={!canReadCatalog || exportingPipelineId === pipe.id}
                                 disabledReason="Exporting pipeline JSON requires catalog read access."

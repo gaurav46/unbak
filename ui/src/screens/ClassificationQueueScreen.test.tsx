@@ -2420,9 +2420,11 @@ describe('ClassificationQueueScreen', () => {
     await waitFor(() => {
       expect(discoverCalls).toBe(3);
     });
-    expect(screen.getByTestId('rule-packs-status-region')).toHaveTextContent(
-      /saved custom rule pack clinical-custom-ids and queued sensitivity re-scan/i,
-    );
+    await waitFor(() => {
+      expect(screen.getByTestId('rule-packs-status-region')).toHaveTextContent(
+        /saved custom rule pack clinical-custom-ids and queued sensitivity re-scan/i,
+      );
+    });
 
     // 4. Save succeeds but discovery trigger fails -> error is surfaced in panel status region.
     shouldFailNextDiscover = true;
