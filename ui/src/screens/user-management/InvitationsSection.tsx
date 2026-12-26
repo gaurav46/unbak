@@ -31,7 +31,9 @@ import {
   TextInput,
   focusFieldById,
 } from '../../components/FormControls';
+import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 import { formatRoleLabel } from '../../context/SessionContext';
+import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
 import {
   DELEGABLE_APPROVER_PERMISSIONS,
   HIGH_RISK_PERMISSIONS,
@@ -122,22 +124,38 @@ export function PendingInvitationsCard({
 }: PendingInvitationsCardProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [nowMs] = useState(() => Date.now());
+  const announce = useLiveAnnounce();
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const armFreshLinkDismissFocus = useDismissFocusRestore({
+    isVisible: Boolean(latestFreshLink),
+    returnFocusRef: headingRef,
+    restoreOnUnmount: true,
+  });
 
   const pendingInvitations = useMemo(
     () => invitations.filter((inv) => inv.status === 'pending'),
     [invitations],
   );
 
-  const copyAbsoluteUrl = async (invitationId: string, invitePath: string) => {
+  const copyAbsoluteUrl = async (invitationId: string, invitePath: string, email?: string) => {
     const fullUrl = `${window.location.origin}${invitePath}`;
     try {
       await navigator.clipboard.writeText(fullUrl);
       setCopiedId(invitationId);
+      announce(
+        email
+          ? `Copied activation link for ${email} to clipboard.`
+          : 'Copied activation link to clipboard.',
+      );
       setTimeout(() => {
         setCopiedId((prev) => (prev === invitationId ? null : prev));
       }, 2500);
     } catch {
-      // Clipboard API may be blocked in non-HTTPS or headless environments; ignore silently.
+      announce(
+        email
+          ? `Unable to copy activation link for ${email}. Copy the link manually.`
+          : 'Unable to copy activation link. Copy the link manually.',
+      );
     }
   };
 
@@ -154,7 +172,9 @@ export function PendingInvitationsCard({
         <div className="min-w-0">
           <div className="flex items-center gap-2">
             <Mail className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-            <h3 className="text-sm font-semibold text-slate-900">Pending invitations</h3>
+            <h3 ref={headingRef} tabIndex={-1} className="text-sm font-semibold text-slate-900">
+              Pending invitations
+            </h3>
             <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
               {pendingInvitations.length}
             </span>
@@ -208,7 +228,10 @@ export function PendingInvitationsCard({
             <button
               type="button"
               aria-label="Dismiss activation link banner"
-              onClick={onDismissFreshLink}
+              onClick={() => {
+                armFreshLinkDismissFocus();
+                onDismissFreshLink();
+              }}
               className="focus-ring-visible rounded-md p-1 hover:bg-black/5 shrink-0"
             >
               <X className="h-3.5 w-3.5" aria-hidden="true" />
@@ -222,7 +245,11 @@ export function PendingInvitationsCard({
             <OutlinedButton
               type="button"
               onClick={() =>
-                void copyAbsoluteUrl(latestFreshLink.invitationId, latestFreshLink.invitePath)
+                void copyAbsoluteUrl(
+                  latestFreshLink.invitationId,
+                  latestFreshLink.invitePath,
+                  latestFreshLink.email,
+                )
               }
               className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold shrink-0"
             >
@@ -273,7 +300,6 @@ export function PendingInvitationsCard({
                       </span>
                     ))}
                     <span
-                      title={inv.delivery_error ?? undefined}
                       className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${badge.className}`}
                     >
                       {badge.label}
@@ -283,6 +309,15 @@ export function PendingInvitationsCard({
                       {formatExpiryRelative(inv.expires_at, nowMs)}
                     </span>
                   </div>
+                  {inv.delivery_error && (
+                    <p className="flex items-start gap-1.5 text-xs text-rose-800 wrap-break-word">
+                      <AlertTriangle
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
+                        aria-hidden="true"
+                      />
+                      <span>{inv.delivery_error}</span>
+                    </p>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
@@ -290,7 +325,7 @@ export function PendingInvitationsCard({
                     <OutlinedButton
                       type="button"
                       disabled={isBusy}
-                      onClick={() => void copyAbsoluteUrl(inv.id, freshPath)}
+                      onClick={() => void copyAbsoluteUrl(inv.id, freshPath, inv.email)}
                       className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
                     >
                       {copiedId === inv.id ? (
@@ -605,8 +640,15 @@ export function InviteUserForm({
         </FormField>
       </div>
 
-      <fieldset ref={rolesFieldsetRef} className="space-y-2">
-        <legend className="text-xs font-semibold text-slate-700">Assign roles</legend>
+      <fieldset
+        ref={rolesFieldsetRef}
+        aria-invalid={fieldErrors.roles ? true : undefined}
+        aria-describedby={fieldErrors.roles ? 'invite-user-roles-error' : undefined}
+        className={`space-y-2 rounded-xl border bg-white px-3.5 pb-3 pt-2 ${
+          fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
+        }`}
+      >
+        <legend className="px-1.5 text-xs font-semibold text-slate-700">Assign roles</legend>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
           {roles.map((role) => {
             const missingPerms = missingGrantablePermissions(
@@ -634,6 +676,10 @@ export function InviteUserForm({
                   id={checkboxId}
                   checked={checked}
                   disabled={ungrantable}
+                  aria-invalid={!ungrantable && fieldErrors.roles ? true : undefined}
+                  aria-describedby={
+                    !ungrantable && fieldErrors.roles ? 'invite-user-roles-error' : undefined
+                  }
                   onChange={() => toggleRole(role.name)}
                   className="mt-0.5"
                 />

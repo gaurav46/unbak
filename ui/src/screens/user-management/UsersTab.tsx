@@ -584,201 +584,214 @@ export function UsersTab({
 
         <InlineDisclosure open={showCreateForm} onOpenChange={setShowCreateForm}>
           {({ open, triggerProps, panelProps, toggle }) => (
-            <>
-              <div>
-                {/* Filter & Actions Bar */}
-                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
-                  <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
-                    <TextInput
-                      ref={searchInputRef}
-                      type="search"
-                      aria-label="Search users"
-                      placeholder="Search username, name, email, or role…"
-                      value={search}
-                      onChange={(e) => handleSearchChange(e.target.value)}
-                      className="w-full sm:w-64 rounded-lg px-3 py-2 text-sm"
-                    />
-                    <Select
-                      aria-label="Filter by status"
-                      value={statusFilter}
-                      onChange={(e) =>
-                        handleStatusFilterChange(e.target.value as 'all' | 'active' | 'inactive')
-                      }
-                      className="rounded-lg px-3 py-2 text-sm"
-                    >
-                      <option value="all">All statuses</option>
-                      <option value="active">Active only</option>
-                      <option value="inactive">Inactive only</option>
-                    </Select>
-                    <Select
-                      aria-label="Filter by role"
-                      value={effectiveRoleFilter}
-                      disabled={Boolean(rolesQuery.error || rolesQuery.isLoading)}
-                      title={
-                        rolesQuery.error
-                          ? 'Role filter is unavailable while roles fail to load'
-                          : rolesQuery.isLoading
-                            ? 'Loading roles…'
-                            : undefined
-                      }
-                      onChange={(e) => handleRoleFilterChange(e.target.value)}
-                      className="rounded-lg px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
-                    >
-                      <option value="all">
-                        {rolesQuery.error
-                          ? 'Roles unavailable'
-                          : rolesQuery.isLoading
-                            ? 'Loading roles…'
-                            : 'All roles'}
-                      </option>
-                      {!rolesQuery.error &&
-                        !rolesQuery.isLoading &&
-                        roles.map((r) => (
-                          <option key={r.id} value={r.name}>
-                            {r.display_name}
-                          </option>
-                        ))}
-                    </Select>
-                    {rolesQuery.error && (
-                      <div
-                        data-testid="role-filter-error-controls"
-                        className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-900"
-                      >
-                        <AlertCircle
-                          className="h-3.5 w-3.5 text-rose-700 shrink-0"
-                          aria-hidden="true"
+            <InlineDisclosure open={showInviteForm} onOpenChange={setShowInviteForm}>
+              {({
+                open: inviteOpen,
+                triggerProps: inviteTriggerProps,
+                panelProps: invitePanelProps,
+                toggle: toggleInvite,
+              }) => (
+                <>
+                  <div>
+                    {/* Filter & Actions Bar */}
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-4">
+                      <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
+                        <TextInput
+                          ref={searchInputRef}
+                          type="search"
+                          aria-label="Search users"
+                          placeholder="Search username, name, email, or role…"
+                          value={search}
+                          onChange={(e) => handleSearchChange(e.target.value)}
+                          className="w-full sm:w-64 rounded-lg px-3 py-2 text-sm"
                         />
-                        <span className="font-medium">
-                          {hasPausedRoleFilter ? 'Role filter paused' : 'Roles unavailable'}
-                        </span>
-                        <div className="inline-flex items-center gap-1.5">
-                          <OutlinedButton
-                            tone="danger"
-                            disabled={rolesQuery.isFetching}
-                            onClick={() => void rolesQuery.refetch()}
-                            className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                        <Select
+                          aria-label="Filter by status"
+                          value={statusFilter}
+                          onChange={(e) =>
+                            handleStatusFilterChange(
+                              e.target.value as 'all' | 'active' | 'inactive',
+                            )
+                          }
+                          className="rounded-lg px-3 py-2 text-sm"
+                        >
+                          <option value="all">All statuses</option>
+                          <option value="active">Active only</option>
+                          <option value="inactive">Inactive only</option>
+                        </Select>
+                        <Select
+                          aria-label="Filter by role"
+                          value={effectiveRoleFilter}
+                          disabled={Boolean(rolesQuery.error || rolesQuery.isLoading)}
+                          title={
+                            rolesQuery.error
+                              ? 'Role filter is unavailable while roles fail to load'
+                              : rolesQuery.isLoading
+                                ? 'Loading roles…'
+                                : undefined
+                          }
+                          onChange={(e) => handleRoleFilterChange(e.target.value)}
+                          className="rounded-lg px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          <option value="all">
+                            {rolesQuery.error
+                              ? 'Roles unavailable'
+                              : rolesQuery.isLoading
+                                ? 'Loading roles…'
+                                : 'All roles'}
+                          </option>
+                          {!rolesQuery.error &&
+                            !rolesQuery.isLoading &&
+                            roles.map((r) => (
+                              <option key={r.id} value={r.name}>
+                                {r.display_name}
+                              </option>
+                            ))}
+                        </Select>
+                        {rolesQuery.error && (
+                          <div
+                            data-testid="role-filter-error-controls"
+                            className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-900"
                           >
-                            {rolesQuery.isFetching ? 'Retrying…' : 'Retry'}
-                          </OutlinedButton>
-                          {hasPausedRoleFilter && (
-                            <OutlinedButton
-                              tone="neutral"
-                              onClick={handleClearPausedRoleFilter}
-                              className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
-                            >
-                              Clear filter
-                            </OutlinedButton>
-                          )}
-                        </div>
+                            <AlertCircle
+                              className="h-3.5 w-3.5 text-rose-700 shrink-0"
+                              aria-hidden="true"
+                            />
+                            <span className="font-medium">
+                              {hasPausedRoleFilter ? 'Role filter paused' : 'Roles unavailable'}
+                            </span>
+                            <div className="inline-flex items-center gap-1.5">
+                              <OutlinedButton
+                                tone="danger"
+                                disabled={rolesQuery.isFetching}
+                                onClick={() => void rolesQuery.refetch()}
+                                className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                              >
+                                {rolesQuery.isFetching ? 'Retrying…' : 'Retry'}
+                              </OutlinedButton>
+                              {hasPausedRoleFilter && (
+                                <OutlinedButton
+                                  tone="neutral"
+                                  onClick={handleClearPausedRoleFilter}
+                                  className="min-h-7 rounded-full bg-white! px-2.5 py-0.5 text-xs font-medium"
+                                >
+                                  Clear filter
+                                </OutlinedButton>
+                              )}
+                            </div>
+                          </div>
+                        )}
                       </div>
-                    )}
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <OutlinedButton
+                          {...triggerProps}
+                          onClick={() => {
+                            setShowInviteForm(false);
+                            toggle();
+                            setFeedback(null);
+                          }}
+                          className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold"
+                        >
+                          <UserPlus className="h-4 w-4" aria-hidden="true" />
+                          <span>{open ? 'Close form' : 'Create manually'}</span>
+                        </OutlinedButton>
+                        <ActionButton
+                          {...inviteTriggerProps}
+                          type="button"
+                          tone="primary"
+                          icon={<Mail className="h-4 w-4" aria-hidden="true" />}
+                          onClick={() => {
+                            setShowCreateForm(false);
+                            toggleInvite();
+                            setFeedback(null);
+                          }}
+                          className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
+                        >
+                          {inviteOpen ? 'Close invite' : 'Invite user'}
+                        </ActionButton>
+                      </div>
+                    </div>
+
+                    <LiveStatusRegion
+                      message={feedback?.text ?? null}
+                      tone={feedback?.kind === 'err' ? 'error' : 'success'}
+                      onDismiss={() => setFeedback(null)}
+                      statusRef={feedbackRef}
+                      testId="users-status-region"
+                      alertTestId="users-alert-region"
+                      className="mt-4"
+                    />
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
-                    <OutlinedButton
-                      {...triggerProps}
-                      onClick={() => {
-                        setShowInviteForm(false);
-                        toggle();
-                        setFeedback(null);
-                      }}
-                      className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-4 py-2 text-sm font-semibold"
-                    >
-                      <UserPlus className="h-4 w-4" aria-hidden="true" />
-                      <span>{open ? 'Close form' : 'Create manually'}</span>
-                    </OutlinedButton>
-                    <ActionButton
-                      type="button"
-                      tone="primary"
-                      aria-expanded={showInviteForm}
-                      icon={<Mail className="h-4 w-4" aria-hidden="true" />}
-                      onClick={() => {
-                        setShowCreateForm(false);
-                        setShowInviteForm((prev) => !prev);
-                        setFeedback(null);
-                      }}
-                      className="min-h-10 rounded-full px-4 py-2 text-sm font-semibold"
-                    >
-                      {showInviteForm ? 'Close invite' : 'Invite user'}
-                    </ActionButton>
-                  </div>
-                </div>
+                  {inviteOpen && (
+                    <div {...invitePanelProps}>
+                      <InviteUserForm
+                        roles={roles}
+                        permissions={permissions}
+                        callerPermissions={callerPermissions}
+                        smtpConfigured={smtpConfigured}
+                        pending={createInvitation.isPending}
+                        onSubmit={async (payload) => {
+                          const res = await createInvitation.mutateAsync(payload);
+                          setShowInviteForm(false);
+                          setFreshLinksById((prev) => ({
+                            ...prev,
+                            [res.invitation.id]: res.invite_path,
+                          }));
+                          setLatestFreshLink({
+                            invitationId: res.invitation.id,
+                            email: res.invitation.email,
+                            displayName: res.invitation.display_name,
+                            deliveryStatus: res.invitation.delivery_status,
+                            deliveryError: res.invitation.delivery_error ?? null,
+                            invitePath: res.invite_path,
+                          });
+                          shouldFocusFeedbackRef.current = true;
+                          setFeedback({
+                            kind: 'ok',
+                            text:
+                              res.invitation.delivery_status === 'email_sent'
+                                ? `Sent invitation email to ${res.invitation.email}.`
+                                : `Created one-time activation link for ${res.invitation.email}.`,
+                          });
+                        }}
+                        onCancel={() => setShowInviteForm(false)}
+                      />
+                    </div>
+                  )}
 
-                <LiveStatusRegion
-                  message={feedback?.text ?? null}
-                  tone={feedback?.kind === 'err' ? 'error' : 'success'}
-                  onDismiss={() => setFeedback(null)}
-                  statusRef={feedbackRef}
-                  testId="users-status-region"
-                  alertTestId="users-alert-region"
-                  className="mt-4"
-                />
-              </div>
-
-              {showInviteForm && (
-                <InviteUserForm
-                  roles={roles}
-                  permissions={permissions}
-                  callerPermissions={callerPermissions}
-                  smtpConfigured={smtpConfigured}
-                  pending={createInvitation.isPending}
-                  onSubmit={async (payload) => {
-                    const res = await createInvitation.mutateAsync(payload);
-                    setShowInviteForm(false);
-                    setFreshLinksById((prev) => ({
-                      ...prev,
-                      [res.invitation.id]: res.invite_path,
-                    }));
-                    setLatestFreshLink({
-                      invitationId: res.invitation.id,
-                      email: res.invitation.email,
-                      displayName: res.invitation.display_name,
-                      deliveryStatus: res.invitation.delivery_status,
-                      deliveryError: res.invitation.delivery_error ?? null,
-                      invitePath: res.invite_path,
-                    });
-                    shouldFocusFeedbackRef.current = true;
-                    setFeedback({
-                      kind: 'ok',
-                      text:
-                        res.invitation.delivery_status === 'email_sent'
-                          ? `Sent invitation email to ${res.invitation.email}.`
-                          : `Created one-time activation link for ${res.invitation.email}.`,
-                    });
-                  }}
-                  onCancel={() => setShowInviteForm(false)}
-                />
+                  {open && (
+                    <div {...panelProps}>
+                      <CreateUserForm
+                        roles={roles}
+                        rolesError={rolesQuery.error}
+                        rolesLoading={rolesQuery.isLoading}
+                        rolesFetching={rolesQuery.isFetching}
+                        onRetryRoles={() => void rolesQuery.refetch()}
+                        permissions={permissions}
+                        callerPermissions={callerPermissions}
+                        pqcKeys={pqcKeys}
+                        pqcKeysError={pqcKeysQuery.error}
+                        pqcKeysLoading={pqcKeysQuery.isLoading}
+                        pqcKeysFetching={pqcKeysQuery.isFetching}
+                        onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
+                        pending={createUser.isPending}
+                        onSubmit={async (payload) => {
+                          const created = await createUser.mutateAsync(payload);
+                          setShowCreateForm(false);
+                          setFeedback({
+                            kind: 'ok',
+                            text: `Created user ${created.username}.`,
+                          });
+                        }}
+                        onCancel={() => setShowCreateForm(false)}
+                      />
+                    </div>
+                  )}
+                </>
               )}
-
-              {open && (
-                <div {...panelProps}>
-                  <CreateUserForm
-                    roles={roles}
-                    rolesError={rolesQuery.error}
-                    rolesLoading={rolesQuery.isLoading}
-                    rolesFetching={rolesQuery.isFetching}
-                    onRetryRoles={() => void rolesQuery.refetch()}
-                    permissions={permissions}
-                    callerPermissions={callerPermissions}
-                    pqcKeys={pqcKeys}
-                    pqcKeysError={pqcKeysQuery.error}
-                    pqcKeysLoading={pqcKeysQuery.isLoading}
-                    pqcKeysFetching={pqcKeysQuery.isFetching}
-                    onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
-                    pending={createUser.isPending}
-                    onSubmit={async (payload) => {
-                      const created = await createUser.mutateAsync(payload);
-                      setShowCreateForm(false);
-                      setFeedback({
-                        kind: 'ok',
-                        text: `Created user ${created.username}.`,
-                      });
-                    }}
-                    onCancel={() => setShowCreateForm(false)}
-                  />
-                </div>
-              )}
-            </>
+            </InlineDisclosure>
           )}
         </InlineDisclosure>
 
