@@ -142,7 +142,7 @@ cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnin
 cargo test --workspace --all-features --locked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked
 cargo deny --all-features --locked check
-cargo deny --manifest-path fuzz/Cargo.toml --all-features --config deny.toml check
+cargo deny --manifest-path fuzz/Cargo.toml --all-features --locked --config deny.toml check
 ```
 
 ### UI (`ui-checks`, `ui-e2e`, and `ui` jobs)
