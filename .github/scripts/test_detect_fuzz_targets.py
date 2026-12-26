@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -26,18 +27,12 @@ class DetectFuzzTargetsTest(unittest.TestCase):
         has_rust, has_fuzz, targets = detect_fuzz_targets.detect_components(REPO_ROOT)
         self.assertTrue(has_rust)
         self.assertTrue(has_fuzz)
-        self.assertEqual(
-            targets,
-            [
-                "mssql_type_mapping",
-                "mssql_xpress",
-                "mssql_container",
-                "mssql_page_record",
-                "mssql_cd_record",
-                "mssql_page_compression",
-                "postgres_copy_binary",
-            ],
-        )
+        expected_targets = {
+            path.stem for path in (REPO_ROOT / "fuzz" / "fuzz_targets").glob("*.rs")
+        }
+        self.assertTrue(expected_targets)
+        self.assertEqual(len(targets), len(set(targets)))
+        self.assertEqual(set(targets), expected_targets)
 
     def test_missing_manifests_emit_false_and_empty_array(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,10 +102,13 @@ class DetectFuzzTargetsTest(unittest.TestCase):
             self.assertEqual(json.loads(lines[3].split("=", 1)[1]), ["alpha", "beta"])
 
     def test_cli_prints_outputs_when_github_output_unset(self) -> None:
+        env = os.environ.copy()
+        env.pop("GITHUB_OUTPUT", None)
         proc = subprocess.run(
             [sys.executable, str(SCRIPT_PATH)],
             capture_output=True,
             text=True,
+            env=env,
             check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
