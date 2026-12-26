@@ -341,4 +341,48 @@ describe('GlobalCommandPalette', () => {
     await user.keyboard('{Escape}');
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('renders empty-state message outside role="listbox" and announces result counts via LiveStatusRegion', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(TEST_PIPELINES)),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(TEST_POLICIES)),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(TEST_CONNECTIONS)),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(TEST_SINKS)),
+    );
+
+    renderPalette();
+
+    const dialog = screen.getByRole('dialog', { name: /command palette/i });
+    const combobox = within(dialog).getByRole('combobox');
+    const liveStatus = within(dialog).getByTestId('command-palette-results-status');
+    expect(liveStatus).toHaveAttribute('role', 'status');
+    expect(liveStatus).toHaveAttribute('aria-live', 'polite');
+
+    // Wait for resource sections to populate and verify total count announcement.
+    expect(
+      await within(dialog).findByRole('option', { name: /prod-pg-nightly-mask/i }),
+    ).toBeVisible();
+    const initialOptions = within(dialog).getAllByRole('option');
+    expect(liveStatus).toHaveTextContent(`${initialOptions.length} results available.`);
+
+    // Filter to a single result and verify singular announcement.
+    await user.paste('pipe-nightly-1');
+    expect(liveStatus).toHaveTextContent('1 result available for "pipe-nightly-1".');
+    expect(combobox).toHaveAttribute('aria-expanded', 'true');
+    expect(combobox).toHaveAttribute('aria-controls', 'global-command-palette-listbox');
+
+    // Filter to no matches: listbox unmounts, aria-controls is omitted, empty state renders outside listbox.
+    await user.clear(combobox);
+    await user.paste('nonexistent-xyz');
+    expect(within(dialog).queryByRole('listbox')).not.toBeInTheDocument();
+    expect(combobox).toHaveAttribute('aria-expanded', 'false');
+    expect(combobox).not.toHaveAttribute('aria-controls');
+    expect(within(dialog).getByTestId('command-palette-empty-state')).toHaveTextContent(
+      'No matching commands or resources for "nonexistent-xyz".',
+    );
+    expect(liveStatus).toHaveTextContent(
+      'No matching commands or resources for "nonexistent-xyz".',
+    );
+  });
 });

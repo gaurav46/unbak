@@ -1,4 +1,4 @@
-import { ArrowUpRight, CloudUpload, Database, PlayCircle, Search, Shield } from 'lucide-react';
+import { ArrowUpRight, CirclePlay, CloudUpload, Database, Search, Shield } from 'lucide-react';
 import {
   useEffect,
   useMemo,
@@ -12,6 +12,7 @@ import type { Connection, Permission, Pipeline, Policy, SinkRecord } from '../ap
 import type { AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 
 export const COMMAND_PALETTE_DIALOG_ID = 'global-command-palette';
@@ -50,7 +51,7 @@ export interface GlobalCommandPaletteProps {
 }
 
 const SECTION_ICONS: Record<PaletteSectionKind, typeof Database> = {
-  pipelines: PlayCircle,
+  pipelines: CirclePlay,
   policies: Shield,
   sources: Database,
   destinations: CloudUpload,
@@ -439,6 +440,9 @@ function CommandPaletteDialogContent({
     }
   };
 
+  const hasSections = sections.length > 0;
+  const trimmedQuery = query.trim();
+
   const headerSlot = (
     <div className="flex items-center justify-between gap-2 border-b border-outline-variant px-4 py-3">
       <h2 id={COMMAND_PALETTE_TITLE_ID} className="sr-only">
@@ -454,8 +458,8 @@ function CommandPaletteDialogContent({
           id={COMMAND_PALETTE_INPUT_ID}
           type="text"
           role="combobox"
-          aria-expanded={open}
-          aria-controls={open ? COMMAND_PALETTE_LISTBOX_ID : undefined}
+          aria-expanded={open && hasSections}
+          aria-controls={open && hasSections ? COMMAND_PALETTE_LISTBOX_ID : undefined}
           aria-autocomplete="list"
           aria-activedescendant={activeOption?.optionId}
           value={query}
@@ -503,6 +507,17 @@ function CommandPaletteDialogContent({
       (connectionsLoading && connectionsData === undefined) ||
       (sinksLoading && sinksData === undefined));
 
+  const resultsStatusMessage =
+    hasAnyLoading && flatItems.length === 0
+      ? 'Loading workspace resources…'
+      : trimmedQuery.length > 0
+        ? flatItems.length === 0
+          ? `No matching commands or resources for "${trimmedQuery}".`
+          : `${flatItems.length} ${flatItems.length === 1 ? 'result' : 'results'} available for "${trimmedQuery}".`
+        : flatItems.length === 0
+          ? 'No commands or resources available.'
+          : `${flatItems.length} ${flatItems.length === 1 ? 'result' : 'results'} available.`;
+
   return (
     <ModalDialog
       open={open}
@@ -519,14 +534,22 @@ function CommandPaletteDialogContent({
       bodyAriaLabel="Command palette results"
       bodyClassName="py-1.5"
     >
-      <div
-        id={COMMAND_PALETTE_LISTBOX_ID}
-        role="listbox"
-        aria-label="Command palette results"
-        className="divide-y divide-outline-variant/40"
-      >
-        {sections.length > 0 ? (
-          sections.map((section) => {
+      <LiveStatusRegion
+        message={resultsStatusMessage}
+        tone="info"
+        variant="inline"
+        className="sr-only"
+        fallbackToMainContent={false}
+        testId="command-palette-results-status"
+      />
+      {hasSections ? (
+        <div
+          id={COMMAND_PALETTE_LISTBOX_ID}
+          role="listbox"
+          aria-label="Command palette results"
+          className="divide-y divide-outline-variant/40"
+        >
+          {sections.map((section) => {
             const Icon = SECTION_ICONS[section.kind];
             return (
               <div
@@ -598,15 +621,18 @@ function CommandPaletteDialogContent({
                 )}
               </div>
             );
-          })
-        ) : (
-          <div className="px-4 py-8 text-center text-sm text-on-surface-variant">
-            {hasAnyLoading
-              ? 'Loading workspace resources…'
-              : `No matching commands or resources for "${query.trim()}".`}
-          </div>
-        )}
-      </div>
+          })}
+        </div>
+      ) : (
+        <div
+          data-testid="command-palette-empty-state"
+          className="px-4 py-8 text-center text-sm text-on-surface-variant"
+        >
+          {hasAnyLoading
+            ? 'Loading workspace resources…'
+            : `No matching commands or resources for "${trimmedQuery}".`}
+        </div>
+      )}
     </ModalDialog>
   );
 }
