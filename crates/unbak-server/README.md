@@ -97,8 +97,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     per-pipeline partition retry backoff settings: `retry_max_attempts` (`1..=20`, default `5`),
     `retry_initial_delay_secs` (`1..=3600`, default `10`), `retry_max_delay_secs`
     (`>= retry_initial_delay_secs`, `<= 86_400`, default `300`), and `retry_backoff_multiplier`
-    (`1.0..=10.0`, default `2.0`). `PATCH /api/pipelines/{id}`
-    (`UpdatePipelineRequest`), `PATCH /api/pipelines/{id}/schedule`
+    (`1.0..=10.0`, default `2.0`). `POST /api/pipelines` (`CreatePipelineRequest`),
+    `PATCH /api/pipelines/{id}` (`UpdatePipelineRequest`), `PATCH /api/pipelines/{id}/schedule`
     (`UpdatePipelineScheduleRequest`), `POST /api/pipelines/{id}/clone` (`ClonePipelineRequest`),
     and v1 `PipelineExport` bundles (`GET /api/pipelines/{id}/export` and
     `POST /api/pipelines/import`) also support multi-schedule `schedules` arrays (up to 10 entries;
@@ -321,11 +321,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   (`max_categories`, `consistent`, `consistent_with`), and `custom_categorical` (`values`,
   `consistent`, `consistent_with`). Workspace transform presets reject table-scoped
   `consistent_with` bindings (`validate_custom_transform_preset`).
-- **Schema-change draft preview (`POST /api/schema-changes/preview-draft`):** requires
-  `policies:author` and returns authoritative `DriftPreviewRow` entries (resolved catalog
-  classifications, server-computed default actions, forbidden lower-env actions, and existing
-  policy rules) for selected schema changes against a target policy before staging them via
-  `POST /api/schema-changes/apply-to-draft`.
+- **Schema-change summary & draft preview (`GET /api/schema-changes/summary`, `POST /api/schema-changes/preview-draft`):**
+  `GET /api/schema-changes/summary` (`catalog:read`, with optional `connection_id` filter) returns
+  `SchemaChangesSummary` counts (`unresolved_count`, `unresolved_breaking_count`) for lightweight
+  drift badges. `POST /api/schema-changes/preview-draft` requires `policies:author` and returns
+  authoritative `DriftPreviewRow` entries (resolved catalog classifications, server-computed
+  default actions, forbidden lower-env actions, and existing policy rules) for selected schema
+  changes against a target policy before staging them via `POST /api/schema-changes/apply-to-draft`.
 - **Policy-binding validation:** `validate_policy_bindings` requires pipeline `connection_id`,
   `sink_id`, and `target_mode` to match the bound policy.
 - **Lineage edge deduplication:** lineage edges are deduplicated per run on
@@ -340,9 +342,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `in_review`, `approved`, `retired`, `rejected`) and `include_definition=false` (default `true`)
     to omit `definition` from JSON when callers only need version metadata.
   - `GET /api/approvals/queue` (`catalog:read`) returns server-aggregated `ApprovalQueueEntry`
-    records (`policy`, `current`, and optional `previous` `PolicyExport` bundles) under a single
-    read lock, supporting `show_all`, repeatable `include_policy_id`, and `version_id` deep-link
-    resolution.
+    records (`policy`, `current`, and optional `previous` `PolicyExportSummary` bundles) under a
+    single read lock, supporting `show_all`, repeatable `include_policy_id`, `version_id`
+    deep-link resolution, `include_definitions` (default `true`, matching `PolicyExport` JSON
+    output; when `false`, omits `version.definition` and populates `table_count`), `limit`, and
+    `offset`.
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
   hash-chained entry with a detached FIPS 204 `ML-DSA-65` signature verifiable via
   [`audit::verify_chain_with_pqc_decoded`] and `GET /api/audit/verify`.
@@ -474,6 +478,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `cancelled`, and returns HTTP `409 Conflict` only for `leased` discovery jobs. `Connection`
     responses hydrate `Connection.latest_snapshot_id` with the most recently discovered snapshot ID
     for the connection (when present) to support one-hop snapshot selection.
+    `GET /api/connections/overview` (`catalog:read`) returns `Vec<ConnectionOverview>` pairing each
+    connection with its bounded recent `snapshots` and `discovery_jobs` (controlled via optional
+    `snapshot_limit` and `discovery_job_limit` query parameters) alongside `total_snapshot_count`
+    and `has_more_snapshots`.
   - **Sample dataset onboarding (`POST /api/onboarding/sample-dataset`, `DELETE /api/onboarding/sample-dataset`):**
     requires `connections:manage` and idempotently seeds or removes the built-in synthetic
     healthcare sample dataset (source connection, target sink, discovered snapshot, 4 catalog
@@ -552,7 +560,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `GET /api/notifications/deliveries`, and `POST /api/notifications/deliveries/{id}/retry` manage
     scoped alert channels across `NotificationChannelKind` (`generic_webhook`, `slack_webhook`, and
     `email` for metadata-only email alerts delivered via the workspace SMTP relay), test delivery,
-    inspect delivery history, and replay failed deliveries.
+    inspect delivery history, and replay failed deliveries. `NotificationChannel` also records
+    optional metadata-only `auto_paused_reason` (for example `"scoped_pipeline_deleted"` when its
+    last scoped pipeline is deleted).
+  - Asynchronous alert fan-out dispatches deliveries through bounded per-channel queues
+    (`DEFAULT_NOTIFICATION_CHANNEL_QUEUE_CAPACITY` = `1024`), limiting concurrent in-flight
+    deliveries per channel to `DEFAULT_NOTIFICATION_MAX_CONCURRENCY_PER_CHANNEL` (`2`) and exiting
+    idle per-channel workers after `DEFAULT_NOTIFICATION_CHANNEL_IDLE_TIMEOUT` (`60 s`).
   - Outbound test and retry requests (`POST /api/notifications/smtp/test`,
     `POST /api/notifications/channels/test`, `POST /api/notifications/channels/{id}/test`, and
     `POST /api/notifications/deliveries/{id}/retry`) are bounded by `probe_semaphore` (returning
