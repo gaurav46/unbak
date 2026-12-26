@@ -3503,7 +3503,9 @@ export function NotificationChannelsPanel({
                           onClick={removeUnresolvedPipelines}
                           className="rounded text-xs font-semibold text-amber-900 underline hover:text-amber-950 focus-ring-visible"
                         >
-                          Remove deleted pipelines
+                          {canReadCatalog
+                            ? 'Remove deleted pipelines'
+                            : 'Remove preserved pipelines'}
                         </button>
                       </div>
                       <div className="flex flex-wrap gap-1.5">

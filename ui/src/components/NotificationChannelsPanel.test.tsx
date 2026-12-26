@@ -2810,7 +2810,10 @@ describe('SecurityAuditScreen — Alert Channels & Webhooks tab', () => {
     ).toBeInTheDocument();
 
     // Remove the preserved pipeline chip and rename the channel
-    await user.click(within(editForm).getByRole('button', { name: /remove deleted pipelines/i }));
+    expect(
+      within(editForm).queryByRole('button', { name: /remove deleted pipelines/i }),
+    ).not.toBeInTheDocument();
+    await user.click(within(editForm).getByRole('button', { name: /remove preserved pipelines/i }));
     expect(within(editForm).queryByText('1 preserved pipeline in scope')).not.toBeInTheDocument();
 
     const nameInput = within(editForm).getByLabelText(/^name$/i);
