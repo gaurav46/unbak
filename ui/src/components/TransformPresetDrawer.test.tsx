@@ -4567,7 +4567,7 @@ describe('TransformPresetDrawer', () => {
 
     // Shows inline lower-env guardrail note for secret columns.
     expect(within(dialog).getByTestId('semi-structured-lower-env-guardrail')).toHaveTextContent(
-      /secret columns block keep, cast, redact, and generalize leaf actions/i,
+      /secret columns block keep, cast, redact, generalize, and noise leaf actions/i,
     );
 
     // Default path rule seeds character_scramble (with preserve_case: true), not redact.
@@ -4621,7 +4621,7 @@ describe('TransformPresetDrawer', () => {
       const dialog = screen.getByRole('dialog');
 
       expect(within(dialog).getByTestId('semi-structured-lower-env-guardrail')).toHaveTextContent(
-        /block keep, cast, and generalize leaf actions/i,
+        /block keep, cast, generalize, and noise leaf actions/i,
       );
 
       const rule0Card = within(dialog).getByTestId('path-rule-0');

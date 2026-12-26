@@ -934,17 +934,18 @@ mod tests {
             LogicalType::Uuid,
         ];
 
-        for pack in [&hipaa, &builtin_pack_b, &custom, &oversized] {
+        for (pack_idx, pack) in [&hipaa, &builtin_pack_b, &custom, &oversized]
+            .into_iter()
+            .enumerate()
+        {
             for name in sample_names {
                 for lt in &sample_types {
                     let meta = col(name, lt.clone());
                     let actual = pack.evaluate_column(&meta);
                     let expected = evaluate_linear_reference(pack, &meta);
                     assert_eq!(
-                        actual,
-                        expected,
-                        "RegexSet mismatch for pack={} col={name} type={lt:?}",
-                        pack.name()
+                        actual, expected,
+                        "RegexSet mismatch for pack_idx={pack_idx} col={name} type={lt:?}"
                     );
                 }
             }
