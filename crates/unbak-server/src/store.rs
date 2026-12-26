@@ -3764,30 +3764,8 @@ pub(crate) const fn is_lower_env_action_forbidden(
     }
 }
 
-/// Canonical ordering of [`ColumnAction`] variants used when computing deterministic
-/// `forbidden_actions` lists for drift preview responses.
-const ALL_COLUMN_ACTIONS: [ColumnAction; 17] = [
-    ColumnAction::Keep,
-    ColumnAction::Drop,
-    ColumnAction::Null,
-    ColumnAction::Redact,
-    ColumnAction::Tokenize,
-    ColumnAction::Fake,
-    ColumnAction::DateShift,
-    ColumnAction::Generalize,
-    ColumnAction::Cast,
-    ColumnAction::JsonMask,
-    ColumnAction::XmlMask,
-    ColumnAction::CharacterScramble,
-    ColumnAction::RegexMask,
-    ColumnAction::Noise,
-    ColumnAction::Constant,
-    ColumnAction::Categorical,
-    ColumnAction::CustomCategorical,
-];
-
 /// Return the authoritative list of [`ColumnAction`] values forbidden for a column with `label`
-/// in `environment`, derived directly from [`is_lower_env_action_forbidden`].
+/// in `environment`, derived directly from [`ColumnAction::ALL`] and [`is_lower_env_action_forbidden`].
 #[must_use]
 pub(crate) fn forbidden_actions_for_column(
     environment: PolicyEnvironment,
@@ -3799,7 +3777,7 @@ pub(crate) fn forbidden_actions_for_column(
     let Some(label) = label else {
         return Vec::new();
     };
-    ALL_COLUMN_ACTIONS
+    ColumnAction::ALL
         .into_iter()
         .filter(|&action| is_lower_env_action_forbidden(label, action))
         .collect()
@@ -10054,5 +10032,84 @@ mod tests {
         )
         .expect_err("regex group redact with key_name must fail");
         assert_lists_all(&regex_err.to_string());
+    }
+
+    #[test]
+    fn forbidden_actions_for_column_includes_categorical_and_covers_all_variants() {
+        assert_eq!(
+            forbidden_actions_for_column(
+                PolicyEnvironment::LowerEnv,
+                Some(ClassificationLabel::PhiDirect)
+            ),
+            vec![
+                ColumnAction::Keep,
+                ColumnAction::Generalize,
+                ColumnAction::Cast,
+                ColumnAction::Categorical,
+            ]
+        );
+        assert_eq!(
+            forbidden_actions_for_column(
+                PolicyEnvironment::LowerEnv,
+                Some(ClassificationLabel::FreeTextPossiblePhi)
+            ),
+            vec![
+                ColumnAction::Keep,
+                ColumnAction::Generalize,
+                ColumnAction::Cast,
+                ColumnAction::Categorical,
+            ]
+        );
+        assert_eq!(
+            forbidden_actions_for_column(
+                PolicyEnvironment::LowerEnv,
+                Some(ClassificationLabel::Secret)
+            ),
+            vec![
+                ColumnAction::Keep,
+                ColumnAction::Redact,
+                ColumnAction::Generalize,
+                ColumnAction::Cast,
+                ColumnAction::Categorical,
+            ]
+        );
+
+        for allowed_label in [
+            None,
+            Some(ClassificationLabel::PhiQuasi),
+            Some(ClassificationLabel::Pii),
+            Some(ClassificationLabel::Confidential),
+            Some(ClassificationLabel::Public),
+        ] {
+            assert!(
+                forbidden_actions_for_column(PolicyEnvironment::LowerEnv, allowed_label).is_empty(),
+                "expected no forbidden actions in lower-env for {allowed_label:?}"
+            );
+        }
+
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+            ClassificationLabel::PhiQuasi,
+            ClassificationLabel::Pii,
+            ClassificationLabel::Confidential,
+            ClassificationLabel::Public,
+        ] {
+            assert!(
+                forbidden_actions_for_column(PolicyEnvironment::ProdAnalytics, Some(label))
+                    .is_empty(),
+                "prod-analytics must not forbid actions for {label:?}"
+            );
+
+            let forbidden = forbidden_actions_for_column(PolicyEnvironment::LowerEnv, Some(label));
+            for action in ColumnAction::ALL {
+                assert_eq!(
+                    forbidden.contains(&action),
+                    is_lower_env_action_forbidden(label, action),
+                    "forbidden_actions_for_column and is_lower_env_action_forbidden disagree for ({label:?}, {action:?})"
+                );
+            }
+        }
     }
 }

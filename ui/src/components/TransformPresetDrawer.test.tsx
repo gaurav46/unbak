@@ -4927,4 +4927,30 @@ describe('TransformPresetDrawer', () => {
     expect(scaleInput).toHaveValue(-2);
     expect(scaleInput).toHaveAttribute('aria-invalid', 'true');
   });
+
+  it('disables forbidden lower-env actions in the Action select and offers one-click safe replacement for pre-existing categorical', async () => {
+    const user = userEvent.setup();
+    const { onUpdateColumn } = renderDrawer({
+      column: 'ssn',
+      action: 'categorical',
+      classification: 'phi.direct',
+    });
+
+    const dialog = screen.getByRole('dialog');
+    const actionSelect = within(dialog).getByLabelText<HTMLSelectElement>(/^action$/i);
+    expect(actionSelect).toHaveValue('categorical');
+    expect(actionSelect).toHaveAttribute('aria-invalid', 'true');
+    for (const action of ['keep', 'generalize', 'cast', 'categorical']) {
+      expect(
+        within(actionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
+      ).toBeDisabled();
+    }
+    expect(within(actionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      /blocked in lower-env: resampling can leak real phi/i,
+    );
+
+    await user.click(within(dialog).getByRole('button', { name: 'Use tokenize' }));
+    expect(onUpdateColumn).toHaveBeenCalledWith(expect.objectContaining({ action: 'tokenize' }));
+  });
 });

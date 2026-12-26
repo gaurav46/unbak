@@ -7377,7 +7377,13 @@ export const handlers: HttpHandler[] = [
           continue;
         }
 
-        if (emitsSourceRows && (currentAction === null || currentAction === 'keep')) {
+        const isForbiddenInLowerEnv =
+          currentAction !== null &&
+          getLowerEnvForbiddenActions(policy.environment, effectiveLabel).includes(currentAction);
+        if (
+          emitsSourceRows &&
+          (currentAction === null || currentAction === 'keep' || isForbiddenInLowerEnv)
+        ) {
           tblAtRisk += 1;
           atRiskColumns += 1;
           atRiskNames.push(col.name);

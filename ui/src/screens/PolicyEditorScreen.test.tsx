@@ -5230,4 +5230,41 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(versionSelect, originalVersion);
     expect(screen.queryByTestId('active-similarity-filter-chip')).not.toBeInTheDocument();
   });
+
+  it('disables forbidden lower-env actions in BulkColumnActionBar and row-override controls', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // Select `mrn` (phi.direct) -> Bulk action disables keep, generalize, cast, categorical and shows hint.
+    await user.click(await screen.findByRole('checkbox', { name: /select column mrn/i }));
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
+    for (const action of ['keep', 'generalize', 'cast', 'categorical']) {
+      expect(
+        within(bulkActionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
+      ).toBeDisabled();
+    }
+    expect(within(bulkActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+    expect(
+      within(bulkBar).getByText(/blocked in lower-env: keep, generalize, cast, categorical/i),
+    ).toBeInTheDocument();
+
+    // Row-override selector on `mrn` (phi.direct) disables forbidden lower-env actions and shows hint.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
+    const overrideActionSelect = within(rowRulesSection).getByLabelText(/override action/i);
+    for (const action of ['keep', 'generalize', 'cast', 'categorical']) {
+      expect(
+        within(overrideActionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
+      ).toBeDisabled();
+    }
+    expect(within(overrideActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+    expect(
+      within(rowRulesSection).getByText(
+        /blocked in lower-env: keep, generalize, cast, categorical/i,
+      ),
+    ).toBeInTheDocument();
+  });
 });
