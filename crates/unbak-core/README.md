@@ -3,9 +3,9 @@
 Core runtime contracts for unbak: versioned plugin traits (`Source`, `Sink`, `Transform`,
 `KeyProvider`, plus re-exported `TypeMapper`), bounded FIFO-fair memory accounting (`ByteBudget`),
 redacting sensitive-value wrappers (`Sensitive<T>` / `SecretBytes`), deterministic partition
-identity (`PartitionId`), canonical `ClassificationLabel` (with optional `serde` feature),
+identity (`PartitionId`), canonical `ClassificationLabel` (with optional `serde` feature), and
 proleptic Gregorian civil calendar helpers (`calendar.rs`: `days_from_civil`, `civil_from_days`,
-and `civil_from_unix_days`), and `ConnectorRegistry`.
+and `civil_from_unix_days`).
 
 ## Invariants
 

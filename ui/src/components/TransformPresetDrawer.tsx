@@ -32,7 +32,6 @@ import { errorMessage } from '../api/client';
 import {
   useCreateTransformPreset,
   useDeleteTransformPreset,
-  useKeys,
   useUpdateTransformPreset,
 } from '../api/hooks';
 import type {
@@ -63,6 +62,7 @@ import {
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute } from '../lib/router';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import {
   actionSupportsConsistentWith,
   actionSupportsKeyName,
@@ -426,29 +426,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const announce = useLiveAnnounce();
   const lastAnnouncedPreviewRef = useRef('');
   const canReadKeys = hasPermission('keys:read');
-  const keysQuery = useKeys(canReadKeys);
-  const {
-    isLoading: keysLoading,
-    error: keysError,
-    isFetching: keysFetching,
-    refetch: refetchKeys,
-  } = keysQuery;
-  const keysQueryStatus = useMemo<PickerQueryStatus | undefined>(
-    () =>
-      canReadKeys
-        ? {
-            isLoading: keysLoading,
-            error: keysError,
-            isFetching: keysFetching,
-            onRetry: () => void refetchKeys(),
-          }
-        : undefined,
-    [canReadKeys, keysLoading, keysError, keysFetching, refetchKeys],
-  );
-  const tokenizationKeys = useMemo(
-    () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
-    [keysQuery.data],
-  );
+  const { tokenizationKeys, keysQueryStatus } = useTokenizationKeyPicker({
+    enabled: canReadKeys,
+  });
 
   const createPreset = useCreateTransformPreset();
   const updatePreset = useUpdateTransformPreset();

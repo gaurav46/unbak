@@ -1620,7 +1620,7 @@ mod tests {
     use arrow_array::StringArray;
     use futures::TryStreamExt;
     use tokio_util::sync::CancellationToken;
-    use unbak_core::{ByteBudget, ColumnMeta, ConnectorRegistry, RunId};
+    use unbak_core::{ByteBudget, ColumnMeta, RunId};
     use unbak_types::NativeType;
 
     use super::*;
@@ -1674,24 +1674,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn registers_into_connector_registry_and_plans_deterministically() {
+    async fn reports_capabilities_and_plans_deterministically() {
         let (meta, batch) = sample_table_and_batch();
         let mut backend = InMemoryPostgresBackend::new().with_database_name("clinical_test");
         backend
             .add_table_batches(meta.clone(), &[batch])
             .expect("add table");
-        let source = Arc::new(
-            PostgresSource::new(Arc::new(backend)).with_config(PostgresConfig {
-                target_partitions: 3,
-                ..PostgresConfig::default()
-            }),
-        );
+        let source = PostgresSource::new(Arc::new(backend)).with_config(PostgresConfig {
+            target_partitions: 3,
+            ..PostgresConfig::default()
+        });
 
-        let mut registry = ConnectorRegistry::new();
-        assert!(registry.register_source(source).is_ok());
-
-        let looked_up = registry.source("postgres").expect("registered postgres");
-        let caps = looked_up.capabilities();
+        let caps = source.capabilities();
         assert!(caps.projection_pushdown);
         assert!(caps.predicate_pushdown);
         assert!(caps.partitionable);
@@ -1703,15 +1697,15 @@ mod tests {
             Projection::new(vec!["label".to_owned(), "id".to_owned()]).expect("proj"),
         );
 
-        let plan1 = looked_up.plan(&ctx, &sel).await.expect("plan1");
-        let plan2 = looked_up.plan(&ctx, &sel).await.expect("plan2");
+        let plan1 = source.plan(&ctx, &sel).await.expect("plan1");
+        let plan2 = source.plan(&ctx, &sel).await.expect("plan2");
         assert_eq!(plan1, plan2);
         assert_eq!(plan1.mode, ReadMode::Selective);
         assert_eq!(plan1.partitions.len(), 3);
 
         let mut total_rows = 0usize;
         for part in &plan1.partitions {
-            let stream = looked_up.read(&ctx, part).await.expect("read");
+            let stream = source.read(&ctx, part).await.expect("read");
             let batches: Vec<RecordBatch> = stream.try_collect().await.expect("collect");
             for b in batches {
                 assert_eq!(b.schema().field(0).name(), "label");

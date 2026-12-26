@@ -5477,6 +5477,55 @@ impl StoreInner {
         ))
     }
 
+    fn defer_scheduled_pipeline_for_discovery(
+        &mut self,
+        pipeline_snapshot: &Pipeline,
+        discovery_job: DiscoveryJob,
+        scheduled_for: Timestamp,
+        latest_snapshot_at: Option<Timestamp>,
+        queued_new_job: bool,
+        audit_permit: ReservedAuditSlot<'_>,
+    ) -> Option<(ScheduledTickOutcome, oneshot::Receiver<Result<AuditEntry>>)> {
+        let pipeline_id = pipeline_snapshot.id;
+        let updated_pipeline = self.mutate_pipeline(pipeline_id, |p| {
+            p.pending_freshness_discovery_job_id = Some(discovery_job.id);
+            p.pending_freshness_scheduled_for = Some(scheduled_for);
+            p.pending_freshness_snapshot_at = latest_snapshot_at;
+            p.clone()
+        })?;
+        let mut metadata = json!({
+            "pipeline_id": pipeline_id,
+            "connection_id": pipeline_snapshot.connection_id,
+            "discovery_job_id": discovery_job.id,
+            "deduplicated": !queued_new_job,
+            "freshness_limit_secs": pipeline_snapshot.pre_run_freshness_limit_secs,
+            "scheduled_for": scheduled_for,
+        });
+        if queued_new_job && let Some(obj) = metadata.as_object_mut() {
+            obj.insert(
+                "trigger_source".to_owned(),
+                serde_json::Value::String("scheduler".to_owned()),
+            );
+        }
+        let audit_event = AuditEvent {
+            actor_id: None,
+            actor_role: "system:scheduler".to_owned(),
+            action: "pipeline.schedule.deferred".to_owned(),
+            resource_kind: "pipeline".to_owned(),
+            resource_id: pipeline_id.to_string(),
+            metadata,
+        };
+        let audit_rx = audit_permit.enqueue(audit_event);
+        Some((
+            ScheduledTickOutcome::Deferred {
+                pipeline: updated_pipeline,
+                discovery_job,
+                queued_new_job,
+            },
+            audit_rx,
+        ))
+    }
+
     #[expect(clippy::too_many_arguments)]
     fn start_scheduled_run_for_pipeline(
         &mut self,
@@ -18270,7 +18319,8 @@ impl MetadataStore for InMemoryStore {
         }
 
         // Kept outside `audited_write*`: loops over due pipelines with per-iteration
-        // permit reservation and delegates skip-event enqueuing to `StoreInner::skip_scheduled_pipeline`.
+        // permit reservation and delegates skip/deferral event enqueuing to
+        // `StoreInner::skip_scheduled_pipeline` and `StoreInner::defer_scheduled_pipeline_for_discovery`.
         for pipeline_id in due_ids {
             let audit_permit = self.reserve_audit_slot().await?;
             let maybe_outcome = {
@@ -18351,42 +18401,14 @@ impl MetadataStore for InMemoryStore {
                                 .and_then(|jid| guard.discovery_jobs.get(&jid).cloned());
 
                             if let Some(existing_job) = existing_active_job {
-                                let Some(updated_pipeline) =
-                                    guard.mutate_pipeline(pipeline_id, |p| {
-                                        p.pending_freshness_discovery_job_id =
-                                            Some(existing_job.id);
-                                        p.pending_freshness_scheduled_for = Some(scheduled_for);
-                                        p.pending_freshness_snapshot_at =
-                                            latest_snapshot.as_ref().map(|s| s.discovered_at);
-                                        p.clone()
-                                    })
-                                else {
-                                    continue;
-                                };
-                                let audit_event = AuditEvent {
-                                    actor_id: None,
-                                    actor_role: "system:scheduler".to_owned(),
-                                    action: "pipeline.schedule.deferred".to_owned(),
-                                    resource_kind: "pipeline".to_owned(),
-                                    resource_id: pipeline_id.to_string(),
-                                    metadata: json!({
-                                        "pipeline_id": pipeline_id,
-                                        "connection_id": pipeline_snapshot.connection_id,
-                                        "discovery_job_id": existing_job.id,
-                                        "deduplicated": true,
-                                        "freshness_limit_secs": pipeline_snapshot.pre_run_freshness_limit_secs,
-                                        "scheduled_for": scheduled_for,
-                                    }),
-                                };
-                                let audit_rx = audit_permit.enqueue(audit_event);
-                                Some((
-                                    ScheduledTickOutcome::Deferred {
-                                        pipeline: updated_pipeline,
-                                        discovery_job: existing_job,
-                                        queued_new_job: false,
-                                    },
-                                    audit_rx,
-                                ))
+                                guard.defer_scheduled_pipeline_for_discovery(
+                                    &pipeline_snapshot,
+                                    existing_job,
+                                    scheduled_for,
+                                    latest_snapshot.as_ref().map(|s| s.discovered_at),
+                                    false,
+                                    audit_permit,
+                                )
                             } else if guard.active_discovery_by_connection.len()
                                 >= MAX_ACTIVE_DISCOVERY_JOBS
                             {
@@ -18433,42 +18455,14 @@ impl MetadataStore for InMemoryStore {
                                         finished_at: None,
                                     };
                                     guard.insert_pending_discovery_job(job.clone());
-                                    let Some(updated_pipeline) =
-                                        guard.mutate_pipeline(pipeline_id, |p| {
-                                            p.pending_freshness_discovery_job_id = Some(job.id);
-                                            p.pending_freshness_scheduled_for = Some(scheduled_for);
-                                            p.pending_freshness_snapshot_at =
-                                                latest_snapshot.as_ref().map(|s| s.discovered_at);
-                                            p.clone()
-                                        })
-                                    else {
-                                        continue;
-                                    };
-                                    let audit_event = AuditEvent {
-                                        actor_id: None,
-                                        actor_role: "system:scheduler".to_owned(),
-                                        action: "pipeline.schedule.deferred".to_owned(),
-                                        resource_kind: "pipeline".to_owned(),
-                                        resource_id: pipeline_id.to_string(),
-                                        metadata: json!({
-                                            "pipeline_id": pipeline_id,
-                                            "connection_id": pipeline_snapshot.connection_id,
-                                            "discovery_job_id": job.id,
-                                            "trigger_source": "scheduler",
-                                            "deduplicated": false,
-                                            "freshness_limit_secs": pipeline_snapshot.pre_run_freshness_limit_secs,
-                                            "scheduled_for": scheduled_for,
-                                        }),
-                                    };
-                                    let audit_rx = audit_permit.enqueue(audit_event);
-                                    Some((
-                                        ScheduledTickOutcome::Deferred {
-                                            pipeline: updated_pipeline,
-                                            discovery_job: job,
-                                            queued_new_job: true,
-                                        },
-                                        audit_rx,
-                                    ))
+                                    guard.defer_scheduled_pipeline_for_discovery(
+                                        &pipeline_snapshot,
+                                        job,
+                                        scheduled_for,
+                                        latest_snapshot.as_ref().map(|s| s.discovered_at),
+                                        true,
+                                        audit_permit,
+                                    )
                                 }
                             }
                         } else {
@@ -48905,6 +48899,161 @@ mod tests {
             assert_pipeline_schedule_and_freshness_index_parity(&guard);
             assert!(guard.pipelines_by_pending_freshness_job.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn evaluate_scheduled_pipelines_deferral_audit_metadata_parity() {
+        let store = InMemoryStore::new();
+        let (op, base) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let create_due_pipeline = |name: &str| CreatePipelineRequest {
+            name: name.to_owned(),
+            connection_id: base.connection_id,
+            sink_id: base.sink_id,
+            policy_id: base.policy_id,
+            policy_version: base.policy_version,
+            target_mode: base.target_mode,
+            drift_policy: None,
+            pre_run_freshness_check_enabled: Some(true),
+            pre_run_freshness_limit_secs: Some(60),
+            schedule_cron: Some("0 * * * *".to_owned()),
+            schedule_timezone: Some("UTC".to_owned()),
+            post_job_scripts: Vec::new(),
+            retry_max_attempts: Some(1),
+            retry_initial_delay_secs: None,
+            retry_max_delay_secs: None,
+            retry_backoff_multiplier: None,
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            tag_ids: Vec::new(),
+        };
+
+        let first = store
+            .create_pipeline(&op, create_due_pipeline("defer-parity-first"))
+            .await
+            .expect("create first pipeline");
+        let second = store
+            .create_pipeline(&op, create_due_pipeline("defer-parity-second"))
+            .await
+            .expect("create second pipeline");
+
+        // Make both pipelines due on the same connection so the first queues a new
+        // discovery job and the second deduplicates onto it.
+        let now = Timestamp::now();
+        let first_due = now - SignedDuration::from_secs(120);
+        let second_due = now - SignedDuration::from_secs(60);
+        {
+            let mut guard = store.write().expect("write");
+            guard.mutate_pipeline(first.id, |p| {
+                p.next_run_at = Some(first_due);
+                for entry in &mut p.schedules {
+                    entry.next_run_at = Some(first_due);
+                }
+            });
+            guard.mutate_pipeline(second.id, |p| {
+                p.next_run_at = Some(second_due);
+                for entry in &mut p.schedules {
+                    entry.next_run_at = Some(second_due);
+                }
+            });
+        }
+
+        let outcomes = store
+            .evaluate_scheduled_pipelines(now)
+            .await
+            .expect("evaluate_scheduled_pipelines");
+        assert_eq!(outcomes.len(), 2);
+
+        let (queued_pipeline_id, dedup_pipeline_id, shared_job_id) =
+            match (&outcomes[0], &outcomes[1]) {
+                (
+                    ScheduledTickOutcome::Deferred {
+                        pipeline: p1,
+                        discovery_job: j1,
+                        queued_new_job: q1,
+                    },
+                    ScheduledTickOutcome::Deferred {
+                        pipeline: p2,
+                        discovery_job: j2,
+                        queued_new_job: q2,
+                    },
+                ) => {
+                    assert_eq!(
+                        j1.id, j2.id,
+                        "both pipelines should share one discovery job"
+                    );
+                    assert!(*q1, "first due pipeline should queue a new discovery job");
+                    assert!(
+                        !*q2,
+                        "second due pipeline should deduplicate onto the active job"
+                    );
+                    assert_eq!(p1.pending_freshness_discovery_job_id, Some(j1.id));
+                    assert_eq!(p1.pending_freshness_scheduled_for, Some(first_due));
+                    assert_eq!(p2.pending_freshness_discovery_job_id, Some(j2.id));
+                    assert_eq!(p2.pending_freshness_scheduled_for, Some(second_due));
+                    (p1.id, p2.id, j1.id)
+                }
+                other => panic!("expected two Deferred outcomes, got {other:?}"),
+            };
+
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("pipeline.schedule.deferred".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list_audit");
+        assert_eq!(audit.entries.len(), 2);
+
+        let queued_entry = audit
+            .entries
+            .iter()
+            .find(|e| e.resource_id == queued_pipeline_id.to_string())
+            .expect("queued deferral audit entry");
+        assert_eq!(queued_entry.actor_role, "system:scheduler");
+        assert_eq!(
+            queued_entry.metadata["pipeline_id"],
+            json!(queued_pipeline_id)
+        );
+        assert_eq!(
+            queued_entry.metadata["connection_id"],
+            json!(base.connection_id)
+        );
+        assert_eq!(
+            queued_entry.metadata["discovery_job_id"],
+            json!(shared_job_id)
+        );
+        assert_eq!(queued_entry.metadata["deduplicated"], json!(false));
+        assert_eq!(queued_entry.metadata["trigger_source"], json!("scheduler"));
+        assert_eq!(queued_entry.metadata["freshness_limit_secs"], json!(60));
+        assert_eq!(queued_entry.metadata["scheduled_for"], json!(first_due));
+
+        let dedup_entry = audit
+            .entries
+            .iter()
+            .find(|e| e.resource_id == dedup_pipeline_id.to_string())
+            .expect("deduplicated deferral audit entry");
+        assert_eq!(dedup_entry.actor_role, "system:scheduler");
+        assert_eq!(
+            dedup_entry.metadata["pipeline_id"],
+            json!(dedup_pipeline_id)
+        );
+        assert_eq!(
+            dedup_entry.metadata["connection_id"],
+            json!(base.connection_id)
+        );
+        assert_eq!(
+            dedup_entry.metadata["discovery_job_id"],
+            json!(shared_job_id)
+        );
+        assert_eq!(dedup_entry.metadata["deduplicated"], json!(true));
+        assert!(
+            dedup_entry.metadata.get("trigger_source").is_none(),
+            "deduplicated deferral audit metadata must omit trigger_source"
+        );
+        assert_eq!(dedup_entry.metadata["freshness_limit_secs"], json!(60));
+        assert_eq!(dedup_entry.metadata["scheduled_for"], json!(second_due));
     }
 
     #[tokio::test]

@@ -32,7 +32,6 @@ import {
   useDeleteTransformPreset,
   useExportTransformPresets,
   useImportTransformPresets,
-  useKeys,
   usePropagateTransformPreset,
   useTransformPresetUsage,
   useTransformPresets,
@@ -72,7 +71,6 @@ import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion'
 import { SkeletonTableRows } from '../components/Skeleton';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
-import type { PickerQueryStatus } from '../components/PickerQueryState';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { VirtualizedList } from '../components/VirtualizedList';
@@ -82,6 +80,7 @@ import { formatTimestamp } from '../lib/format';
 import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
+import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import {
   actionSupportsKeyName,
   formatColumnActionLabel,
@@ -484,7 +483,10 @@ export function TransformPresetsScreen({
 
   const presetsQuery = useTransformPresets(canRead);
   const usageQuery = useTransformPresetUsage({ includeOccurrences: false, enabled: canRead });
-  const keysQuery = useKeys(canRead && canReadKeys);
+  const { tokenizationKeys, keysQueryStatus } = useTokenizationKeyPicker({
+    enabled: canRead && canReadKeys,
+    includeStatus: canReadKeys,
+  });
 
   const createPreset = useCreateTransformPreset();
   const updatePreset = useUpdateTransformPreset();
@@ -592,30 +594,6 @@ export function TransformPresetsScreen({
     }
     return map;
   }, [usageQuery.data]);
-
-  const {
-    isLoading: keysLoading,
-    error: keysError,
-    isFetching: keysFetching,
-    refetch: refetchKeys,
-  } = keysQuery;
-  const keysQueryStatus = useMemo<PickerQueryStatus | undefined>(
-    () =>
-      canReadKeys
-        ? {
-            isLoading: keysLoading,
-            error: keysError,
-            isFetching: keysFetching,
-            onRetry: () => void refetchKeys(),
-          }
-        : undefined,
-    [canReadKeys, keysLoading, keysError, keysFetching, refetchKeys],
-  );
-
-  const tokenizationKeys = useMemo(
-    () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
-    [keysQuery.data],
-  );
 
   const filteredPresets = useMemo(() => {
     const q = searchText.trim().toLowerCase();

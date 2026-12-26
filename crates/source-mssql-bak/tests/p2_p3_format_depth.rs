@@ -1,16 +1,13 @@
 //! End-to-end integration tests for P2 W2.3 + P3 `.bak` Format Breadth & Depth:
 //! 1. SQL Server 2025 ZSTD `MSSQLBAK` v2 container (`alg = 4`) through `MssqlBakSource` (`discover`,
 //!    `plan`, `read`) + decompression-bomb rejection.
-//! 2. Differential backup overlay (`DCM` `m_type == 16` + fail-closed `diff_base_lsn` check)
-//!    combining a full base MTF backup and a differential MTF backup into updated + preserved
-//!    projected Arrow `RecordBatch`es.
-//! 3. Pure-Rust AES-256-CBC/CTR backup stream & TDE 8 KiB page decryption consuming keys strictly
+//! 2. Pure-Rust AES-256-CBC/CTR backup stream & TDE 8 KiB page decryption consuming keys strictly
 //!    as `unbak_core::SecretBytes` from `unbak_keys::EnvelopeKeyProvider`, refusing EKM keys
 //!    upfront, and verifying zero key leakage.
-//! 4. P3 `PAGE` compression (`CI` at slot 0, Anchor Record, Column Prefix matching, Page
+//! 3. P3 `PAGE` compression (`CI` at slot 0, Anchor Record, Column Prefix matching, Page
 //!    Dictionary `0xB` symbols) decoded end-to-end through `MssqlBakSource` with mandatory
 //!    projection pushdown (unselected corrupt `0xB` column never fails the scan!).
-//! 5. P3 Columnstore segments & dictionaries (`RLE` + bit-packed dictionary-encoded rowgroups)
+//! 4. P3 Columnstore segments & dictionaries (`RLE` + bit-packed dictionary-encoded rowgroups)
 //!    decoded in bounded row slices under `ByteBudget` with deterministic
 //!    `PartitionSpec::Columnstore` rowgroup partitioning.
 
@@ -41,7 +38,6 @@ use source_mssql_bak::crypto::{
     EncryptionKeySource, TdePageDecryptor, encrypt_backup_stream, encrypt_tde_page,
     stamp_page_checksum,
 };
-use source_mssql_bak::differential::DifferentialOverlay;
 use source_mssql_bak::page_compression::{
     PAGE_FLAG_HAS_CI, PAGE_SYM_ANCHOR_PREFIX, PAGE_SYM_COMPACT_DICT_BIT, PAGE_SYM_DICT_LITERAL,
     PAGE_SYM_DICT_PREFIX, build_ci_bytes,
@@ -55,23 +51,6 @@ use tokio_util::sync::CancellationToken;
 use unbak_core::{ByteBudget, Ctx, Projection, RunId, SecretBytes, Selection, Source, TableId};
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_types::LogicalType;
-
-fn build_dcm_page(file_id: i16, page_id: i32, changed_extents: &[usize]) -> [u8; PAGE_SIZE] {
-    let mut page = [0u8; PAGE_SIZE];
-    page[0] = 1;
-    page[1] = 16; // DiffMap
-    page[22..24].copy_from_slice(&2u16.to_le_bytes());
-    page[32..36].copy_from_slice(&page_id.to_le_bytes());
-    page[36..38].copy_from_slice(&file_id.to_le_bytes());
-    page[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
-    page[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&190u16.to_le_bytes());
-    page[98..100].copy_from_slice(&94u16.to_le_bytes());
-    page[192..194].copy_from_slice(&7992u16.to_le_bytes());
-    for &ext in changed_extents {
-        page[194 + ext / 8] |= 1u8 << (ext % 8);
-    }
-    page
-}
 
 struct ColSpec<'a> {
     col_id: i32,
@@ -319,146 +298,6 @@ async fn zstd_mssqlbak_v2_end_to_end_source_discover_plan_read() {
     }
     assert_eq!(values, vec![11, 22, 33]);
     assert_eq!(budget.stats().in_use, 0);
-}
-
-#[tokio::test]
-async fn differential_overlay_merges_full_and_diff_mtf_streams_and_rejects_mismatched_lsn() {
-    let lsn_full = PageLsn {
-        vlf_seq: 12,
-        block_offset: 400,
-        slot_number: 1,
-    };
-    let lsn_diff = PageLsn {
-        vlf_seq: 12,
-        block_offset: 880,
-        slot_number: 1,
-    };
-    let cols = [ColSpec {
-        col_id: 1,
-        name: "id",
-        xtype: 56,
-        max_length: 4,
-        nullable: false,
-        leaf_offset: 4,
-        leaf_null_bit: 1,
-        ordkey: 1,
-    }];
-
-    // Full base backup: page 96 (extent 12) has [1, 2], page 104 (extent 13) has [3, 4].
-    let mut full_pages = vec![build_boot_page("diff_db", lsn_full, Some(lsn_full))];
-    full_pages.extend(build_catalog_for_table(
-        3001, 9101, 3001, 1, "orders", 4, &cols, lsn_full,
-    ));
-    full_pages.push(build_data_page(
-        3001,
-        1,
-        1,
-        96,
-        0,
-        lsn_full,
-        &[make_int_record(1), make_int_record(2)],
-    ));
-    full_pages.push(build_data_page(
-        3001,
-        1,
-        1,
-        104,
-        0,
-        lsn_full,
-        &[make_int_record(3), make_int_record(4)],
-    ));
-    let full_mtf = wrap_pages_in_mtf(&full_pages, 32 * 1024);
-
-    // Differential backup: matching diff_base_lsn = lsn_full, DCM marks extent 13 (page 104)
-    // changed -> page 104 updated to [30, 40, 50]; page 96 remains untouched from full base!
-    let diff_pages = vec![
-        build_boot_page("diff_db", lsn_diff, Some(lsn_full)),
-        build_dcm_page(1, 6, &[13]),
-        build_data_page(
-            3001,
-            1,
-            1,
-            104,
-            0,
-            lsn_diff,
-            &[
-                make_int_record(30),
-                make_int_record(40),
-                make_int_record(50),
-            ],
-        ),
-    ];
-    let diff_mtf = wrap_pages_in_mtf(&diff_pages, 32 * 1024);
-
-    let overlay =
-        DifferentialOverlay::from_mtf_streams(&full_mtf, &diff_mtf).expect("valid overlay");
-    let merged_pages = overlay.merged_pages();
-
-    let table_id = TableId::new("dbo", "orders");
-    let proj = Projection::for_table(&table_id, vec!["id".to_owned()]).expect("proj");
-    let merged_mtf = wrap_pages_in_mtf(
-        &merged_pages
-            .iter()
-            .map(|s| {
-                let mut arr = [0u8; PAGE_SIZE];
-                arr.copy_from_slice(s);
-                arr
-            })
-            .collect::<Vec<_>>(),
-        32 * 1024,
-    );
-    let budget = Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("budget"));
-    let ctx = Ctx::new(
-        RunId::new("diff-overlay"),
-        Arc::clone(&budget),
-        CancellationToken::new(),
-    );
-    let source = MssqlBakSource::from_bytes(merged_mtf);
-    let sel = Selection::new(table_id, proj);
-    let plan = source.plan(&ctx, &sel).await.expect("plan overlaid table");
-    assert!(!plan.partitions.is_empty());
-
-    let mut rows = Vec::new();
-    for part in &plan.partitions {
-        let batches: Vec<RecordBatch> = source
-            .read(&ctx, part)
-            .await
-            .expect("read overlaid table")
-            .try_collect()
-            .await
-            .expect("collect overlaid table");
-        for b in batches {
-            rows.extend(
-                b.column(0)
-                    .as_primitive::<Int32Type>()
-                    .values()
-                    .iter()
-                    .copied(),
-            );
-        }
-    }
-    // Page 96 preserved [1, 2]; page 104 overlaid with [30, 40, 50]!
-    assert_eq!(rows, vec![1, 2, 30, 40, 50]);
-    assert_eq!(budget.stats().in_use, 0);
-
-    // Mismatched diff_base_lsn fails closed!
-    let bad_diff_pages = vec![
-        build_boot_page(
-            "diff_db",
-            lsn_diff,
-            Some(PageLsn {
-                vlf_seq: 99,
-                block_offset: 1,
-                slot_number: 1,
-            }),
-        ),
-        build_dcm_page(1, 6, &[13]),
-    ];
-    let bad_diff_mtf = wrap_pages_in_mtf(&bad_diff_pages, 32 * 1024);
-    assert!(matches!(
-        DifferentialOverlay::from_mtf_streams(&full_mtf, &bad_diff_mtf),
-        Err(BakError::LsnChainMismatch { .. })
-    ));
 }
 
 #[tokio::test]

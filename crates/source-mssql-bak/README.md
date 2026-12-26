@@ -14,9 +14,6 @@ streams without restoring the backup to a running SQL Server instance:
   §2.2 LZ77+Huffman decompressor and pure-Rust `ruzstd` ZSTD decoder with checked bounds,
   `ByteBudget` reservation, and strict decompression-bomb caps (`MAX_XPRESS_CHUNK_OUTPUT`,
   `MAX_ZSTD_CHUNK_OUTPUT`).
-- **Differential backup overlay** (`differential`): parses `DCM` (`m_type == 16`) extent bitmaps
-  and overlays changed pages from a differential `.bak` onto a full base `.bak` by
-  `(file_id, page_id)` with fail-closed `diff_base_lsn` chain validation.
 - **AES-256 backup & TDE page decryption** (`crypto`): pure-Rust AES-256-CBC/CTR backup stream
   and 8 KiB TDE page decryption consuming keys strictly as `unbak_core::SecretBytes` from
   `unbak_core::KeyProvider` (ADR 0008), refusing EKM-held keys upfront.

@@ -1384,7 +1384,7 @@ pub fn validate_notification_channel_name(name: &str) -> Result<String> {
 /// Returns [`ServerError::Validation`] if the URL is empty, exceeds [`MAX_NOTIFICATION_URL_LEN`],
 /// does not use `https://`, embeds credentials, or cannot be parsed.
 pub fn validate_notification_webhook_url(raw: &str) -> Result<String> {
-    validate_notification_webhook_url_with_options(raw, false)
+    validate_notification_webhook_url_inner(raw, |scheme| scheme == "https")
 }
 
 /// Validate an outbound webhook URL, optionally permitting `http://` when `allow_http_for_tests`
@@ -1394,9 +1394,19 @@ pub fn validate_notification_webhook_url(raw: &str) -> Result<String> {
 /// Returns [`ServerError::Validation`] if the URL is empty, exceeds [`MAX_NOTIFICATION_URL_LEN`],
 /// contains control characters, cannot be parsed, uses a disallowed scheme, embeds credentials,
 /// or lacks a valid host.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn validate_notification_webhook_url_with_options(
     raw: &str,
     allow_http_for_tests: bool,
+) -> Result<String> {
+    validate_notification_webhook_url_inner(raw, |scheme| {
+        scheme == "https" || (allow_http_for_tests && scheme == "http")
+    })
+}
+
+fn validate_notification_webhook_url_inner(
+    raw: &str,
+    scheme_allowed: impl FnOnce(&str) -> bool,
 ) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -1417,9 +1427,7 @@ pub(crate) fn validate_notification_webhook_url_with_options(
     let parsed = reqwest::Url::parse(trimmed).map_err(|_| {
         ServerError::Validation("notification webhook URL must be a valid https:// URL".to_owned())
     })?;
-    let scheme_allowed =
-        parsed.scheme() == "https" || (allow_http_for_tests && parsed.scheme() == "http");
-    if !scheme_allowed {
+    if !scheme_allowed(parsed.scheme()) {
         return Err(ServerError::Validation(
             "notification webhook URL must use the https:// scheme".to_owned(),
         ));
