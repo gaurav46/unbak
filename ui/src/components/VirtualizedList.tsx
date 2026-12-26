@@ -31,20 +31,37 @@ type VirtualizedListAccessibleNameProps =
       ariaLabelledBy: string;
     };
 
+type VirtualizedListMeasurementProps<T> =
+  | {
+      /**
+       * Enable dynamic row height measurement via `rowVirtualizer.measureElement`.
+       * Pass `true` to measure `getBoundingClientRect().height` with fallback to `estimateSize`,
+       * or pass a custom measurement callback.
+       */
+      measureElement: true | ((element: HTMLLIElement) => number);
+      /**
+       * Stable identity key for each item, forwarded to both `@tanstack/react-virtual`
+       * and React `<li>` keys. Required whenever `measureElement` is enabled so measured
+       * heights stay bound to item identity instead of array index.
+       */
+      getItemKey: (item: T, index: number) => Key;
+    }
+  | {
+      measureElement?: false;
+      /**
+       * Optional stable identity key for each item, forwarded to both
+       * `@tanstack/react-virtual` and React `<li>` keys.
+       */
+      getItemKey?: (item: T, index: number) => Key;
+    };
+
 type VirtualizedListBaseProps<T> = {
   items: readonly T[];
   estimateSize: number | ((index: number) => number);
   renderItem: (item: T, index: number) => ReactNode;
-  getItemKey?: (item: T, index: number) => Key;
   overscan?: number;
   gap?: number;
   initialRect?: Rect;
-  /**
-   * Enable dynamic row height measurement via `rowVirtualizer.measureElement`.
-   * Pass `true` to measure `getBoundingClientRect().height` with fallback to `estimateSize`,
-   * or pass a custom measurement callback.
-   */
-  measureElement?: boolean | ((element: HTMLLIElement) => number);
   axis?: ScrollableRegionProps['axis'];
   className?: string;
   listClassName?: string;
@@ -54,7 +71,8 @@ type VirtualizedListBaseProps<T> = {
 };
 
 export type VirtualizedListProps<T> = VirtualizedListBaseProps<T> &
-  VirtualizedListAccessibleNameProps;
+  VirtualizedListAccessibleNameProps &
+  VirtualizedListMeasurementProps<T>;
 
 /**
  * Shared virtualized `<ul>` list primitive built on `ScrollableRegion` and
@@ -100,11 +118,19 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
           }
         : undefined;
 
+  const getVirtualItemKey = getItemKey
+    ? (index: number): Key => {
+        const item = items[index];
+        return item === undefined ? index : getItemKey(item, index);
+      }
+    : undefined;
+
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer<HTMLDivElement, HTMLLIElement>({
     count: items.length,
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: estimateSizeFn,
+    ...(getVirtualItemKey ? { getItemKey: getVirtualItemKey } : undefined),
     overscan,
     gap,
     initialRect,
@@ -155,7 +181,6 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
         {virtualItems.map((virtualItem) => {
           const item = items[virtualItem.index];
           if (item === undefined) return null;
-          const itemKey = getItemKey ? getItemKey(item, virtualItem.index) : virtualItem.key;
           const resolvedItemClassName =
             typeof itemClassName === 'function'
               ? itemClassName(item, virtualItem.index)
@@ -171,7 +196,7 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
 
           return (
             <li
-              key={itemKey}
+              key={virtualItem.key}
               ref={dynamicMeasurement ? rowVirtualizer.measureElement : undefined}
               data-index={virtualItem.index}
               aria-setsize={items.length}

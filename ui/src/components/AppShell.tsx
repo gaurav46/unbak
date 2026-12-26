@@ -10,6 +10,7 @@ import {
   LogOut,
   Menu,
   RotateCcwClock,
+  Search,
   Server,
   Settings2,
   Shield,
@@ -23,8 +24,9 @@ import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode 
 import { useSchemaChangesSummary, useSystemStatus } from '../api/hooks';
 import { CountBadge } from './CountBadge';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
+import { COMMAND_PALETTE_DIALOG_ID, GlobalCommandPalette } from './GlobalCommandPalette';
 import { LiveStatusRegion } from './LiveStatusRegion';
-import { ModalDialog } from './ModalDialog';
+import { hasOpenModalDialog, ModalDialog } from './ModalDialog';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
@@ -68,6 +70,11 @@ function writeEphemeralBannerDismissed(): void {
   } catch {
     // Ignore storage errors in restricted browser contexts; local state still hides the banner.
   }
+}
+
+function isMacPlatform(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  return /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);
 }
 
 interface NavItem {
@@ -188,6 +195,34 @@ export function AppShell({
   const [changePasswordOrigin, setChangePasswordOrigin] = useState<'desktop' | 'mobile' | null>(
     null,
   );
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandPaletteOrigin, setCommandPaletteOrigin] = useState<'desktop' | 'header' | null>(
+    null,
+  );
+  const desktopSearchButtonRef = useRef<HTMLButtonElement | null>(null);
+  const headerSearchButtonRef = useRef<HTMLButtonElement | null>(null);
+  const commandPaletteRestoreFocusRef = useRef(true);
+  const shortcutHint = isMacPlatform() ? '⌘K' : 'Ctrl+K';
+
+  const openCommandPalette = (origin: 'desktop' | 'header' | null) => {
+    closeDesktopMenu();
+    setMobileMenuOpen(false);
+    commandPaletteRestoreFocusRef.current = true;
+    setCommandPaletteOrigin(origin);
+    setCommandPaletteOpen(true);
+  };
+
+  const closeCommandPalette = () => {
+    setCommandPaletteOpen(false);
+    setCommandPaletteOrigin(null);
+  };
+
+  const handleCommandPaletteNavigate = (route: AppRoute) => {
+    commandPaletteRestoreFocusRef.current = false;
+    setCommandPaletteOpen(false);
+    setCommandPaletteOrigin(null);
+    handleRouteNavigate(route);
+  };
   const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
   const armPasswordNoticeFocusRestore = useDismissFocusRestore({
     isVisible: passwordNotice !== null,
@@ -199,6 +234,40 @@ export function AppShell({
       ChangePasswordDialog.resetIfFailed();
     }
   }, [changePasswordOpen]);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (
+        !(event.metaKey || event.ctrlKey) ||
+        event.altKey ||
+        event.shiftKey ||
+        event.key.toLowerCase() !== 'k'
+      ) {
+        return;
+      }
+      if (commandPaletteOpen) {
+        event.preventDefault();
+        commandPaletteRestoreFocusRef.current = true;
+        setCommandPaletteOpen(false);
+        setCommandPaletteOrigin(null);
+        return;
+      }
+      if (hasOpenModalDialog()) {
+        return;
+      }
+      event.preventDefault();
+      closeDesktopMenu();
+      setMobileMenuOpen(false);
+      commandPaletteRestoreFocusRef.current = true;
+      setCommandPaletteOrigin(null);
+      setCommandPaletteOpen(true);
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [commandPaletteOpen, closeDesktopMenu]);
 
   useEffect(() => {
     if (!passwordNotice) return;
@@ -450,6 +519,28 @@ export function AppShell({
               </div>
             </div>
 
+            <button
+              ref={desktopSearchButtonRef}
+              type="button"
+              onClick={() => openCommandPalette('desktop')}
+              aria-haspopup="dialog"
+              aria-expanded={commandPaletteOpen}
+              aria-controls={commandPaletteOpen ? COMMAND_PALETTE_DIALOG_ID : undefined}
+              aria-keyshortcuts="Control+K Meta+K"
+              className="w-full flex items-center justify-between gap-2 rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
+            >
+              <span className="flex items-center gap-2 min-w-0">
+                <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="truncate">Search...</span>
+              </span>
+              <kbd
+                aria-hidden="true"
+                className="shrink-0 rounded border border-outline-variant bg-surface-container-low px-1.5 py-0.5 font-mono text-[11px] font-medium text-on-surface-variant"
+              >
+                {shortcutHint}
+              </kbd>
+            </button>
+
             {renderGroupedNavigation()}
           </div>
 
@@ -539,6 +630,26 @@ export function AppShell({
             </div>
 
             <div className="flex flex-wrap min-w-0 max-w-full items-center gap-1.5 sm:gap-3">
+              <button
+                ref={headerSearchButtonRef}
+                type="button"
+                onClick={() => openCommandPalette('header')}
+                aria-label="Search console"
+                aria-haspopup="dialog"
+                aria-expanded={commandPaletteOpen}
+                aria-controls={commandPaletteOpen ? COMMAND_PALETTE_DIALOG_ID : undefined}
+                aria-keyshortcuts="Control+K Meta+K"
+                className="lg:hidden inline-flex h-9 items-center gap-1.5 rounded-lg border border-outline bg-surface-container-low px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container transition-colors"
+              >
+                <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <span className="hidden sm:inline">Search</span>
+                <kbd
+                  aria-hidden="true"
+                  className="hidden sm:inline-block rounded border border-outline-variant bg-white px-1 py-0.5 font-mono text-[10px] font-medium text-on-surface-variant"
+                >
+                  {shortcutHint}
+                </kbd>
+              </button>
               <WorkerFleetHeaderControl onNavigate={handleRouteNavigate} />
               <RealtimeHeaderControls
                 onNavigate={handleRouteNavigate}
@@ -858,6 +969,22 @@ export function AppShell({
           </Suspense>
         </DialogErrorBoundary>
       )}
+
+      <GlobalCommandPalette
+        open={commandPaletteOpen}
+        onClose={closeCommandPalette}
+        onNavigate={handleCommandPaletteNavigate}
+        activeScreen={activeScreen}
+        permissions={user.permissions}
+        returnFocusRef={
+          commandPaletteOrigin === 'header'
+            ? headerSearchButtonRef
+            : commandPaletteOrigin === 'desktop'
+              ? desktopSearchButtonRef
+              : undefined
+        }
+        restoreFocusRef={commandPaletteRestoreFocusRef}
+      />
 
       <RealtimeToastStack onNavigate={handleRouteNavigate} />
     </div>
