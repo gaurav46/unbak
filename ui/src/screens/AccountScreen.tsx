@@ -1,13 +1,13 @@
 import {
-  AlertTriangle,
   Check,
-  CheckCircle2,
   ChevronDown,
+  CircleCheck,
   Copy,
   KeyRound,
   Monitor,
   Plus,
   Terminal,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import {
@@ -642,7 +642,7 @@ function ServerUrlField({
               data-testid="vite-proxy-warning"
               className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
             >
-              <AlertTriangle
+              <TriangleExclamationPoint
                 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-800"
                 aria-hidden="true"
               />
@@ -1593,7 +1593,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               className="flex items-center justify-between gap-4 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                <CircleCheck className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
                 <span className="wrap-break-word">{revokedConfirmation}</span>
               </div>
               <button
@@ -1617,7 +1617,10 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               className="flex items-center justify-between gap-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-950"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
+                <TriangleExclamationPoint
+                  className="h-4 w-4 shrink-0 text-amber-800"
+                  aria-hidden="true"
+                />
                 <span className="wrap-break-word">{revokedRevealNotice}</span>
               </div>
               <button
@@ -1650,12 +1653,12 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                   }`}
                 >
                   {copyError ? (
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
-                  ) : (
-                    <CheckCircle2
-                      className="h-4 w-4 shrink-0 text-emerald-700"
+                    <TriangleExclamationPoint
+                      className="h-4 w-4 shrink-0 text-amber-800"
                       aria-hidden="true"
                     />
+                  ) : (
+                    <CircleCheck className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
                   )}
                   <span>
                     Token created: <span className="font-mono">{revealedToken.token.name}</span> ·

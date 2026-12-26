@@ -1959,7 +1959,7 @@ async fn preview_enforces_fail_closed_masking_across_discovery_review_and_previe
         StatusCode::OK,
         "list classifications: {cls_body}"
     );
-    let suggestions = cls_body.as_array().expect("suggestions array");
+    let suggestions = cls_body["items"].as_array().expect("suggestions array");
     let custom_note_sug_id: Uuid = serde_json::from_value(
         suggestions
             .iter()

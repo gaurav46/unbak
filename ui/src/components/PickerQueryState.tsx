@@ -1,5 +1,5 @@
 import { useCallback, useId, useMemo, useRef, type ReactNode, type RefObject } from 'react';
-import { Loader2 } from 'lucide-react';
+import { LoaderCircle } from 'lucide-react';
 import { Select, type SelectProps } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -113,7 +113,10 @@ export function PickerQueryState({
           loadingClassName ?? ''
         } ${className ?? ''}`.trim()}
       >
-        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
+        <LoaderCircle
+          className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+          aria-hidden="true"
+        />
         <span>{loadingLabel}</span>
       </LoadingStatus>
     );

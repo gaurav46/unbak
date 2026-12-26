@@ -1,16 +1,16 @@
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from 'react';
 import {
-  AlertCircle,
-  AlertTriangle,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronRight,
+  CircleCheck,
+  CircleExclamationPoint,
   Copy,
   Info,
-  Loader2,
+  LoaderCircle,
   Lock,
   ShieldCheck,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import { ApiClientError } from '../api/client';
@@ -1434,7 +1434,7 @@ function SshTunnelSection({
                 {copyCommandStatus === 'copied' ? (
                   <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
                 ) : isCopyFailed ? (
-                  <AlertCircle className="h-3 w-3 text-rose-700" aria-hidden="true" />
+                  <CircleExclamationPoint className="h-3 w-3 text-rose-700" aria-hidden="true" />
                 ) : (
                   <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
                 )}
@@ -1741,7 +1741,7 @@ function PostgresTlsPanel({
                     role="alert"
                     className="mt-1.5 flex items-start gap-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-800"
                   >
-                    <AlertTriangle
+                    <TriangleExclamationPoint
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                       aria-hidden="true"
                     />
@@ -1755,7 +1755,7 @@ function PostgresTlsPanel({
                 <div role="status" aria-live="polite" aria-atomic="true">
                   {hasValidSelectedTlsKey && !tlsClientSecretIdError && (
                     <p className="mt-1.5 flex items-center gap-1.5 text-[11px] font-medium text-emerald-700">
-                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                      <CircleCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                       <span>
                         Valid tls_client_cert secret — preserved on save for sslmode={sslMode}
                       </span>
@@ -1883,7 +1883,10 @@ function UrlAliasConflictNotice({
       className="mb-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900 space-y-1.5"
     >
       <div className="flex items-start gap-1.5 font-medium">
-        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+        <TriangleExclamationPoint
+          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+          aria-hidden="true"
+        />
         <span>
           Saved config has conflicting <code className="font-mono">{conflict.canonicalKey}</code>{' '}
           and <code className="font-mono">{conflict.aliasKey}</code> values. Choose one or edit the
@@ -2295,7 +2298,7 @@ export function ConnectionStructuredFields({
                 role="alert"
                 className="sm:col-span-2 flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-900"
               >
-                <AlertTriangle
+                <TriangleExclamationPoint
                   className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
                   aria-hidden="true"
                 />
@@ -3199,7 +3202,7 @@ export function TestResultBox({
           {activeWorkerId ? (
             <span className="inline-flex items-center gap-1.5 rounded bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700">
               {isRunningOnWorker && (
-                <Loader2 className="h-3 w-3 animate-spin text-indigo-600" aria-hidden="true" />
+                <LoaderCircle className="h-3 w-3 animate-spin text-indigo-600" aria-hidden="true" />
               )}
               {activeWorkerId}
             </span>
@@ -3231,7 +3234,7 @@ export function TestResultBox({
             data-testid="test-result-alert"
             className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
           >
-            <AlertTriangle
+            <TriangleExclamationPoint
               className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
               aria-hidden="true"
             />

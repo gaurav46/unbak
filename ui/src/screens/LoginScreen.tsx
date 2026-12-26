@@ -6,7 +6,15 @@ import {
   useSyncExternalStore,
   type SubmitEvent,
 } from 'react';
-import { AlertTriangle, ArrowLeft, CheckCircle2, Loader2, LogIn, Mail, Shield } from 'lucide-react';
+import {
+  ArrowLeft,
+  CircleCheck,
+  LoaderCircle,
+  LogIn,
+  Mail,
+  Shield,
+  TriangleExclamationPoint,
+} from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { usePasswordResetStatus, useRequestPasswordReset } from '../api/publicAuthHooks';
 import {
@@ -215,7 +223,10 @@ export function LoginScreen({
             aria-live="polite"
             className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-3.5 text-xs leading-relaxed text-amber-900"
           >
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" aria-hidden="true" />
+            <TriangleExclamationPoint
+              className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+              aria-hidden="true"
+            />
             <div className="min-w-0 space-y-1">
               <Heading level="card" className="text-amber-950">
                 Session expired
@@ -258,7 +269,7 @@ export function LoginScreen({
 
             {resetStatusQuery.isLoading ? (
               <LoadingStatus className="flex items-center gap-2 text-xs text-slate-600 py-2">
-                <Loader2 className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
+                <LoaderCircle className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
                 <span>Checking workspace email configuration…</span>
               </LoadingStatus>
             ) : resetStatusQuery.isError ? (
@@ -324,7 +335,7 @@ export function LoginScreen({
                     aria-live="polite"
                     className="flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-xs text-emerald-900"
                   >
-                    <CheckCircle2
+                    <CircleCheck
                       className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
                       aria-hidden="true"
                     />
@@ -337,7 +348,7 @@ export function LoginScreen({
                     role="alert"
                     className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
                   >
-                    <AlertTriangle
+                    <TriangleExclamationPoint
                       className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
                       aria-hidden="true"
                     />

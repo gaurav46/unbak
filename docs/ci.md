@@ -15,7 +15,7 @@
 | `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, every external container image in `Dockerfile`, `Dockerfile.release`, and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly workflow steps match `rust-toolchain.toml` while nightly workflow steps and `cargo +nightly-YYYY-MM-DD` invocations share one exact dated `nightly-YYYY-MM-DD` pin (rejecting bare `nightly`, plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps and all `migrations/*.up.sql` files mounted in Compose), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks, and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
 | `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`), starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), runs `python3 .github/scripts/verify_migrations_roundtrip.py` (reverse `.down.sql` rollback, empty catalog check, forward `.up.sql` re-apply, and `pg_dump --schema-only` parity check), and dumps logs on failure before tearing down volumes | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
-| `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) sequentially in one `Containers · build` job on a shared BuildKit daemon (compiling both binaries once in the unified `builder` stage branched from `cacher` with `--locked`, without pushing, and removing `/src/target` in the same layer after stripping `/out/*`); `unbak-server` restores the single `ci-containers-builder` BuildKit GHA cache scope on all events and exports `cache-to` (`mode=max`) only on `main` pushes, while `unbak-worker` reuses the local BuildKit `builder` stage without a second cache export | Yes |
+| `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) sequentially in one `Containers · build` job on a shared BuildKit daemon (compiling both binaries once in the unified `builder` stage branched from `cacher` with `--locked`, without pushing, and removing `/src/target` in the same layer after stripping `/out/*`); both `unbak-server` and `unbak-worker` restore the single `ci-containers-builder` BuildKit GHA cache scope on all events, while only `unbak-server` exports `cache-to` (`mode=max`) on `main` pushes so `unbak-worker` reuses the cached `builder` stage (remote or local) without a second cache export | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push, merge queue, manual | Runs `.github/scripts/check_internal_terms.py`: fails if any tracked file or commit message matches the secret pattern (printing matching file names only), fails closed on invalid regexes or `git`/`grep` errors, and skips when `INTERNAL_TERMS_REGEX` is unset | When the secret is set |
@@ -101,11 +101,13 @@ CI never hangs waiting for an unavailable runner.
   and `/out/unbak-worker` so `mode=max` exports only minimal deltas.
   `containers` runs both `unbak-server` and `unbak-worker` sequentially inside a single
   `Containers · build` job on one BuildKit daemon so the shared `cacher` and `builder` stages
-  compile once per run. `Build unbak-server container` uses a single BuildKit cache scope
-  (`cache-from: type=gha,scope=ci-containers-builder`) on all events while exporting
-  `cache-to: type=gha,mode=max,scope=ci-containers-builder` only on `push` to `refs/heads/main`,
-  and `Build unbak-worker container` reuses the local BuildKit daemon's cached `builder` stage
-  without a second cache restore or `mode=max` export.
+  compile once per run. Both `Build unbak-server container` and `Build unbak-worker container`
+  restore from the single BuildKit cache scope (`cache-from: type=gha,scope=ci-containers-builder`)
+  on all events, while only `Build unbak-server container` exports
+  `cache-to: type=gha,mode=max,scope=ci-containers-builder` on `push` to `refs/heads/main`.
+  This lets `Build unbak-worker container` resolve the cached `builder` stage from either the
+  remote GHA cache (when `unbak-server` hits remote cache) or the local BuildKit daemon (when
+  `unbak-server` compiles locally) without a second `mode=max` export.
 - **Main cache pruning (`cache-prune.yml`)**: Runs every 6 hours, on manual `workflow_dispatch`
   (with an optional `dry_run` input), and after successful `push` runs of `CI` on `main` (never on
   pull requests). Top-level permissions remain `contents: read`, with `actions: write` scoped to

@@ -1,8 +1,11 @@
 import { expect, test, type Page } from '@playwright/test';
 
 const PASSWORD = 'demo-password';
+const CONNECTION_CLINICAL_ID = '00000000-0000-4000-8002-000000000001';
+const SNAPSHOT_CLINICAL_ID = '00000000-0000-4000-8004-000000000001';
 const POLICY_CLINICAL_ID = '00000000-0000-4000-8008-000000000001';
 const POLICY_CLAIMS_ID = '00000000-0000-4000-8008-000000000002';
+const SECRET_TOKEN_ID = '00000000-0000-4000-8014-000000000001';
 
 async function signIn(page: Page, username: string) {
   await page.getByLabel('Username').fill(username);
@@ -28,6 +31,10 @@ test.describe('History API routing and guarded policy drafts', () => {
       'href',
       '/approvals',
     );
+
+    // Navigate to Connections (Data Steward lands on Classification Queue per default landing permissions).
+    await nav.getByRole('link', { name: /connections/i }).click();
+    await expect(page).toHaveURL(/\/connections/);
 
     // Inspecting a snapshot pushes /catalog?connectionId=...&snapshotId=...
     await page
@@ -157,7 +164,7 @@ test.describe('History API routing and guarded policy drafts', () => {
   }) => {
     await page.goto('/');
     await signIn(page, 'alex.steward');
-    await expect(page).toHaveURL(/\/connections/);
+    await expect(page).toHaveURL(/\/classifications/);
 
     const nav = page.getByRole('navigation', { name: 'Primary navigation' });
     await nav.getByRole('link', { name: /policy editor/i }).click();
@@ -167,7 +174,7 @@ test.describe('History API routing and guarded policy drafts', () => {
     await nav.getByRole('link', { name: /approvals/i }).click();
     await expect(page).toHaveURL(/\/approvals/);
 
-    // Go back once so Back -> /connections and Forward -> /approvals.
+    // Go back once so Back -> /classifications and Forward -> /approvals.
     await page.goBack();
     await expect(page).toHaveURL(/\/policies/);
     await expect(page.getByLabel('Row rule expression')).toBeVisible();
@@ -211,7 +218,7 @@ test.describe('History API routing and guarded policy drafts', () => {
   }) => {
     await page.goto('/');
     await signIn(page, 'alex.steward');
-    await expect(page).toHaveURL(/\/connections/);
+    await expect(page).toHaveURL(/\/classifications/);
 
     const nav = page.getByRole('navigation', { name: 'Primary navigation' });
     await nav.getByRole('link', { name: /approvals/i }).click();
@@ -221,7 +228,7 @@ test.describe('History API routing and guarded policy drafts', () => {
     await expect(page).toHaveURL(/\/policies/);
     await expect(page.getByLabel('Row rule expression')).toBeVisible();
 
-    // 1. Discard changes after Back lands on /approvals, and the next single Back reaches /connections.
+    // 1. Discard changes after Back lands on /approvals, and the next single Back reaches /classifications.
     await page.getByLabel('Row rule expression').fill("facility_code = 'DISCARDBACK'");
     await page.getByRole('button', { name: /^add rule$/i }).click();
     await expect(page.getByTestId('unsaved-changes-badge')).toBeVisible();
@@ -233,9 +240,9 @@ test.describe('History API routing and guarded policy drafts', () => {
     await expect(page).toHaveURL(/\/approvals/);
 
     await page.goBack();
-    await expect(page).toHaveURL(/\/connections/);
+    await expect(page).toHaveURL(/\/classifications/);
 
-    // 2. Save & continue after Back lands on /approvals, and the next single Back reaches /connections.
+    // 2. Save & continue after Back lands on /approvals, and the next single Back reaches /classifications.
     await nav.getByRole('link', { name: /approvals/i }).click();
     await expect(page).toHaveURL(/\/approvals/);
     await nav.getByRole('link', { name: /policy editor/i }).click();
@@ -253,6 +260,162 @@ test.describe('History API routing and guarded policy drafts', () => {
     await expect(page).toHaveURL(/\/approvals/);
 
     await page.goBack();
-    await expect(page).toHaveURL(/\/connections/);
+    await expect(page).toHaveURL(/\/classifications/);
+  });
+
+  test('syncs selection and clear across connections, approvals, users, and keys with reload persistence', async ({
+    page,
+  }) => {
+    // 1. Connections & Sinks: deep-linked connectionId -> switch to sinkId -> reload -> clear.
+    await page.goto(`/connections?connectionId=${CONNECTION_CLINICAL_ID}`);
+    await signIn(page, 'casey.admin');
+    await expect(page.locator('[data-selected="true"]')).toHaveCount(1);
+
+    const sinkButton = page
+      .locator('section[aria-labelledby="sinks-heading"]')
+      .getByRole('button', { name: 'clickhouse-lower-env', exact: true });
+    await sinkButton.click();
+    await expect(page).toHaveURL(/\/connections\?sinkId=/);
+    expect(new URL(page.url()).searchParams.has('connectionId')).toBe(false);
+
+    await page.reload();
+    await signIn(page, 'casey.admin');
+    await expect(page).toHaveURL(/\/connections\?sinkId=/);
+    await expect(page.locator('[data-selected="true"]')).toHaveCount(1);
+
+    await page
+      .locator('section[aria-labelledby="sinks-heading"]')
+      .getByRole('button', { name: /clear selection/i })
+      .click();
+    await expect(page).toHaveURL(/\/connections$/);
+    await expect(page.locator('[data-selected="true"]')).toHaveCount(0);
+
+    // 2. Approvals: focus an approval card -> reload -> clear focus.
+    const nav = page.getByRole('navigation', { name: 'Primary navigation' });
+    await nav.getByRole('link', { name: /approvals/i }).click();
+    await expect(page).toHaveURL(/\/approvals$/);
+    await page
+      .getByRole('button', { name: /^focus /i })
+      .first()
+      .click();
+    await expect(page).toHaveURL(/\/approvals\?policyId=.*&versionId=/);
+    await expect(page.getByTestId('approvals-focus-banner')).toBeVisible();
+
+    await page.reload();
+    await signIn(page, 'casey.admin');
+    await expect(page).toHaveURL(/\/approvals\?policyId=.*&versionId=/);
+    await expect(page.getByTestId('approvals-focus-banner')).toBeVisible();
+
+    await page
+      .getByTestId('approvals-focus-banner')
+      .getByRole('button', { name: /clear focus/i })
+      .click();
+    await expect(page).toHaveURL(/\/approvals$/);
+    await expect(page.getByTestId('approvals-focus-banner')).toHaveCount(0);
+
+    // 3. Users: select a user -> reload -> clear selection.
+    await nav.getByRole('link', { name: /users & access/i }).click();
+    await expect(page).toHaveURL(/\/users/);
+    await page
+      .locator('article[aria-label^="User "]')
+      .first()
+      .getByRole('heading', { level: 3 })
+      .getByRole('button')
+      .click();
+    await expect(page).toHaveURL(/\/users\?.*userId=/);
+
+    await page.reload();
+    await signIn(page, 'casey.admin');
+    await expect(page).toHaveURL(/\/users\?.*userId=/);
+    await expect(page.locator('article[data-selected="true"]')).toHaveCount(1);
+
+    await page
+      .locator('article[data-selected="true"]')
+      .getByRole('button', { name: /clear selection/i })
+      .click();
+    expect(new URL(page.url()).searchParams.has('userId')).toBe(false);
+    await expect(page.locator('article[data-selected="true"]')).toHaveCount(0);
+
+    // 4. Keys & Secrets: deep-linked secretId -> clear selection.
+    await page.goto(`/keys?secretId=${SECRET_TOKEN_ID}`);
+    await signIn(page, 'casey.admin');
+    await expect(page.locator('tr[data-selected="true"]')).toHaveCount(1);
+    await page.getByRole('button', { name: /clear selection/i }).click();
+    await expect(page).toHaveURL(/\/keys$/);
+    await expect(page.locator('tr[data-selected="true"]')).toHaveCount(0);
+  });
+
+  test('preserves policyId on pipelines across pipeline and run selection and clears policyId on form close', async ({
+    page,
+  }) => {
+    await page.goto(`/pipelines?policyId=${POLICY_CLINICAL_ID}`);
+    await signIn(page, 'casey.admin');
+
+    // CreatePipelineForm opens from policyId.
+    const createForm = page.getByRole('form', { name: /create pipeline/i });
+    await expect(createForm).toBeVisible();
+
+    // Selecting a pipeline filter preserves policyId alongside pipelineId.
+    await page
+      .getByRole('combobox', { name: /filter by pipeline/i })
+      .selectOption({ label: 'clinical-lowerenv-to-clickhouse' });
+    await expect(page).toHaveURL(new RegExp(`policyId=${POLICY_CLINICAL_ID}`));
+    expect(new URL(page.url()).searchParams.has('pipelineId')).toBe(true);
+
+    // Starting/selecting a run preserves policyId and pipelineId alongside runId.
+    await page.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }).click();
+    await expect(page).toHaveURL(/runId=/);
+    const withRunUrl = new URL(page.url());
+    expect(withRunUrl.searchParams.get('policyId')).toBe(POLICY_CLINICAL_ID);
+    expect(withRunUrl.searchParams.has('pipelineId')).toBe(true);
+    expect(withRunUrl.searchParams.has('runId')).toBe(true);
+
+    // Closing CreatePipelineForm removes policyId while preserving pipelineId and runId.
+    await page.getByRole('button', { name: /^new pipeline$/i }).click();
+    await expect(createForm).toHaveCount(0);
+    await expect(page).not.toHaveURL(new RegExp(`policyId=${POLICY_CLINICAL_ID}`));
+    const afterCloseUrl = new URL(page.url());
+    expect(afterCloseUrl.searchParams.has('pipelineId')).toBe(true);
+    expect(afterCloseUrl.searchParams.has('runId')).toBe(true);
+  });
+
+  test('preserves tab=rules when clearing a classification deep link and replaces history on keys tab toggles', async ({
+    page,
+  }) => {
+    // 1. Clearing classification deep link keeps tab=rules, connectionId, and snapshotId.
+    await page.goto(
+      `/classifications?tab=rules&connectionId=${CONNECTION_CLINICAL_ID}&snapshotId=${SNAPSHOT_CLINICAL_ID}&table=dbo.Patients&column=ssn`,
+    );
+    await signIn(page, 'alex.steward');
+
+    const banner = page.getByTestId('classification-deeplink-banner');
+    await expect(banner).toBeVisible();
+    await banner.getByRole('button', { name: /clear deep link/i }).click();
+
+    await expect(banner).toHaveCount(0);
+    const clearedUrl = new URL(page.url());
+    expect(clearedUrl.pathname).toBe('/classifications');
+    expect(clearedUrl.searchParams.get('tab')).toBe('rules');
+    expect(clearedUrl.searchParams.get('connectionId')).toBe(CONNECTION_CLINICAL_ID);
+    expect(clearedUrl.searchParams.get('snapshotId')).toBe(SNAPSHOT_CLINICAL_ID);
+    expect(clearedUrl.searchParams.has('table')).toBe(false);
+    expect(clearedUrl.searchParams.has('column')).toBe(false);
+
+    // 2. Toggling tabs on /keys uses replaceState so a single Back click returns to /connections.
+    await page.goto('/connections');
+    await signIn(page, 'casey.admin');
+    const nav = page.getByRole('navigation', { name: 'Primary navigation' });
+    await nav.getByRole('link', { name: /keys & secrets/i }).click();
+    await expect(page).toHaveURL(/\/keys$/);
+
+    await page.getByRole('tab', { name: /post-quantum keys/i }).click();
+    await expect(page).toHaveURL(/\/keys\?tab=pqc$/);
+    await page.getByRole('tab', { name: /secrets & tokenization/i }).click();
+    await expect(page).toHaveURL(/\/keys$/);
+    await page.getByRole('tab', { name: /post-quantum keys/i }).click();
+    await expect(page).toHaveURL(/\/keys\?tab=pqc$/);
+
+    await page.goBack();
+    await expect(page).toHaveURL(/\/connections$/);
   });
 });

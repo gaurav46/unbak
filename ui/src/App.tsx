@@ -1,12 +1,10 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { DialogErrorBoundary } from './components/DialogErrorBoundary';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
 import { LiveAnnouncerProvider, useLiveAnnounce } from './context/LiveAnnouncerContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
-import type { RequestNavigation } from './lib/dirtyGuard';
 import { pushIndexedHistoryState, replaceIndexedHistoryState } from './lib/historyState';
 import { lazyWithRetry } from './lib/lazyWithRetry';
 import { clearAllPolicyDrafts } from './lib/policyDraftStorage';
@@ -21,14 +19,6 @@ import {
 import { resolveDefaultScreen } from './lib/screenAccess';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
 import { useDocumentTitle } from './lib/useDocumentTitle';
-
-const ActiveSessionConflictDialog = lazyWithRetry(
-  () =>
-    import('./components/ActiveSessionConflictDialog').then((m) => ({
-      default: m.ActiveSessionConflictDialog,
-    })),
-  { id: 'active-session-conflict-dialog' },
-);
 
 const AuthenticatedWorkspace = lazyWithRetry(
   () => import('./AuthenticatedWorkspace').then((m) => ({ default: m.AuthenticatedWorkspace })),
@@ -106,20 +96,11 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   );
   const [preservePublicRouteOnSignOut, setPreservePublicRouteOnSignOut] = useState(false);
   const [focusSignInHeading, setFocusSignInHeading] = useState(false);
-  const [unsavedChangesDialogOpen, setUnsavedChangesDialogOpen] = useState(false);
-  const workspaceRequestNavigationRef = useRef<RequestNavigation | null>(null);
   const activeRouteRef = useRef<AppRoute>(activeRoute);
 
   useEffect(() => {
     activeRouteRef.current = activeRoute;
   }, [activeRoute]);
-
-  const handleRegisterRequestNavigation = useCallback(
-    (requestNavigation: RequestNavigation | null) => {
-      workspaceRequestNavigationRef.current = requestNavigation;
-    },
-    [],
-  );
 
   useEffect(() => {
     const onPopState = () => {
@@ -151,7 +132,6 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
 
   const handleStaySignedIn = useCallback(() => {
     setPublicRoute(null);
-    setUnsavedChangesDialogOpen(false);
     const restoreUrl = serializeRoute(activeRouteRef.current);
     const currentUrl = `${window.location.pathname}${window.location.search}`;
     if (restoreUrl !== currentUrl) {
@@ -159,23 +139,10 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     }
   }, []);
 
-  const handleSignOutAndContinue = () => {
-    const executeSignOut = () => {
-      setPreservePublicRouteOnSignOut(true);
-      logout();
-    };
-    const requestNavigation = workspaceRequestNavigationRef.current;
-    if (requestNavigation) {
-      const proceeded = requestNavigation(executeSignOut, {
-        onCancel: handleStaySignedIn,
-      });
-      if (!proceeded) {
-        setUnsavedChangesDialogOpen(true);
-      }
-      return;
-    }
-    executeSignOut();
-  };
+  const handleSignOutAndContinue = useCallback(() => {
+    setPreservePublicRouteOnSignOut(true);
+    logout();
+  }, [logout]);
 
   const nextUserId = user?.id ?? null;
   const [trackedUserId, setTrackedUserId] = useState<string | null>(nextUserId);
@@ -187,7 +154,6 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   if (trackedUserId !== nextUserId) {
     const leavingSignedInSession = trackedUserId !== null;
     setTrackedUserId(nextUserId);
-    setUnsavedChangesDialogOpen(false);
     if (leavingSignedInSession && nextUserId === null && sessionEndKind === 'involuntary') {
       setHasSignedOutOrSwitched(false);
       setExpiredSession({ userId: trackedUserId, screen: activeScreen });
@@ -295,9 +261,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   const publicRouteToken = publicRoute?.token ?? null;
   useEffect(() => {
     return () => {
-      if (nextUserId !== null && publicRouteKind !== null) {
-        ActiveSessionConflictDialog.resetIfFailed();
-      } else if (nextUserId === null) {
+      if (nextUserId === null) {
         if (publicRouteKind === 'invite') {
           InviteActivationScreen.resetIfFailed();
         } else if (publicRouteKind === 'password-reset') {
@@ -371,50 +335,26 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   }
 
   return (
-    <>
-      <ErrorBoundary
-        key={user.id}
-        title="Unable to load workspace."
-        description="Your session is still active. Click Try again to reload the console."
-        onReset={() => {
-          AuthenticatedWorkspace.reset();
-        }}
-      >
-        <Suspense fallback={<ScreenLoadingFallback />}>
-          <AuthenticatedWorkspace
-            initialScreen={defaultScreen}
-            resetToDefaultOnMount={hasSignedOutOrSwitched}
-            user={user}
-            onActiveScreenChange={setActiveScreen}
-            onActiveRouteChange={setActiveRoute}
-            onRegisterRequestNavigation={handleRegisterRequestNavigation}
-            onUnsavedChangesDialogOpenChange={setUnsavedChangesDialogOpen}
-          />
-        </Suspense>
-      </ErrorBoundary>
-      {publicRoute !== null && !unsavedChangesDialogOpen && (
-        <DialogErrorBoundary
-          key={`active-session-conflict:${publicRoute.kind}:${publicRoute.token}`}
-          title="Unable to load session confirmation dialog"
-          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current session is still active."
-          description="Something went wrong while opening this dialog. Your current session is still active."
-          dismissLabel="Stay signed in"
-          onDismiss={handleStaySignedIn}
-          onReset={() => {
-            ActiveSessionConflictDialog.reset();
-          }}
-        >
-          <Suspense fallback={null}>
-            <ActiveSessionConflictDialog
-              open={true}
-              username={user.username}
-              routeKind={publicRoute.kind}
-              onStaySignedIn={handleStaySignedIn}
-              onSignOutAndContinue={handleSignOutAndContinue}
-            />
-          </Suspense>
-        </DialogErrorBoundary>
-      )}
-    </>
+    <ErrorBoundary
+      key={user.id}
+      title="Unable to load workspace."
+      description="Your session is still active. Click Try again to reload the console."
+      onReset={() => {
+        AuthenticatedWorkspace.reset();
+      }}
+    >
+      <Suspense fallback={<ScreenLoadingFallback />}>
+        <AuthenticatedWorkspace
+          initialScreen={defaultScreen}
+          resetToDefaultOnMount={hasSignedOutOrSwitched}
+          user={user}
+          onActiveScreenChange={setActiveScreen}
+          onActiveRouteChange={setActiveRoute}
+          publicRoute={publicRoute}
+          onStaySignedIn={handleStaySignedIn}
+          onSignOutAndContinue={handleSignOutAndContinue}
+        />
+      </Suspense>
+    </ErrorBoundary>
   );
 }

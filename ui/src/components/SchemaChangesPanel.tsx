@@ -10,20 +10,20 @@ import {
 } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
-  AlertCircle,
-  AlertTriangle,
   ArrowRight,
   Check,
-  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  CircleCheck,
+  CircleExclamationPoint,
   ExternalLink,
-  FilePlus2,
+  FilePlusCorner,
   GitCompareArrows,
-  Loader2,
+  LoaderCircle,
   RefreshCw,
   Search,
-  ShieldAlert,
+  ShieldExclamationPoint,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
@@ -152,7 +152,7 @@ export function SchemaDriftInlineBadge({ change }: { change: SchemaChange }) {
           : 'border-amber-300 bg-amber-50 text-amber-900'
       }`}
     >
-      <AlertTriangle className="h-3 w-3 shrink-0" aria-hidden="true" />
+      <TriangleExclamationPoint className="h-3 w-3 shrink-0" aria-hidden="true" />
       {formatShortDriftBadgeLabel(change.change_kind)}
     </span>
   );
@@ -868,7 +868,7 @@ export function SchemaChangesPanel({
                               data-testid="drift-status-loading-pill"
                               className="inline-flex items-center gap-1.5"
                             >
-                              <Loader2
+                              <LoaderCircle
                                 className="h-3.5 w-3.5 animate-spin shrink-0"
                                 aria-hidden="true"
                               />
@@ -882,7 +882,10 @@ export function SchemaChangesPanel({
                             data-testid="drift-status-error-pill"
                             className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
                           >
-                            <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <CircleExclamationPoint
+                              className="h-3.5 w-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
                             Drift status unavailable
                           </span>
                         );
@@ -894,7 +897,10 @@ export function SchemaChangesPanel({
                                 data-testid="unresolved-breaking-pill"
                                 className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
                               >
-                                <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                <ShieldExclamationPoint
+                                  className="h-3.5 w-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
                                 {headerBadgeState.unresolvedBreakingCount} unresolved breaking
                                 change(s)
                               </span>
@@ -904,7 +910,7 @@ export function SchemaChangesPanel({
                                 data-testid="pipeline-gates-loading-pill"
                                 className="inline-flex items-center gap-1.5"
                               >
-                                <Loader2
+                                <LoaderCircle
                                   className="h-3.5 w-3.5 animate-spin shrink-0"
                                   aria-hidden="true"
                                 />
@@ -921,7 +927,10 @@ export function SchemaChangesPanel({
                                 data-testid="unresolved-breaking-pill"
                                 className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
                               >
-                                <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                                <ShieldExclamationPoint
+                                  className="h-3.5 w-3.5 shrink-0"
+                                  aria-hidden="true"
+                                />
                                 {headerBadgeState.unresolvedBreakingCount} unresolved breaking
                                 change(s)
                               </span>
@@ -930,7 +939,7 @@ export function SchemaChangesPanel({
                               data-testid="pipeline-gates-error-pill"
                               className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-3 py-1 text-xs font-semibold text-amber-900"
                             >
-                              <ShieldAlert
+                              <ShieldExclamationPoint
                                 className="h-3.5 w-3.5 text-amber-700 shrink-0"
                                 aria-hidden="true"
                               />
@@ -947,7 +956,10 @@ export function SchemaChangesPanel({
                             onClick={disclosure.toggle}
                             className="inline-flex items-center gap-1.5 rounded-full border border-rose-600 bg-rose-50 hover:bg-rose-100 px-3 py-1 text-xs font-semibold text-rose-800 transition-colors cursor-pointer"
                           >
-                            <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <ShieldExclamationPoint
+                              className="h-3.5 w-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
                             <span>
                               Blocking {headerBadgeState.blockingCount} pipeline{' '}
                               {headerBadgeState.blockingCount === 1 ? 'run' : 'runs'}
@@ -965,14 +977,17 @@ export function SchemaChangesPanel({
                             data-testid="unresolved-breaking-pill"
                             className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-3 py-1 text-xs font-semibold text-rose-800"
                           >
-                            <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <ShieldExclamationPoint
+                              className="h-3.5 w-3.5 shrink-0"
+                              aria-hidden="true"
+                            />
                             {headerBadgeState.unresolvedBreakingCount} unresolved breaking change(s)
                           </span>
                         );
                       case 'ready-non-breaking':
                         return (
                           <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800">
-                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <CircleCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                             {headerBadgeState.unresolvedCount} non-breaking change(s)
                           </span>
                         );
@@ -982,7 +997,7 @@ export function SchemaChangesPanel({
                             data-testid="no-unresolved-drift-pill"
                             className="inline-flex items-center gap-1.5 rounded-full border border-emerald-300 bg-emerald-50 px-3 py-1 text-xs font-semibold text-emerald-800"
                           >
-                            <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <CircleCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                             No unresolved drift
                           </span>
                         );
@@ -1279,7 +1294,7 @@ export function SchemaChangesPanel({
               <div className="p-6">
                 <EmptyState
                   compact
-                  icon={<CheckCircle2 className="h-4 w-4 text-emerald-600" />}
+                  icon={<CircleCheck className="h-4 w-4 text-emerald-600" />}
                   title="No schema changes detected"
                   description="This snapshot matches its baseline schema (or is the first snapshot for this connection)."
                 />
@@ -1497,7 +1512,7 @@ function BulkTriageBar({
             data-testid="bulk-breaking-gate-loading"
             className="inline-flex items-center gap-2 font-medium"
           >
-            <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
+            <LoaderCircle className="h-3.5 w-3.5 animate-spin shrink-0" aria-hidden="true" />
             Checking pipeline drift gates for {selectedBlockingBreakingCount} selected breaking{' '}
             {selectedBlockingBreakingCount === 1 ? 'change' : 'changes'}…
           </span>
@@ -1518,7 +1533,10 @@ function BulkTriageBar({
           >
             {isPipelineGateUnknown ? (
               <>
-                <AlertTriangle className="h-3.5 w-3.5 text-amber-700 shrink-0" aria-hidden="true" />
+                <TriangleExclamationPoint
+                  className="h-3.5 w-3.5 text-amber-700 shrink-0"
+                  aria-hidden="true"
+                />
                 <span>
                   Pipeline drift gates could not be verified for {selectedBlockingBreakingCount}{' '}
                   selected breaking {selectedBlockingBreakingCount === 1 ? 'change' : 'changes'}
@@ -1526,7 +1544,10 @@ function BulkTriageBar({
               </>
             ) : (
               <>
-                <ShieldAlert className="h-3.5 w-3.5 text-rose-700 shrink-0" aria-hidden="true" />
+                <ShieldExclamationPoint
+                  className="h-3.5 w-3.5 text-rose-700 shrink-0"
+                  aria-hidden="true"
+                />
                 <span>
                   {selectedBlockingBreakingCount} selected breaking{' '}
                   {selectedBlockingBreakingCount === 1 ? 'change affects' : 'changes affect'}{' '}
@@ -1843,7 +1864,7 @@ const SchemaChangeRow = memo(function SchemaChangeRow({
                   size="sm"
                   className="whitespace-nowrap"
                 >
-                  <FilePlus2 className="h-3 w-3" aria-hidden="true" />
+                  <FilePlusCorner className="h-3 w-3" aria-hidden="true" />
                   Apply to Draft
                 </OutlinedButton>
               )}

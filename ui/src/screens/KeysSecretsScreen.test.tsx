@@ -1058,17 +1058,20 @@ describe('KeysSecretsScreen', () => {
       const pqcTab = screen.getByRole('tab', { name: /post-quantum keys/i });
       expect(secretsTab).toHaveAttribute('aria-selected', 'true');
 
-      // 1. Switch to Post-Quantum Keys -> pushes /keys?tab=pqc history entry.
+      // 1. Switch to Post-Quantum Keys -> replaces /keys?tab=pqc history entry in place.
       const pushStateSpy = vi.spyOn(window.history, 'pushState');
+      const replaceStateSpy = vi.spyOn(window.history, 'replaceState');
       await user.click(pqcTab);
       expect(pqcTab).toHaveAttribute('aria-selected', 'true');
       expect(window.location.pathname + window.location.search).toBe('/keys?tab=pqc');
-      expect(pushStateSpy).toHaveBeenCalledWith(
-        expect.objectContaining({ __unbakHistoryIdx: 1 }),
+      expect(replaceStateSpy).toHaveBeenCalledWith(
+        expect.objectContaining({ __unbakHistoryIdx: 0 }),
         '',
         '/keys?tab=pqc',
       );
+      expect(pushStateSpy).not.toHaveBeenCalled();
       pushStateSpy.mockRestore();
+      replaceStateSpy.mockRestore();
       expect(
         await screen.findByRole('region', { name: /active post-quantum keys/i }),
       ).toBeInTheDocument();

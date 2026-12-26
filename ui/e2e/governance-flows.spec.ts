@@ -66,7 +66,8 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     await page.getByRole('button', { name: /^sign in$/i }).click();
     await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText('pat.viewer');
 
-    // Connections: register buttons disabled for Viewer.
+    // Connections: Viewer lands on Catalog Explorer (#1176); navigate to Connections first.
+    await page.getByRole('link', { name: /connections & snapshots/i }).click();
     await expect(page.getByRole('button', { name: /add source/i })).toBeDisabled();
     await expect(page.getByRole('button', { name: /add sink/i })).toBeDisabled();
 

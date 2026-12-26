@@ -29,14 +29,11 @@ pub use error::{ClassifyError, Result};
 pub use masker::SampleMasker;
 pub use profilers::{
     MAX_CELL_PROFILE_BYTES, ProfilerConfig, ProfilerHit, contains_free_text_phi_token, date32_year,
-    is_high_entropy_secret, is_jwt, is_pem_material, is_synthetic_ssn, is_valid_email,
-    is_valid_luhn_card, is_valid_npi, is_valid_ssn, is_valid_us_phone, is_valid_us_zip, luhn_check,
-    shannon_entropy, timestamp_year_and_is_midnight,
+    is_jwt, is_pem_material, is_synthetic_ssn, is_valid_email, is_valid_luhn_card, is_valid_npi,
+    is_valid_ssn, is_valid_us_phone, is_valid_us_zip, luhn_check, timestamp_year_and_is_midnight,
 };
 pub use rules::{
     ColumnRule, ColumnTypeClass, CompiledRulePack, MAX_RULE_DFA_SIZE_BYTES,
     MAX_RULE_REGEX_SIZE_BYTES, RuleMatch, RulePack, normalize_column_name,
 };
-pub use types::{
-    ClassificationSuggestion, SensitivityLabel, SensitivityLabelExt, recommended_v1_action,
-};
+pub use types::{ClassificationSuggestion, SensitivityLabel, recommended_v1_action};
