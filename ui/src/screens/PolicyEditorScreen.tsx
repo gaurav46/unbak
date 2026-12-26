@@ -45,6 +45,7 @@ import {
   useDismissFocusRestore,
   useListRemovalFocus,
 } from '../lib/useDismissFocusRestore';
+import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import {
   latestSnapshot,
   useArchivePolicy,
@@ -5972,29 +5973,9 @@ function AllColumnsRuleEditor({
   );
   const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
-  const keysQuery = useKeys(canReadKeys);
-  const {
-    isLoading: keysLoading,
-    error: keysError,
-    isFetching: keysFetching,
-    refetch: refetchKeys,
-  } = keysQuery;
-  const keysQueryStatus = useMemo<PickerQueryStatus | undefined>(
-    () =>
-      canReadKeys
-        ? {
-            isLoading: keysLoading,
-            error: keysError,
-            isFetching: keysFetching,
-            onRetry: () => void refetchKeys(),
-          }
-        : undefined,
-    [canReadKeys, keysLoading, keysError, keysFetching, refetchKeys],
-  );
-  const tokenizationKeys = useMemo(
-    () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
-    [keysQuery.data],
-  );
+  const { keysQuery, tokenizationKeys, keysQueryStatus } = useTokenizationKeyPicker({
+    enabled: canReadKeys,
+  });
 
   const [filter, setFilter] = useState('');
   const [tableFilter, setTableFilter] = useState('');

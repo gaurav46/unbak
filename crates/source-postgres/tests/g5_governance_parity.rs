@@ -6,8 +6,8 @@
 //! suite passes 100% unchanged over genuine PostgreSQL `PGCOPY` binary bytes:
 //!
 //! 1. Synthetic patients (`SyntheticPatientBatch`, 50 rows + 25 planted canaries) encoded into
-//!    genuine PostgreSQL `PGCOPY\n\xff\r\n\0` binary wire bytes -> `PostgresSource` (registered in
-//!    `ConnectorRegistry`) -> `unbak_classify::Classifier` -> `unbak_policy::PolicyCompiler` ->
+//!    genuine PostgreSQL `PGCOPY\n\xff\r\n\0` binary wire bytes -> `PostgresSource` ->
+//!    `unbak_classify::Classifier` -> `unbak_policy::PolicyCompiler` ->
 //!    `unbak_deid::DeidTransform` -> `unbak_testkit::CanaryScanner`.
 //! 2. **0 of 25 planted canaries survive** in de-identified Arrow batches or serialized Arrow IPC
 //!    output, while `patient_id` and `member_id` FK joins across tables and per-entity date
@@ -44,8 +44,8 @@ use source_postgres::{
 use tokio_util::sync::CancellationToken;
 use unbak_classify::{ClassificationSuggestion, Classifier, SensitivityLabel};
 use unbak_core::{
-    ByteBudget, ColumnMeta, ConnectorRegistry, Ctx, ForeignKeyMeta, PartitionSpec, Projection,
-    ReadMode, RunId, SampleRequest, Selection, Source, TableId, TableMeta, Transform,
+    ByteBudget, ColumnMeta, Ctx, ForeignKeyMeta, PartitionSpec, Projection, ReadMode, RunId,
+    SampleRequest, Selection, Source, TableId, TableMeta, Transform,
 };
 use unbak_deid::{DEFAULT_REFERENCE_DATE_DAYS, DeidTransform, MICROS_PER_DAY, is_age_over_89};
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
@@ -234,8 +234,8 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
         encode_copy_binary_batch(&raw_encounters).expect("encode encounters pgcopy");
     assert!(encounters_pgcopy.starts_with(PGCOPY_SIGNATURE));
 
-    // 3. Load genuine PGCOPY bytes into InMemoryPostgresBackend and register PostgresSource in
-    //    unbak_core::ConnectorRegistry (zero core modifications!).
+    // 3. Load genuine PGCOPY bytes into InMemoryPostgresBackend and construct PostgresSource
+    //    directly (zero core modifications!).
     let mut backend = InMemoryPostgresBackend::new()
         .with_database_name("clinical_pg")
         .with_snapshot_id("0/1A2B3C40");
@@ -247,19 +247,12 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
         .expect("register encounters pgcopy");
     let backend = Arc::new(backend);
 
-    let pg_source = Arc::new(
-        PostgresSource::new(Arc::clone(&backend) as Arc<dyn PostgresBackend>).with_config(
-            PostgresConfig {
-                target_partitions: 4,
-                ..PostgresConfig::default()
-            },
-        ),
+    let source = PostgresSource::new(Arc::clone(&backend) as Arc<dyn PostgresBackend>).with_config(
+        PostgresConfig {
+            target_partitions: 4,
+            ..PostgresConfig::default()
+        },
     );
-    let mut registry = ConnectorRegistry::new();
-    registry
-        .register_source(pg_source)
-        .expect("register source-postgres");
-    let source = registry.source("postgres").expect("lookup source-postgres");
 
     let ctx = test_ctx("g5-governance-parity");
 

@@ -64,13 +64,6 @@ pub enum BakError {
         detail: &'static str,
     },
 
-    /// Differential backup LSN chain does not match the full base backup (fail-closed).
-    #[error("differential LSN chain mismatch: {detail}")]
-    LsnChainMismatch {
-        /// Value-free description of the LSN continuity violation.
-        detail: &'static str,
-    },
-
     /// Corrupt or malformed SQL Server columnstore segment or dictionary.
     #[error("invalid columnstore structure: {detail}")]
     InvalidColumnstore {
