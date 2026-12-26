@@ -91,9 +91,16 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     parsePublicAuthRoute(window.location.pathname),
   );
   const [preservePublicRouteOnSignOut, setPreservePublicRouteOnSignOut] = useState(false);
+  const [focusSignInHeading, setFocusSignInHeading] = useState(false);
 
   useEffect(() => {
-    const onPopState = () => setPublicRoute(parsePublicAuthRoute(window.location.pathname));
+    const onPopState = () => {
+      const nextPublicRoute = parsePublicAuthRoute(window.location.pathname);
+      if (nextPublicRoute !== null) {
+        setFocusSignInHeading(false);
+      }
+      setPublicRoute(nextPublicRoute);
+    };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
@@ -102,6 +109,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     if (window.location.pathname !== '/') {
       window.history.replaceState(null, '', '/');
     }
+    setFocusSignInHeading(true);
     setPublicRoute(null);
   };
 
@@ -150,6 +158,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
         setPreservePublicRouteOnSignOut(false);
       }
     } else if (nextUserId !== null) {
+      setFocusSignInHeading(false);
       if (expiredSession !== null) {
         const sameExpiredUser = expiredSession.userId === nextUserId;
         setHasSignedOutOrSwitched(!sameExpiredUser);
@@ -200,28 +209,34 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   const activeNav = getScreenMeta(activeScreen);
   useDocumentTitle(user ? activeNav.label : null);
 
-  const currentView = user
-    ? activeNav.label
-    : publicRoute?.kind === 'invite'
+  const publicViewLabel =
+    publicRoute?.kind === 'invite'
       ? 'Activate account'
       : publicRoute?.kind === 'password-reset'
         ? 'Reset password'
         : 'Sign in';
+  const currentView = user ? activeNav.label : publicViewLabel;
   const prevViewRef = useRef<string | null>(null);
+  const prevAuthenticatedRef = useRef<boolean>(Boolean(user));
   useEffect(() => {
     if (prevViewRef.current !== null && prevViewRef.current !== currentView) {
-      announce(
-        user
-          ? `Navigated to ${activeNav.label}`
-          : publicRoute?.kind === 'invite'
+      if (user) {
+        announce(`Navigated to ${activeNav.label}`);
+      } else if (prevAuthenticatedRef.current) {
+        announce(
+          publicRoute?.kind === 'invite'
             ? 'Signed out. Activate your unbak account'
             : publicRoute?.kind === 'password-reset'
               ? 'Signed out. Reset your password'
               : 'Signed out. Sign in to unbak',
-      );
+        );
+      } else {
+        announce(`Navigated to ${publicViewLabel}`);
+      }
     }
     prevViewRef.current = currentView;
-  }, [announce, currentView, user, activeNav.label, publicRoute]);
+    prevAuthenticatedRef.current = Boolean(user);
+  }, [announce, currentView, user, activeNav.label, publicViewLabel, publicRoute]);
 
   useEffect(() => {
     return () => {
@@ -283,6 +298,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     return (
       <LoginScreen
         preservedScreen={sessionEndKind === 'involuntary' ? (expiredSession?.screen ?? null) : null}
+        focusHeadingOnMount={focusSignInHeading}
       />
     );
   }

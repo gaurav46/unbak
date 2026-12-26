@@ -1,4 +1,4 @@
-import { useState, type SubmitEvent } from 'react';
+import { useEffect, useRef, useState, type SubmitEvent } from 'react';
 import { AlertTriangle, ArrowLeft, CheckCircle2, KeyRound, Loader2, Shield } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useConfirmPasswordReset, useValidatePasswordReset } from '../api/publicAuthHooks';
@@ -10,6 +10,7 @@ import {
   TextInput,
   focusFieldById,
 } from '../components/FormControls';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import {
   PqcKeyStatusBanner,
   isServerDisconnectError,
@@ -38,15 +39,33 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const [completedUsername, setCompletedUsername] = useState<string | null>(null);
+  const completedHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const invalidHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const wasValidatingRef = useRef(resetQuery.isLoading);
 
   const pqcStatus = usePqcKeyStatus({ onRecovered: () => setSubmitError(null) });
   const resetInfo = resetQuery.data;
+  const isInvalidLink =
+    !completedUsername && !resetQuery.isLoading && (resetQuery.isError || !resetInfo);
   const canSubmit =
     pqcStatus.webCryptoAvailable &&
     Boolean(pqcStatus.kemKey) &&
     !pqcStatus.isOffline &&
     Boolean(resetInfo) &&
     !pending;
+
+  useEffect(() => {
+    if (completedUsername) {
+      completedHeadingRef.current?.focus();
+    }
+  }, [completedUsername]);
+
+  useEffect(() => {
+    if (wasValidatingRef.current && isInvalidLink) {
+      invalidHeadingRef.current?.focus();
+    }
+    wasValidatingRef.current = resetQuery.isLoading;
+  }, [isInvalidLink, resetQuery.isLoading]);
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -129,6 +148,8 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
 
         {completedUsername ? (
           <section
+            role="status"
+            aria-live="polite"
             aria-label="Password reset complete"
             className="rounded-xl border border-emerald-200 bg-white p-6 space-y-4"
           >
@@ -138,7 +159,13 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
                 aria-hidden="true"
               />
               <div className="space-y-1">
-                <h2 className="text-sm font-semibold">Password updated</h2>
+                <h2
+                  ref={completedHeadingRef}
+                  tabIndex={-1}
+                  className="focus-ring-visible text-sm font-semibold rounded-sm"
+                >
+                  Password updated
+                </h2>
                 <p className="text-xs text-slate-600 leading-relaxed">
                   Password reset succeeded for{' '}
                   <span className="font-mono">@{completedUsername}</span>. Existing sessions have
@@ -158,20 +185,32 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
         ) : resetQuery.isLoading ? (
           <section
             aria-label="Validating password reset link"
-            className="rounded-xl border border-outline bg-white p-6 flex items-center gap-3 text-sm text-slate-700"
+            className="rounded-xl border border-outline bg-white p-6"
           >
-            <Loader2 className="h-4 w-4 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
-            <span>Verifying reset link…</span>
+            <LoadingStatus className="flex items-center gap-3 text-sm text-slate-700">
+              <Loader2
+                className="h-4 w-4 animate-spin text-indigo-600 shrink-0"
+                aria-hidden="true"
+              />
+              <span>Verifying reset link…</span>
+            </LoadingStatus>
           </section>
         ) : resetQuery.isError || !resetInfo ? (
           <section
+            role="alert"
             aria-label="Password reset unavailable"
             className="rounded-xl border border-rose-200 bg-white p-6 space-y-4"
           >
             <div className="flex items-start gap-2.5 text-rose-900">
               <AlertTriangle className="mt-0.5 h-5 w-5 shrink-0 text-rose-700" aria-hidden="true" />
               <div className="space-y-1">
-                <h2 className="text-sm font-semibold">Reset link is no longer valid</h2>
+                <h2
+                  ref={invalidHeadingRef}
+                  tabIndex={-1}
+                  className="focus-ring-visible text-sm font-semibold rounded-sm"
+                >
+                  Reset link is no longer valid
+                </h2>
                 <p className="text-xs text-slate-600 leading-relaxed">
                   {errorMessage(
                     resetQuery.error,

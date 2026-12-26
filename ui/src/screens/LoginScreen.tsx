@@ -36,9 +36,14 @@ type ResetFeedback = { kind: 'accepted'; message: string } | { kind: 'rejected';
 export interface LoginScreenProps {
   /** Preserved destination screen to return to when the expired user signs back in. */
   preservedScreen?: ScreenId | null;
+  /** Moves keyboard focus to the Sign in heading after programmatic navigation from a public auth route. */
+  focusHeadingOnMount?: boolean;
 }
 
-export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
+export function LoginScreen({
+  preservedScreen = null,
+  focusHeadingOnMount = false,
+}: LoginScreenProps) {
   useDocumentTitle('Sign in');
   const { login, sessionEndedReason, sessionEndKind, lastSignedInUserId, lastSignedInUsername } =
     useSession();
@@ -55,6 +60,7 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   const [resetSubmitError, setResetSubmitError] = useState<string | null>(null);
   const [resetFeedback, setResetFeedback] = useState<ResetFeedback | null>(null);
   const mainRef = useRef<HTMLElement | null>(null);
+  const headingRef = useRef<HTMLHeadingElement | null>(null);
   const usernameInputRef = useRef<HTMLInputElement | null>(null);
   const passwordInputRef = useRef<HTMLInputElement | null>(null);
   const resetHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -84,8 +90,10 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
   useEffect(() => {
     if (expiredUsername) {
       passwordInputRef.current?.focus();
+    } else if (focusHeadingOnMount) {
+      headingRef.current?.focus();
     }
-  }, [expiredUsername]);
+  }, [expiredUsername, focusHeadingOnMount]);
 
   useEffect(() => {
     const wasOpen = prevForgotPasswordOpenRef.current;
@@ -182,7 +190,13 @@ export function LoginScreen({ preservedScreen = null }: LoginScreenProps) {
             <Shield className="h-5 w-5" aria-hidden="true" />
           </div>
           <div>
-            <h1 className="text-[22px] leading-7 font-medium text-slate-900">Sign in to unbak</h1>
+            <h1
+              ref={headingRef}
+              tabIndex={-1}
+              className="focus-ring-visible text-[22px] leading-7 font-medium text-slate-900 rounded-sm"
+            >
+              Sign in to unbak
+            </h1>
             <p className="text-xs text-slate-500">Governance console</p>
           </div>
         </div>
