@@ -6970,6 +6970,7 @@ fn build_schemas() -> Value {
                 "pipeline_ids": { "type": "array", "items": { "type": "string", "format": "uuid" } },
                 "environments": { "type": "array", "items": ref_schema("PolicyEnvironment") },
                 "enabled": { "type": "boolean" },
+                "auto_paused_reason": { "type": ["string", "null"] },
                 "secret_id": { "type": ["string", "null"], "format": "uuid" },
                 "custom_headers": { "type": "array", "items": ref_schema("WebhookCustomHeader"), "maxItems": 16 },
                 "payload_properties": { "type": "array", "items": ref_schema("WebhookPayloadProperty"), "maxItems": 32 },
