@@ -3149,6 +3149,14 @@ enum DiscoveryCompletionValidation {
     IdempotentRetry(Box<CompleteDiscoveryJobResponse>),
 }
 
+enum RunCreationMode {
+    Standard {
+        snapshot_id: Option<Uuid>,
+        partition_count: Option<u32>,
+    },
+    ClearOnly,
+}
+
 const fn is_blocking_active_status(status: RunStatus) -> bool {
     matches!(
         status,
@@ -5023,6 +5031,175 @@ impl StoreInner {
             partitions: created_partitions,
             wave_order: Vec::new(),
         })
+    }
+
+    fn create_run_locked(
+        &mut self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        selected_tables: Option<Vec<String>>,
+        mode: RunCreationMode,
+    ) -> Result<(Run, AuditEvent)> {
+        let (pipeline, conn_kind, pv) = {
+            let ctx = self.resolve_pipeline_execution_context(pipeline_id)?;
+            (
+                ctx.pipeline.clone(),
+                ctx.connection.kind.clone(),
+                ctx.policy_version.clone(),
+            )
+        };
+
+        if pv.state != PolicyVersionState::Approved {
+            let msg = match mode {
+                RunCreationMode::Standard { .. } => {
+                    "cannot start a run with an unapproved policy version"
+                }
+                RunCreationMode::ClearOnly => {
+                    "cannot clear destination with an unapproved policy version"
+                }
+            };
+            return Err(ServerError::Validation(msg.to_owned()));
+        }
+
+        if let RunCreationMode::Standard { snapshot_id, .. } = mode {
+            // Enforce configurable pipeline schema-drift gate before planning or leasing partitions.
+            let blocking_ids = self.blocking_schema_change_ids(&pipeline, &pv);
+            if !blocking_ids.is_empty() {
+                let ids: Vec<String> = blocking_ids.iter().map(Uuid::to_string).collect();
+                return Err(ServerError::Conflict(format!(
+                    "pipeline run blocked by drift_policy={} due to {} unresolved schema change(s): {}",
+                    pipeline.drift_policy.as_str(),
+                    ids.len(),
+                    ids.join(", ")
+                )));
+            }
+
+            if let Some(sid) = snapshot_id {
+                let Some(snap) = self.snapshots.get(&sid) else {
+                    return Err(ServerError::NotFound {
+                        resource: "snapshot",
+                        id: sid.to_string(),
+                    });
+                };
+                if snap.connection_id != pipeline.connection_id {
+                    return Err(ServerError::Validation(format!(
+                        "snapshot `{sid}` does not belong to pipeline connection `{}`",
+                        pipeline.connection_id
+                    )));
+                }
+            }
+        }
+
+        let (selected_tables, selected_table_set) =
+            validate_selected_tables(selected_tables, &pv)?.unzip();
+
+        let run_id = Uuid::new_v4();
+        let clear_only = matches!(mode, RunCreationMode::ClearOnly);
+        let stage_id = format!(
+            "{}_{}",
+            if clear_only { "clear" } else { "stage" },
+            run_id.simple()
+        );
+        let (snapshot_id, planned) = match mode {
+            RunCreationMode::Standard {
+                snapshot_id,
+                partition_count,
+            } => (
+                snapshot_id,
+                self.plan_and_index_run_partitions(
+                    run_id,
+                    pipeline.connection_id,
+                    snapshot_id,
+                    &conn_kind,
+                    &pv,
+                    partition_count.unwrap_or(4),
+                    pipeline.retry_max_attempts,
+                    selected_table_set.as_ref(),
+                )?,
+            ),
+            RunCreationMode::ClearOnly => (
+                None,
+                self.plan_and_index_clear_partitions(
+                    run_id,
+                    &conn_kind,
+                    &pv,
+                    pipeline.retry_max_attempts,
+                    selected_table_set.as_ref(),
+                )?,
+            ),
+        };
+
+        let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
+        let policy_tables_total = u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
+        let sink = self.sinks.get(&pipeline.sink_id);
+        let destination_targets =
+            resolve_run_destination_targets(sink, &pipeline, &pv, selected_table_set.as_ref())?;
+        let mut run = Run {
+            id: run_id,
+            pipeline_id: Some(pipeline_id),
+            pipeline_name: Some(pipeline.name.clone()),
+            snapshot_id,
+            policy_version_id: pv.id,
+            status: RunStatus::Planned,
+            read_mode: planned.read_mode,
+            stage_id: Some(stage_id),
+            commit_id: None,
+            key_versions: planned.key_versions,
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            triggered_by: actor.id(),
+            started_at: Timestamp::now(),
+            finished_at: None,
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: planned.wave_order,
+            partitions_total,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: Vec::new(),
+            destination_namespace_mode: Some(pipeline.destination_namespace_mode),
+            destination_namespace_format: pipeline.destination_namespace_format.clone(),
+            destination_table_prefix: pipeline.destination_table_prefix.clone(),
+            destination_targets: destination_targets.clone(),
+            selected_tables: selected_tables.clone(),
+            policy_tables_total: Some(policy_tables_total),
+            clear_only,
+            partitions: Vec::new(),
+        };
+        self.insert_run(run.clone());
+        run.partitions = planned.partitions;
+
+        let mut metadata = json!({
+            "pipeline_id": pipeline_id,
+            "policy_version_id": pv.id,
+            "partition_count": run.partitions.len(),
+            "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
+            "destination_namespace_format": pipeline.destination_namespace_format,
+            "destination_table_prefix": pipeline.destination_table_prefix,
+            "destination_targets": destination_targets,
+            "selected_tables": selected_tables,
+            "policy_tables_total": policy_tables_total,
+        });
+        if clear_only && let Some(obj) = metadata.as_object_mut() {
+            obj.insert("clear_only".to_owned(), serde_json::Value::Bool(true));
+        }
+
+        let audit_event = AuditEvent {
+            actor_id: Some(actor.id()),
+            actor_role: actor.primary_role_label(),
+            action: if clear_only {
+                "pipeline.clear"
+            } else {
+                "run.start"
+            }
+            .to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: run_id.to_string(),
+            metadata,
+        };
+        Ok((run, audit_event))
     }
 
     fn skip_scheduled_pipeline(
@@ -18933,133 +19110,17 @@ impl MetadataStore for InMemoryStore {
         req: StartRunRequest,
     ) -> Result<Run> {
         self.audited_write(|guard| {
-                let (pipeline, conn_kind, pv) = {
-                    let ctx = guard.resolve_pipeline_execution_context(pipeline_id)?;
-                    (
-                        ctx.pipeline.clone(),
-                        ctx.connection.kind.clone(),
-                        ctx.policy_version.clone(),
-                    )
-                };
-
-                if pv.state != PolicyVersionState::Approved {
-                    return Err(ServerError::Validation(
-                        "cannot start a run with an unapproved policy version".to_owned(),
-                    ));
-                }
-
-                // Enforce configurable pipeline schema-drift gate before planning or leasing partitions.
-                let blocking_ids = guard.blocking_schema_change_ids(&pipeline, &pv);
-                if !blocking_ids.is_empty() {
-                    let ids: Vec<String> = blocking_ids.iter().map(Uuid::to_string).collect();
-                    return Err(ServerError::Conflict(format!(
-                        "pipeline run blocked by drift_policy={} due to {} unresolved schema change(s): {}",
-                        pipeline.drift_policy.as_str(),
-                        ids.len(),
-                        ids.join(", ")
-                    )));
-                }
-
-                if let Some(sid) = req.snapshot_id {
-                    let Some(snap) = guard.snapshots.get(&sid) else {
-                        return Err(ServerError::NotFound {
-                            resource: "snapshot",
-                            id: sid.to_string(),
-                        });
-                    };
-                    if snap.connection_id != pipeline.connection_id {
-                        return Err(ServerError::Validation(format!(
-                            "snapshot `{sid}` does not belong to pipeline connection `{}`",
-                            pipeline.connection_id
-                        )));
-                    }
-                }
-
-                let validated_selection = validate_selected_tables(req.selected_tables, &pv)?;
-                let (selected_tables, selected_table_set) = match validated_selection {
-                    Some((list, set)) => (Some(list), Some(set)),
-                    None => (None, None),
-                };
-
-                let run_id = Uuid::new_v4();
-                let stage_id = format!("stage_{}", run_id.simple());
-                let planned = guard.plan_and_index_run_partitions(
-                    run_id,
-                    pipeline.connection_id,
-                    req.snapshot_id,
-                    &conn_kind,
-                    &pv,
-                    req.partition_count.unwrap_or(4),
-                    pipeline.retry_max_attempts,
-                    selected_table_set.as_ref(),
-                )?;
-
-                let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
-                let policy_tables_total =
-                    u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
-                let sink = guard.sinks.get(&pipeline.sink_id);
-                let destination_targets = resolve_run_destination_targets(
-                    sink,
-                    &pipeline,
-                    &pv,
-                    selected_table_set.as_ref(),
-                )?;
-                let mut run = Run {
-                    id: run_id,
-                    pipeline_id: Some(pipeline_id),
-                    pipeline_name: Some(pipeline.name.clone()),
+            guard.create_run_locked(
+                actor,
+                pipeline_id,
+                req.selected_tables,
+                RunCreationMode::Standard {
                     snapshot_id: req.snapshot_id,
-                    policy_version_id: pv.id,
-                    status: RunStatus::Planned,
-                    read_mode: planned.read_mode,
-                    stage_id: Some(stage_id),
-                    commit_id: None,
-                    key_versions: planned.key_versions,
-                    rows_in: 0,
-                    rows_out: 0,
-                    bytes_written: 0,
-                    triggered_by: actor.id(),
-                    started_at: Timestamp::now(),
-                    finished_at: None,
-                    commit_started_at: None,
-                    commit_finished_at: None,
-                    post_job_started_at: None,
-                    wave_order: planned.wave_order,
-                    partitions_total,
-                    partitions_completed: 0,
-                    data_committed: false,
-                    post_job_results: Vec::new(),
-                    destination_namespace_mode: Some(pipeline.destination_namespace_mode),
-                    destination_namespace_format: pipeline.destination_namespace_format.clone(),
-                    destination_table_prefix: pipeline.destination_table_prefix.clone(),
-                    destination_targets: destination_targets.clone(),
-                    selected_tables: selected_tables.clone(),
-                    policy_tables_total: Some(policy_tables_total),
-                    clear_only: false,
-                    partitions: Vec::new(),
-                };
-                guard.insert_run(run.clone());
-                run.partitions = planned.partitions;
-                let audit_event = AuditEvent {
-                    actor_id: Some(actor.id()),
-                    actor_role: actor.primary_role_label(),
-                    action: "run.start".to_owned(),
-                    resource_kind: "run".to_owned(),
-                    resource_id: run_id.to_string(),
-                    metadata: json!({
-                        "pipeline_id": pipeline_id,
-                        "policy_version_id": pv.id,
-                        "partition_count": run.partitions.len(),
-                        "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
-                        "destination_namespace_format": pipeline.destination_namespace_format,
-                        "destination_table_prefix": pipeline.destination_table_prefix,
-                        "destination_targets": destination_targets,
-                        "selected_tables": selected_tables,
-                        "policy_tables_total": policy_tables_total,
-                    }),
-                };
-                Ok((run, audit_event))
-}).await
+                    partition_count: req.partition_count,
+                },
+            )
+        })
+        .await
     }
 
     async fn clear_pipeline(
@@ -19069,98 +19130,12 @@ impl MetadataStore for InMemoryStore {
         req: ClearPipelineRequest,
     ) -> Result<Run> {
         self.audited_write(|guard| {
-            let (pipeline, conn_kind, pv) = {
-                let ctx = guard.resolve_pipeline_execution_context(pipeline_id)?;
-                (
-                    ctx.pipeline.clone(),
-                    ctx.connection.kind.clone(),
-                    ctx.policy_version.clone(),
-                )
-            };
-
-            if pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(
-                    "cannot clear destination with an unapproved policy version".to_owned(),
-                ));
-            }
-
-            let validated_selection = validate_selected_tables(req.selected_tables, &pv)?;
-            let (selected_tables, selected_table_set) = match validated_selection {
-                Some((list, set)) => (Some(list), Some(set)),
-                None => (None, None),
-            };
-
-            let run_id = Uuid::new_v4();
-            let stage_id = format!("clear_{}", run_id.simple());
-            let planned = guard.plan_and_index_clear_partitions(
-                run_id,
-                &conn_kind,
-                &pv,
-                pipeline.retry_max_attempts,
-                selected_table_set.as_ref(),
-            )?;
-
-            let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
-            let policy_tables_total = u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
-            let sink = guard.sinks.get(&pipeline.sink_id);
-            let destination_targets =
-                resolve_run_destination_targets(sink, &pipeline, &pv, selected_table_set.as_ref())?;
-            let mut run = Run {
-                id: run_id,
-                pipeline_id: Some(pipeline_id),
-                pipeline_name: Some(pipeline.name.clone()),
-                snapshot_id: None,
-                policy_version_id: pv.id,
-                status: RunStatus::Planned,
-                read_mode: planned.read_mode,
-                stage_id: Some(stage_id),
-                commit_id: None,
-                key_versions: planned.key_versions,
-                rows_in: 0,
-                rows_out: 0,
-                bytes_written: 0,
-                triggered_by: actor.id(),
-                started_at: Timestamp::now(),
-                finished_at: None,
-                partitions_total,
-                partitions_completed: 0,
-                data_committed: false,
-                post_job_results: Vec::new(),
-                destination_namespace_mode: Some(pipeline.destination_namespace_mode),
-                destination_namespace_format: pipeline.destination_namespace_format.clone(),
-                destination_table_prefix: pipeline.destination_table_prefix.clone(),
-                destination_targets: destination_targets.clone(),
-                selected_tables: selected_tables.clone(),
-                policy_tables_total: Some(policy_tables_total),
-                clear_only: true,
-                commit_started_at: None,
-                commit_finished_at: None,
-                post_job_started_at: None,
-                wave_order: planned.wave_order,
-                partitions: Vec::new(),
-            };
-            guard.insert_run(run.clone());
-            run.partitions = planned.partitions;
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "pipeline.clear".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: run_id.to_string(),
-                metadata: json!({
-                    "pipeline_id": pipeline_id,
-                    "policy_version_id": pv.id,
-                    "partition_count": run.partitions.len(),
-                    "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
-                    "destination_namespace_format": pipeline.destination_namespace_format,
-                    "destination_table_prefix": pipeline.destination_table_prefix,
-                    "destination_targets": destination_targets,
-                    "selected_tables": selected_tables,
-                    "policy_tables_total": policy_tables_total,
-                    "clear_only": true,
-                }),
-            };
-            Ok((run, audit_event))
+            guard.create_run_locked(
+                actor,
+                pipeline_id,
+                req.selected_tables,
+                RunCreationMode::ClearOnly,
+            )
         })
         .await
     }
@@ -51536,5 +51511,122 @@ mod tests {
                 .await
                 .is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn clear_pipeline_enforces_approval_skips_drift_and_emits_clear_run_and_audit() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "patient_id".to_owned(),
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                    comment: None,
+                }],
+                rows: vec![],
+            }],
+        )
+        .await;
+
+        // Unapproved policy version is rejected with the exact clear-mode error message.
+        {
+            let mut guard = store.write().expect("lock for draft state");
+            guard
+                .policy_versions
+                .get_mut(&(pipeline.policy_id, pipeline.policy_version))
+                .expect("policy version")
+                .state = PolicyVersionState::Draft;
+        }
+        let err = store
+            .clear_pipeline(&op, pipeline.id, ClearPipelineRequest::default())
+            .await
+            .expect_err("unapproved policy must be rejected");
+        assert!(
+            matches!(&err, ServerError::Validation(msg) if msg == "cannot clear destination with an unapproved policy version"),
+            "unexpected error: {err:?}"
+        );
+
+        // Re-approve and seed an unresolved breaking schema change (with no registered snapshots).
+        {
+            let mut guard = store.write().expect("lock for drift seed");
+            guard
+                .policy_versions
+                .get_mut(&(pipeline.policy_id, pipeline.policy_version))
+                .expect("policy version")
+                .state = PolicyVersionState::Approved;
+            guard.insert_schema_change(mk_synthetic_schema_change(
+                Uuid::new_v4(),
+                pipeline.connection_id,
+                Uuid::new_v4(),
+                ("dbo", "patients", Some("patient_id")),
+                SchemaChangeSeverity::Breaking,
+                SchemaChangeStatus::Unresolved,
+                vec![pipeline.policy_id],
+            ));
+        }
+
+        // Standard start_run is blocked by drift, whereas clear_pipeline skips drift & snapshot checks.
+        assert!(matches!(
+            store
+                .start_run(&op, pipeline.id, StartRunRequest::default())
+                .await,
+            Err(ServerError::Conflict(_))
+        ));
+
+        let run = store
+            .clear_pipeline(&op, pipeline.id, ClearPipelineRequest::default())
+            .await
+            .expect("clear_pipeline should succeed despite drift and absent snapshots");
+        assert!(run.clear_only);
+        assert_eq!(run.snapshot_id, None);
+        assert_eq!(
+            run.stage_id.as_deref(),
+            Some(format!("clear_{}", run.id.simple()).as_str())
+        );
+        assert_eq!(run.partitions.len(), 1);
+        assert_eq!(run.partitions_total, 1);
+
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("pipeline.clear".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list_audit");
+        let entry = audit
+            .entries
+            .iter()
+            .find(|e| e.resource_id == run.id.to_string())
+            .expect("clear audit entry");
+        let obj = entry.metadata.as_object().expect("metadata object");
+        assert_eq!(obj.len(), 10);
+        assert_eq!(obj.get("clear_only"), Some(&json!(true)));
+        assert_eq!(obj.get("pipeline_id"), Some(&json!(pipeline.id)));
+        assert_eq!(
+            obj.get("policy_version_id"),
+            Some(&json!(run.policy_version_id))
+        );
+        assert_eq!(obj.get("partition_count"), Some(&json!(1)));
+        assert_eq!(obj.get("policy_tables_total"), Some(&json!(1)));
+        for key in [
+            "destination_namespace_mode",
+            "destination_namespace_format",
+            "destination_table_prefix",
+            "destination_targets",
+            "selected_tables",
+        ] {
+            assert!(obj.contains_key(key), "missing audit metadata key {key}");
+        }
     }
 }
