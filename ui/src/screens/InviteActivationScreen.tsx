@@ -8,6 +8,7 @@ import {
 import { useTokenPasswordSetup } from '../components/useTokenPasswordSetup';
 import { formatRoleLabel, useSession } from '../context/SessionContext';
 import { formatTimestamp } from '../lib/format';
+import { replaceIndexedHistoryState } from '../lib/historyState';
 import { isTransientQueryError } from '../lib/queryRetry';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 
@@ -42,7 +43,7 @@ export function InviteActivationScreen({
         token,
         body: { pqc_encrypted_password: pqcEncryptedPassword },
       });
-      window.history.replaceState(null, '', '/');
+      replaceIndexedHistoryState('/');
       onActivated?.();
       activateSession(loginResponse);
     },
