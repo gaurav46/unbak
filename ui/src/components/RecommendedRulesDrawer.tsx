@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   AlertCircle,
   ArrowRight,
@@ -39,6 +39,7 @@ import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { formatColumnAction } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { actionSupportsKeyName } from '../lib/transformParams';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
@@ -82,6 +83,7 @@ export interface RecommendedRulesDrawerProps {
   isSyncing?: boolean;
   onClose: () => void;
   onApplyRules: (rules: readonly AppliedRecommendedRule[]) => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 function itemKey(item: Pick<RecommendedColumnRule, 'table_ref' | 'column_name'>): string {
@@ -101,7 +103,26 @@ export function RecommendedRulesDrawer({
   isSyncing = false,
   onClose,
   onApplyRules,
+  returnFocusRef,
 }: RecommendedRulesDrawerProps) {
+  const armCloseFocusRestore = useDismissFocusRestore({
+    isVisible: open,
+    returnFocusRef,
+  });
+
+  const handleClose = useCallback(() => {
+    armCloseFocusRestore();
+    onClose();
+  }, [armCloseFocusRestore, onClose]);
+
+  const handleApplyRules = useCallback(
+    (rules: readonly AppliedRecommendedRule[]) => {
+      armCloseFocusRestore();
+      onApplyRules(rules);
+    },
+    [armCloseFocusRestore, onApplyRules],
+  );
+
   if (!open) return null;
 
   return (
@@ -115,8 +136,9 @@ export function RecommendedRulesDrawer({
       editable={editable}
       canPreview={canPreview}
       isSyncing={isSyncing}
-      onClose={onClose}
-      onApplyRules={onApplyRules}
+      onClose={handleClose}
+      onApplyRules={handleApplyRules}
+      returnFocusRef={returnFocusRef}
     />
   );
 }
@@ -506,6 +528,7 @@ function RecommendedRulesDrawerContent({
   isSyncing = false,
   onClose,
   onApplyRules,
+  returnFocusRef,
 }: Omit<RecommendedRulesDrawerProps, 'open' | 'openKey'>) {
   const titleId = useId();
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -986,6 +1009,7 @@ function RecommendedRulesDrawerContent({
       onClose={onClose}
       labelledBy={titleId}
       initialFocusRef={closeBtnRef}
+      returnFocusRef={returnFocusRef}
       dialogTestId="recommended-rules-drawer"
       widthClassName="max-w-[480px]"
       panelClassName="overflow-hidden"

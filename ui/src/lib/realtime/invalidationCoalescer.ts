@@ -1,4 +1,11 @@
 import type { InvalidateQueryFilters, QueryClient, QueryKey } from '@tanstack/react-query';
+import {
+  RESOURCE_INVALIDATION_REGISTRY,
+  toInvalidateQueryFilter,
+  type InvalidationDescriptor,
+  type InvalidationLane,
+  type ResourceInvalidationKey,
+} from '../../api/invalidationRegistry';
 import type { PolicyExport, RealtimeEvent } from '../../api/types';
 import { createPrivacySummaryQueryPredicate } from '../privacySummary';
 import {
@@ -6,7 +13,7 @@ import {
   hasClassificationReviewEcho,
 } from './classificationReviewEchoRegistry';
 
-export type CoalesceLane = 'operational' | 'audit';
+export type CoalesceLane = InvalidationLane;
 
 const OPERATIONAL_TRAILING_MS = 200;
 const OPERATIONAL_MAX_WAIT_MS = 500;
@@ -55,6 +62,22 @@ function auditTarget(immediate = false): InvalidationTarget {
   };
 }
 
+function registryTargets(
+  key: ResourceInvalidationKey,
+  isImmediate?: (descriptor: InvalidationDescriptor) => boolean,
+): InvalidationTarget[] {
+  return RESOURCE_INVALIDATION_REGISTRY[key].map((descriptor) => {
+    const exact = descriptor.exact ?? false;
+    const immediate = isImmediate ? isImmediate(descriptor) : undefined;
+    return {
+      lane: descriptor.lane,
+      dedupeKey: serializeInvalidationKey(descriptor.queryKey, exact),
+      filter: toInvalidateQueryFilter(descriptor),
+      ...(immediate !== undefined ? { immediate } : {}),
+    };
+  });
+}
+
 function privacySummaryTarget(snapshotId?: string | null): InvalidationTarget {
   const normalizedSnapshotId = snapshotId && snapshotId.length > 0 ? snapshotId : null;
   const queryKey = ['policies'] as const;
@@ -78,18 +101,15 @@ function privacySummaryTarget(snapshotId?: string | null): InvalidationTarget {
 export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly InvalidationTarget[] {
   switch (event.kind) {
     case 'connection_created':
+      return registryTargets('connection_created');
     case 'connection_deleted':
-      return [
-        opTarget(['connections'], { exact: true }),
-        opTarget(['governance', 'readiness'], { exact: true }),
-        auditTarget(),
-      ];
+      return registryTargets('connection_deleted');
     case 'connection_updated':
-      return [opTarget(['connections'], { exact: true }), auditTarget()];
+      return registryTargets('connection_updated');
     case 'sink_created':
     case 'sink_updated':
     case 'sink_deleted':
-      return [opTarget(['sinks']), auditTarget()];
+      return registryTargets('sink_mutated');
     case 'discovery_job_updated': {
       const targets: InvalidationTarget[] = [];
       if (event.parent_id) {
@@ -168,13 +188,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'policy_updated':
     case 'policy_archived':
     case 'policy_restored':
-      return [
-        opTarget(['policies'], { exact: true }),
-        opTarget(['policies', 'include-archived'], { exact: true }),
-        opTarget(['approvals', 'queue']),
-        opTarget(['transform-presets', 'usage']),
-        auditTarget(),
-      ];
+      return registryTargets('policy_mutated');
     case 'policy_version_created':
     case 'policy_version_submitted':
     case 'policy_version_approved':
@@ -220,32 +234,24 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'pipeline_updated':
     case 'pipeline_failure_warning':
     case 'pipeline_auto_disabled': {
+      const immediate = event.kind === 'pipeline_auto_disabled';
       const timelineKey = event.resource_id
         ? (['pipeline-timeline', event.resource_id] as const)
         : (['pipeline-timeline'] as const);
       return [
-        opTarget(['pipelines']),
-        opTarget(['pipeline-health-summary'], {
-          immediate: event.kind === 'pipeline_auto_disabled',
-        }),
+        ...registryTargets(
+          event.kind === 'pipeline_created' ? 'pipeline_created' : 'pipeline_updated',
+          (descriptor) =>
+            immediate &&
+            descriptor.queryKey.length === 1 &&
+            descriptor.queryKey[0] === 'pipeline-health-summary',
+        ),
         ...(event.resource_kind === 'pipeline_tag' ? [opTarget(['pipeline-tags'])] : []),
-        opTarget(['connections'], { exact: true }),
-        opTarget(['sinks']),
-        opTarget(timelineKey, { immediate: event.kind === 'pipeline_auto_disabled' }),
-        auditTarget(),
+        opTarget(timelineKey, { immediate }),
       ];
     }
     case 'pipeline_deleted':
-      return [
-        opTarget(['pipelines']),
-        opTarget(['pipeline-health-summary']),
-        opTarget(['notifications', 'channels']),
-        opTarget(['connections'], { exact: true }),
-        opTarget(['sinks']),
-        opTarget(['runs', 'list']),
-        opTarget(['pipeline-timeline']),
-        auditTarget(),
-      ];
+      return registryTargets('pipeline_deleted');
     case 'run_started':
     case 'run_updated': {
       const syncSummaryKey = event.parent_id
@@ -321,11 +327,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'notification_channel_created':
     case 'notification_channel_updated':
     case 'notification_channel_deleted':
-      return [
-        opTarget(['notifications', 'channels']),
-        opTarget(['notifications', 'deliveries']),
-        auditTarget(),
-      ];
+      return registryTargets('notification_channel_mutated');
     case 'notification_delivery_recorded':
       return [opTarget(['notifications', 'deliveries']), auditTarget()];
     case 'worker_fleet_updated':

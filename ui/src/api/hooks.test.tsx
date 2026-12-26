@@ -13,6 +13,11 @@ import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { API_BASE, apiCall, setBearerToken } from './client';
 import {
+  RESOURCE_INVALIDATION_REGISTRY,
+  toInvalidateQueryFilter,
+  type ResourceInvalidationKey,
+} from './invalidationRegistry';
+import {
   CONNECTIONS_HYDRATION_STALE_TIME_MS,
   DEFAULT_PROBE_POLL_INTERVAL_MS,
   DEFAULT_PROBE_POLL_TIMEOUT_MS,
@@ -25,21 +30,29 @@ import {
   setRunPollIntervalMs,
   useAbortRun,
   useApplySchemaChangesToDraft,
+  useArchivePolicy,
   useAuditLog,
   useBulkResolveSchemaChanges,
+  useBulkUpdatePipelineSchedule,
   useCatalog,
   useClearPipeline,
   useClonePipeline,
+  useClonePolicy,
   useCreateConnection,
   useCreateKey,
+  useCreateNotificationChannel,
   useCreatePipeline,
   useCreatePolicy,
   useCreatePolicyVersion,
+  useCreateSink,
   useDeleteConnection,
   useDeleteKey,
+  useDeleteNotificationChannel,
   useDeletePipeline,
   useDeleteSampleDataset,
+  useDeleteSink,
   useDiscoveryJobs,
+  useImportPipeline,
   usePipelines,
   usePolicyDecision,
   usePolicyPrivacySummary,
@@ -47,6 +60,8 @@ import {
   usePolicyVersion,
   usePolicyVersionSummaries,
   useProbeJob,
+  usePropagateTransformPreset,
+  useRestorePolicy,
   useRetryFailedPartitions,
   useReviewClassifications,
   useRotateKey,
@@ -61,7 +76,11 @@ import {
   useTestWorkspaceSmtpSettings,
   useUpdateConnection,
   useUpdateKey,
+  useUpdateNotificationChannel,
   useUpdatePipeline,
+  useUpdatePipelineSchedule,
+  useUpdatePolicy,
+  useUpdateSink,
 } from './hooks';
 import * as privacySummaryLib from '../lib/privacySummary';
 import type {
@@ -1642,6 +1661,323 @@ describe('scoped policy mutation invalidations', () => {
         qc.getQueryState(['policies', otherPolicyId, 'subset-estimate', 'hash-1'])?.isInvalidated,
       ).toBe(false);
     }
+  });
+
+  it('usePropagateTransformPreset invalidates only transform presets, exact policy lists, queue, and modified draft queries', async () => {
+    const presetId = '00000000-0000-4000-8011-000000000101';
+    const createdPolicyId = '00000000-0000-4000-8008-000000000921';
+    const updatedPolicyId = '00000000-0000-4000-8008-000000000922';
+    const skippedPolicyId = '00000000-0000-4000-8008-000000000923';
+    const untouchedPolicyIds = [
+      '00000000-0000-4000-8008-000000000924',
+      '00000000-0000-4000-8008-000000000925',
+    ];
+    const allPolicyIds = [createdPolicyId, updatedPolicyId, skippedPolicyId, ...untouchedPolicyIds];
+    const versionsPerPolicy = 4;
+
+    server.use(
+      http.post(`${API_BASE}/transform-presets/${presetId}/propagate`, () =>
+        HttpResponse.json({
+          preset_id: presetId,
+          preset_name: 'email-mask',
+          include_overrides: false,
+          drafts_created: 1,
+          drafts_updated: 1,
+          total_columns_updated: 3,
+          policies: [
+            {
+              policy_id: createdPolicyId,
+              policy_name: 'created-policy',
+              outcome: 'created_draft',
+              version: 4,
+              version_id: '00000000-0000-4000-8009-000000000921',
+              updated_columns: 2,
+            },
+            {
+              policy_id: updatedPolicyId,
+              policy_name: 'updated-policy',
+              outcome: 'updated_draft',
+              version: 3,
+              version_id: '00000000-0000-4000-8009-000000000922',
+              updated_columns: 1,
+            },
+            {
+              policy_id: skippedPolicyId,
+              policy_name: 'skipped-policy',
+              outcome: 'skipped',
+              version: null,
+              version_id: null,
+              updated_columns: 0,
+            },
+          ],
+        }),
+      ),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const queueKey = [
+      'approvals',
+      'queue',
+      { showAll: false, includePolicyIds: [], versionId: null },
+    ] as const;
+    const presetUsageKey = [
+      'transform-presets',
+      'usage',
+      { include_occurrences: true, preset_id: null },
+    ] as const;
+
+    qc.setQueryData(['transform-presets'], []);
+    qc.setQueryData(presetUsageKey, { presets: [] });
+    qc.setQueryData(['policies'], []);
+    qc.setQueryData(['policies', 'include-archived'], []);
+    qc.setQueryData(queueKey, []);
+
+    for (const policyId of allPolicyIds) {
+      qc.setQueryData(['policies', policyId, 'versions-list', 'all', 'summary'], []);
+      for (let v = 1; v <= versionsPerPolicy; v += 1) {
+        qc.setQueryData(['policies', policyId, 'versions', v], { export_version: String(v) });
+      }
+      qc.setQueryData(['policies', policyId, 'privacy-summary', 'hash-1'], { coverage: 100 });
+      qc.setQueryData(['policies', policyId, 'subset-estimate', 'hash-1'], { rows: 1000 });
+    }
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => usePropagateTransformPreset(), { wrapper });
+
+    await result.current.mutateAsync({
+      id: presetId,
+      body: {
+        policy_ids: [createdPolicyId, updatedPolicyId, skippedPolicyId],
+        include_overrides: false,
+      },
+    });
+
+    const invalidatedKeys = qc
+      .getQueryCache()
+      .getAll()
+      .filter((q) => q.state.isInvalidated)
+      .map((q) => q.queryKey);
+
+    expect(invalidatedKeys).toHaveLength(9);
+    expect(qc.getQueryState(['transform-presets'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(presetUsageKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(queueKey)?.isInvalidated).toBe(true);
+
+    // Modified policies invalidate their versions-list and exact draft version only.
+    expect(
+      qc.getQueryState(['policies', createdPolicyId, 'versions-list', 'all', 'summary'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(qc.getQueryState(['policies', createdPolicyId, 'versions', 4])?.isInvalidated).toBe(
+      true,
+    );
+    expect(
+      qc.getQueryState(['policies', updatedPolicyId, 'versions-list', 'all', 'summary'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(qc.getQueryState(['policies', updatedPolicyId, 'versions', 3])?.isInvalidated).toBe(
+      true,
+    );
+
+    // Older/other versions, privacy-summary, and subset-estimate on modified policies stay fresh.
+    for (const v of [1, 2, 3]) {
+      expect(qc.getQueryState(['policies', createdPolicyId, 'versions', v])?.isInvalidated).toBe(
+        false,
+      );
+    }
+    for (const v of [1, 2, 4]) {
+      expect(qc.getQueryState(['policies', updatedPolicyId, 'versions', v])?.isInvalidated).toBe(
+        false,
+      );
+    }
+    for (const modifiedId of [createdPolicyId, updatedPolicyId]) {
+      expect(
+        qc.getQueryState(['policies', modifiedId, 'privacy-summary', 'hash-1'])?.isInvalidated,
+      ).toBe(false);
+      expect(
+        qc.getQueryState(['policies', modifiedId, 'subset-estimate', 'hash-1'])?.isInvalidated,
+      ).toBe(false);
+    }
+
+    // Skipped and untouched policies stay completely fresh.
+    for (const untouchedId of [skippedPolicyId, ...untouchedPolicyIds]) {
+      expect(
+        qc.getQueryState(['policies', untouchedId, 'versions-list', 'all', 'summary'])
+          ?.isInvalidated,
+      ).toBe(false);
+      for (let v = 1; v <= versionsPerPolicy; v += 1) {
+        expect(qc.getQueryState(['policies', untouchedId, 'versions', v])?.isInvalidated).toBe(
+          false,
+        );
+      }
+      expect(
+        qc.getQueryState(['policies', untouchedId, 'privacy-summary', 'hash-1'])?.isInvalidated,
+      ).toBe(false);
+      expect(
+        qc.getQueryState(['policies', untouchedId, 'subset-estimate', 'hash-1'])?.isInvalidated,
+      ).toBe(false);
+    }
+  });
+
+  it('usePropagateTransformPreset skips policy and queue invalidation when all policies are skipped', async () => {
+    const presetId = '00000000-0000-4000-8011-000000000102';
+    const policyId = '00000000-0000-4000-8008-000000000931';
+
+    server.use(
+      http.post(`${API_BASE}/transform-presets/${presetId}/propagate`, () =>
+        HttpResponse.json({
+          preset_id: presetId,
+          preset_name: 'email-mask',
+          include_overrides: false,
+          drafts_created: 0,
+          drafts_updated: 0,
+          total_columns_updated: 0,
+          policies: [
+            {
+              policy_id: policyId,
+              policy_name: 'skipped-policy',
+              outcome: 'skipped',
+              version: null,
+              version_id: null,
+              updated_columns: 0,
+            },
+          ],
+        }),
+      ),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const queueKey = [
+      'approvals',
+      'queue',
+      { showAll: false, includePolicyIds: [], versionId: null },
+    ] as const;
+    const presetUsageKey = [
+      'transform-presets',
+      'usage',
+      { include_occurrences: true, preset_id: null },
+    ] as const;
+
+    qc.setQueryData(['transform-presets'], []);
+    qc.setQueryData(presetUsageKey, { presets: [] });
+    qc.setQueryData(['policies'], []);
+    qc.setQueryData(['policies', 'include-archived'], []);
+    qc.setQueryData(queueKey, []);
+    qc.setQueryData(['policies', policyId, 'versions-list', 'all', 'summary'], []);
+    qc.setQueryData(['policies', policyId, 'versions', 1], { export_version: '1' });
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => usePropagateTransformPreset(), { wrapper });
+
+    await result.current.mutateAsync({
+      id: presetId,
+      body: { policy_ids: [policyId], include_overrides: false },
+    });
+
+    const invalidatedKeys = qc
+      .getQueryCache()
+      .getAll()
+      .filter((q) => q.state.isInvalidated)
+      .map((q) => q.queryKey);
+
+    expect(invalidatedKeys).toHaveLength(2);
+    expect(qc.getQueryState(['transform-presets'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(presetUsageKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(false);
+    expect(qc.getQueryState(queueKey)?.isInvalidated).toBe(false);
+    expect(
+      qc.getQueryState(['policies', policyId, 'versions-list', 'all', 'summary'])?.isInvalidated,
+    ).toBe(false);
+    expect(qc.getQueryState(['policies', policyId, 'versions', 1])?.isInvalidated).toBe(false);
+  });
+
+  it('usePropagateTransformPreset refreshes versions-list safely when modified policy version is null', async () => {
+    const presetId = '00000000-0000-4000-8011-000000000103';
+    const policyId = '00000000-0000-4000-8008-000000000941';
+
+    server.use(
+      http.post(`${API_BASE}/transform-presets/${presetId}/propagate`, () =>
+        HttpResponse.json({
+          preset_id: presetId,
+          preset_name: 'email-mask',
+          include_overrides: false,
+          drafts_created: 0,
+          drafts_updated: 1,
+          total_columns_updated: 1,
+          policies: [
+            {
+              policy_id: policyId,
+              policy_name: 'null-version-policy',
+              outcome: 'updated_draft',
+              version: null,
+              version_id: null,
+              updated_columns: 1,
+            },
+          ],
+        }),
+      ),
+    );
+
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const queueKey = [
+      'approvals',
+      'queue',
+      { showAll: false, includePolicyIds: [], versionId: null },
+    ] as const;
+    const presetUsageKey = [
+      'transform-presets',
+      'usage',
+      { include_occurrences: true, preset_id: null },
+    ] as const;
+
+    qc.setQueryData(['transform-presets'], []);
+    qc.setQueryData(presetUsageKey, { presets: [] });
+    qc.setQueryData(['policies'], []);
+    qc.setQueryData(['policies', 'include-archived'], []);
+    qc.setQueryData(queueKey, []);
+    qc.setQueryData(['policies', policyId, 'versions-list', 'all', 'summary'], []);
+    qc.setQueryData(['policies', policyId, 'versions', 1], { export_version: '1' });
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => usePropagateTransformPreset(), { wrapper });
+
+    await result.current.mutateAsync({
+      id: presetId,
+      body: { policy_ids: [policyId], include_overrides: false },
+    });
+
+    const invalidatedKeys = qc
+      .getQueryCache()
+      .getAll()
+      .filter((q) => q.state.isInvalidated)
+      .map((q) => q.queryKey);
+
+    expect(invalidatedKeys).toHaveLength(6);
+    expect(qc.getQueryState(['transform-presets'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(presetUsageKey)?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(['policies', 'include-archived'])?.isInvalidated).toBe(true);
+    expect(qc.getQueryState(queueKey)?.isInvalidated).toBe(true);
+    expect(
+      qc.getQueryState(['policies', policyId, 'versions-list', 'all', 'summary'])?.isInvalidated,
+    ).toBe(true);
+    expect(qc.getQueryState(['policies', policyId, 'versions', 1])?.isInvalidated).toBe(false);
   });
 
   it('MSW GET /runs honors include_partitions=false and default hydration with accurate counts', async () => {
@@ -3335,5 +3671,408 @@ describe('usePolicyVersion staleTime and usePolicyDecision approval retirement i
     expect(qc.getQueryState(['policies', targetPolicyId, 'versions', 3])?.isInvalidated).toBe(
       false,
     );
+  });
+});
+
+describe('centralized resource mutation invalidation registry', () => {
+  function createTrackedClient() {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const removeSpy = vi.spyOn(queryClient, 'removeQueries');
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    return { queryClient, invalidateSpy, removeSpy, wrapper };
+  }
+
+  function expectRegistryInvalidations(
+    invalidateSpy: ReturnType<typeof vi.spyOn>,
+    key: ResourceInvalidationKey,
+    extraFilters: readonly Record<string, unknown>[] = [],
+  ) {
+    const expectedFilters = [
+      ...RESOURCE_INVALIDATION_REGISTRY[key].map(toInvalidateQueryFilter),
+      ...extraFilters,
+    ];
+    expect(invalidateSpy).toHaveBeenCalledTimes(expectedFilters.length);
+    for (const filter of expectedFilters) {
+      expect(invalidateSpy).toHaveBeenCalledWith(filter);
+    }
+  }
+
+  it('invalidates coupled keys for connection create, update, and delete mutations', async () => {
+    const connId = '00000000-0000-4000-8002-000000000951';
+    const connPayload = {
+      id: connId,
+      name: 'conn-registry',
+      kind: 'postgres',
+      config: { host: 'db.example.com', port: 5432, database: 'claims' },
+      secret_id: null,
+      created_by: null,
+      created_at: '2026-12-26T00:00:00Z',
+    };
+
+    server.use(
+      http.post(`${API_BASE}/connections`, () => HttpResponse.json(connPayload, { status: 201 })),
+      http.patch(`${API_BASE}/connections/${connId}`, () => HttpResponse.json(connPayload)),
+      http.delete(`${API_BASE}/connections/${connId}`, () => HttpResponse.json({ deleted: true })),
+    );
+
+    const { invalidateSpy, removeSpy, wrapper } = createTrackedClient();
+
+    const createHook = renderHook(() => useCreateConnection(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'conn-registry',
+      kind: 'postgres',
+      config: { host: 'db.example.com', port: 5432, database: 'claims' },
+      secret_id: null,
+    });
+    expectRegistryInvalidations(invalidateSpy, 'connection_created');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['keys'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdateConnection(), { wrapper });
+    await updateHook.result.current.mutateAsync({ id: connId, body: { name: 'conn-renamed' } });
+    expectRegistryInvalidations(invalidateSpy, 'connection_updated');
+    expect(invalidateSpy).not.toHaveBeenCalledWith({
+      queryKey: ['governance', 'readiness'],
+      exact: true,
+    });
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeleteConnection(), { wrapper });
+    await deleteHook.result.current.mutateAsync(connId);
+    expectRegistryInvalidations(invalidateSpy, 'connection_deleted');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['snapshots'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['policies'], exact: true });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['policies', 'include-archived'],
+      exact: true,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['approvals', 'queue'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipelines'] });
+    expect(removeSpy).toHaveBeenCalledWith({ queryKey: ['connections', connId] });
+  });
+
+  it('invalidates sinks, keys, governance readiness, and audit for sink create, update, and delete mutations', async () => {
+    const sinkId = '00000000-0000-4000-8003-000000000951';
+    const sinkPayload = {
+      id: sinkId,
+      name: 'sink-registry',
+      kind: 'clickhouse',
+      object_store_url: null,
+      config: { endpoint: 'http://clickhouse.example:8123', database: 'analytics' },
+      secret_id: null,
+      created_at: '2026-12-26T00:00:00Z',
+    };
+
+    server.use(
+      http.post(`${API_BASE}/sinks`, () => HttpResponse.json(sinkPayload, { status: 201 })),
+      http.patch(`${API_BASE}/sinks/${sinkId}`, () => HttpResponse.json(sinkPayload)),
+      http.delete(`${API_BASE}/sinks/${sinkId}`, () => HttpResponse.json({ deleted: true })),
+    );
+
+    const { invalidateSpy, wrapper } = createTrackedClient();
+
+    const createHook = renderHook(() => useCreateSink(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'sink-registry',
+      kind: 'clickhouse',
+      config: { endpoint: 'http://clickhouse.example:8123', database: 'analytics' },
+      secret_id: null,
+    });
+    expectRegistryInvalidations(invalidateSpy, 'sink_mutated');
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdateSink(), { wrapper });
+    await updateHook.result.current.mutateAsync({ id: sinkId, body: { name: 'sink-renamed' } });
+    expectRegistryInvalidations(invalidateSpy, 'sink_mutated');
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeleteSink(), { wrapper });
+    await deleteHook.result.current.mutateAsync(sinkId);
+    expectRegistryInvalidations(invalidateSpy, 'sink_mutated');
+  });
+
+  it('invalidates notification channels, deliveries, keys, and audit for notification channel mutations', async () => {
+    const channelId = '00000000-0000-4000-8015-000000000951';
+    const channelPayload = {
+      id: channelId,
+      name: 'ops-webhook',
+      kind: 'webhook',
+      enabled: true,
+      events: ['run_failed'],
+      pipeline_ids: [],
+      url: 'https://hooks.example.test/unbak',
+      signing_secret_id: null,
+      headers: [],
+      created_at: '2026-12-26T00:00:00Z',
+      updated_at: '2026-12-26T00:00:00Z',
+    };
+
+    server.use(
+      http.post(`${API_BASE}/notifications/channels`, () =>
+        HttpResponse.json(channelPayload, { status: 201 }),
+      ),
+      http.patch(`${API_BASE}/notifications/channels/${channelId}`, () =>
+        HttpResponse.json(channelPayload),
+      ),
+      http.delete(`${API_BASE}/notifications/channels/${channelId}`, () =>
+        HttpResponse.json({ deleted: true }),
+      ),
+    );
+
+    const { invalidateSpy, wrapper } = createTrackedClient();
+
+    const createHook = renderHook(() => useCreateNotificationChannel(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'ops-webhook',
+      kind: 'generic_webhook',
+      enabled: true,
+      events: ['run_failed'],
+      environments: ['lower-env'],
+      pipeline_ids: [],
+      recipients: [],
+      url: 'https://hooks.example.test/unbak',
+    });
+    expectRegistryInvalidations(invalidateSpy, 'notification_channel_mutated');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['keys'] });
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdateNotificationChannel(), { wrapper });
+    await updateHook.result.current.mutateAsync({
+      id: channelId,
+      body: { name: 'ops-webhook-v2' },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'notification_channel_mutated');
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeleteNotificationChannel(), { wrapper });
+    await deleteHook.result.current.mutateAsync(channelId);
+    expectRegistryInvalidations(invalidateSpy, 'notification_channel_mutated');
+  });
+
+  it('invalidates policy lists, approval queue, pipelines, readiness, transform preset usage, and audit for all policy mutations', async () => {
+    const policyId = '00000000-0000-4000-8008-000000000961';
+    const policyPayload = {
+      id: policyId,
+      name: 'policy-registry',
+      description: '',
+      environment: 'lower-env',
+      target_mode: 'lake',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8003-000000000001',
+      latest_version: 1,
+      latest_version_state: 'draft',
+      created_by: null,
+      created_at: '2026-12-26T00:00:00Z',
+    };
+
+    server.use(
+      http.post(`${API_BASE}/policies`, () => HttpResponse.json(policyPayload, { status: 201 })),
+      http.patch(`${API_BASE}/policies/${policyId}`, () => HttpResponse.json(policyPayload)),
+      http.post(`${API_BASE}/policies/${policyId}/clone`, () =>
+        HttpResponse.json(
+          { ...policyPayload, id: '00000000-0000-4000-8008-000000000962' },
+          { status: 201 },
+        ),
+      ),
+      http.post(`${API_BASE}/policies/${policyId}/archive`, () => HttpResponse.json(policyPayload)),
+      http.post(`${API_BASE}/policies/${policyId}/restore`, () => HttpResponse.json(policyPayload)),
+    );
+
+    const { invalidateSpy, wrapper } = createTrackedClient();
+
+    const createHook = renderHook(() => useCreatePolicy(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'policy-registry',
+      description: '',
+      environment: 'lower-env',
+      target_mode: 'lake',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8003-000000000001',
+    });
+    expectRegistryInvalidations(invalidateSpy, 'policy_mutated');
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdatePolicy(policyId), { wrapper });
+    await updateHook.result.current.mutateAsync({ description: 'Updated' });
+    expectRegistryInvalidations(invalidateSpy, 'policy_mutated');
+
+    invalidateSpy.mockClear();
+    const cloneHook = renderHook(() => useClonePolicy(), { wrapper });
+    await cloneHook.result.current.mutateAsync({
+      sourcePolicyId: policyId,
+      body: { name: 'policy-registry-clone' },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'policy_mutated');
+
+    invalidateSpy.mockClear();
+    const archiveHook = renderHook(() => useArchivePolicy(), { wrapper });
+    await archiveHook.result.current.mutateAsync(policyId);
+    expectRegistryInvalidations(invalidateSpy, 'policy_mutated');
+
+    invalidateSpy.mockClear();
+    const restoreHook = renderHook(() => useRestorePolicy(), { wrapper });
+    await restoreHook.result.current.mutateAsync(policyId);
+    expectRegistryInvalidations(invalidateSpy, 'policy_mutated');
+  });
+
+  it('invalidates audit, governance readiness, and notification channels (on delete) across all pipeline mutations', async () => {
+    const pipelineId = '00000000-0000-4000-800a-000000000961';
+    const clonedPipelineId = '00000000-0000-4000-800a-000000000962';
+    const importedPipelineId = '00000000-0000-4000-800a-000000000963';
+    const sinkId = '00000000-0000-4000-8003-000000000001';
+    const connId = '00000000-0000-4000-8002-000000000001';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+
+    const makePipelineResponse = (id: string) => ({
+      id,
+      name: `pipe-${id}`,
+      connection_id: connId,
+      sink_id: sinkId,
+      policy_id: policyId,
+      policy_version: 1,
+      target_mode: 'lake',
+      drift_policy: 'warn',
+      created_by: null,
+      created_at: '2026-12-26T00:00:00Z',
+    });
+
+    server.use(
+      http.post(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json(makePipelineResponse(pipelineId), { status: 201 }),
+      ),
+      http.post(`${API_BASE}/pipelines/${pipelineId}/clone`, () =>
+        HttpResponse.json(makePipelineResponse(clonedPipelineId), { status: 201 }),
+      ),
+      http.post(`${API_BASE}/pipelines/import`, () =>
+        HttpResponse.json(makePipelineResponse(importedPipelineId), { status: 201 }),
+      ),
+      http.patch(`${API_BASE}/pipelines/${pipelineId}`, () =>
+        HttpResponse.json(makePipelineResponse(pipelineId)),
+      ),
+      http.patch(`${API_BASE}/pipelines/${pipelineId}/schedule`, () =>
+        HttpResponse.json(makePipelineResponse(pipelineId)),
+      ),
+      http.post(`${API_BASE}/pipelines/bulk-schedule`, () =>
+        HttpResponse.json({ updated: 1, skipped: 0, failures: [] }),
+      ),
+      http.delete(`${API_BASE}/pipelines/${pipelineId}`, () =>
+        HttpResponse.json({ pipeline_id: pipelineId, deleted: true }),
+      ),
+    );
+
+    const { invalidateSpy, wrapper } = createTrackedClient();
+
+    const createHook = renderHook(() => useCreatePipeline(), { wrapper });
+    await createHook.result.current.mutateAsync({
+      name: 'pipe-create',
+      connection_id: connId,
+      sink_id: sinkId,
+      policy_id: policyId,
+      policy_version: 1,
+      target_mode: 'lake',
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_created', [
+      { queryKey: ['pipeline-timeline', pipelineId] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const cloneHook = renderHook(() => useClonePipeline(), { wrapper });
+    await cloneHook.result.current.mutateAsync({
+      sourcePipelineId: pipelineId,
+      body: { name: 'pipe-clone' },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_created', [
+      { queryKey: ['pipeline-timeline', clonedPipelineId] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const importHook = renderHook(() => useImportPipeline(), { wrapper });
+    await importHook.result.current.mutateAsync({
+      export: {
+        export_version: '1',
+        pipeline: {
+          name: 'pipe-import',
+          connection_id: connId,
+          sink_id: sinkId,
+          policy_id: policyId,
+          policy_version: 1,
+          target_mode: 'lake',
+          drift_policy: 'warn',
+        },
+      },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_created', [
+      { queryKey: ['pipeline-timeline', importedPipelineId] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const updateHook = renderHook(() => useUpdatePipeline(), { wrapper });
+    await updateHook.result.current.mutateAsync({
+      pipelineId,
+      body: { name: 'pipe-updated' },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_updated', [
+      { queryKey: ['pipeline-timeline', pipelineId] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const scheduleHook = renderHook(() => useUpdatePipelineSchedule(), { wrapper });
+    await scheduleHook.result.current.mutateAsync({
+      pipelineId,
+      body: { schedule_cron: '0 * * * *', schedule_enabled: true },
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_schedule_updated', [
+      { queryKey: ['pipeline-timeline', pipelineId] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const bulkScheduleHook = renderHook(() => useBulkUpdatePipelineSchedule(), { wrapper });
+    await bulkScheduleHook.result.current.mutateAsync({
+      pipeline_ids: [pipelineId],
+      schedule_enabled: false,
+    });
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_schedule_updated', [
+      { queryKey: ['pipeline-timeline'] },
+    ]);
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeletePipeline(), { wrapper });
+    await deleteHook.result.current.mutateAsync(pipelineId);
+    expectRegistryInvalidations(invalidateSpy, 'pipeline_deleted');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['notifications', 'channels'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({
+      queryKey: ['governance', 'readiness'],
+      exact: true,
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+  });
+
+  it('invalidates policy lists, approval queue, and pipelines on useSeedSampleDataset to match useDeleteSampleDataset', async () => {
+    server.use(
+      http.post(`${API_BASE}/onboarding/sample-dataset`, () =>
+        HttpResponse.json({ created: true }),
+      ),
+      http.delete(`${API_BASE}/onboarding/sample-dataset`, () =>
+        HttpResponse.json({ deleted: true }),
+      ),
+    );
+
+    const { invalidateSpy, removeSpy, wrapper } = createTrackedClient();
+
+    const seedHook = renderHook(() => useSeedSampleDataset(), { wrapper });
+    await seedHook.result.current.mutateAsync();
+    expectRegistryInvalidations(invalidateSpy, 'sample_dataset');
+
+    invalidateSpy.mockClear();
+    const deleteHook = renderHook(() => useDeleteSampleDataset(), { wrapper });
+    await deleteHook.result.current.mutateAsync({ cascade: true });
+    expectRegistryInvalidations(invalidateSpy, 'sample_dataset');
+    expect(removeSpy).toHaveBeenCalledWith({ queryKey: ['snapshots'] });
   });
 });

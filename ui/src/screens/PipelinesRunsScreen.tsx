@@ -1034,6 +1034,10 @@ export function PipelinesRunsScreen({
     isVisible: isBulkScheduleBarVisible,
     returnFocusRef: pipelineSearchRef,
   });
+  const armBulkSummaryFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(bulkScheduleResult),
+    returnFocusRef: pipelineSearchRef,
+  });
   const armFilterClearFocus = useDismissFocusRestore({
     isVisible: hasPipelineFilters,
     returnFocusRef: pipelineSearchRef,
@@ -1306,7 +1310,7 @@ export function PipelinesRunsScreen({
                       tone="outlined"
                       pending={bulkSchedule.isPending && pendingBulkAction === 'pause'}
                       pendingLabel="Pausing…"
-                      disabled={bulkSchedule.isPending}
+                      disabled={bulkSchedule.isPending && pendingBulkAction !== 'pause'}
                       onClick={() => handleBulkSchedule(false)}
                       icon={<Pause className="h-3.5 w-3.5" aria-hidden="true" />}
                       className="rounded-full px-3 py-1 text-xs font-semibold"
@@ -1316,7 +1320,7 @@ export function PipelinesRunsScreen({
                     <ActionButton
                       pending={bulkSchedule.isPending && pendingBulkAction === 'resume'}
                       pendingLabel="Resuming…"
-                      disabled={bulkSchedule.isPending}
+                      disabled={bulkSchedule.isPending && pendingBulkAction !== 'resume'}
                       onClick={() => handleBulkSchedule(true)}
                       icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
                       className="rounded-full px-3 py-1 text-xs font-semibold"
@@ -1418,7 +1422,10 @@ export function PipelinesRunsScreen({
                 <button
                   type="button"
                   aria-label="Dismiss bulk schedule summary"
-                  onClick={() => setBulkScheduleResult(null)}
+                  onClick={() => {
+                    armBulkSummaryFocusRestore();
+                    setBulkScheduleResult(null);
+                  }}
                   className={`rounded p-1 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 ${
                     hasErrors
                       ? 'text-rose-700 hover:bg-rose-100 focus-visible:outline-rose-600'
@@ -2511,6 +2518,12 @@ export function PipelinesRunsScreen({
                   initialSnapshotId: options.initialSnapshotId,
                 });
               }}
+              onOpenClearDestination={(pipeline, options) => {
+                setClearTarget({
+                  pipeline,
+                  initialSelectedTables: options?.initialSelectedTables,
+                });
+              }}
               copiedId={copiedId}
               onCopyValue={(value) => {
                 void copy(value);
@@ -2729,6 +2742,12 @@ function ClearDestinationModal({
   );
   const [confirmed, setConfirmed] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
+  const [retryingPolicyError, setRetryingPolicyError] = useState<unknown>(null);
+
+  const initialRequestedTables = useMemo(
+    () => (initialSelectedTables ? Array.from(new Set(initialSelectedTables)) : []),
+    [initialSelectedTables],
+  );
 
   const policyVersionTables = policyVersionQuery.data?.version.definition.tables;
   const policyTableNames = useMemo(
@@ -2740,7 +2759,7 @@ function ClearDestinationModal({
   const rowsByTable = useMemo(() => {
     const map = new Map<string, number>();
     for (const row of syncSummaryQuery.data?.tables ?? []) {
-      map.set(`${row.table_schema}.${row.table_name}`, row.rows_out);
+      map.set(formatQualifiedTableName(row.table_schema, row.table_name), row.rows_out);
     }
     return map;
   }, [syncSummaryQuery.data?.tables]);
@@ -2762,21 +2781,74 @@ function ClearDestinationModal({
     return next;
   }, [selectedTablesOverride, policyTableNames]);
 
+  const unmatchedPreselectedTables = useMemo(() => {
+    if (
+      policyVersionQuery.isLoading ||
+      policyVersionQuery.isError ||
+      policyTableNames.length === 0 ||
+      initialRequestedTables.length === 0
+    ) {
+      return [];
+    }
+    const allowed = new Set(policyTableNames);
+    return initialRequestedTables.filter((table) => !allowed.has(table));
+  }, [
+    policyVersionQuery.isLoading,
+    policyVersionQuery.isError,
+    policyTableNames,
+    initialRequestedTables,
+  ]);
+
+  const policyBannerError =
+    policyVersionQuery.error ?? (policyVersionQuery.isFetching ? retryingPolicyError : null);
+
   if (!pipeline) return null;
 
   const totalTableCount = policyTableNames.length;
   const selectedCount = effectiveSelectedTables.size;
+  const hasPolicyErrorWithoutTables = Boolean(policyBannerError) && policyTableNames.length === 0;
   const displayTables =
     policyTableNames.length > 0
       ? policyTableNames
       : initialSelectedTables
         ? [...initialSelectedTables]
         : [];
-  const noTablesSelected = scope === 'selected' && selectedCount === 0;
+  const noTablesSelected =
+    scope === 'selected' &&
+    !hasPolicyErrorWithoutTables &&
+    !policyVersionQuery.isLoading &&
+    selectedCount === 0;
   const submitDisabled =
     !confirmed ||
     noTablesSelected ||
-    (scope === 'selected' && policyVersionQuery.isLoading && !initialSelectedTables?.length);
+    (scope === 'selected' &&
+      ((policyVersionQuery.isError && policyTableNames.length === 0) ||
+        (policyVersionQuery.isLoading && !initialSelectedTables?.length)));
+
+  const impactTargetTables =
+    scope === 'selected'
+      ? hasPolicyErrorWithoutTables
+        ? []
+        : Array.from(effectiveSelectedTables)
+      : policyTableNames;
+  let estimatedImpactRows = 0;
+  let estimatedImpactTablesWithStats = 0;
+  for (const tableName of impactTargetTables) {
+    const count = rowsByTable.get(tableName);
+    if (count !== undefined) {
+      estimatedImpactRows += count;
+      estimatedImpactTablesWithStats += 1;
+    }
+  }
+  const hasEstimatedImpact = estimatedImpactTablesWithStats > 0;
+  const estimatedImpactScopeLabel =
+    scope === 'selected'
+      ? estimatedImpactTablesWithStats === impactTargetTables.length
+        ? `${impactTargetTables.length} selected ${impactTargetTables.length === 1 ? 'table' : 'tables'}`
+        : `${estimatedImpactTablesWithStats} of ${impactTargetTables.length} selected tables`
+      : estimatedImpactTablesWithStats === impactTargetTables.length
+        ? `${impactTargetTables.length} policy ${impactTargetTables.length === 1 ? 'table' : 'tables'}`
+        : `${estimatedImpactTablesWithStats} of ${impactTargetTables.length} policy tables`;
 
   const toggleTable = (tableName: string) => {
     const next = new Set(effectiveSelectedTables);
@@ -2848,6 +2920,16 @@ function ClearDestinationModal({
                 {sinkName} ({pipeline.target_mode})
               </span>{' '}
               without reading source data or changing the approved policy.
+              {hasEstimatedImpact && (
+                <>
+                  {' '}
+                  Estimated impact:{' '}
+                  <span className="font-semibold tabular-nums">
+                    {formatNumber(estimatedImpactRows)} {estimatedImpactRows === 1 ? 'row' : 'rows'}
+                  </span>{' '}
+                  across {estimatedImpactScopeLabel}.
+                </>
+              )}
             </p>
           </div>
 
@@ -2891,46 +2973,84 @@ function ClearDestinationModal({
               </label>
             </div>
 
-            {scope === 'selected' && (
+            {scope === 'selected' &&
+              (hasPolicyErrorWithoutTables ? (
+                <div className="ml-6">
+                  <QueryErrorBanner
+                    tone="warning"
+                    compact
+                    testId="clear-destination-policy-error"
+                    error={policyBannerError}
+                    title="Unable to load policy tables. Verify policy tables before clearing selected tables, or switch to all policy tables."
+                    onRetry={() => {
+                      if (isSubmitting) return;
+                      setRetryingPolicyError(policyBannerError);
+                      void policyVersionQuery.refetch();
+                    }}
+                    isRetrying={policyVersionQuery.isFetching}
+                  />
+                </div>
+              ) : (
+                <div
+                  data-testid="clear-destination-table-list"
+                  className="ml-6 rounded-xl border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/70 max-h-48 overflow-y-auto"
+                >
+                  {policyVersionQuery.isLoading && displayTables.length === 0 ? (
+                    <p className="px-3 py-2.5 text-xs text-slate-500">Loading policy tables…</p>
+                  ) : displayTables.length === 0 ? (
+                    <p className="px-3 py-2.5 text-xs text-slate-500">
+                      No policy tables available for this pipeline.
+                    </p>
+                  ) : (
+                    displayTables.map((tableName) => {
+                      const checked = effectiveSelectedTables.has(tableName);
+                      const lastRows = rowsByTable.get(tableName);
+                      return (
+                        <label
+                          key={tableName}
+                          className="flex items-center justify-between px-3 py-2 text-xs cursor-pointer hover:bg-slate-100/60"
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleTable(tableName)}
+                              className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                            />
+                            <span className="font-mono text-[11px] font-medium text-slate-800 truncate">
+                              {tableName}
+                            </span>
+                          </span>
+                          {lastRows !== undefined && (
+                            <span className="text-[11px] text-slate-400 tabular-nums shrink-0 ml-2">
+                              {formatNumber(lastRows)} {lastRows === 1 ? 'row' : 'rows'}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })
+                  )}
+                </div>
+              ))}
+
+            {scope === 'selected' && unmatchedPreselectedTables.length > 0 && (
               <div
-                data-testid="clear-destination-table-list"
-                className="ml-6 rounded-xl border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/70 max-h-48 overflow-y-auto"
+                role="status"
+                data-testid="clear-destination-missing-tables-warning"
+                className="ml-6 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
               >
-                {policyVersionQuery.isLoading && displayTables.length === 0 ? (
-                  <p className="px-3 py-2.5 text-xs text-slate-500">Loading policy tables…</p>
-                ) : displayTables.length === 0 ? (
-                  <p className="px-3 py-2.5 text-xs text-slate-500">
-                    No policy tables available for this pipeline.
-                  </p>
-                ) : (
-                  displayTables.map((tableName) => {
-                    const checked = effectiveSelectedTables.has(tableName);
-                    const lastRows = rowsByTable.get(tableName);
-                    return (
-                      <label
-                        key={tableName}
-                        className="flex items-center justify-between px-3 py-2 text-xs cursor-pointer hover:bg-slate-100/60"
-                      >
-                        <span className="flex items-center gap-2.5 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleTable(tableName)}
-                            className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
-                          />
-                          <span className="font-mono text-[11px] font-medium text-slate-800 truncate">
-                            {tableName}
-                          </span>
-                        </span>
-                        {lastRows !== undefined && (
-                          <span className="text-[11px] text-slate-400 tabular-nums shrink-0 ml-2">
-                            {lastRows.toLocaleString()} rows
-                          </span>
-                        )}
-                      </label>
-                    );
-                  })
-                )}
+                <AlertTriangle
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <span>
+                  Preselected {unmatchedPreselectedTables.length === 1 ? 'table' : 'tables'}{' '}
+                  <span className="font-mono font-semibold">
+                    {unmatchedPreselectedTables.join(', ')}
+                  </span>{' '}
+                  {unmatchedPreselectedTables.length === 1 ? 'is' : 'are'} no longer in the active
+                  policy version.
+                </span>
               </div>
             )}
 
@@ -7345,6 +7465,12 @@ interface RunDetailProps {
       initialSnapshotId?: string | null;
     },
   ) => void;
+  onOpenClearDestination: (
+    pipeline: Pipeline,
+    options?: {
+      initialSelectedTables?: readonly string[];
+    },
+  ) => void;
   copiedId: string | null;
   onCopyValue: (value: string) => void;
   onCopyId: (runId: string) => void;
@@ -7356,6 +7482,7 @@ function RunDetail({
   canExecute,
   onRunStarted,
   onOpenRunOptions,
+  onOpenClearDestination,
   copiedId,
   onCopyValue,
   onCopyId,
@@ -7555,9 +7682,12 @@ function RunDetail({
   const isLinkCopied = copiedId === runLinkUrl;
 
   const rerunSelectedTables = getStrictSubsetSelectedTables(run);
+  const parentPipeline = run.pipeline_id
+    ? pipelines.find((p) => p.id === run.pipeline_id)
+    : undefined;
 
   const handleRerun = () => {
-    if (!canExecute || !run.pipeline_id || rerun.isPending) return;
+    if (run.clear_only || !canExecute || !run.pipeline_id || rerun.isPending) return;
     setRerunError(null);
     const body: StartRunRequest = {};
     if (run.snapshot_id) {
@@ -7577,7 +7707,6 @@ function RunDetail({
         },
         onError: (err) => {
           if (rerunSelectedTables && isUnknownSelectedTableError(err)) {
-            const parentPipeline = pipelines.find((p) => p.id === run.pipeline_id);
             if (parentPipeline) {
               onOpenRunOptions(parentPipeline, {
                 initialSelectedTables: rerunSelectedTables,
@@ -7590,6 +7719,13 @@ function RunDetail({
         },
       },
     );
+  };
+
+  const handleRetryClear = () => {
+    if (!canExecute || !parentPipeline) return;
+    onOpenClearDestination(parentPipeline, {
+      initialSelectedTables: rerunSelectedTables ?? undefined,
+    });
   };
 
   const handleRetryAllFailed = () => {
@@ -7771,29 +7907,50 @@ function RunDetail({
                 </>
               )}
             </span>
-            {canRerunStatus && (
-              <ActionButton
-                tone={canRetryFailed ? 'outlined' : 'primary'}
-                disabled={!canExecute || !run.pipeline_id}
-                disabledReason={
-                  !run.pipeline_id
-                    ? 'Cannot re-run because the parent pipeline was deleted.'
-                    : !canExecute
-                      ? 'Re-running a pipeline requires the Operator or Admin role.'
-                      : undefined
-                }
-                pending={rerun.isPending}
-                preserveFocusWhenPending
-                pendingLabel="Starting…"
-                onClick={handleRerun}
-                icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
-                className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-              >
-                {rerunSelectedTables
-                  ? `Re-run Selected Tables (${rerunSelectedTables.length})`
-                  : 'Re-run Pipeline'}
-              </ActionButton>
-            )}
+            {canRerunStatus &&
+              (run.clear_only ? (
+                <ActionButton
+                  tone="danger"
+                  disabled={!canExecute || !run.pipeline_id || !parentPipeline}
+                  disabledReason={
+                    !run.pipeline_id || !parentPipeline
+                      ? 'Cannot retry clearing because the parent pipeline was deleted.'
+                      : !canExecute
+                        ? 'Clearing destination tables requires the Operator or Admin role.'
+                        : undefined
+                  }
+                  onClick={handleRetryClear}
+                  icon={<Eraser className="h-3.5 w-3.5" aria-hidden="true" />}
+                  data-testid="run-detail-retry-clear-btn"
+                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                >
+                  {rerunSelectedTables
+                    ? `Retry Clear Selected Tables (${rerunSelectedTables.length})`
+                    : 'Retry Clear Destination'}
+                </ActionButton>
+              ) : (
+                <ActionButton
+                  tone={canRetryFailed ? 'outlined' : 'primary'}
+                  disabled={!canExecute || !run.pipeline_id}
+                  disabledReason={
+                    !run.pipeline_id
+                      ? 'Cannot re-run because the parent pipeline was deleted.'
+                      : !canExecute
+                        ? 'Re-running a pipeline requires the Operator or Admin role.'
+                        : undefined
+                  }
+                  pending={rerun.isPending}
+                  preserveFocusWhenPending
+                  pendingLabel="Starting…"
+                  onClick={handleRerun}
+                  icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
+                  className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
+                >
+                  {rerunSelectedTables
+                    ? `Re-run Selected Tables (${rerunSelectedTables.length})`
+                    : 'Re-run Pipeline'}
+                </ActionButton>
+              ))}
             {canRetryFailed && (
               <ActionButton
                 tone="primary"

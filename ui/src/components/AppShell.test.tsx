@@ -866,4 +866,74 @@ describe('AppShell sticky header offset', () => {
     expect(window.location.pathname).toBe('/system');
     expect(window.location.search).toBe('');
   });
+
+  it('mounts a persistent role="status" for passwordNotice and restores focus to #main-content when the 6000ms auto-dismiss timer expires while Dismiss is focused', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const main = screen.getByRole('main');
+    const initialStatusNodes = within(main).getAllByRole('status');
+    const persistentPasswordStatus = initialStatusNodes.find(
+      (node) => node.textContent === '' && node.getAttribute('aria-live') === 'polite',
+    );
+    expect(persistentPasswordStatus).toBeDefined();
+
+    // Open Change password dialog from desktop account menu.
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^casey\.admin account menu$/i }),
+    );
+    const menu = screen.getByRole('menu', { name: /^account menu$/i });
+    await user.click(within(menu).getByRole('menuitem', { name: /change password/i }));
+
+    const modal = await screen.findByRole('dialog', { name: /^change password$/i });
+    await within(modal).findByText(/ml-kem-768 post-quantum encryption active/i);
+
+    const currentInput = within(modal).getByLabelText(/^current password$/i);
+    const newInput = within(modal).getByLabelText(/^new password$/i);
+    const confirmInput = within(modal).getByLabelText(/^confirm new password$/i);
+
+    await user.click(currentInput);
+    await user.paste('demo-password');
+    await user.click(newInput);
+    await user.paste('rotated-admin-pass-1');
+    await user.click(confirmInput);
+    await user.paste('rotated-admin-pass-1');
+
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      await user.click(within(modal).getByRole('button', { name: /update password/i }));
+
+      const statusNode = await within(main).findByText(/password updated\./i);
+      expect(statusNode).toBe(persistentPasswordStatus);
+      expect(statusNode).toHaveAttribute('role', 'status');
+      expect(statusNode).toHaveAttribute('aria-live', 'polite');
+      expect(statusNode).toHaveAttribute('aria-atomic', 'true');
+
+      // Let ChangePasswordDialog finish its close focus restoration before the user tabs to Dismiss.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(50);
+      });
+
+      // Focus the Dismiss button inside the passwordNotice banner (outside role="status").
+      const dismissButton = within(main).getByRole('button', { name: /^dismiss$/i });
+      expect(within(statusNode).queryByRole('button', { name: /^dismiss$/i })).toBeNull();
+      act(() => {
+        dismissButton.focus();
+      });
+      expect(dismissButton).toHaveFocus();
+
+      // Advance the remaining 6000ms auto-dismiss timer while Dismiss holds focus.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(6_000);
+      });
+
+      expect(statusNode).toBeEmptyDOMElement();
+      expect(within(main).queryByRole('button', { name: /^dismiss$/i })).toBeNull();
+      expect(document.getElementById('main-content')).toHaveFocus();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

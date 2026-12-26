@@ -1995,4 +1995,27 @@ describe('ApprovalsScreen', () => {
     expect((await screen.findAllByText(/dbo\.BoundedTable_7/i)).length).toBeGreaterThan(0);
     expect(maxInFlight).toBeLessThanOrEqual(4);
   });
+
+  it('keeps a single persistent role="status" DOM node for four-eyes status across review state transitions', async () => {
+    const user = userEvent.setup();
+    renderAppAs('morgan.approver', 'approvals');
+
+    const peer = await screen.findByRole('article', {
+      name: /approval review for Lower-Env Clinical De-ID version 3/i,
+    });
+
+    const fourEyesStatus = within(peer).getByTestId(/four-eyes-ok-/i);
+    expect(fourEyesStatus).toHaveAttribute('role', 'status');
+    expect(fourEyesStatus).toHaveAttribute('aria-live', 'polite');
+    expect(fourEyesStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(fourEyesStatus).toHaveTextContent('Four-eyes eligible');
+
+    // Approving transitions inReview from true -> false while keeping the exact same status DOM node mounted.
+    await user.click(within(peer).getByRole('button', { name: /approve policy v3/i }));
+    await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
+
+    expect(await within(peer).findByText('Approved')).toBeInTheDocument();
+    expect(fourEyesStatus.isConnected).toBe(true);
+    expect(fourEyesStatus).toBeEmptyDOMElement();
+  });
 });

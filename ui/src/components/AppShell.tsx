@@ -1,7 +1,6 @@
 import {
   AlertTriangle,
   Bell,
-  CheckCircle2,
   CheckSquare,
   ChevronDown,
   Database,
@@ -24,6 +23,7 @@ import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode 
 import { useSchemaChangesSummary, useSystemStatus } from '../api/hooks';
 import { CountBadge } from './CountBadge';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
@@ -196,9 +196,12 @@ export function AppShell({
 
   useEffect(() => {
     if (!passwordNotice) return;
-    const timer = setTimeout(() => setPasswordNotice(null), 6000);
+    const timer = setTimeout(() => {
+      armPasswordNoticeFocusRestore();
+      setPasswordNotice(null);
+    }, 6000);
     return () => clearTimeout(timer);
-  }, [passwordNotice]);
+  }, [passwordNotice, armPasswordNoticeFocusRestore]);
 
   useEffect(() => {
     if (!navDrawerOpen) return;
@@ -779,28 +782,14 @@ export function AppShell({
               </button>
             </section>
           )}
-          {passwordNotice && (
-            <div
-              role="status"
-              className="mb-4 flex items-center justify-between gap-3 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-                <span>{passwordNotice}</span>
-              </div>
-              <button
-                type="button"
-                aria-label="Dismiss notification"
-                onClick={() => {
-                  armPasswordNoticeFocusRestore();
-                  setPasswordNotice(null);
-                }}
-                className="p-1 rounded-md text-emerald-700 hover:bg-emerald-100"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          )}
+          <LiveStatusRegion
+            message={passwordNotice}
+            tone="success"
+            onDismiss={() => setPasswordNotice(null)}
+            dismissLabel="Dismiss"
+            returnFocusRef={mainRef}
+            className="mb-4 text-xs"
+          />
           {children}
         </main>
       </div>

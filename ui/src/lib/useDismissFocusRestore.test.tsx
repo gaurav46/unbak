@@ -422,6 +422,48 @@ describe('useDismissFocusRestore', () => {
     await user.click(screen.getByRole('button', { name: 'Dismiss inner' }));
     expect(screen.getByRole('button', { name: 'Modal close' })).toHaveFocus();
   });
+
+  it('restores focus when the active control becomes natively disabled or aria-disabled on hide', async () => {
+    const user = userEvent.setup();
+
+    function DisabledActiveHarness({ softDisable = false }: { softDisable?: boolean }) {
+      const [dirty, setDirty] = useState(true);
+      const submitRef = useRef<HTMLButtonElement | null>(null);
+      const armFocusRestore = useDismissFocusRestore({
+        isVisible: dirty,
+        returnFocusRef: submitRef,
+      });
+
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <button
+            type="button"
+            disabled={!softDisable && !dirty}
+            aria-disabled={softDisable && !dirty ? 'true' : undefined}
+            onClick={() => {
+              armFocusRestore();
+              setDirty(false);
+            }}
+          >
+            Save draft
+          </button>
+          <button ref={submitRef} type="button" disabled={dirty}>
+            Submit for Approval
+          </button>
+        </main>
+      );
+    }
+
+    const nativeDisabled = render(<DisabledActiveHarness />);
+    await user.click(screen.getByRole('button', { name: 'Save draft' }));
+    expect(screen.getByRole('button', { name: 'Submit for Approval' })).toHaveFocus();
+    nativeDisabled.unmount();
+
+    const ariaDisabled = render(<DisabledActiveHarness softDisable />);
+    await user.click(screen.getByRole('button', { name: 'Save draft' }));
+    expect(screen.getByRole('button', { name: 'Submit for Approval' })).toHaveFocus();
+    ariaDisabled.unmount();
+  });
 });
 
 interface ListHarnessItem {

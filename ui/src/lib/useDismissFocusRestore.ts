@@ -43,6 +43,19 @@ interface UseListRemovalFocusResult {
   getItemRef: (index: number) => (node: HTMLElement | null) => void;
 }
 
+function isDisabledElement(element: Element | null): boolean {
+  return (
+    element instanceof HTMLElement &&
+    (('disabled' in element && Boolean((element as HTMLButtonElement).disabled)) ||
+      element.getAttribute('aria-disabled') === 'true')
+  );
+}
+
+function shouldRestoreActiveFocus(): boolean {
+  const active = document.activeElement;
+  return active === null || active === document.body || isDisabledElement(active);
+}
+
 function focusFirstAvailable(candidates: readonly (HTMLElement | null | undefined)[]): boolean {
   for (const element of candidates) {
     if (!element || !element.isConnected) continue;
@@ -94,12 +107,7 @@ export function useListRemovalFocus({
     if (removedIndex === null) return;
     pendingRemovedIndexRef.current = null;
 
-    const active = document.activeElement;
-    const activeDisabled =
-      active instanceof HTMLElement &&
-      (('disabled' in active && Boolean((active as HTMLButtonElement).disabled)) ||
-        active.getAttribute('aria-disabled') === 'true');
-    if (active !== null && active !== document.body && !activeDisabled) return;
+    if (!shouldRestoreActiveFocus()) return;
 
     const candidates: (HTMLElement | null | undefined)[] = [
       itemRefsRef.current.get(removedIndex),
@@ -137,7 +145,7 @@ export function useListRemovalFocus({
  *
  * Returns a stable `armFocusRestore` callback that marks the next `true -> false` visibility
  * transition (or unmount when `restoreOnUnmount` is `true`) to restore focus to `returnFocusRef`
- * or `#main-content` if focus has dropped to `null` or `document.body`.
+ * or `#main-content` if focus has dropped to `null`, `document.body`, or a disabled control.
  */
 export function useDismissFocusRestore({
   isVisible = true,
@@ -182,8 +190,7 @@ export function useDismissFocusRestore({
     if (wasVisible && !isVisible) {
       const shouldRestore = pendingFocusRestoreRef.current;
       pendingFocusRestoreRef.current = false;
-      const active = document.activeElement;
-      if (shouldRestore && (active === null || active === document.body)) {
+      if (shouldRestore && shouldRestoreActiveFocus()) {
         restoreFocus();
       }
     }
@@ -193,8 +200,7 @@ export function useDismissFocusRestore({
     return () => {
       if (restoreOnUnmountRef.current && pendingFocusRestoreRef.current) {
         pendingFocusRestoreRef.current = false;
-        const active = document.activeElement;
-        if (active === null || active === document.body) {
+        if (shouldRestoreActiveFocus()) {
           restoreFocus();
         }
       }
