@@ -1233,55 +1233,36 @@ impl DeidTransform {
                 max_categories,
                 ..
             } => {
-                let key = if *consistent {
-                    let kr = key_ref.as_deref().unwrap_or("");
-                    Some(self.lookup_key(kr)?)
-                } else {
-                    None
-                };
-                let ent = entity_type.unwrap_or(&EntityType::Patient);
-                let use_ref_domain = consistency_key_column.is_some();
-                let effective_key_col = consistency_key_column.or(entity_key_column);
-                let entity_keys = if *consistent && let Some(key_col) = effective_key_col {
-                    let ek = match ctx.entity_keys.entry(key_col) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?)
-                        }
-                    };
-                    Some(&*ek)
-                } else {
-                    None
-                };
-                if let Some(profile) = self.categorical_profiles.get(&col_plan.name) {
-                    categorical_array_with_profile(
-                        &col_plan.name,
-                        src_arr.as_ref(),
-                        profile,
-                        ent,
-                        entity_keys,
-                        row_indices,
-                        key,
-                        &mut ctx.categorical_rng,
-                        use_ref_domain,
-                    )
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    entity_key_column,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
+                let owned_profile;
+                let profile = if let Some(profile) = self.categorical_profiles.get(&col_plan.name) {
+                    profile
                 } else {
                     let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
                     let mut profiler = CategoricalProfiler::new(cap);
                     profiler.observe_array(&col_plan.name, src_arr.as_ref())?;
-                    let profile = profiler.finish();
-                    categorical_array_with_profile(
-                        &col_plan.name,
-                        src_arr.as_ref(),
-                        &profile,
-                        ent,
-                        entity_keys,
-                        row_indices,
-                        key,
-                        &mut ctx.categorical_rng,
-                        use_ref_domain,
-                    )
-                }
+                    owned_profile = profiler.finish();
+                    &owned_profile
+                };
+                categorical_array_with_profile(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    profile,
+                    key_ctx.entity_type,
+                    key_ctx.entity_keys,
+                    row_indices,
+                    key_ctx.key,
+                    &mut ctx.categorical_rng,
+                    key_ctx.use_ref_domain,
+                )
             }
             ColumnRule::CustomCategorical {
                 values,
@@ -1289,60 +1270,41 @@ impl DeidTransform {
                 key_ref,
                 ..
             } => {
-                let key = if *consistent {
-                    let kr = key_ref.as_deref().unwrap_or("");
-                    Some(self.lookup_key(kr)?)
-                } else {
-                    None
-                };
-                let ent = entity_type.unwrap_or(&EntityType::Patient);
-                let use_ref_domain = consistency_key_column.is_some();
-                let effective_key_col = consistency_key_column.or(entity_key_column);
-                let entity_keys = if *consistent && let Some(key_col) = effective_key_col {
-                    let ek = match ctx.entity_keys.entry(key_col) {
-                        Entry::Occupied(entry) => entry.into_mut(),
-                        Entry::Vacant(entry) => {
-                            entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?)
-                        }
-                    };
-                    Some(&*ek)
-                } else {
-                    None
-                };
-                if let Some(table) = compiled_custom_categorical {
-                    custom_categorical_array_with_table(
-                        &col_plan.name,
-                        src_arr.as_ref(),
-                        table,
-                        ent,
-                        entity_keys,
-                        row_indices,
-                        key,
-                        &mut ctx.categorical_rng,
-                        use_ref_domain,
-                    )
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    entity_key_column,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
+                let owned_table;
+                let table = if let Some(table) = compiled_custom_categorical {
+                    table
                 } else {
                     #[cfg(test)]
                     {
                         ctx.stats.custom_categorical_runtime_compiles += 1;
                     }
-                    let table = WeightedCategoryTable::from_entries(
+                    owned_table = WeightedCategoryTable::from_entries(
                         &self.plan.table.to_string(),
                         &col_plan.name,
                         values,
                     )?;
-                    custom_categorical_array_with_table(
-                        &col_plan.name,
-                        src_arr.as_ref(),
-                        &table,
-                        ent,
-                        entity_keys,
-                        row_indices,
-                        key,
-                        &mut ctx.categorical_rng,
-                        use_ref_domain,
-                    )
-                }
+                    &owned_table
+                };
+                custom_categorical_array_with_table(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    table,
+                    key_ctx.entity_type,
+                    key_ctx.entity_keys,
+                    row_indices,
+                    key_ctx.key,
+                    &mut ctx.categorical_rng,
+                    key_ctx.use_ref_domain,
+                )
             }
         }
     }
@@ -1409,6 +1371,43 @@ impl DeidTransform {
         execute(&compiled, exec_ctx)
     }
 
+    #[expect(clippy::too_many_arguments)]
+    fn resolve_optional_consistent_key_context<'a, 'b>(
+        &'a self,
+        consistent: bool,
+        key_ref: Option<&str>,
+        entity_type: Option<&'a EntityType>,
+        entity_key_column: Option<&'a str>,
+        consistency_key_column: Option<&'a str>,
+        batch: &'a RecordBatch,
+        entity_keys: &'b mut BTreeMap<&'a str, EntityKeyColumn<'a>>,
+    ) -> Result<OptionalConsistentKeyContext<'a, 'b>> {
+        let key = if consistent {
+            let kr = key_ref.unwrap_or("");
+            Some(self.lookup_key(kr)?)
+        } else {
+            None
+        };
+        let entity_type = entity_type.unwrap_or(&EntityType::Patient);
+        let use_ref_domain = consistency_key_column.is_some();
+        let effective_key_col = consistency_key_column.or(entity_key_column);
+        let entity_keys = if consistent && let Some(key_col) = effective_key_col {
+            let ek = match entity_keys.entry(key_col) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => entry.insert(EntityKeyColumn::extract(batch, key_col)?),
+            };
+            Some(&*ek)
+        } else {
+            None
+        };
+        Ok(OptionalConsistentKeyContext {
+            key,
+            entity_type,
+            use_ref_domain,
+            entity_keys,
+        })
+    }
+
     fn resolve_entity_key_context<'a, 'b>(
         &'a self,
         column_name: &str,
@@ -1440,6 +1439,13 @@ impl DeidTransform {
             key_ref: key_ref.to_owned(),
         })
     }
+}
+
+struct OptionalConsistentKeyContext<'a, 'b> {
+    key: Option<&'a SecretBytes>,
+    entity_type: &'a EntityType,
+    use_ref_domain: bool,
+    entity_keys: Option<&'b EntityKeyColumn<'a>>,
 }
 
 fn index_schema_fields(schema: &Schema) -> HashMap<&str, usize> {
