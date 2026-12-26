@@ -4961,7 +4961,7 @@ export function BulkColumnActionBar({
       {beforeApplyControls}
       <button
         type="button"
-        disabled={!canApplyBulkAttributes}
+        disabled={!editable || !canApplyBulkAttributes}
         onClick={onBulkApply}
         className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
       >
@@ -5225,7 +5225,11 @@ function TableRuleEditor({
     }
   };
 
+  const isPreserved = rule.mode === 'preserve_destination';
+  const rulesEditable = editable && !isPreserved;
+
   const setColumn = (name: string, next: PolicyColumnRule | null) => {
+    if (!rulesEditable) return;
     const others = rule.columns.filter((c) => c.column !== name);
     const nextColumns = next ? [...others, next] : others;
     pruneSelectionForColumns(nextColumns);
@@ -5234,6 +5238,7 @@ function TableRuleEditor({
   };
 
   const patchColumn = (name: string, patch: Partial<PolicyColumnRule>) => {
+    if (!rulesEditable) return;
     const current = rule.columns.find((c) => c.column === name);
     if (!current) return;
     const nextColumns = rule.columns.map((c) =>
@@ -5245,7 +5250,7 @@ function TableRuleEditor({
   };
 
   const applyBulkAllow = () => {
-    if (!editable || visibleSelectedNames.length === 0) return;
+    if (!rulesEditable || visibleSelectedNames.length === 0) return;
     const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
     const additions: PolicyColumnRule[] = [];
     for (const name of visibleSelectedNames) {
@@ -5269,7 +5274,7 @@ function TableRuleEditor({
   };
 
   const applyBulkDeny = () => {
-    if (!editable || visibleSelectedNames.length === 0) return;
+    if (!rulesEditable || visibleSelectedNames.length === 0) return;
     const targetSet = new Set(visibleSelectedNames);
     const nextColumns = rule.columns.filter((c) => !targetSet.has(c.column));
     if (nextColumns.length !== rule.columns.length) {
@@ -5303,7 +5308,7 @@ function TableRuleEditor({
   } = useBulkPresetGuardrails({
     selectedCount,
     environment,
-    editable,
+    editable: rulesEditable,
     bulkClassification,
     bulkAction,
     bulkPresetId,
@@ -5312,7 +5317,7 @@ function TableRuleEditor({
   });
 
   const applyBulkAttributes = () => {
-    if (!canApplyBulkAttributes) return;
+    if (!rulesEditable || !canApplyBulkAttributes) return;
     const targetSet = new Set(visibleSelectedNames);
     const trimmedKey = bulkKeyName.trim();
     const chosenPreset =
@@ -5406,6 +5411,7 @@ function TableRuleEditor({
   const rowOverrideBlockedHint = formatLowerEnvBlockedHint(rowOverrideForbiddenActions);
 
   const addRowRule = () => {
+    if (!rulesEditable) return;
     const expr = ruleExpr.trim();
     if (!expr) {
       setRuleError({ field: 'expr', message: 'Enter a row rule expression.' });
@@ -5464,8 +5470,6 @@ function TableRuleEditor({
 
   // Keep visibleNameSet referenced for clarity when checking active selection membership.
   const isRowSelected = (name: string) => visibleNameSet.has(name) && selectedColumns.has(name);
-  const isPreserved = rule.mode === 'preserve_destination';
-  const rulesEditable = editable && !isPreserved;
   const sectionSurfaceClass = isPreserved
     ? 'border-dashed border-slate-300 bg-slate-50'
     : 'border-slate-200 bg-white';
@@ -5474,12 +5478,13 @@ function TableRuleEditor({
 
   const handleUpdatePreviewColumn = useCallback(
     (columnName: string, patch: Partial<PolicyColumnRule>) => {
+      if (!rulesEditable) return;
       onChange({
         ...rule,
         columns: rule.columns.map((c) => (c.column === columnName ? { ...c, ...patch } : c)),
       });
     },
-    [onChange, rule],
+    [onChange, rule, rulesEditable],
   );
 
   return (
