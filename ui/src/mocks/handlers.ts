@@ -6083,21 +6083,75 @@ export const handlers: HttpHandler[] = [
   }),
 
   // --- classifications ------------------------------------------------------------------------
-  route('get', '/snapshots/{id}/classifications', ({ params, caller }) => {
+  route('get', '/snapshots/{id}/classifications', ({ params, request, caller }) => {
     requirePermission(caller, 'catalog:read');
     const id = params.id ?? '';
     if (!state.snapshots.some((s) => s.id === id)) throw notFound('snapshot', id);
     const includeSamples = caller.permissions.includes('samples:view_masked');
-    return state.suggestions
-      .filter((s) => s.snapshot_id === id)
-      .map((s) => {
+
+    const url = new URL(request.url);
+    const statusParam = url.searchParams.get('status') ?? '';
+    const tableRefParam = url.searchParams.get('table_ref') ?? '';
+    const labelParam = url.searchParams.get('label') ?? '';
+    const rawMinScore = url.searchParams.get('min_score');
+    const minScore =
+      rawMinScore !== null && rawMinScore !== '' && Number.isFinite(Number(rawMinScore))
+        ? Number(rawMinScore)
+        : 0;
+    const searchTerm = (url.searchParams.get('search') ?? '').trim().toLowerCase();
+    const rawLimit = url.searchParams.get('limit');
+    const parsedLimit =
+      rawLimit !== null && rawLimit !== '' && Number.isFinite(Number(rawLimit))
+        ? Math.trunc(Number(rawLimit))
+        : 100;
+    const limit = Math.min(500, Math.max(1, parsedLimit));
+    const rawOffset = url.searchParams.get('offset');
+    const parsedOffset =
+      rawOffset !== null && rawOffset !== '' && Number.isFinite(Number(rawOffset))
+        ? Math.trunc(Number(rawOffset))
+        : 0;
+    const offset = Math.max(0, parsedOffset);
+
+    const snapshotSuggestions = state.suggestions.filter((s) => s.snapshot_id === id);
+
+    const snapshotTotal = snapshotSuggestions.length;
+    const hasReviewed = snapshotSuggestions.some((s) => s.status !== 'pending');
+    const tables = [...new Set(snapshotSuggestions.map((s) => s.table_ref))].sort();
+
+    const filtered = snapshotSuggestions.filter((s) => {
+      if (statusParam && s.status !== statusParam) return false;
+      if (tableRefParam && s.table_ref !== tableRefParam) return false;
+      if (labelParam) {
         const effectiveLabel = s.approved_classification?.label ?? s.suggested_label;
-        return {
-          ...s,
-          recommended_action: recommendedV1Action(effectiveLabel),
-          masked_samples: includeSamples ? s.masked_samples : [],
-        };
-      });
+        if (effectiveLabel !== labelParam) return false;
+      }
+      if (minScore > 0 && Math.round(s.score * 100) < minScore) return false;
+      if (searchTerm) {
+        const qualified = `${s.table_ref}.${s.column_name}`.toLowerCase();
+        if (!qualified.includes(searchTerm)) return false;
+      }
+      return true;
+    });
+
+    const items = filtered.slice(offset, offset + limit).map((s) => {
+      const effectiveLabel = s.approved_classification?.label ?? s.suggested_label;
+      return {
+        ...s,
+        recommended_action: recommendedV1Action(effectiveLabel),
+        masked_samples: includeSamples ? s.masked_samples : [],
+      };
+    });
+
+    return {
+      items,
+      total: filtered.length,
+      snapshot_total: snapshotTotal,
+      has_reviewed: hasReviewed,
+      tables,
+      limit,
+      offset,
+      has_more: offset + items.length < filtered.length,
+    };
   }),
   route('post', '/classifications/{id}/review', async ({ request, params, caller }) => {
     requirePermission(caller, 'classifications:review');

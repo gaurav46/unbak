@@ -2405,6 +2405,35 @@ pub struct ClassificationSuggestion {
     pub approved_classification: Option<ClassificationRecord>,
 }
 
+/// Paginated response returned by `GET /api/snapshots/{id}/classifications`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ClassificationListResponse {
+    /// Classification suggestions for the requested page, ordered deterministically by
+    /// `(table_ref ASC, column_name ASC, id ASC)`.
+    pub items: Vec<ClassificationSuggestion>,
+    /// Total number of suggestions matching the active filters prior to pagination.
+    #[serde(default)]
+    pub total: u64,
+    /// Total number of suggestions in the snapshot regardless of active filters.
+    #[serde(default)]
+    pub snapshot_total: u64,
+    /// Whether at least one suggestion in the snapshot has been reviewed (`status != pending`).
+    #[serde(default)]
+    pub has_reviewed: bool,
+    /// Distinct sorted `table_ref` values present across all suggestions in the snapshot.
+    #[serde(default)]
+    pub tables: Vec<String>,
+    /// Effective page size limit applied to this response.
+    #[serde(default)]
+    pub limit: u64,
+    /// Zero-based starting offset applied to this response.
+    #[serde(default)]
+    pub offset: u64,
+    /// Whether additional matching suggestions exist beyond `offset + items.len()`.
+    #[serde(default)]
+    pub has_more: bool,
+}
+
 /// Approved classification record written by steward/approver review.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClassificationRecord {

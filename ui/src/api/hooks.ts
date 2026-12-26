@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   keepPreviousData,
+  useInfiniteQuery,
   useMutation,
   useQuery,
   useQueryClient,
+  type InfiniteData,
   type Query,
   type QueryClient,
 } from '@tanstack/react-query';
@@ -25,7 +27,9 @@ import type {
   BulkPipelineScheduleRequest,
   CatalogResponse,
   ClassificationLabel,
+  ClassificationListResponse,
   ClassificationRecord,
+  ClassificationSuggestion,
   ClonePipelineRequest,
   ImportPipelineRequest,
   ClonePolicyRequest,
@@ -73,6 +77,7 @@ import type {
   SourceSnapshot,
   ClearPipelineRequest,
   StartRunRequest,
+  SuggestionStatus,
   TestConnectionRequest,
   TestNotificationChannelDraftRequest,
   TestSinkRequest,
@@ -714,15 +719,46 @@ export function useApplySchemaChangesToDraft() {
 // Classification review
 // ---------------------------------------------------------------------------------------------
 
-export function useClassifications(snapshotId: string | null) {
-  return useQuery({
-    queryKey: ['snapshots', snapshotId, 'classifications'],
+export interface ClassificationListFilters {
+  status?: SuggestionStatus;
+  table_ref?: string;
+  label?: ClassificationLabel;
+  min_score?: number;
+  search?: string;
+  limit?: number;
+}
+
+export function useClassifications(
+  snapshotId: string | null,
+  filters: ClassificationListFilters = {},
+) {
+  const normalizedFilters: ClassificationListFilters = {
+    ...(filters.status ? { status: filters.status } : {}),
+    ...(filters.table_ref ? { table_ref: filters.table_ref } : {}),
+    ...(filters.label ? { label: filters.label } : {}),
+    ...(filters.min_score && filters.min_score > 0 ? { min_score: filters.min_score } : {}),
+    ...(filters.search?.trim() ? { search: filters.search.trim() } : {}),
+    ...(filters.limit !== undefined ? { limit: filters.limit } : {}),
+  };
+  return useInfiniteQuery({
+    queryKey: ['snapshots', snapshotId, 'classifications', normalizedFilters] as const,
     enabled: Boolean(snapshotId),
-    queryFn: ({ signal }) =>
+    initialPageParam: 0,
+    placeholderData: (
+      previousData: InfiniteData<ClassificationListResponse, number> | undefined,
+      previousQuery,
+    ) => (previousQuery?.queryKey[1] === snapshotId ? keepPreviousData(previousData) : undefined),
+    queryFn: ({ pageParam, signal }): Promise<ClassificationListResponse> =>
       apiCall('get', '/snapshots/{id}/classifications', {
         path: { id: snapshotId ?? '' },
+        query: {
+          ...normalizedFilters,
+          offset: pageParam > 0 ? pageParam : undefined,
+        },
         signal,
       }),
+    getNextPageParam: (lastPage: ClassificationListResponse) =>
+      lastPage.has_more ? lastPage.offset + lastPage.items.length : undefined,
   });
 }
 
@@ -734,10 +770,159 @@ export interface ReviewVariables {
 /** Maximum number of in-flight review requests during a bulk review. */
 export const REVIEW_CONCURRENCY_LIMIT = 4;
 
+interface ReviewedSuggestionEntry {
+  suggestionId: string;
+  decision: ReviewDecision;
+  record: ClassificationRecord;
+}
+
+function decisionToSuggestionStatus(decision: ReviewDecision): SuggestionStatus {
+  switch (decision) {
+    case 'accept':
+      return 'accepted';
+    case 'reject':
+      return 'rejected';
+    case 'override':
+      return 'overridden';
+  }
+}
+
+function recommendedV1ActionForLabel(label: ClassificationLabel): string {
+  switch (label) {
+    case 'secret':
+    case 'free_text_possible_phi':
+      return 'drop';
+    case 'phi.direct':
+    case 'pii':
+      return 'tokenize_or_fake';
+    case 'phi.quasi':
+      return 'generalize_or_date_shift';
+    case 'confidential':
+      return 'review';
+    case 'public':
+      return 'keep';
+  }
+}
+
+function patchClassificationPage(
+  page: ClassificationListResponse,
+  updatesBySuggestionId: ReadonlyMap<string, ReviewedSuggestionEntry>,
+  filters: ClassificationListFilters | undefined,
+): { page: ClassificationListResponse; removedCount: number; changed: boolean } {
+  let itemsChanged = false;
+  let removedCount = 0;
+  const nextItems: ClassificationSuggestion[] = [];
+
+  for (const item of page.items) {
+    const update = updatesBySuggestionId.get(item.id);
+    if (!update) {
+      nextItems.push(item);
+      continue;
+    }
+    const nextStatus = decisionToSuggestionStatus(update.decision);
+    const nextApproved =
+      update.decision === 'reject' ? item.approved_classification : update.record;
+    const effectiveLabel = nextApproved?.label ?? item.suggested_label;
+    const updatedItem: ClassificationSuggestion = {
+      ...item,
+      status: nextStatus,
+      approved_classification: nextApproved,
+      recommended_action: recommendedV1ActionForLabel(effectiveLabel),
+    };
+    itemsChanged = true;
+
+    const dropsByStatus = Boolean(filters?.status && filters.status !== nextStatus);
+    const dropsByLabel = Boolean(filters?.label && filters.label !== effectiveLabel);
+    if (dropsByStatus || dropsByLabel) {
+      removedCount += 1;
+    } else {
+      nextItems.push(updatedItem);
+    }
+  }
+
+  const hasReviewedChanged = !page.has_reviewed;
+  if (!itemsChanged && !hasReviewedChanged) {
+    return { page, removedCount: 0, changed: false };
+  }
+
+  return {
+    page: {
+      ...page,
+      items: itemsChanged ? nextItems : page.items,
+      has_reviewed: true,
+    },
+    removedCount,
+    changed: true,
+  };
+}
+
+function patchCachedClassifications(
+  queryClient: QueryClient,
+  snapshotId: string,
+  reviewedEntries: readonly ReviewedSuggestionEntry[],
+): void {
+  const updatesBySuggestionId = new Map<string, ReviewedSuggestionEntry>();
+  for (const entry of reviewedEntries) {
+    updatesBySuggestionId.set(entry.suggestionId, entry);
+  }
+  if (updatesBySuggestionId.size === 0) return;
+
+  const cachedQueries = queryClient.getQueriesData<
+    InfiniteData<ClassificationListResponse, number> | ClassificationListResponse
+  >({
+    queryKey: ['snapshots', snapshotId, 'classifications'],
+  });
+
+  for (const [queryKey, data] of cachedQueries) {
+    if (!data) continue;
+    const rawFilters: unknown = Array.isArray(queryKey) ? queryKey[3] : undefined;
+    const filters =
+      rawFilters && typeof rawFilters === 'object'
+        ? (rawFilters as ClassificationListFilters)
+        : undefined;
+
+    if ('pages' in data && Array.isArray(data.pages)) {
+      let totalRemoved = 0;
+      let anyChanged = false;
+      const patchedPages = data.pages.map((page) => {
+        const res = patchClassificationPage(page, updatesBySuggestionId, filters);
+        totalRemoved += res.removedCount;
+        if (res.changed) anyChanged = true;
+        return res.page;
+      });
+      if (!anyChanged) continue;
+      const finalPages =
+        totalRemoved > 0
+          ? patchedPages.map((page) => {
+              const nextTotal = Math.max(0, page.total - totalRemoved);
+              return {
+                ...page,
+                total: nextTotal,
+                has_more: page.offset + page.items.length < nextTotal,
+              };
+            })
+          : patchedPages;
+      queryClient.setQueryData<InfiniteData<ClassificationListResponse, number>>(queryKey, {
+        ...data,
+        pages: finalPages,
+      });
+    } else if ('items' in data && Array.isArray(data.items)) {
+      const res = patchClassificationPage(data, updatesBySuggestionId, filters);
+      if (!res.changed) continue;
+      const nextTotal = Math.max(0, res.page.total - res.removedCount);
+      queryClient.setQueryData<ClassificationListResponse>(queryKey, {
+        ...res.page,
+        total: nextTotal,
+        has_more: res.page.offset + res.page.items.length < nextTotal,
+      });
+    }
+  }
+}
+
 function patchCachedCatalogLabels(
   queryClient: QueryClient,
   snapshotId: string,
-  reviewedEntries: readonly { decision: ReviewDecision; record: ClassificationRecord }[],
+  reviewedEntries: readonly ReviewedSuggestionEntry[],
 ): void {
   const labelByColumnId = new Map<string, ClassificationLabel>();
   for (const { decision, record } of reviewedEntries) {
@@ -777,10 +962,7 @@ export function useReviewClassifications(snapshotId: string | null) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (reviews: readonly ReviewVariables[]) => {
-      const reviewedByIndex = new Map<
-        number,
-        { decision: ReviewDecision; record: ClassificationRecord }
-      >();
+      const reviewedByIndex = new Map<number, ReviewedSuggestionEntry>();
       const failureByIndex = new Map<number, { suggestionId: string; error: unknown }>();
       let nextIndex = 0;
 
@@ -797,7 +979,11 @@ export function useReviewClassifications(snapshotId: string | null) {
               body: review.body,
             });
             recordClassificationReviewEcho(record.id);
-            reviewedByIndex.set(currentIndex, { decision: review.body.decision, record });
+            reviewedByIndex.set(currentIndex, {
+              suggestionId: review.suggestionId,
+              decision: review.body.decision,
+              record,
+            });
           } catch (error) {
             failureByIndex.set(currentIndex, { suggestionId: review.suggestionId, error });
           }
@@ -806,7 +992,7 @@ export function useReviewClassifications(snapshotId: string | null) {
 
       await Promise.all(workers);
 
-      const reviewedEntries: { decision: ReviewDecision; record: ClassificationRecord }[] = [];
+      const reviewedEntries: ReviewedSuggestionEntry[] = [];
       const failures: { suggestionId: string; error: unknown }[] = [];
       for (let i = 0; i < reviews.length; i += 1) {
         const reviewedEntry = reviewedByIndex.get(i);
@@ -816,6 +1002,7 @@ export function useReviewClassifications(snapshotId: string | null) {
       }
 
       if (snapshotId && reviewedEntries.length > 0) {
+        patchCachedClassifications(queryClient, snapshotId, reviewedEntries);
         patchCachedCatalogLabels(queryClient, snapshotId, reviewedEntries);
       }
 
@@ -828,11 +1015,6 @@ export function useReviewClassifications(snapshotId: string | null) {
     onSettled: (data) => {
       if (!data || data.reviewed <= 0) {
         return;
-      }
-      if (snapshotId) {
-        void queryClient.invalidateQueries({
-          queryKey: ['snapshots', snapshotId, 'classifications'],
-        });
       }
       void queryClient.invalidateQueries({
         queryKey: ['policies'],

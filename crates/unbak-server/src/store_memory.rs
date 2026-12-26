@@ -55,10 +55,11 @@ use crate::models::{
     ApprovalDecision, ApprovalDecisionRequest, ApprovalQueueEntry, ApprovalRecord, AuditEntry,
     AuditListResponse, AuditVerifyResponse, BulkPipelineScheduleError, BulkPipelineScheduleRequest,
     BulkPipelineScheduleResponse, BulkPipelineScheduleSkipped, CatalogResponse, CatalogTableDto,
-    ClassificationLabel, ClassificationRecord, ClassificationRulePackRecord,
-    ClassificationSuggestion, ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest,
-    ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
+    ClassificationLabel, ClassificationListResponse, ClassificationRecord,
+    ClassificationRulePackRecord, ClassificationSuggestion, ClearPipelineRequest,
+    ClonePipelineRequest, ClonePolicyRequest, ColumnAction, CommitRunRequest,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
     ConfirmPasswordResetResponse, Connection, ConnectionOverview, CreateApiTokenRequest,
     CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
     CreateNotificationChannelRequest, CreatePipelineRequest, CreatePipelineTagRequest,
@@ -133,12 +134,13 @@ use crate::sample_dataset::{
 };
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
-    AuditSortOrder, ConnectionsOverviewParams, CreatedPasswordReset, CreatedUserInvitation,
-    DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_NOTIFICATION_DELIVERIES_LIMIT,
-    DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS, DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT,
-    DEFAULT_PIPELINE_TIMELINE_LIMIT, DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT,
-    DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
+    AuditSortOrder, ClassificationListParams, ConnectionsOverviewParams, CreatedPasswordReset,
+    CreatedUserInvitation, DEFAULT_AUDIT_PAGE_LIMIT, DEFAULT_CLASSIFICATIONS_PAGE_LIMIT,
+    DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS,
+    DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT, DEFAULT_PIPELINE_TIMELINE_LIMIT,
+    DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
+    MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT,
+    MAX_CLASSIFICATIONS_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS,
     MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
     MAX_PIPELINE_TIMELINE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
@@ -2425,6 +2427,62 @@ fn insert_lineage_edge_if_absent(
 type SnapshotOrderKey = (Timestamp, Uuid);
 type SuggestionOrderKey = (String, String, Uuid);
 
+/// Lightweight per-snapshot summary metadata for bounded `list_classifications` envelope responses.
+#[derive(Debug, Default)]
+struct SnapshotSuggestionSummary {
+    /// Count of suggestions per `table_ref` in this snapshot (keys are sorted distinct table refs).
+    table_counts: BTreeMap<String, usize>,
+    /// Count of suggestions in this snapshot with `status != SuggestionStatus::Pending`.
+    reviewed_count: usize,
+}
+
+#[expect(clippy::too_many_arguments)]
+fn matches_classification_filters(
+    guard: &StoreInner,
+    suggestion: &ClassificationSuggestion,
+    status: Option<SuggestionStatus>,
+    label: Option<ClassificationLabel>,
+    min_score: u32,
+    normalized_search: Option<&str>,
+    search_is_ascii: bool,
+    search_buf: &mut String,
+) -> bool {
+    if let Some(expected_status) = status
+        && suggestion.status != expected_status
+    {
+        return false;
+    }
+    if let Some(expected_label) = label {
+        let effective_label = guard
+            .latest_classification_label_for_column(suggestion.column_id)
+            .unwrap_or(suggestion.suggested_label);
+        if effective_label != expected_label {
+            return false;
+        }
+    }
+    if min_score > 0 {
+        let rounded_pct = (suggestion.score * 100.0).round();
+        if !rounded_pct.is_finite() || rounded_pct < f64::from(min_score) {
+            return false;
+        }
+    }
+    if let Some(term) = normalized_search {
+        search_buf.clear();
+        search_buf.push_str(&suggestion.table_ref);
+        search_buf.push('.');
+        search_buf.push_str(&suggestion.column_name);
+        if search_is_ascii && search_buf.is_ascii() {
+            search_buf.make_ascii_lowercase();
+            if !search_buf.contains(term) {
+                return false;
+            }
+        } else if !search_buf.to_lowercase().contains(term) {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Debug, Clone)]
 struct ColumnCatalogLocation {
     connection_id: Uuid,
@@ -2930,6 +2988,7 @@ struct StoreInner {
     doc_entries: BTreeMap<String, DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
     suggestions_by_snapshot: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>>,
+    suggestion_summary_by_snapshot: BTreeMap<Uuid, SnapshotSuggestionSummary>,
     classification_sample_secret_ids: BTreeMap<Uuid, Uuid>,
     unmasked_samples: BTreeMap<Uuid, Sensitive<Zeroizing<Vec<String>>>>,
     table_masked_samples: BTreeMap<(Uuid, String), Arc<crate::preview::StoredTableSampleRows>>,
@@ -3297,6 +3356,7 @@ impl StoreInner {
             doc_entries: BTreeMap::new(),
             suggestions: BTreeMap::new(),
             suggestions_by_snapshot: BTreeMap::new(),
+            suggestion_summary_by_snapshot: BTreeMap::new(),
             classification_sample_secret_ids: BTreeMap::new(),
             unmasked_samples: BTreeMap::new(),
             table_masked_samples: BTreeMap::new(),
@@ -6715,23 +6775,47 @@ impl StoreInner {
     ) {
         let id = suggestion.id;
         let snapshot_id = suggestion.snapshot_id;
-        let order_key = (
-            suggestion.table_ref.clone(),
-            suggestion.column_name.clone(),
-            id,
-        );
-        if let Some(prev) = self.suggestions.insert(id, suggestion)
-            && let Some(entries) = self.suggestions_by_snapshot.get_mut(&prev.snapshot_id)
-        {
-            entries.remove(&(prev.table_ref, prev.column_name, prev.id));
-            if entries.is_empty() {
-                self.suggestions_by_snapshot.remove(&prev.snapshot_id);
+        let table_ref = suggestion.table_ref.clone();
+        let is_reviewed = suggestion.status != SuggestionStatus::Pending;
+        let order_key = (table_ref.clone(), suggestion.column_name.clone(), id);
+        if let Some(prev) = self.suggestions.insert(id, suggestion) {
+            if let Some(entries) = self.suggestions_by_snapshot.get_mut(&prev.snapshot_id) {
+                entries.remove(&(prev.table_ref.clone(), prev.column_name, prev.id));
+                if entries.is_empty() {
+                    self.suggestions_by_snapshot.remove(&prev.snapshot_id);
+                }
+            }
+            if let Some(summary) = self
+                .suggestion_summary_by_snapshot
+                .get_mut(&prev.snapshot_id)
+            {
+                if let Some(count) = summary.table_counts.get_mut(&prev.table_ref) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        summary.table_counts.remove(&prev.table_ref);
+                    }
+                }
+                if prev.status != SuggestionStatus::Pending {
+                    summary.reviewed_count = summary.reviewed_count.saturating_sub(1);
+                }
+                if summary.table_counts.is_empty() && summary.reviewed_count == 0 {
+                    self.suggestion_summary_by_snapshot
+                        .remove(&prev.snapshot_id);
+                }
             }
         }
         self.suggestions_by_snapshot
             .entry(snapshot_id)
             .or_default()
             .insert(order_key);
+        let summary = self
+            .suggestion_summary_by_snapshot
+            .entry(snapshot_id)
+            .or_default();
+        *summary.table_counts.entry(table_ref).or_insert(0) += 1;
+        if is_reviewed {
+            summary.reviewed_count = summary.reviewed_count.saturating_add(1);
+        }
         self.unmasked_samples.insert(id, unmasked_samples);
     }
 
@@ -11515,6 +11599,7 @@ impl MetadataStore for InMemoryStore {
                         guard.classification_sample_secret_ids.remove(&sug_id);
                     }
                 }
+                guard.suggestion_summary_by_snapshot.remove(snap_id);
 
                 if let Some(keys) = guard.schema_changes_by_snapshot.remove(snap_id) {
                     for key in keys {
@@ -13715,7 +13800,23 @@ impl MetadataStore for InMemoryStore {
         &self,
         snapshot_id: Uuid,
         include_masked_samples: bool,
-    ) -> Result<Vec<ClassificationSuggestion>> {
+        params: ClassificationListParams,
+    ) -> Result<ClassificationListResponse> {
+        let limit = params
+            .limit
+            .unwrap_or(DEFAULT_CLASSIFICATIONS_PAGE_LIMIT)
+            .clamp(1, MAX_CLASSIFICATIONS_PAGE_LIMIT);
+        let offset = params.offset.unwrap_or(0);
+        let table_ref_filter = params.table_ref.as_deref().filter(|t| !t.is_empty());
+        let min_score = params.min_score.unwrap_or(0);
+        let normalized_search = params
+            .search
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_lowercase);
+        let search_is_ascii = normalized_search.as_deref().is_some_and(str::is_ascii);
+
         let guard = self.read()?;
         if !guard.snapshots.contains_key(&snapshot_id) {
             return Err(ServerError::NotFound {
@@ -13723,47 +13824,147 @@ impl MetadataStore for InMemoryStore {
                 id: snapshot_id.to_string(),
             });
         }
-        let items = guard
-            .suggestions_by_snapshot
+        let Some(entries) = guard.suggestions_by_snapshot.get(&snapshot_id) else {
+            return Ok(ClassificationListResponse {
+                items: Vec::new(),
+                total: 0,
+                snapshot_total: 0,
+                has_reviewed: false,
+                tables: Vec::new(),
+                limit: limit as u64,
+                offset: offset as u64,
+                has_more: false,
+            });
+        };
+
+        let snapshot_total = entries.len() as u64;
+        let (has_reviewed, tables, table_count_hint) = guard
+            .suggestion_summary_by_snapshot
             .get(&snapshot_id)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .filter_map(|(_, _, suggestion_id)| guard.suggestions.get(suggestion_id))
-                    .map(|s| {
-                        let approved_classification =
-                            guard.latest_classification_for_column(s.column_id);
-                        let effective_label = approved_classification
-                            .as_ref()
-                            .map_or(s.suggested_label, |rec| rec.label);
-                        ClassificationSuggestion {
-                            id: s.id,
-                            snapshot_id: s.snapshot_id,
-                            column_id: s.column_id,
-                            table_ref: s.table_ref.clone(),
-                            column_name: s.column_name.clone(),
-                            suggested_label: s.suggested_label,
-                            recommended_action: unbak_classify::recommended_v1_action(
-                                effective_label,
-                            )
-                            .to_owned(),
-                            detector: s.detector.clone(),
-                            score: s.score,
-                            match_rate: s.match_rate,
-                            evidence_hash: s.evidence_hash.clone(),
-                            masked_samples: if include_masked_samples {
-                                s.masked_samples.clone()
-                            } else {
-                                Vec::new()
-                            },
-                            status: s.status,
-                            approved_classification,
-                        }
-                    })
-                    .collect()
+            .map(|summary| {
+                (
+                    summary.reviewed_count > 0,
+                    summary.table_counts.keys().cloned().collect::<Vec<_>>(),
+                    table_ref_filter.map(|t| summary.table_counts.get(t).copied().unwrap_or(0)),
+                )
             })
-            .unwrap_or_default();
-        Ok(items)
+            .unwrap_or_else(|| (false, Vec::new(), table_ref_filter.map(|_| 0)));
+
+        let hydrate = |s: &ClassificationSuggestion| -> ClassificationSuggestion {
+            let approved_classification = guard.latest_classification_for_column(s.column_id);
+            let effective_label = approved_classification
+                .as_ref()
+                .map_or(s.suggested_label, |rec| rec.label);
+            ClassificationSuggestion {
+                id: s.id,
+                snapshot_id: s.snapshot_id,
+                column_id: s.column_id,
+                table_ref: s.table_ref.clone(),
+                column_name: s.column_name.clone(),
+                suggested_label: s.suggested_label,
+                recommended_action: unbak_classify::recommended_v1_action(effective_label)
+                    .to_owned(),
+                detector: s.detector.clone(),
+                score: s.score,
+                match_rate: s.match_rate,
+                evidence_hash: s.evidence_hash.clone(),
+                masked_samples: if include_masked_samples {
+                    s.masked_samples.clone()
+                } else {
+                    Vec::new()
+                },
+                status: s.status,
+                approved_classification,
+            }
+        };
+
+        let has_secondary_filters = params.status.is_some()
+            || params.label.is_some()
+            || min_score > 0
+            || normalized_search.is_some();
+
+        let (items, total) = if let Some(table_ref) = table_ref_filter {
+            let lower = (table_ref.to_owned(), String::new(), Uuid::nil());
+            let mut range_iter = entries
+                .range((Bound::Included(lower), Bound::Unbounded))
+                .take_while(|(t, _, _)| t == table_ref)
+                .filter_map(|(_, _, suggestion_id)| guard.suggestions.get(suggestion_id));
+            if !has_secondary_filters {
+                let page_items: Vec<ClassificationSuggestion> =
+                    range_iter.skip(offset).take(limit).map(hydrate).collect();
+                (page_items, table_count_hint.unwrap_or(0) as u64)
+            } else {
+                let mut search_buf = String::new();
+                let mut matched: u64 = 0;
+                let mut page_items = Vec::with_capacity(limit.min(entries.len()));
+                for s in &mut range_iter {
+                    if !matches_classification_filters(
+                        &guard,
+                        s,
+                        params.status,
+                        params.label,
+                        min_score,
+                        normalized_search.as_deref(),
+                        search_is_ascii,
+                        &mut search_buf,
+                    ) {
+                        continue;
+                    }
+                    if matched >= offset as u64 && page_items.len() < limit {
+                        page_items.push(hydrate(s));
+                    }
+                    matched = matched.saturating_add(1);
+                }
+                (page_items, matched)
+            }
+        } else if !has_secondary_filters {
+            let page_items: Vec<ClassificationSuggestion> = entries
+                .iter()
+                .filter_map(|(_, _, suggestion_id)| guard.suggestions.get(suggestion_id))
+                .skip(offset)
+                .take(limit)
+                .map(hydrate)
+                .collect();
+            (page_items, snapshot_total)
+        } else {
+            let mut search_buf = String::new();
+            let mut matched: u64 = 0;
+            let mut page_items = Vec::with_capacity(limit.min(entries.len()));
+            for (_, _, suggestion_id) in entries {
+                let Some(s) = guard.suggestions.get(suggestion_id) else {
+                    continue;
+                };
+                if !matches_classification_filters(
+                    &guard,
+                    s,
+                    params.status,
+                    params.label,
+                    min_score,
+                    normalized_search.as_deref(),
+                    search_is_ascii,
+                    &mut search_buf,
+                ) {
+                    continue;
+                }
+                if matched >= offset as u64 && page_items.len() < limit {
+                    page_items.push(hydrate(s));
+                }
+                matched = matched.saturating_add(1);
+            }
+            (page_items, matched)
+        };
+
+        let has_more = (offset as u64).saturating_add(items.len() as u64) < total;
+        Ok(ClassificationListResponse {
+            items,
+            total,
+            snapshot_total,
+            has_reviewed,
+            tables,
+            limit: limit as u64,
+            offset: offset as u64,
+            has_more,
+        })
     }
 
     async fn review_classification(
@@ -13811,7 +14012,20 @@ impl MetadataStore for InMemoryStore {
             };
 
             if let Some(s) = guard.suggestions.get_mut(&suggestion_id) {
+                let was_reviewed = s.status != SuggestionStatus::Pending;
                 s.status = new_status;
+                let is_reviewed = new_status != SuggestionStatus::Pending;
+                if was_reviewed != is_reviewed {
+                    let summary = guard
+                        .suggestion_summary_by_snapshot
+                        .entry(snapshot_id)
+                        .or_default();
+                    if is_reviewed {
+                        summary.reviewed_count = summary.reviewed_count.saturating_add(1);
+                    } else {
+                        summary.reviewed_count = summary.reviewed_count.saturating_sub(1);
+                    }
+                }
             }
 
             let next_version = guard
@@ -33338,14 +33552,21 @@ mod tests {
 
         // Review the completed suggestion and also register a manual suggestion on reg_snap.
         let completed_sugs = store
-            .list_classifications(completed.snapshot.id, true)
+            .list_classifications(
+                completed.snapshot.id,
+                true,
+                ClassificationListParams::default(),
+            )
             .await
             .expect("list completed suggestions");
-        assert_eq!(completed_sugs.len(), 1);
+        assert_eq!(completed_sugs.items.len(), 1);
+        assert_eq!(completed_sugs.total, 1);
+        assert_eq!(completed_sugs.snapshot_total, 1);
+        assert!(!completed_sugs.has_reviewed);
         store
             .review_classification(
                 &admin,
-                completed_sugs[0].id,
+                completed_sugs.items[0].id,
                 ReviewClassificationRequest {
                     decision: ReviewDecision::Accept,
                     label: None,
@@ -33355,12 +33576,17 @@ mod tests {
             .await
             .expect("review classification");
         let after_review = store
-            .list_classifications(completed.snapshot.id, false)
+            .list_classifications(
+                completed.snapshot.id,
+                false,
+                ClassificationListParams::default(),
+            )
             .await
             .expect("list after review");
-        assert_eq!(after_review[0].status, SuggestionStatus::Accepted);
-        assert!(after_review[0].approved_classification.is_some());
-        assert!(after_review[0].masked_samples.is_empty());
+        assert!(after_review.has_reviewed);
+        assert_eq!(after_review.items[0].status, SuggestionStatus::Accepted);
+        assert!(after_review.items[0].approved_classification.is_some());
+        assert!(after_review.items[0].masked_samples.is_empty());
 
         let _manual_sug = store
             .register_classification_suggestion(NewClassificationSuggestion {
@@ -33456,13 +33682,15 @@ mod tests {
         }
 
         let without_samples = store
-            .list_classifications(snap_a.id, false)
+            .list_classifications(snap_a.id, false, ClassificationListParams::default())
             .await
-            .expect("list without samples");
+            .expect("list without samples")
+            .items;
         let with_samples = store
-            .list_classifications(snap_a.id, true)
+            .list_classifications(snap_a.id, true, ClassificationListParams::default())
             .await
-            .expect("list with samples");
+            .expect("list with samples")
+            .items;
 
         assert_eq!(without_samples.len(), 4);
         assert_eq!(with_samples.len(), 4);
@@ -33658,12 +33886,12 @@ mod tests {
         const ITERS: usize = 50;
         let t_list = Instant::now();
         for _ in 0..ITERS {
-            let items = store
-                .list_classifications(target_snap.id, false)
+            let page = store
+                .list_classifications(target_snap.id, false, ClassificationListParams::default())
                 .await
                 .expect("list_classifications");
-            assert_eq!(items.len(), 10);
-            assert!(items.iter().all(|s| s.masked_samples.is_empty()));
+            assert_eq!(page.items.len(), 10);
+            assert!(page.items.iter().all(|s| s.masked_samples.is_empty()));
         }
         let list_elapsed = t_list.elapsed();
 
@@ -33773,6 +34001,372 @@ mod tests {
             preview_elapsed / ITERS as u32,
             complete_elapsed,
             complete_elapsed / 5,
+        );
+    }
+
+    #[tokio::test]
+    async fn list_classifications_pagination_clamping_filters_and_table_range_seek() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "cls-page-admin", vec![Role::Admin]).await;
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "cls-page-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create conn");
+
+        let mut cols = Vec::new();
+        for i in 0..600usize {
+            cols.push((Uuid::new_v4(), format!("col_{i:04}"), None));
+        }
+        let col_refs: Vec<(Uuid, &str, Option<&str>)> = cols
+            .iter()
+            .map(|(id, name, lbl)| (*id, name.as_str(), *lbl))
+            .collect();
+        let snap = store
+            .register_snapshot(
+                conn.id,
+                "cls-page.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![mk_catalog_table("dbo", "bulk", col_refs)],
+            )
+            .await
+            .expect("register snap");
+
+        let mut first_override_id = None;
+        for (i, (col_id, col_name, _)) in cols.iter().enumerate() {
+            let table_ref = format!("dbo.table_{:02}", i % 6);
+            let score = if i == 0 {
+                0.795 // rounds to 80%
+            } else if i == 1 {
+                0.794 // rounds to 79%
+            } else {
+                0.50 + ((i % 50) as f64) * 0.01
+            };
+            let suggested_label = if i % 3 == 0 {
+                ClassificationLabel::PhiDirect
+            } else if i % 3 == 1 {
+                ClassificationLabel::Pii
+            } else {
+                ClassificationLabel::Confidential
+            };
+            let sug = store
+                .register_classification_suggestion(NewClassificationSuggestion {
+                    snapshot_id: snap.id,
+                    column_id: *col_id,
+                    table_ref,
+                    column_name: col_name.clone(),
+                    suggested_label,
+                    detector: "regex".to_owned(),
+                    score,
+                    match_rate: Some(score),
+                    masked_samples: vec!["***-**-1234".to_owned()],
+                    unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+                })
+                .await
+                .expect("register suggestion");
+            if i == 0 {
+                first_override_id = Some(sug.id);
+            }
+        }
+
+        // Default page limit (100), has_reviewed == false, sorted distinct tables.
+        let default_page = store
+            .list_classifications(snap.id, true, ClassificationListParams::default())
+            .await
+            .expect("default page");
+        assert_eq!(default_page.items.len(), DEFAULT_CLASSIFICATIONS_PAGE_LIMIT);
+        assert_eq!(default_page.total, 600);
+        assert_eq!(default_page.snapshot_total, 600);
+        assert_eq!(
+            default_page.limit,
+            DEFAULT_CLASSIFICATIONS_PAGE_LIMIT as u64
+        );
+        assert_eq!(default_page.offset, 0);
+        assert!(default_page.has_more);
+        assert!(!default_page.has_reviewed);
+        assert_eq!(
+            default_page.tables,
+            vec![
+                "dbo.table_00",
+                "dbo.table_01",
+                "dbo.table_02",
+                "dbo.table_03",
+                "dbo.table_04",
+                "dbo.table_05",
+            ]
+        );
+
+        // Max clamping (> 500 -> 500) and min clamping (0 -> 1).
+        let max_clamped = store
+            .list_classifications(
+                snap.id,
+                false,
+                ClassificationListParams {
+                    limit: Some(10_000),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("max clamped");
+        assert_eq!(max_clamped.items.len(), MAX_CLASSIFICATIONS_PAGE_LIMIT);
+        assert_eq!(max_clamped.limit, MAX_CLASSIFICATIONS_PAGE_LIMIT as u64);
+        assert!(max_clamped.has_more);
+        assert!(
+            max_clamped
+                .items
+                .iter()
+                .all(|s| s.masked_samples.is_empty())
+        );
+
+        let min_clamped = store
+            .list_classifications(
+                snap.id,
+                false,
+                ClassificationListParams {
+                    limit: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("min clamped");
+        assert_eq!(min_clamped.items.len(), 1);
+        assert_eq!(min_clamped.limit, 1);
+        assert!(min_clamped.has_more);
+
+        // Tail page sets has_more == false.
+        let tail_page = store
+            .list_classifications(
+                snap.id,
+                false,
+                ClassificationListParams {
+                    limit: Some(150),
+                    offset: Some(500),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("tail page");
+        assert_eq!(tail_page.items.len(), 100);
+        assert_eq!(tail_page.total, 600);
+        assert!(!tail_page.has_more);
+
+        // Table range seek returns only rows for dbo.table_03 (100 of 600) while preserving snapshot metadata.
+        let table_page = store
+            .list_classifications(
+                snap.id,
+                false,
+                ClassificationListParams {
+                    table_ref: Some("dbo.table_03".to_owned()),
+                    limit: Some(50),
+                    offset: Some(0),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("table page");
+        assert_eq!(table_page.items.len(), 50);
+        assert_eq!(table_page.total, 100);
+        assert_eq!(table_page.snapshot_total, 600);
+        assert!(table_page.has_more);
+        assert!(
+            table_page
+                .items
+                .iter()
+                .all(|s| s.table_ref == "dbo.table_03")
+        );
+
+        // Override suggestion 0 from PhiDirect -> Secret: effective label filter & has_reviewed update.
+        let override_id = first_override_id.expect("override id");
+        store
+            .review_classification(
+                &admin,
+                override_id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::Secret),
+                    rationale: Some("rotated api token".to_owned()),
+                },
+            )
+            .await
+            .expect("override review");
+
+        // Filter by effective label = Secret, status = Overridden, min_score = 80 (0.795 rounds to 80),
+        // and case-insensitive search on table_ref.column_name.
+        let filtered = store
+            .list_classifications(
+                snap.id,
+                true,
+                ClassificationListParams {
+                    status: Some(SuggestionStatus::Overridden),
+                    table_ref: Some("dbo.table_00".to_owned()),
+                    label: Some(ClassificationLabel::Secret),
+                    min_score: Some(80),
+                    search: Some("  TABLE_00.COL_0000 ".to_owned()),
+                    limit: Some(20),
+                    offset: Some(0),
+                },
+            )
+            .await
+            .expect("combined filters");
+        assert_eq!(filtered.items.len(), 1);
+        assert_eq!(filtered.items[0].id, override_id);
+        assert_eq!(filtered.total, 1);
+        assert_eq!(filtered.snapshot_total, 600);
+        assert!(filtered.has_reviewed);
+        assert!(!filtered.has_more);
+
+        // Score rounding boundary: 0.794 rounds to 79 (< 80) and must be excluded at min_score=80.
+        let boundary = store
+            .list_classifications(
+                snap.id,
+                false,
+                ClassificationListParams {
+                    min_score: Some(80),
+                    search: Some("col_0001".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("score rounding boundary");
+        assert_eq!(boundary.total, 0);
+        assert!(boundary.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_classifications_large_snapshot_pagination_benchmark() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "cls-bench-admin", vec![Role::Admin]).await;
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "cls-bench-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create conn");
+
+        const TOTAL_SUGS: usize = 2_000;
+        const TABLES: usize = 20;
+        let col_id = Uuid::new_v4();
+        let snap = store
+            .register_snapshot(
+                conn.id,
+                "cls-bench-2k.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "table_00",
+                    vec![(col_id, "col_0000", None)],
+                )],
+            )
+            .await
+            .expect("register snap");
+
+        for i in 0..TOTAL_SUGS {
+            store
+                .register_classification_suggestion(NewClassificationSuggestion {
+                    snapshot_id: snap.id,
+                    column_id: Uuid::new_v4(),
+                    table_ref: format!("dbo.table_{:02}", i % TABLES),
+                    column_name: format!("col_{i:04}"),
+                    suggested_label: ClassificationLabel::PhiDirect,
+                    detector: "hipaa_regex".to_owned(),
+                    score: 0.92,
+                    match_rate: Some(0.95),
+                    masked_samples: vec![
+                        "***-**-4821".to_owned(),
+                        "***-**-9104".to_owned(),
+                        "***-**-2278".to_owned(),
+                    ],
+                    unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+                })
+                .await
+                .expect("register suggestion");
+        }
+
+        const ITERS: usize = 50;
+        let t_default = std::time::Instant::now();
+        let mut default_bytes = 0usize;
+        for _ in 0..ITERS {
+            let page = store
+                .list_classifications(snap.id, true, ClassificationListParams::default())
+                .await
+                .expect("default page");
+            assert_eq!(page.items.len(), DEFAULT_CLASSIFICATIONS_PAGE_LIMIT);
+            assert_eq!(page.total, TOTAL_SUGS as u64);
+            assert_eq!(page.snapshot_total, TOTAL_SUGS as u64);
+            assert!(page.has_more);
+            if default_bytes == 0 {
+                default_bytes = serde_json::to_vec(&page).expect("serialize default").len();
+            }
+        }
+        let default_elapsed = t_default.elapsed();
+
+        let t_table = std::time::Instant::now();
+        let mut table_bytes = 0usize;
+        for _ in 0..ITERS {
+            let page = store
+                .list_classifications(
+                    snap.id,
+                    true,
+                    ClassificationListParams {
+                        table_ref: Some("dbo.table_07".to_owned()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("table page");
+            assert_eq!(page.items.len(), TOTAL_SUGS / TABLES);
+            assert_eq!(page.total, (TOTAL_SUGS / TABLES) as u64);
+            assert_eq!(page.snapshot_total, TOTAL_SUGS as u64);
+            assert!(!page.has_more);
+            if table_bytes == 0 {
+                table_bytes = serde_json::to_vec(&page).expect("serialize table").len();
+            }
+        }
+        let table_elapsed = t_table.elapsed();
+
+        let t_max = std::time::Instant::now();
+        let mut max_bytes = 0usize;
+        for _ in 0..ITERS {
+            let page = store
+                .list_classifications(
+                    snap.id,
+                    true,
+                    ClassificationListParams {
+                        limit: Some(MAX_CLASSIFICATIONS_PAGE_LIMIT),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("max page");
+            assert_eq!(page.items.len(), MAX_CLASSIFICATIONS_PAGE_LIMIT);
+            if max_bytes == 0 {
+                max_bytes = serde_json::to_vec(&page).expect("serialize max").len();
+            }
+        }
+        let max_elapsed = t_max.elapsed();
+
+        eprintln!(
+            "CLASSIFICATIONS BENCHMARK ({TOTAL_SUGS} suggestions): default(limit=100)={:?}/op ({default_bytes} bytes), table_ref(100 rows)={:?}/op ({table_bytes} bytes), max(limit=500)={:?}/op ({max_bytes} bytes)",
+            default_elapsed / ITERS as u32,
+            table_elapsed / ITERS as u32,
+            max_elapsed / ITERS as u32,
         );
     }
 
@@ -36572,9 +37166,14 @@ mod tests {
             .expect("complete initial");
 
         let suggestions = store
-            .list_classifications(initial.snapshot.id, false)
+            .list_classifications(
+                initial.snapshot.id,
+                false,
+                ClassificationListParams::default(),
+            )
             .await
-            .expect("list classifications");
+            .expect("list classifications")
+            .items;
         let sug_a = suggestions
             .iter()
             .find(|s| s.column_id == col_public_to_phi)
@@ -54428,9 +55027,14 @@ mod tests {
             .expect("complete init discovery");
 
         let suggestions = store
-            .list_classifications(completed.snapshot.id, false)
+            .list_classifications(
+                completed.snapshot.id,
+                false,
+                ClassificationListParams::default(),
+            )
             .await
-            .expect("list classifications");
+            .expect("list classifications")
+            .items;
         let sug_a = suggestions
             .iter()
             .find(|s| s.column_id == col_id_a)

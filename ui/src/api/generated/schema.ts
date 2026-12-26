@@ -1852,7 +1852,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List classification suggestions (catalog:read; masked samples require samples:view_masked) */
+        /** List paginated, server-filtered classification suggestions (catalog:read; masked samples require samples:view_masked) */
         get: operations["listClassifications"];
         put?: never;
         post?: never;
@@ -2591,6 +2591,16 @@ export interface components {
         };
         /** @enum {string} */
         ClassificationLabel: "phi.direct" | "phi.quasi" | "pii" | "secret" | "confidential" | "public" | "free_text_possible_phi";
+        ClassificationListResponse: {
+            has_more: boolean;
+            has_reviewed: boolean;
+            items: components["schemas"]["ClassificationSuggestion"][];
+            limit: number;
+            offset: number;
+            snapshot_total: number;
+            tables: string[];
+            total: number;
+        };
         ClassificationRecord: {
             /** Format: uuid */
             column_id: string;
@@ -15123,7 +15133,21 @@ export interface operations {
     };
     listClassifications: {
         parameters: {
-            query?: never;
+            query?: {
+                status?: components["schemas"]["SuggestionStatus"];
+                /** @description Exact schema-qualified table reference (e.g. dbo.Patients) */
+                table_ref?: string;
+                /** @description Effective sensitivity label (approved_classification.label or suggested_label) */
+                label?: components["schemas"]["ClassificationLabel"];
+                /** @description Minimum rounded confidence percentage (0-100) */
+                min_score?: number;
+                /** @description Case-insensitive substring matched against table_ref.column_name */
+                search?: string;
+                /** @description Maximum number of suggestions to return (default 100, clamped to 1..=500) */
+                limit?: number;
+                /** @description Zero-based starting offset into the canonical suggestion ordering (default 0) */
+                offset?: number;
+            };
             header?: never;
             path: {
                 /** @description Resource UUID */
@@ -15139,7 +15163,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ClassificationSuggestion"][];
+                    "application/json": components["schemas"]["ClassificationListResponse"];
                 };
             };
             /** @description Unauthorized */
