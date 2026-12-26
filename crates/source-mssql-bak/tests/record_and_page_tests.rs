@@ -319,11 +319,24 @@ fn record_cd_parser_edge_cases_and_all_cd_value_decoders() {
     assert!(decode_cd_float(&[0; 9], "f").is_err());
 
     assert_eq!(decode_cd_decimal(&[], "d", "decimal").expect("empty"), 0);
+    assert_eq!(
+        decode_cd_decimal(&[0, 0], "d", "decimal").expect("neg zero"),
+        0
+    );
+    let mut neg_max_dec = [0u8; 17];
+    neg_max_dec[0] = 0;
+    neg_max_dec[1..17].copy_from_slice(&(i128::MAX as u128).to_le_bytes());
+    assert_eq!(
+        decode_cd_decimal(&neg_max_dec, "d", "decimal").expect("-i128::MAX"),
+        -i128::MAX
+    );
     assert!(decode_cd_decimal(&[1], "d", "decimal").is_err());
     assert!(decode_cd_decimal(&[1; 18], "d", "decimal").is_err());
     assert!(decode_cd_decimal(&[2, 1], "d", "decimal").is_err());
     let mut ovf_dec = [0xFFu8; 17];
     ovf_dec[0] = 1;
+    assert!(decode_cd_decimal(&ovf_dec, "d", "decimal").is_err());
+    ovf_dec[0] = 0;
     assert!(decode_cd_decimal(&ovf_dec, "d", "decimal").is_err());
 
     let mut scratch = String::new();
