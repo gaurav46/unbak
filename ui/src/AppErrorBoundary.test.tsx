@@ -1,4 +1,4 @@
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
@@ -273,5 +273,167 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     expect(
       await screen.findByRole('heading', { name: /reset your password/i }),
     ).toBeInTheDocument();
+  });
+
+  it('isolates UnsavedChangesDialog chunk failures in a recovery modal, preserves dirty edits, and supports Stay on page and Try again', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFailChunk = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'unsaved-changes-dialog') {
+        attempts += 1;
+        if (shouldFailChunk) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: UnsavedChangesDialog-abc123.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('alex.steward', 'policies');
+    const initialToken = getBearerToken();
+    expect(initialToken).not.toBeNull();
+
+    // Make a local draft edit in Policy Editor so navigation triggers UnsavedChangesDialog.
+    await screen.findByText('v3');
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'DRAFT01'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(screen.getByTestId('unsaved-changes-badge')).toHaveTextContent(/unsaved changes/i);
+
+    // Triggering navigation fails all automatic retries and opens the local recovery modal.
+    await user.click(screen.getByRole('link', { name: /approvals/i }));
+
+    const recoveryDialog = await screen.findByRole('dialog', {
+      name: /unable to open confirmation dialog/i,
+    });
+    const alert = within(recoveryDialog).getByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent(
+      'This dialog could not be loaded after a brief network interruption. Your unsaved edits in Policy Editor are still intact.',
+    );
+    expect(alert).not.toHaveTextContent('UnsavedChangesDialog-abc123.js');
+    expect(screen.queryByText('Unable to load workspace.')).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /reload & sign in again/i }),
+    ).not.toBeInTheDocument();
+
+    // Policy Editor and the dirty draft remain mounted behind the modal.
+    expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(getBearerToken()).toBe(initialToken);
+
+    // Stay on page closes the recovery dialog, clears pendingNav, and resets the failed loader.
+    await user.click(within(recoveryDialog).getByRole('button', { name: 'Stay on page' }));
+    expect(
+      screen.queryByRole('dialog', { name: /unable to open confirmation dialog/i }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Triggering navigation again retries fresh; once connectivity returns, Try again opens UnsavedChangesDialog.
+    await user.click(screen.getByRole('link', { name: /approvals/i }));
+    const retryDialog = await screen.findByRole('dialog', {
+      name: /unable to open confirmation dialog/i,
+    });
+    expect(attempts).toBe((MAX_LAZY_RETRIES + 1) * 2);
+
+    shouldFailChunk = false;
+    await user.click(within(retryDialog).getByRole('button', { name: 'Try again' }));
+
+    expect(
+      await screen.findByRole('dialog', { name: /unsaved policy changes/i }),
+    ).toBeInTheDocument();
+    expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(getBearerToken()).toBe(initialToken);
+    expect(hasBearerToken()).toBe(true);
+  });
+
+  it('isolates ChangePasswordDialog chunk failures in a recovery modal, restores menu focus on dismiss, and retries cleanly', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFailChunk = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'change-password-dialog') {
+        attempts += 1;
+        if (shouldFailChunk) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: ChangePasswordDialog-xyz789.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('casey.admin', 'connections');
+    const initialToken = getBearerToken();
+    expect(initialToken).not.toBeNull();
+    expect(await screen.findByText('Source Connections')).toBeInTheDocument();
+
+    const desktopMenuButton = screen.getByRole('button', {
+      name: /casey\.admin account menu/i,
+    });
+    await user.click(desktopMenuButton);
+    await user.click(screen.getByRole('menuitem', { name: /change password/i }));
+
+    const recoveryDialog = await screen.findByRole('dialog', {
+      name: /unable to open change password/i,
+    });
+    const alert = within(recoveryDialog).getByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent(
+      'This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact.',
+    );
+    expect(alert).not.toHaveTextContent('ChangePasswordDialog-xyz789.js');
+    expect(screen.queryByText('Unable to load workspace.')).not.toBeInTheDocument();
+    expect(screen.getByText('Source Connections')).toBeInTheDocument();
+    expect(getBearerToken()).toBe(initialToken);
+
+    // Close dismisses the recovery modal, resets the failed loader, and restores focus to the header menu button.
+    await user.click(within(recoveryDialog).getByRole('button', { name: 'Close' }));
+    expect(
+      screen.queryByRole('dialog', { name: /unable to open change password/i }),
+    ).not.toBeInTheDocument();
+    expect(desktopMenuButton).toHaveFocus();
+    expect(screen.getByText('Source Connections')).toBeInTheDocument();
+
+    // Reopening starts a fresh load attempt; Escape dismissal also restores focus to the menu button.
+    await user.click(desktopMenuButton);
+    await user.click(screen.getByRole('menuitem', { name: /change password/i }));
+    await screen.findByRole('dialog', { name: /unable to open change password/i });
+    expect(attempts).toBe((MAX_LAZY_RETRIES + 1) * 2);
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /unable to open change password/i }),
+    ).not.toBeInTheDocument();
+    expect(desktopMenuButton).toHaveFocus();
+
+    // Once connectivity returns, Try again loads and opens ChangePasswordDialog in place.
+    await user.click(desktopMenuButton);
+    await user.click(screen.getByRole('menuitem', { name: /change password/i }));
+    const retryDialog = await screen.findByRole('dialog', {
+      name: /unable to open change password/i,
+    });
+
+    shouldFailChunk = false;
+    await user.click(within(retryDialog).getByRole('button', { name: 'Try again' }));
+
+    expect(await screen.findByRole('dialog', { name: /change password/i })).toBeInTheDocument();
+    expect(screen.getByText('Source Connections')).toBeInTheDocument();
+    expect(getBearerToken()).toBe(initialToken);
+    expect(hasBearerToken()).toBe(true);
   });
 });

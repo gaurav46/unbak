@@ -23,7 +23,7 @@ interface ErrorBoundaryState {
   isChunkLoad: boolean;
 }
 
-function isChunkLoadError(error: unknown): boolean {
+export function isChunkLoadError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   const msg = `${error.name} ${error.message}`.toLowerCase();
   return (
