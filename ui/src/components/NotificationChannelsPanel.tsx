@@ -423,6 +423,12 @@ export function NotificationChannelsPanel({
   const hasBoundSmtpSecret = Boolean(smtpSettings?.secret_id);
   const isSmtpEndpointLocked = !canManageKeys && hasBoundSmtpSecret;
   const isSmtpSecretLocked = !canManageKeys;
+  const isWebhookEndpointLocked =
+    !canManageKeys &&
+    editingId !== null &&
+    kind === 'generic_webhook' &&
+    Boolean(editBaseline?.secretId);
+  const isWebhookSecretLocked = !canManageKeys;
   const isSmtpQuerySuccess = smtpQuery.isSuccess;
 
   const openSmtpDialog = useCallback(() => {
@@ -1065,14 +1071,19 @@ export function NotificationChannelsPanel({
   const handleToggleEnabled = async (channel: NotificationChannel) => {
     setChannelFeedback(null);
     setTogglingChannelId(channel.id);
+    const nextEnabled = !channel.enabled;
     try {
       await updateChannel.mutateAsync({
         id: channel.id,
-        body: { enabled: !channel.enabled },
+        body: { enabled: nextEnabled },
       });
+      if (editingId === channel.id) {
+        setEnabled(nextEnabled);
+        setEditBaseline((prev) => (prev ? { ...prev, enabled: nextEnabled } : prev));
+      }
       setChannelFeedback({
         kind: 'ok',
-        text: `${channel.name} ${!channel.enabled ? 'enabled' : 'paused'}.`,
+        text: `${channel.name} ${nextEnabled ? 'enabled' : 'paused'}.`,
       });
     } catch (err) {
       setChannelFeedback({ kind: 'err', text: errorMessage(err) });
@@ -1669,33 +1680,53 @@ export function NotificationChannelsPanel({
                 label="Endpoint URL"
                 labelClassName="block text-xs font-semibold text-slate-700"
                 hint={
-                  <>
-                    Must use <code className="font-mono">https://</code>. Loopback, link-local,
-                    metadata, and private IPs are blocked by server policy.
-                  </>
+                  isWebhookEndpointLocked ? (
+                    <>
+                      Endpoint URL requires <code className="font-mono">keys:manage</code> (Admin
+                      role) while a signing secret is bound.
+                    </>
+                  ) : (
+                    <>
+                      Must use <code className="font-mono">https://</code>. Loopback, link-local,
+                      metadata, and private IPs are blocked by server policy.
+                    </>
+                  )
                 }
                 error={fieldErrors.url}
                 className="space-y-1.5"
               >
                 {(controlProps) => (
-                  <TextInput
-                    {...controlProps}
-                    type="url"
-                    value={url}
-                    onChange={(ev) => {
-                      setUrl(ev.target.value);
-                      if (fieldErrors.url) {
-                        setFieldErrors((prev) => ({ ...prev, url: undefined }));
+                  <div className="relative">
+                    <TextInput
+                      {...controlProps}
+                      type="url"
+                      disabled={isWebhookEndpointLocked}
+                      value={url}
+                      onChange={(ev) => {
+                        setUrl(ev.target.value);
+                        if (fieldErrors.url) {
+                          setFieldErrors((prev) => ({ ...prev, url: undefined }));
+                        }
+                      }}
+                      className={`w-full rounded-lg px-3 py-2 text-xs ${
+                        isWebhookEndpointLocked
+                          ? 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed'
+                          : ''
+                      }`}
+                      placeholder={
+                        kind === 'slack_webhook'
+                          ? 'https://hooks.slack.com/services/T000/B000/XXX'
+                          : 'https://hooks.example.com/unbak-alerts'
                       }
-                    }}
-                    className="w-full rounded-lg px-3 py-2 text-xs"
-                    placeholder={
-                      kind === 'slack_webhook'
-                        ? 'https://hooks.slack.com/services/T000/B000/XXX'
-                        : 'https://hooks.example.com/unbak-alerts'
-                    }
-                    required
-                  />
+                      required
+                    />
+                    {isWebhookEndpointLocked && (
+                      <Lock
+                        className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </div>
                 )}
               </FormField>
             )}
@@ -1736,16 +1767,24 @@ export function NotificationChannelsPanel({
                         <TextInput
                           id="notif-channel-secret"
                           type="text"
+                          disabled={isWebhookSecretLocked}
                           value={secretId}
                           onChange={(ev) => setSecretId(ev.target.value)}
                           placeholder="e.g. 00000000-0000-4000-8013-000000000001"
-                          className="w-full rounded-lg px-3 py-2 text-xs font-mono"
+                          className={`w-full rounded-lg px-3 py-2 text-xs font-mono ${
+                            isWebhookSecretLocked
+                              ? 'bg-slate-100 text-slate-500 cursor-not-allowed'
+                              : ''
+                          }`}
                         />
                       ) : undefined
                     }
+                    disabled={isWebhookSecretLocked}
                     value={secretId}
                     onChange={(ev) => setSecretId(ev.target.value)}
-                    className="w-full rounded-lg px-3 py-2 text-xs"
+                    className={`w-full rounded-lg px-3 py-2 text-xs ${
+                      isWebhookSecretLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+                    }`}
                   >
                     <option value="">None (unsigned)</option>
                     {webhookSigningSecrets.map((sec) => (
@@ -1762,9 +1801,18 @@ export function NotificationChannelsPanel({
                     )}
                   </QueryBackedSelect>
                   <p className="text-[11px] text-slate-500">
-                    Select a <code className="font-mono">webhook_signing</code> secret. Adds{' '}
-                    <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
-                    <code className="font-mono">X-Unbak-Signature-256</code> headers.
+                    {isWebhookSecretLocked ? (
+                      <>
+                        Attaching or changing a signing secret requires{' '}
+                        <code className="font-mono">keys:manage</code> (Admin role).
+                      </>
+                    ) : (
+                      <>
+                        Select a <code className="font-mono">webhook_signing</code> secret. Adds{' '}
+                        <code className="font-mono">X-Unbak-Timestamp</code> and{' '}
+                        <code className="font-mono">X-Unbak-Signature-256</code> headers.
+                      </>
+                    )}
                   </p>
                 </div>
               ) : (
@@ -1778,6 +1826,7 @@ export function NotificationChannelsPanel({
                   <ClearableTextInput
                     id="notif-channel-secret"
                     type="text"
+                    disabled={isWebhookSecretLocked}
                     value={secretId}
                     onChange={(ev) => setSecretId(ev.target.value)}
                     onClear={() => setSecretId('')}
@@ -1785,14 +1834,26 @@ export function NotificationChannelsPanel({
                     clearButtonContent="Clear"
                     placeholder="e.g. 00000000-0000-4000-8013-000000000001"
                     containerClassName="gap-2"
-                    className="rounded-lg px-3 py-2 text-xs font-mono"
+                    className={`rounded-lg px-3 py-2 text-xs font-mono ${
+                      isWebhookSecretLocked ? 'bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+                    }`}
                     clearButtonClassName="min-h-[34px] min-w-6 px-3"
                   />
                   <p className="text-[11px] text-slate-500">
-                    Paste a <code className="font-mono text-slate-700">webhook_signing</code> secret
-                    UUID from an administrator. Adds{' '}
-                    <code className="font-mono text-slate-700">X-Unbak-Timestamp</code> and{' '}
-                    <code className="font-mono text-slate-700">X-Unbak-Signature-256</code> headers.
+                    {isWebhookSecretLocked ? (
+                      <>
+                        Attaching or changing a signing secret requires{' '}
+                        <code className="font-mono text-slate-700">keys:manage</code> (Admin role).
+                      </>
+                    ) : (
+                      <>
+                        Paste a <code className="font-mono text-slate-700">webhook_signing</code>{' '}
+                        secret UUID from an administrator. Adds{' '}
+                        <code className="font-mono text-slate-700">X-Unbak-Timestamp</code> and{' '}
+                        <code className="font-mono text-slate-700">X-Unbak-Signature-256</code>{' '}
+                        headers.
+                      </>
+                    )}
                   </p>
                 </div>
               ))}
@@ -2692,7 +2753,13 @@ export function NotificationChannelsPanel({
             ? 'smtp_credential'
             : 'webhook_signing') satisfies SecretPurposeValue
         }
-        allowedPurposes={createSecretTarget === 'smtp' ? ['smtp_credential'] : undefined}
+        allowedPurposes={
+          createSecretTarget === 'smtp'
+            ? ['smtp_credential']
+            : createSecretTarget === 'webhook'
+              ? ['webhook_signing']
+              : undefined
+        }
         title={
           createSecretTarget === 'smtp'
             ? 'New SMTP Relay Credential Secret'
