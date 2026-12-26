@@ -474,7 +474,6 @@ export interface PermissionMatrixGridProps {
   lockedPermissions: readonly Permission[];
   onToggle: (perm: Permission) => void;
   error?: string | null;
-  errorId?: string;
   gridRef?: RefObject<HTMLDivElement | null>;
 }
 
@@ -484,11 +483,10 @@ export function PermissionMatrixGrid({
   lockedPermissions,
   onToggle,
   error,
-  errorId,
   gridRef,
 }: PermissionMatrixGridProps) {
   const baseId = useId();
-  const resolvedErrorId = errorId ?? `${baseId}-error`;
+  const resolvedErrorId = `${baseId}-error`;
   return (
     <div className="space-y-1.5">
       <div
