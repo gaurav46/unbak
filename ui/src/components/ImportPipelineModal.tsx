@@ -1,5 +1,6 @@
 import {
   AlertCircle,
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
@@ -21,11 +22,13 @@ import type {
   Pipeline,
   PipelineExport,
   PipelineImportMode,
+  PipelineScheduleEntryInput,
   PipelineTag,
 } from '../api/types';
 import { errorMessage } from '../api/client';
 import { ActionButton, OutlinedButton, Select, TextInput } from './FormControls';
 import { ModalDialog } from './ModalDialog';
+import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 
 const MAX_IMPORT_BYTES = 1024 * 1024; // 1 MiB
@@ -286,33 +289,87 @@ export function ImportPipelineModal({
     return approvedVersions[0]?.version ?? null;
   }, [policyVersionOverride, approvedVersions, bundle, effectivePolicyId]);
 
-  // Resolve workspace tags by ID or name so cross-environment imports drop unknown IDs gracefully.
-  const resolvedTagIds = useMemo(() => {
-    if (!bundle) return [];
+  // Resolve workspace tags by ID or name and surface any unmatched exported tags before import.
+  const tagResolution = useMemo(() => {
+    if (!bundle) {
+      return {
+        resolvedIds: [] as string[],
+        matchedNames: [] as string[],
+        skippedNames: [] as string[],
+      };
+    }
     const exportedIds = bundle.pipeline.tag_ids ?? [];
-    const tagById = new Map(workspaceTags.map((t) => [t.id, t.id]));
-    const tagByName = new Map(workspaceTags.map((t) => [t.name.toLowerCase(), t.id]));
+    const tagById = new Map(workspaceTags.map((t) => [t.id, t]));
+    const tagByName = new Map(workspaceTags.map((t) => [t.name.toLowerCase(), t]));
     const refNameById = new Map((bundle.references?.tags ?? []).map((t) => [t.id, t.name]));
-    const result: string[] = [];
+    const resolvedIds: string[] = [];
+    const matchedNames: string[] = [];
+    const skippedNames: string[] = [];
     for (const id of exportedIds) {
       const direct = tagById.get(id);
-      if (direct && !result.includes(direct)) {
-        result.push(direct);
+      if (direct) {
+        if (!resolvedIds.includes(direct.id)) {
+          resolvedIds.push(direct.id);
+          matchedNames.push(direct.name);
+        }
         continue;
       }
       const refName = refNameById.get(id);
       if (refName) {
         const byName = tagByName.get(refName.toLowerCase());
-        if (byName && !result.includes(byName)) {
-          result.push(byName);
+        if (byName) {
+          if (!resolvedIds.includes(byName.id)) {
+            resolvedIds.push(byName.id);
+            matchedNames.push(byName.name);
+          }
+          continue;
         }
       }
+      const skippedLabel = refName ?? id;
+      if (!skippedNames.includes(skippedLabel)) {
+        skippedNames.push(skippedLabel);
+      }
     }
-    return result;
+    return { resolvedIds, matchedNames, skippedNames };
   }, [bundle, workspaceTags]);
+
+  const resolvedTagIds = tagResolution.resolvedIds;
+
+  const exportedSchedules = useMemo((): PipelineScheduleEntryInput[] => {
+    if (!bundle) return [];
+    if (Array.isArray(bundle.pipeline.schedules)) {
+      return bundle.pipeline.schedules;
+    }
+    const legacyCron = bundle.pipeline.schedule_cron?.trim();
+    if (legacyCron) {
+      return [
+        {
+          label: null,
+          cron: legacyCron,
+          timezone: bundle.pipeline.schedule_timezone ?? null,
+          enabled: bundle.pipeline.schedule_enabled ?? false,
+        },
+      ];
+    }
+    return [];
+  }, [bundle]);
+
+  const hasLookupError =
+    connectionsQuery.isError ||
+    sinksQuery.isError ||
+    policiesQuery.isError ||
+    (Boolean(effectivePolicyId) && approvedVersionsQuery.isError);
+
+  const isAnyLookupLoading =
+    connectionsQuery.isLoading ||
+    sinksQuery.isLoading ||
+    policiesQuery.isLoading ||
+    (Boolean(effectivePolicyId) && approvedVersionsQuery.isLoading);
 
   const allReferencesResolved =
     Boolean(bundle) &&
+    !hasLookupError &&
+    !isAnyLookupLoading &&
     Boolean(effectiveConnectionId) &&
     Boolean(effectiveSinkId) &&
     Boolean(effectivePolicyId) &&
@@ -402,7 +459,7 @@ export function ImportPipelineModal({
     }
 
     const hasOverrides = Object.keys(overrides).length > 0;
-    const hasCron = Boolean(bundle.pipeline.schedule_cron?.trim());
+    const hasSchedules = exportedSchedules.length > 0;
 
     importPipeline.mutate(
       {
@@ -410,7 +467,7 @@ export function ImportPipelineModal({
         target_pipeline_id: mode === 'update' ? effectiveTargetPipelineId : undefined,
         export: bundle,
         overrides: hasOverrides ? overrides : undefined,
-        activate_schedule: hasCron && !keepSchedulePaused,
+        activate_schedule: hasSchedules && !keepSchedulePaused,
       },
       {
         onSuccess: (result) => {
@@ -425,12 +482,10 @@ export function ImportPipelineModal({
 
   if (!open) return null;
 
-  const scheduleSummary = bundle?.pipeline.schedule_cron
-    ? `${bundle.pipeline.schedule_cron} ${bundle.pipeline.schedule_timezone ?? 'UTC'}`
-    : null;
-
   const canSubmit =
     !importPipeline.isPending &&
+    !hasLookupError &&
+    !isAnyLookupLoading &&
     Boolean(bundle) &&
     allReferencesResolved &&
     Boolean(effectiveName.trim()) &&
@@ -705,7 +760,12 @@ export function ImportPipelineModal({
         <div className="space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-slate-900">Target bindings</h3>
-            {allReferencesResolved ? (
+            {hasLookupError ? (
+              <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-[11px] font-medium text-rose-800">
+                <AlertCircle className="h-3.5 w-3.5 text-rose-700" aria-hidden="true" />
+                Lookup error
+              </span>
+            ) : allReferencesResolved ? (
               <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800">
                 <CheckCircle2 className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
                 All references resolved
@@ -713,10 +773,53 @@ export function ImportPipelineModal({
             ) : (
               <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-800">
                 <AlertCircle className="h-3.5 w-3.5 text-amber-700" aria-hidden="true" />
-                Select missing target bindings
+                {isAnyLookupLoading ? 'Loading target bindings…' : 'Select missing target bindings'}
               </span>
             )}
           </div>
+
+          {connectionsQuery.isError && connectionsQuery.error && (
+            <QueryErrorBanner
+              error={connectionsQuery.error}
+              title="Unable to load source connections."
+              onRetry={() => void connectionsQuery.refetch()}
+              isRetrying={connectionsQuery.isFetching}
+              compact
+              testId="import-connections-error-banner"
+            />
+          )}
+          {sinksQuery.isError && sinksQuery.error && (
+            <QueryErrorBanner
+              error={sinksQuery.error}
+              title="Unable to load target sinks."
+              onRetry={() => void sinksQuery.refetch()}
+              isRetrying={sinksQuery.isFetching}
+              compact
+              testId="import-sinks-error-banner"
+            />
+          )}
+          {policiesQuery.isError && policiesQuery.error && (
+            <QueryErrorBanner
+              error={policiesQuery.error}
+              title="Unable to load policies."
+              onRetry={() => void policiesQuery.refetch()}
+              isRetrying={policiesQuery.isFetching}
+              compact
+              testId="import-policies-error-banner"
+            />
+          )}
+          {Boolean(effectivePolicyId) &&
+            approvedVersionsQuery.isError &&
+            approvedVersionsQuery.error && (
+              <QueryErrorBanner
+                error={approvedVersionsQuery.error}
+                title="Unable to load approved policy versions."
+                onRetry={() => void approvedVersionsQuery.refetch()}
+                isRetrying={approvedVersionsQuery.isFetching}
+                compact
+                testId="import-policy-versions-error-banner"
+              />
+            )}
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
             <div className="space-y-1">
@@ -728,14 +831,25 @@ export function ImportPipelineModal({
               </label>
               <Select
                 id="import-source-connection"
-                value={effectiveConnectionId}
+                disabled={connectionsQuery.isLoading || connectionsQuery.isError}
+                value={
+                  connectionsQuery.isLoading || connectionsQuery.isError
+                    ? ''
+                    : effectiveConnectionId
+                }
                 onChange={(e) => {
                   setConnectionOverride(e.target.value);
                   setSubmitError(null);
                 }}
                 className="w-full rounded-lg border border-outline px-3 py-2 text-xs"
               >
-                <option value="">Select connection…</option>
+                <option value="">
+                  {connectionsQuery.isLoading
+                    ? 'Loading connections…'
+                    : connectionsQuery.isError
+                      ? 'Failed to load connections'
+                      : 'Select connection…'}
+                </option>
                 {connections.map((c) => (
                   <option key={c.id} value={c.id}>
                     {c.name}
@@ -753,14 +867,21 @@ export function ImportPipelineModal({
               </label>
               <Select
                 id="import-target-sink"
-                value={effectiveSinkId}
+                disabled={sinksQuery.isLoading || sinksQuery.isError}
+                value={sinksQuery.isLoading || sinksQuery.isError ? '' : effectiveSinkId}
                 onChange={(e) => {
                   setSinkOverride(e.target.value);
                   setSubmitError(null);
                 }}
                 className="w-full rounded-lg border border-outline px-3 py-2 text-xs"
               >
-                <option value="">Select sink…</option>
+                <option value="">
+                  {sinksQuery.isLoading
+                    ? 'Loading sinks…'
+                    : sinksQuery.isError
+                      ? 'Failed to load sinks'
+                      : 'Select sink…'}
+                </option>
                 {sinks.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
@@ -778,7 +899,8 @@ export function ImportPipelineModal({
               </label>
               <Select
                 id="import-approved-policy"
-                value={effectivePolicyId}
+                disabled={policiesQuery.isLoading || policiesQuery.isError}
+                value={policiesQuery.isLoading || policiesQuery.isError ? '' : effectivePolicyId}
                 onChange={(e) => {
                   setPolicyOverride(e.target.value);
                   setPolicyVersionOverride(null);
@@ -786,7 +908,13 @@ export function ImportPipelineModal({
                 }}
                 className="w-full rounded-lg border border-outline px-3 py-2 text-xs"
               >
-                <option value="">Select policy…</option>
+                <option value="">
+                  {policiesQuery.isLoading
+                    ? 'Loading policies…'
+                    : policiesQuery.isError
+                      ? 'Failed to load policies'
+                      : 'Select policy…'}
+                </option>
                 {policies.map((p) => (
                   <option key={p.id} value={p.id}>
                     {p.name}
@@ -825,8 +953,19 @@ export function ImportPipelineModal({
               </label>
               <Select
                 id="import-policy-version"
-                disabled={!effectivePolicyId || approvedVersions.length === 0}
-                value={effectivePolicyVersion !== null ? String(effectivePolicyVersion) : ''}
+                disabled={
+                  !effectivePolicyId ||
+                  approvedVersionsQuery.isLoading ||
+                  approvedVersionsQuery.isError ||
+                  approvedVersions.length === 0
+                }
+                value={
+                  approvedVersionsQuery.isLoading ||
+                  approvedVersionsQuery.isError ||
+                  effectivePolicyVersion === null
+                    ? ''
+                    : String(effectivePolicyVersion)
+                }
                 onChange={(e) => {
                   const num = Number(e.target.value);
                   setPolicyVersionOverride(Number.isInteger(num) && num > 0 ? num : null);
@@ -834,7 +973,11 @@ export function ImportPipelineModal({
                 }}
                 className="w-full rounded-lg border border-outline px-3 py-1.5 text-xs"
               >
-                {approvedVersions.length === 0 ? (
+                {approvedVersionsQuery.isLoading ? (
+                  <option value="">Loading approved versions…</option>
+                ) : approvedVersionsQuery.isError ? (
+                  <option value="">Failed to load approved versions</option>
+                ) : approvedVersions.length === 0 ? (
                   <option value="">No approved versions available</option>
                 ) : (
                   approvedVersions.map((v) => (
@@ -847,27 +990,81 @@ export function ImportPipelineModal({
             </div>
           </div>
 
-          {/* 4. Schedule safety checkbox */}
-          <label className="flex items-center gap-2.5 pt-1 text-xs text-slate-800 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={keepSchedulePaused}
-              disabled={!scheduleSummary}
-              onChange={(e) => setKeepSchedulePaused(e.target.checked)}
-              className="h-4 w-4 rounded border-outline text-indigo-700 focus-ring-visible"
-            />
-            <span>
-              Keep schedule paused on import
-              {scheduleSummary ? (
-                <>
-                  {' '}
-                  (<span className="font-mono text-[11px]">{scheduleSummary}</span>)
-                </>
-              ) : (
-                <span className="text-slate-600"> (no cron schedule configured)</span>
-              )}
-            </span>
-          </label>
+          {/* 4. Schedule safety checkbox + exported schedules preview */}
+          <div className="space-y-2 pt-1">
+            <label className="flex items-center gap-2.5 text-xs text-slate-800 cursor-pointer select-none">
+              <input
+                type="checkbox"
+                checked={keepSchedulePaused}
+                disabled={exportedSchedules.length === 0}
+                onChange={(e) => setKeepSchedulePaused(e.target.checked)}
+                className="h-4 w-4 rounded border-outline text-indigo-700 focus-ring-visible"
+              />
+              <span className="font-medium text-slate-900">
+                {exportedSchedules.length > 1
+                  ? `Keep all ${exportedSchedules.length} schedules paused on import`
+                  : 'Keep schedule paused on import'}
+                {exportedSchedules.length === 0 && (
+                  <span className="font-normal text-slate-600"> (no cron schedule configured)</span>
+                )}
+              </span>
+            </label>
+            {exportedSchedules.length > 0 && (
+              <ul
+                data-testid="import-schedules-preview"
+                className="ml-6 divide-y divide-slate-200 rounded-lg border border-outline bg-slate-50/80"
+              >
+                {exportedSchedules.map((entry, idx) => {
+                  const label = entry.label?.trim();
+                  const tz = entry.timezone?.trim() || 'UTC';
+                  return (
+                    <li
+                      key={`${entry.cron}-${tz}-${idx}`}
+                      className="px-3 py-1.5 font-mono text-[11px] text-slate-700"
+                    >
+                      {label ? `${label} · ` : ''}
+                      {entry.cron} · {tz}
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </div>
+
+          {/* 5. Unmatched exported tags notice */}
+          {tagResolution.skippedNames.length > 0 && (
+            <div
+              data-testid="import-skipped-tags-notice"
+              className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3.5 py-2 text-xs text-amber-900"
+            >
+              <AlertTriangle
+                className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                aria-hidden="true"
+              />
+              <p className="wrap-break-word">
+                {tagResolution.skippedNames.length === 1
+                  ? '1 exported tag not found in this workspace will be skipped: '
+                  : `${tagResolution.skippedNames.length} exported tags not found in this workspace will be skipped: `}
+                <span className="font-mono text-[11px] font-medium">
+                  {tagResolution.skippedNames.join(', ')}
+                </span>
+                {tagResolution.matchedNames.length > 0 && (
+                  <>
+                    {' '}
+                    (
+                    {tagResolution.matchedNames.length === 1
+                      ? '1 tag matched: '
+                      : `${tagResolution.matchedNames.length} tags matched: `}
+                    <span className="font-mono text-[11px] font-medium">
+                      {tagResolution.matchedNames.join(', ')}
+                    </span>
+                    )
+                  </>
+                )}
+                .
+              </p>
+            </div>
+          )}
         </div>
       )}
     </ModalDialog>

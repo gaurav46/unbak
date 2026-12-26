@@ -3520,6 +3520,7 @@ export interface components {
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
+            schedules?: components["schemas"]["PipelineScheduleEntryInput"][] | null;
             /** Format: uuid */
             sink_id: string;
             tag_ids?: string[];
