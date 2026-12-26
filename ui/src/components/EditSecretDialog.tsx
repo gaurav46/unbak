@@ -1,5 +1,5 @@
 import { useRef, useState, type SubmitEvent } from 'react';
-import { Lock, X } from 'lucide-react';
+import { AlertTriangle, Info, Lock, X } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
 import { useUpdateKey } from '../api/hooks';
 import type { PqcEncryptedEnvelope, SecretRef, SecretUsageRef } from '../api/types';
@@ -89,7 +89,9 @@ function summarizeUsageImpact(usedBy: readonly SecretUsageRef[]): {
 }
 
 export interface EditSecretDialogProps {
+  open?: boolean;
   secret: SecretRef | null;
+  fallbackName?: string;
   onClose: () => void;
   onUpdated: (secret: SecretRef, valueUpdated: boolean) => void;
 }
@@ -101,7 +103,15 @@ export interface EditSecretDialogProps {
  * challenge and AAD `keys.update:<secret_id>:<purpose>:<challenge>`. The write-only password
  * input is cleared on submit and on close so plaintext never lingers in UI state.
  */
-export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialogProps) {
+export function EditSecretDialog({
+  open,
+  secret,
+  fallbackName,
+  onClose,
+  onUpdated,
+}: EditSecretDialogProps) {
+  const isOpen = open ?? secret !== null;
+  const isRemoved = isOpen && secret === null;
   const updateKey = useUpdateKey();
   const [name, setName] = useState('');
   const [secretValue, setSecretValue] = useState('');
@@ -125,14 +135,20 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
     reason?: string;
   }>({});
   const [serverError, setServerError] = useState<string | null>(null);
-  const [prevSecretKey, setPrevSecretKey] = useState<string | null>(null);
+  const [prevSessionId, setPrevSessionId] = useState<string | null>(null);
+  const [openedBaseline, setOpenedBaseline] = useState<{
+    id: string;
+    name: string;
+    version: number;
+  } | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
-  const secretKey = secret ? `${secret.id}:${secret.version}:${secret.name}` : null;
-  if (secretKey !== prevSecretKey) {
-    setPrevSecretKey(secretKey);
-    if (secret) {
+  const sessionId = isOpen && secret ? secret.id : null;
+  if (sessionId !== prevSessionId) {
+    setPrevSessionId(sessionId);
+    if (secret && isOpen) {
       setName(secret.name);
+      setOpenedBaseline({ id: secret.id, name: secret.name, version: secret.version });
       setSecretValue('');
       setConnectionCredential(createEmptyConnectionCredential('raw'));
       setSshCredential(createEmptySshCredential('ssh_key'));
@@ -141,6 +157,7 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       setFieldErrors({});
       setServerError(null);
     } else {
+      setOpenedBaseline(null);
       setSecretValue('');
       setConnectionCredential(createEmptyConnectionCredential('raw'));
       setSshCredential(createEmptySshCredential('ssh_key'));
@@ -150,6 +167,28 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       setServerError(null);
     }
   }
+
+  const versionChangedOnServer = Boolean(
+    secret &&
+    openedBaseline &&
+    openedBaseline.id === secret.id &&
+    secret.version !== openedBaseline.version,
+  );
+  const nameChangedOnServer = Boolean(
+    secret &&
+    openedBaseline &&
+    openedBaseline.id === secret.id &&
+    secret.name !== openedBaseline.name,
+  );
+  const serverChangedSummary =
+    secret && (versionChangedOnServer || nameChangedOnServer)
+      ? [
+          versionChangedOnServer ? `version is now v${secret.version}` : null,
+          nameChangedOnServer ? `name is now "${secret.name}"` : null,
+        ]
+          .filter(Boolean)
+          .join(' and ')
+      : null;
 
   const isSubmitting = updateKey.isPending || sealing;
   const isServerGenerated = secret ? SERVER_GENERATED_PURPOSES.has(secret.purpose) : false;
@@ -327,20 +366,25 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
 
   return (
     <ModalDialog
-      open={secret !== null}
+      open={isOpen}
       onClose={handleClose}
       labelledBy="edit-secret-dialog-title"
-      initialFocusRef={nameInputRef}
+      initialFocusRef={secret ? nameInputRef : undefined}
       preventClose={isSubmitting}
       header={
-        secret ? (
+        isOpen ? (
           <div className="flex items-start justify-between border-b border-slate-200 px-5 py-3.5">
             <div>
               <h3 id="edit-secret-dialog-title" className="text-sm font-semibold text-slate-900">
-                Edit Secret: <span className="font-mono">{secret.name}</span>
+                Edit Secret:{' '}
+                <span className="font-mono">
+                  {secret?.name ?? fallbackName ?? 'Removed secret'}
+                </span>
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
-                Current version v{secret.version} · Purpose: {secret.purpose}
+                {secret
+                  ? `Current version v${secret.version} · Purpose: ${secret.purpose}`
+                  : 'Secret no longer available'}
               </p>
             </div>
             <button
@@ -366,212 +410,248 @@ export function EditSecretDialog({ secret, onClose, onUpdated }: EditSecretDialo
       }
       bodyClassName="space-y-4 px-5 py-4"
       footer={
-        secret ? (
+        isOpen ? (
           <div className="flex justify-end gap-2 border-t border-slate-200 px-5 py-3.5">
             <OutlinedButton
               disabled={isSubmitting}
               onClick={handleClose}
               className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
             >
-              Cancel
+              {isRemoved ? 'Close' : 'Cancel'}
             </OutlinedButton>
             <ActionButton
-              type="submit"
+              type={secret ? 'submit' : 'button'}
               tone="primary"
+              disabled={isRemoved}
               pending={isSubmitting}
               pendingLabel={sealing ? 'Encrypting…' : 'Saving…'}
               className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
             >
-              {!isServerGenerated ? 'Save & Encrypt' : 'Save Changes'}
+              {secret && !isServerGenerated ? 'Save & Encrypt' : 'Save Changes'}
             </ActionButton>
           </div>
         ) : undefined
       }
     >
-      {secret && (
-        <>
-          <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed">
-            {usageSummary ? (
-              <>
-                {usageSummary.prefix}
-                <span className="font-medium text-slate-800">{usageSummary.names.join(', ')}</span>.
-                Saving a new credential updates dependent jobs without recreating connections.
-              </>
-            ) : (
-              'Not currently referenced by any connection or sink.'
-            )}
-          </div>
-
-          <FormField id="edit-secret-name" label="Secret Name" error={fieldErrors.name}>
-            {(controlProps) => (
-              <TextInput
-                ref={nameInputRef}
-                {...controlProps}
-                type="text"
-                required
-                value={name}
-                onChange={(e) => {
-                  setName(e.target.value);
-                  if (fieldErrors.name) {
-                    setFieldErrors((prev) => ({ ...prev, name: undefined }));
-                  }
-                  if (serverError) setServerError(null);
-                }}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-              />
-            )}
-          </FormField>
-
-          {isServerGenerated ? (
-            <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-              Key material for <span className="font-mono">{secret.purpose}</span> keys is generated
-              on the server and cannot be overwritten manually. You can update the logical name
-              here, or use <span className="font-semibold">Rotate</span> to re-wrap the DEK under a
-              target KEK.
+      {isRemoved ? (
+        <div
+          role="alert"
+          className="flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900"
+        >
+          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+          <div className="space-y-1">
+            <p className="font-semibold">This secret was removed</p>
+            <p>
+              <span className="font-mono">{fallbackName ?? 'This secret'}</span> is no longer
+              present on the server. Saving changes is disabled—close this dialog to return to the
+              keys list.
             </p>
-          ) : isConnectionCredential ? (
-            <ConnectionCredentialFields
-              idPrefix="edit-connection-credential"
-              variant="edit"
-              value={connectionCredential}
-              onChange={(next) => {
-                setConnectionCredential(next);
-                if (fieldErrors.secretValue || fieldErrors.connectionCredentialField) {
-                  setFieldErrors((prev) => ({
-                    ...prev,
-                    secretValue: undefined,
-                    connectionCredentialField: undefined,
-                  }));
-                }
-                if (serverError) setServerError(null);
-              }}
-              error={fieldErrors.secretValue}
-              errorField={fieldErrors.connectionCredentialField}
-              disabled={isSubmitting}
-            />
-          ) : isSshTunnelCredential ? (
-            <SshCredentialFields
-              idPrefix="edit-ssh-credential"
-              variant="edit"
-              value={sshCredential}
-              onChange={(next) => {
-                setSshCredential(next);
-                if (fieldErrors.secretValue) {
-                  setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
-                }
-                if (serverError) setServerError(null);
-              }}
-              error={fieldErrors.secretValue}
-              disabled={isSubmitting}
-            />
-          ) : isTlsClientCert ? (
-            <TlsClientCertFields
-              idPrefix="edit-tls-client-cert"
-              variant="edit"
-              value={tlsClientCert}
-              onChange={(next) => {
-                setTlsClientCert(next);
-                if (fieldErrors.tlsCert || fieldErrors.tlsKey) {
-                  setFieldErrors((prev) => ({
-                    ...prev,
-                    tlsCert: undefined,
-                    tlsKey: undefined,
-                  }));
-                }
-                if (serverError) setServerError(null);
-              }}
-              certificateError={fieldErrors.tlsCert}
-              privateKeyError={fieldErrors.tlsKey}
-              disabled={isSubmitting}
-            />
-          ) : (
-            <FormField
-              id="edit-secret-value"
-              label="New Secret Value (write-only)"
-              error={fieldErrors.secretValue}
-              hint={
-                <span className="flex items-start gap-1.5">
-                  <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
-                  <span>
-                    {isBackupCert
-                      ? 'Leave blank to keep the current certificate. Sealed in browser with ML-KEM-768 before upload with line breaks preserved.'
-                      : 'Sealed in browser with ML-KEM-768 before upload. Plaintext is never shown again.'}
-                  </span>
-                </span>
-              }
-            >
-              {(controlProps) =>
-                isBackupCert ? (
-                  <TextArea
-                    {...controlProps}
-                    rows={5}
-                    spellCheck={false}
-                    value={secretValue}
-                    onChange={(e) => {
-                      setSecretValue(e.target.value);
-                      if (fieldErrors.secretValue) {
-                        setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
-                      }
-                      if (serverError) setServerError(null);
-                    }}
-                    placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
-                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
-                  />
-                ) : (
-                  <TextInput
-                    {...controlProps}
-                    type="password"
-                    autoComplete="new-password"
-                    value={secretValue}
-                    onChange={(e) => {
-                      setSecretValue(e.target.value);
-                      if (fieldErrors.secretValue) {
-                        setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
-                      }
-                      if (serverError) setServerError(null);
-                    }}
-                    placeholder="Leave blank to keep current secret value"
-                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
-                  />
-                )
-              }
-            </FormField>
-          )}
+          </div>
+        </div>
+      ) : (
+        secret && (
+          <>
+            {serverChangedSummary && (
+              <div
+                role="status"
+                className="flex items-start gap-2.5 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900"
+              >
+                <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                <p>
+                  This secret was updated on the server while you were editing (
+                  {serverChangedSummary}). Your unsaved inputs have been preserved.
+                </p>
+              </div>
+            )}
 
-          <FormField
-            id="edit-secret-reason"
-            label="Update Reason (audited)"
-            error={fieldErrors.reason}
-          >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="text"
-                required
-                value={reason}
-                onChange={(e) => {
-                  setReason(e.target.value);
-                  if (fieldErrors.reason) {
-                    setFieldErrors((prev) => ({ ...prev, reason: undefined }));
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed">
+              {usageSummary ? (
+                <>
+                  {usageSummary.prefix}
+                  <span className="font-medium text-slate-800">
+                    {usageSummary.names.join(', ')}
+                  </span>
+                  . Saving a new credential updates dependent jobs without recreating connections.
+                </>
+              ) : (
+                'Not currently referenced by any connection or sink.'
+              )}
+            </div>
+
+            <FormField id="edit-secret-name" label="Secret Name" error={fieldErrors.name}>
+              {(controlProps) => (
+                <TextInput
+                  ref={nameInputRef}
+                  {...controlProps}
+                  type="text"
+                  required
+                  value={name}
+                  onChange={(e) => {
+                    setName(e.target.value);
+                    if (fieldErrors.name) {
+                      setFieldErrors((prev) => ({ ...prev, name: undefined }));
+                    }
+                    if (serverError) setServerError(null);
+                  }}
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                />
+              )}
+            </FormField>
+
+            {isServerGenerated ? (
+              <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                Key material for <span className="font-mono">{secret.purpose}</span> keys is
+                generated on the server and cannot be overwritten manually. You can update the
+                logical name here, or use <span className="font-semibold">Rotate</span> to re-wrap
+                the DEK under a target KEK.
+              </p>
+            ) : isConnectionCredential ? (
+              <ConnectionCredentialFields
+                idPrefix="edit-connection-credential"
+                variant="edit"
+                value={connectionCredential}
+                onChange={(next) => {
+                  setConnectionCredential(next);
+                  if (fieldErrors.secretValue || fieldErrors.connectionCredentialField) {
+                    setFieldErrors((prev) => ({
+                      ...prev,
+                      secretValue: undefined,
+                      connectionCredentialField: undefined,
+                    }));
                   }
                   if (serverError) setServerError(null);
                 }}
-                placeholder={
-                  isTlsClientCert
-                    ? 'e.g. Quarterly PostgreSQL mTLS client certificate rotation'
-                    : isBackupCert
-                      ? 'e.g. Annual TDE backup certificate rotation'
-                      : isSshTunnelCredential
-                        ? 'e.g. Quarterly bastion SSH key rotation'
-                        : 'e.g. Quarterly database password rotation'
-                }
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+                error={fieldErrors.secretValue}
+                errorField={fieldErrors.connectionCredentialField}
+                disabled={isSubmitting}
               />
+            ) : isSshTunnelCredential ? (
+              <SshCredentialFields
+                idPrefix="edit-ssh-credential"
+                variant="edit"
+                value={sshCredential}
+                onChange={(next) => {
+                  setSshCredential(next);
+                  if (fieldErrors.secretValue) {
+                    setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                  }
+                  if (serverError) setServerError(null);
+                }}
+                error={fieldErrors.secretValue}
+                disabled={isSubmitting}
+              />
+            ) : isTlsClientCert ? (
+              <TlsClientCertFields
+                idPrefix="edit-tls-client-cert"
+                variant="edit"
+                value={tlsClientCert}
+                onChange={(next) => {
+                  setTlsClientCert(next);
+                  if (fieldErrors.tlsCert || fieldErrors.tlsKey) {
+                    setFieldErrors((prev) => ({
+                      ...prev,
+                      tlsCert: undefined,
+                      tlsKey: undefined,
+                    }));
+                  }
+                  if (serverError) setServerError(null);
+                }}
+                certificateError={fieldErrors.tlsCert}
+                privateKeyError={fieldErrors.tlsKey}
+                disabled={isSubmitting}
+              />
+            ) : (
+              <FormField
+                id="edit-secret-value"
+                label="New Secret Value (write-only)"
+                error={fieldErrors.secretValue}
+                hint={
+                  <span className="flex items-start gap-1.5">
+                    <Lock
+                      className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      {isBackupCert
+                        ? 'Leave blank to keep the current certificate. Sealed in browser with ML-KEM-768 before upload with line breaks preserved.'
+                        : 'Sealed in browser with ML-KEM-768 before upload. Plaintext is never shown again.'}
+                    </span>
+                  </span>
+                }
+              >
+                {(controlProps) =>
+                  isBackupCert ? (
+                    <TextArea
+                      {...controlProps}
+                      rows={5}
+                      spellCheck={false}
+                      value={secretValue}
+                      onChange={(e) => {
+                        setSecretValue(e.target.value);
+                        if (fieldErrors.secretValue) {
+                          setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                        }
+                        if (serverError) setServerError(null);
+                      }}
+                      placeholder={'-----BEGIN CERTIFICATE-----\n...\n-----END CERTIFICATE-----'}
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
+                    />
+                  ) : (
+                    <TextInput
+                      {...controlProps}
+                      type="password"
+                      autoComplete="new-password"
+                      value={secretValue}
+                      onChange={(e) => {
+                        setSecretValue(e.target.value);
+                        if (fieldErrors.secretValue) {
+                          setFieldErrors((prev) => ({ ...prev, secretValue: undefined }));
+                        }
+                        if (serverError) setServerError(null);
+                      }}
+                      placeholder="Leave blank to keep current secret value"
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
+                    />
+                  )
+                }
+              </FormField>
             )}
-          </FormField>
 
-          <FormErrorSummary error={serverError} />
-        </>
+            <FormField
+              id="edit-secret-reason"
+              label="Update Reason (audited)"
+              error={fieldErrors.reason}
+            >
+              {(controlProps) => (
+                <TextInput
+                  {...controlProps}
+                  type="text"
+                  required
+                  value={reason}
+                  onChange={(e) => {
+                    setReason(e.target.value);
+                    if (fieldErrors.reason) {
+                      setFieldErrors((prev) => ({ ...prev, reason: undefined }));
+                    }
+                    if (serverError) setServerError(null);
+                  }}
+                  placeholder={
+                    isTlsClientCert
+                      ? 'e.g. Quarterly PostgreSQL mTLS client certificate rotation'
+                      : isBackupCert
+                        ? 'e.g. Annual TDE backup certificate rotation'
+                        : isSshTunnelCredential
+                          ? 'e.g. Quarterly bastion SSH key rotation'
+                          : 'e.g. Quarterly database password rotation'
+                  }
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+                />
+              )}
+            </FormField>
+
+            <FormErrorSummary error={serverError} />
+          </>
+        )
       )}
     </ModalDialog>
   );

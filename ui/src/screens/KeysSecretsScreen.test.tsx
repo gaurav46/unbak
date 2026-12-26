@@ -1,10 +1,16 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import type { SecretRef } from '../api/types';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
+import { SessionProvider } from '../context/SessionContext';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import { KeysSecretsScreen } from './KeysSecretsScreen';
 
 describe('KeysSecretsScreen', () => {
   it('shows restricted notice without calling /keys for users lacking keys:read', async () => {
@@ -1027,5 +1033,254 @@ describe('KeysSecretsScreen', () => {
     expect(badge.className).toContain('text-amber-800');
     expect(badge.className).toContain('border-amber-200');
     unmount();
+  });
+
+  describe('live modal resolution and KEK error recovery', () => {
+    function renderKeysScreenWithClient() {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      const session = issueMockSession('casey.admin');
+      const result = render(
+        <LiveAnnouncerProvider>
+          <QueryClientProvider client={queryClient}>
+            <SessionProvider initialSession={session}>
+              <KeysSecretsScreen />
+            </SessionProvider>
+          </QueryClientProvider>
+        </LiveAnnouncerProvider>,
+      );
+      return { ...result, queryClient };
+    }
+
+    const REFERENCED_SECRET: SecretRef = {
+      id: '00000000-0000-4000-8014-000000000701',
+      name: 'live-sync-token-key',
+      purpose: 'tokenization',
+      kek_id: 'kek-2025-q4',
+      algorithm: 'AES-256-GCM',
+      version: 3,
+      created_by: 'u-admin',
+      created_at: '2026-01-10T00:00:00Z',
+      rotated_at: null,
+      used_by: [
+        {
+          resource_kind: 'connection',
+          resource_id: 'conn-ehr-1',
+          resource_name: 'prod-ehr-postgres',
+        },
+      ],
+    };
+
+    it('unblocks an open Delete Secret modal immediately when keysQuery.data refreshes with empty used_by', async () => {
+      const user = userEvent.setup();
+      let currentSecrets: SecretRef[] = [REFERENCED_SECRET];
+      let deletedId: string | null = null;
+
+      server.use(
+        http.get(`${API_BASE}/keys`, () => HttpResponse.json(currentSecrets)),
+        http.delete(`${API_BASE}/keys/:id`, ({ params }) => {
+          deletedId = String(params.id);
+          currentSecrets = currentSecrets.filter((s) => s.id !== deletedId);
+          return HttpResponse.json({ deleted: true, id: deletedId });
+        }),
+      );
+
+      const { queryClient } = renderKeysScreenWithClient();
+      expect(await screen.findByText('live-sync-token-key')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /delete secret live-sync-token-key/i }));
+      const dialog = await screen.findByRole('dialog');
+      expect(
+        within(dialog).getByText(/cannot delete secret while referenced by active resources/i),
+      ).toBeInTheDocument();
+      expect(within(dialog).getByText(/conn: prod-ehr-postgres/i)).toBeInTheDocument();
+      expect(
+        within(dialog).queryByRole('button', { name: /^delete secret$/i }),
+      ).not.toBeInTheDocument();
+
+      // Background update detaches the last dependency without closing the modal.
+      currentSecrets = [{ ...REFERENCED_SECRET, used_by: [] }];
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['keys'] });
+      });
+
+      await waitFor(() => {
+        expect(within(dialog).getByText(/confirm permanent deletion/i)).toBeInTheDocument();
+      });
+      expect(
+        within(dialog).queryByText(/cannot delete secret while referenced/i),
+      ).not.toBeInTheDocument();
+
+      const deleteBtn = within(dialog).getByRole('button', { name: /^delete secret$/i });
+      expect(deleteBtn).toBeEnabled();
+      await user.click(deleteBtn);
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(deletedId).toBe(REFERENCED_SECRET.id);
+      expect(screen.getByTestId('keys-status-region')).toHaveTextContent(
+        /deleted "live-sync-token-key"/i,
+      );
+    });
+
+    it('updates Rotate Key metadata live on background refresh while preserving typed inputs', async () => {
+      const user = userEvent.setup();
+      let currentSecrets: SecretRef[] = [REFERENCED_SECRET];
+
+      server.use(
+        http.get(`${API_BASE}/keys`, () => HttpResponse.json(currentSecrets)),
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({ active_kek_id: 'kek-2026-q1' }),
+        ),
+      );
+
+      const { queryClient } = renderKeysScreenWithClient();
+      expect(await screen.findByText('live-sync-token-key')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /rotate key live-sync-token-key/i }));
+      const dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByText(/current version v3/i)).toBeInTheDocument();
+      expect(within(dialog).getByText(/dependent resources \(1\)/i)).toBeInTheDocument();
+
+      const kekInput = within(dialog).getByLabelText(/target kek id/i);
+      const reasonInput = within(dialog).getByLabelText(/rotation reason/i);
+      await user.clear(kekInput);
+      await user.type(kekInput, 'kek-custom-target');
+      await user.type(reasonInput, 'Scheduled quarterly rotation');
+
+      // Background update increments version and adds a second dependent resource.
+      currentSecrets = [
+        {
+          ...REFERENCED_SECRET,
+          version: 4,
+          used_by: [
+            ...(REFERENCED_SECRET.used_by ?? []),
+            {
+              resource_kind: 'policy',
+              resource_id: 'pol-hipaa-2',
+              resource_name: 'hipaa-masking-v2',
+            },
+          ],
+        },
+      ];
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['keys'] });
+      });
+
+      await waitFor(() => {
+        expect(within(dialog).getByText(/current version v4/i)).toBeInTheDocument();
+      });
+      expect(within(dialog).getByText(/dependent resources \(2\)/i)).toBeInTheDocument();
+      expect(within(dialog).getByText(/policy: hipaa-masking-v2/i)).toBeInTheDocument();
+      expect(kekInput).toHaveValue('kek-custom-target');
+      expect(reasonInput).toHaveValue('Scheduled quarterly rotation');
+    });
+
+    it('shows removed-secret notice and disables submit/delete controls when a secret disappears from keysQuery.data', async () => {
+      const user = userEvent.setup();
+      let currentSecrets: SecretRef[] = [REFERENCED_SECRET];
+
+      server.use(
+        http.get(`${API_BASE}/keys`, () => HttpResponse.json(currentSecrets)),
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({ active_kek_id: 'kek-2026-q1' }),
+        ),
+      );
+
+      const { queryClient } = renderKeysScreenWithClient();
+      expect(await screen.findByText('live-sync-token-key')).toBeInTheDocument();
+
+      // 1. Delete modal open when secret is removed.
+      await user.click(screen.getByRole('button', { name: /delete secret live-sync-token-key/i }));
+      const deleteDialog = await screen.findByRole('dialog');
+
+      currentSecrets = [];
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['keys'] });
+      });
+
+      await waitFor(() => {
+        expect(within(deleteDialog).getByRole('alert')).toHaveTextContent(
+          /this secret was removed/i,
+        );
+      });
+      expect(within(deleteDialog).getByRole('heading')).toHaveTextContent(/live-sync-token-key/i);
+      expect(within(deleteDialog).getByRole('button', { name: /^delete secret$/i })).toBeDisabled();
+      await user.click(within(deleteDialog).getByRole('button', { name: /^close$/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+
+      // 2. Restore secret, open Rotate modal, then remove secret.
+      currentSecrets = [REFERENCED_SECRET];
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['keys'] });
+      });
+      expect(await screen.findByText('live-sync-token-key')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /rotate key live-sync-token-key/i }));
+      const rotateDialog = await screen.findByRole('dialog');
+
+      currentSecrets = [];
+      await act(async () => {
+        await queryClient.invalidateQueries({ queryKey: ['keys'] });
+      });
+
+      await waitFor(() => {
+        expect(within(rotateDialog).getByRole('alert')).toHaveTextContent(
+          /this secret was removed/i,
+        );
+      });
+      expect(within(rotateDialog).getByRole('heading')).toHaveTextContent(/live-sync-token-key/i);
+      expect(
+        within(rotateDialog).getByRole('button', { name: /confirm rotation/i }),
+      ).toBeDisabled();
+    });
+
+    it('renders role="alert" with Retry when /keys/metadata fails in Rotate Key modal and recovers on Retry', async () => {
+      const user = userEvent.setup();
+      let metadataCalls = 0;
+
+      server.use(
+        http.get(`${API_BASE}/keys`, () => HttpResponse.json([REFERENCED_SECRET])),
+        http.get(`${API_BASE}/keys/metadata`, () => {
+          metadataCalls += 1;
+          if (metadataCalls === 1) {
+            return HttpResponse.json(
+              { error: { code: 'service_unavailable', message: 'KEK store timeout' } },
+              { status: 503 },
+            );
+          }
+          return HttpResponse.json({ active_kek_id: 'kek-2026-q2' });
+        }),
+      );
+
+      renderKeysScreenWithClient();
+      expect(await screen.findByText('live-sync-token-key')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /rotate key live-sync-token-key/i }));
+      const dialog = await screen.findByRole('dialog');
+
+      const alert = await within(dialog).findByRole('alert');
+      expect(alert).toHaveTextContent(/could not load server active kek metadata/i);
+      expect(alert).toHaveTextContent(/kek store timeout/i);
+      expect(within(dialog).getByText(/load failed/i)).toBeInTheDocument();
+
+      // Target KEK ID input remains editable for manual entry during failure.
+      const kekInput = within(dialog).getByLabelText(/target kek id/i);
+      expect(kekInput).toBeEnabled();
+      expect(kekInput).toHaveValue('kek-2025-q4');
+
+      // Clicking Retry re-fetches /keys/metadata and updates to the active KEK.
+      await user.click(within(alert).getByRole('button', { name: /retry/i }));
+      await waitFor(() => {
+        expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+      });
+      expect(metadataCalls).toBe(2);
+      expect(within(dialog).getByText(/active kek available/i)).toBeInTheDocument();
+      expect(kekInput).toHaveValue('kek-2026-q2');
+    });
   });
 });
