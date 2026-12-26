@@ -137,6 +137,111 @@ describe('FormControls', () => {
     expect(screen.getByRole('button', { name: 'Delete' })).toHaveClass('border', 'border-rose-600');
   });
 
+  it('keeps OutlinedButton focusable with aria-disabled="true" and aria-busy="true" by default while pending and supports preserveFocusWhenPending={false} opt-out', async () => {
+    const user = userEvent.setup();
+    const onClick = vi.fn();
+    const { rerender } = render(
+      <OutlinedButton onClick={onClick} className="rounded-full px-3 py-1.5 text-xs">
+        Server verify
+      </OutlinedButton>,
+    );
+
+    const btn = screen.getByRole('button', { name: 'Server verify' });
+    btn.focus();
+    expect(btn).toHaveFocus();
+    expect(btn).toBeEnabled();
+    expect(btn).not.toHaveAttribute('aria-disabled');
+    expect(btn).not.toHaveAttribute('aria-busy');
+
+    rerender(
+      <OutlinedButton
+        pending
+        disabledReason="Non-pending precondition."
+        onClick={onClick}
+        className="rounded-full px-3 py-1.5 text-xs"
+      >
+        Verifying…
+      </OutlinedButton>,
+    );
+
+    const pendingBtn = screen.getByRole('button', { name: 'Verifying…' });
+    expect(pendingBtn).toHaveFocus();
+    expect(pendingBtn).not.toBeDisabled();
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingBtn).not.toHaveAttribute('title');
+    expect(pendingBtn).not.toHaveAttribute('aria-describedby');
+
+    await user.click(pendingBtn);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onClick).not.toHaveBeenCalled();
+    expect(pendingBtn).toHaveFocus();
+
+    // Passing preserveFocusWhenPending={false} opts back into native disabled while pending.
+    rerender(
+      <OutlinedButton
+        pending
+        preserveFocusWhenPending={false}
+        onClick={onClick}
+        className="rounded-full px-3 py-1.5 text-xs"
+      >
+        Verifying…
+      </OutlinedButton>,
+    );
+
+    const nativeDisabledPendingBtn = screen.getByRole('button', { name: 'Verifying…' });
+    expect(nativeDisabledPendingBtn).toBeDisabled();
+    expect(nativeDisabledPendingBtn).not.toHaveAttribute('aria-disabled');
+    expect(nativeDisabledPendingBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Explicit disabled applies native disabled and preserves disabledReason even when pending.
+    rerender(
+      <OutlinedButton
+        disabled
+        pending
+        disabledReason="Requires valid date range."
+        onClick={onClick}
+        className="rounded-full px-3 py-1.5 text-xs"
+      >
+        Export CSV
+      </OutlinedButton>,
+    );
+
+    const disabledBtn = screen.getByRole('button', { name: 'Export CSV' });
+    expect(disabledBtn).toBeDisabled();
+    expect(disabledBtn).not.toHaveAttribute('aria-disabled');
+    expect(disabledBtn).toHaveAttribute('aria-busy', 'true');
+    expect(disabledBtn).toHaveAttribute('title', 'Requires valid date range.');
+    expect(disabledBtn).toHaveAccessibleDescription('Requires valid date range.');
+  });
+
+  it('blocks duplicate form submissions on pending type="submit" OutlinedButton while keeping focus', async () => {
+    const user = userEvent.setup();
+    const onSubmit = vi.fn((e: React.SubmitEvent<HTMLFormElement>) => e.preventDefault());
+
+    render(
+      <form onSubmit={onSubmit}>
+        <OutlinedButton type="submit" pending>
+          Submitting…
+        </OutlinedButton>
+      </form>,
+    );
+
+    const submitBtn = screen.getByRole('button', { name: 'Submitting…' });
+    submitBtn.focus();
+    expect(submitBtn).toHaveFocus();
+    expect(submitBtn).not.toBeDisabled();
+    expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(submitBtn).toHaveAttribute('aria-busy', 'true');
+
+    await user.click(submitBtn);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(submitBtn).toHaveFocus();
+  });
+
   it('forwards refs directly to native elements in React 19', () => {
     const inputRef = createRef<HTMLInputElement>();
     const selectRef = createRef<HTMLSelectElement>();

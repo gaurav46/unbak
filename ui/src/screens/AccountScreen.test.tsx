@@ -1846,7 +1846,7 @@ describe('AccountScreen', () => {
     });
   });
 
-  it('restores focus to the Active Sessions heading when revoking a session fails and focus drops to document.body', async () => {
+  it('keeps keyboard focus on the Revoke button while pending and on error, and blocks duplicate revoke requests', async () => {
     const user = userEvent.setup();
     const mockSessions = [
       {
@@ -1869,23 +1869,23 @@ describe('AccountScreen', () => {
       },
     ];
 
+    let deleteCalls = 0;
     const deleteGate: { finish: (() => void) | null } = { finish: null };
     server.use(
       http.get(`${API_BASE}/auth/sessions`, () => HttpResponse.json(mockSessions)),
-      http.delete(
-        `${API_BASE}/auth/sessions/:id`,
-        () =>
-          new Promise<Response>((resolve) => {
-            deleteGate.finish = () => {
-              resolve(
-                HttpResponse.json(
-                  { error: { code: 'internal', message: 'session store temporarily unavailable' } },
-                  { status: 500 },
-                ),
-              );
-            };
-          }),
-      ),
+      http.delete(`${API_BASE}/auth/sessions/:id`, () => {
+        deleteCalls += 1;
+        return new Promise<Response>((resolve) => {
+          deleteGate.finish = () => {
+            resolve(
+              HttpResponse.json(
+                { error: { code: 'internal', message: 'session store temporarily unavailable' } },
+                { status: 500 },
+              ),
+            );
+          };
+        });
+      }),
     );
 
     renderAppAs('riley.operator', 'account');
@@ -1898,11 +1898,18 @@ describe('AccountScreen', () => {
     await user.keyboard('{Enter}');
 
     await waitFor(() => {
-      expect(safariBtn).toBeDisabled();
+      expect(safariBtn).toHaveAttribute('aria-busy', 'true');
     });
-    // Mirror real browser behavior where disabling a focused button blurs focus to document.body.
-    safariBtn.blur();
-    expect(document.activeElement).toBe(document.body);
+    expect(safariBtn).toHaveTextContent('Revoking…');
+    expect(safariBtn).not.toBeDisabled();
+    expect(safariBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(safariBtn).toHaveFocus();
+
+    // Duplicate activations while pending must be suppressed without losing focus.
+    await user.click(safariBtn);
+    await user.keyboard('{Enter}');
+    expect(deleteCalls).toBe(1);
+    expect(safariBtn).toHaveFocus();
 
     expect(deleteGate.finish).not.toBeNull();
     deleteGate.finish?.();
@@ -1912,7 +1919,10 @@ describe('AccountScreen', () => {
     );
     expect(within(sessionsTable).getByText('Safari on iOS')).toBeInTheDocument();
     await waitFor(() => {
-      expect(screen.getByRole('heading', { name: /active sessions/i, level: 2 })).toHaveFocus();
+      expect(safariBtn).toHaveTextContent('Revoke');
     });
+    expect(safariBtn).not.toHaveAttribute('aria-disabled');
+    expect(safariBtn).not.toHaveAttribute('aria-busy');
+    expect(safariBtn).toHaveFocus();
   });
 });

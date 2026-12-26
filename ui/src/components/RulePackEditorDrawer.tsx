@@ -292,18 +292,24 @@ function RulePackEditorDrawerWithPresets(props: Omit<RulePackEditorDrawerProps, 
     [keysQuery.data],
   );
 
+  const [retryingPresetsError, setRetryingPresetsError] = useState<string | null>(null);
+  const currentPresetsError = presetsQuery.isError
+    ? errorMessage(presetsQuery.error, 'Could not load transform presets.')
+    : null;
+  const presetsError =
+    currentPresetsError ?? (presetsQuery.isFetching ? retryingPresetsError : null);
+
   return (
     <RulePackEditorDrawerContent
       {...props}
       presets={presetsQuery.data ?? []}
       presetsLoaded={presetsQuery.isSuccess}
-      presetsError={
-        presetsQuery.isError
-          ? errorMessage(presetsQuery.error, 'Could not load transform presets.')
-          : null
-      }
+      presetsError={presetsError}
       presetsFetching={presetsQuery.isFetching}
       onRetryPresets={() => {
+        if (currentPresetsError) {
+          setRetryingPresetsError(currentPresetsError);
+        }
         void presetsQuery.refetch();
       }}
       creatingPreset={createPresetMutation.isPending}
@@ -363,6 +369,7 @@ function RulePackEditorDrawerContent({
   const shouldRestoreCancelFocusRef = useRef(false);
   const quickCreateToggleRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const presetSelectRefs = useRef<Map<string, HTMLSelectElement>>(new Map());
+  const pendingPresetsRetryRuleKeyRef = useRef<string | null>(null);
   const quickCreateFlushParamsRef = useRef<(() => TransformParams | null) | null>(null);
   const pendingQuickCreateFocusRef = useRef<{
     ruleKey: string;
@@ -459,6 +466,23 @@ function RulePackEditorDrawerContent({
       if (document.activeElement === element) return;
     }
   }, [quickCreateRuleKey, creatingPreset]);
+
+  useEffect(() => {
+    if (presetsError !== null) return;
+    const ruleKey = pendingPresetsRetryRuleKeyRef.current;
+    if (!ruleKey) return;
+    pendingPresetsRetryRuleKeyRef.current = null;
+
+    const active = document.activeElement;
+    if (active !== null && active !== document.body) return;
+
+    const targetElement = presetSelectRefs.current.get(ruleKey);
+    for (const element of [targetElement, closeButtonRef.current]) {
+      if (!element || !element.isConnected || element.disabled) continue;
+      element.focus();
+      if (document.activeElement === element) return;
+    }
+  }, [presetsError]);
 
   useEffect(() => {
     if (effectiveConfirmingDiscard) {
@@ -1309,8 +1333,12 @@ function RulePackEditorDrawerContent({
                           {onRetryPresets && (
                             <OutlinedButton
                               type="button"
-                              onClick={onRetryPresets}
-                              disabled={saving || presetsFetching}
+                              onClick={() => {
+                                pendingPresetsRetryRuleKeyRef.current = rule.key;
+                                onRetryPresets();
+                              }}
+                              pending={presetsFetching}
+                              disabled={saving}
                               className="inline-flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold"
                             >
                               <RefreshCw

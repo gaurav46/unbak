@@ -762,14 +762,15 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
                 Verify ML-DSA-65 Signatures (Client-Side)
               </ActionButton>
               <OutlinedButton
-                disabled={serverVerify.isPending}
+                pending={serverVerify.isPending}
                 onClick={() => serverVerify.mutate()}
                 className="min-h-10 rounded-full px-3.5 py-2 text-xs font-semibold"
               >
                 {serverVerify.isPending ? 'Verifying…' : 'Server verify'}
               </OutlinedButton>
               <OutlinedButton
-                disabled={exportingFormat !== null || dateRangeInvalid || actorIdInvalid}
+                pending={exportingFormat === 'csv'}
+                disabled={exportingFormat === 'json' || dateRangeInvalid || actorIdInvalid}
                 onClick={() => void handleExportAudit('csv')}
                 className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
               >
@@ -777,7 +778,8 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
                 {exportingFormat === 'csv' ? 'Exporting…' : 'Export CSV'}
               </OutlinedButton>
               <OutlinedButton
-                disabled={exportingFormat !== null || dateRangeInvalid || actorIdInvalid}
+                pending={exportingFormat === 'json'}
+                disabled={exportingFormat === 'csv' || dateRangeInvalid || actorIdInvalid}
                 onClick={() => void handleExportAudit('json')}
                 className="inline-flex min-h-10 items-center gap-1.5 rounded-full px-3.5 py-2 text-xs font-semibold"
               >

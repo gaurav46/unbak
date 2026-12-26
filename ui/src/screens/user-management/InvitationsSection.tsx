@@ -455,7 +455,8 @@ export function PendingInvitationsCard({
                   {!isConfirmingRevoke && (
                     <OutlinedButton
                       type="button"
-                      disabled={isBusy}
+                      pending={isResending}
+                      disabled={isRevoking}
                       onClick={() => void onResend(inv)}
                       className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
                     >

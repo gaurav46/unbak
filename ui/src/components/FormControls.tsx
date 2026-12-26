@@ -484,6 +484,14 @@ type OutlinedButtonTone = 'neutral' | 'primary' | 'warning' | 'danger';
 
 export interface OutlinedButtonProps extends ComponentPropsWithRef<'button'> {
   tone?: OutlinedButtonTone;
+  /** True while the mutation or async action triggered by this button is in flight. */
+  pending?: boolean;
+  /**
+   * When `true` (default), keeps the button focusable while `pending` (using `aria-disabled="true"`
+   * instead of native `disabled`) so activating the button does not drop keyboard focus.
+   * Pass `false` to opt into native `disabled` while pending.
+   */
+  preserveFocusWhenPending?: boolean;
   /** Plain-language explanation surfaced via `title` and `aria-describedby` when disabled. */
   disabledReason?: string;
 }
@@ -497,30 +505,50 @@ const OUTLINED_BUTTON_TONES: Record<OutlinedButtonTone, string> = {
 
 /**
  * Shared outlined `<button>` with a >= 3:1 contrast border in light and dark themes.
- * Defaults to `type="button"` and preserves the global 2px `--md-primary` `:focus-visible` ring.
+ * Defaults to `type="button"`, preserves keyboard focus while `pending` by default
+ * (`aria-disabled="true"` + `aria-busy="true"`), and preserves the global 2px `--md-primary`
+ * `:focus-visible` ring.
  */
 export function OutlinedButton({
   tone = 'neutral',
   type = 'button',
+  pending = false,
+  preserveFocusWhenPending = true,
   disabled,
   disabledReason,
   title,
   'aria-describedby': ariaDescribedBy,
+  'aria-disabled': ariaDisabledProp,
+  'aria-busy': ariaBusyProp,
+  onClick,
   className,
   ...props
 }: OutlinedButtonProps) {
   const reasonId = useId();
+  const isSoftDisabled = Boolean(preserveFocusWhenPending && pending && !disabled);
+  const isNativeDisabled = Boolean(disabled || (pending && !preserveFocusWhenPending));
   const showReason = Boolean(disabled && disabledReason);
   const describedBy = showReason
     ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
     : ariaDescribedBy;
+
+  const handleClick: ComponentPropsWithRef<'button'>['onClick'] = (event) => {
+    if (isSoftDisabled) {
+      event.preventDefault();
+      return;
+    }
+    onClick?.(event);
+  };
 
   return (
     <>
       <button
         {...props}
         type={type}
-        disabled={disabled}
+        disabled={isNativeDisabled}
+        aria-disabled={isSoftDisabled ? true : ariaDisabledProp}
+        aria-busy={pending ? true : ariaBusyProp}
+        onClick={onClick || isSoftDisabled ? handleClick : undefined}
         title={showReason ? (title ?? disabledReason) : title}
         aria-describedby={describedBy}
         className={cx(
