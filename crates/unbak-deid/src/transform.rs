@@ -24,7 +24,7 @@ use crate::categorical::{
     CategoricalProfile, CategoricalProfiler, WeightedCategoryTable, categorical_array_with_profile,
     custom_categorical_array_with_table,
 };
-use crate::character_scramble::character_scramble_array;
+use crate::character_scramble::character_scramble_array_with_ref;
 use crate::composite_string::CompositeStringExecCtx;
 use crate::constant::constant_array;
 #[cfg(test)]
@@ -37,7 +37,7 @@ use crate::error::{DeidError, Result};
 #[cfg(test)]
 use crate::fake::FakeSeedLookupStats;
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, fake_array_with_cache};
-use crate::noise::noise_array;
+use crate::noise::noise_array_with_ref;
 use crate::redact::{cast_array, generalize_array, null_array, redact_array};
 use crate::regex_mask::{CompiledRegexMaskPlan, regex_mask_array_compiled};
 use crate::semi_structured::{
@@ -532,6 +532,7 @@ impl DeidTransform {
                 cond.entity_key_column
                     .as_deref()
                     .or(col_plan.entity_key_column.as_deref()),
+                cond.consistency_key_column.as_deref(),
                 row_indices,
                 ctx,
             )
@@ -546,6 +547,7 @@ impl DeidTransform {
                 self.base_regex_mask.get(col_idx).and_then(Option::as_ref),
                 col_plan.entity_type.as_ref(),
                 col_plan.entity_key_column.as_deref(),
+                col_plan.consistency_key_column.as_deref(),
                 row_indices,
                 ctx,
             )
@@ -927,6 +929,7 @@ impl DeidTransform {
         compiled_regex: Option<&'a CompiledRegexMaskPlan>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
+        consistency_key_column: Option<&'a str>,
         row_indices: Option<&[usize]>,
         ctx: &mut BatchDeidContext<'a>,
     ) -> Result<ArrayRef> {
@@ -941,6 +944,7 @@ impl DeidTransform {
                 preserve_case,
                 consistent,
                 key_ref,
+                ..
             } => {
                 let key = if *consistent {
                     let kr = key_ref.as_deref().unwrap_or("");
@@ -949,7 +953,26 @@ impl DeidTransform {
                     None
                 };
                 let ent = entity_type.unwrap_or(&EntityType::Patient);
-                character_scramble_array(&col_plan.name, src_arr.as_ref(), *preserve_case, ent, key)
+                let ref_keys = if *consistent && let Some(key_col) = consistency_key_column {
+                    let ek = match ctx.entity_keys.entry(key_col) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?)
+                        }
+                    };
+                    Some(&*ek)
+                } else {
+                    None
+                };
+                character_scramble_array_with_ref(
+                    &col_plan.name,
+                    src_arr.as_ref(),
+                    *preserve_case,
+                    ent,
+                    key,
+                    ref_keys,
+                    row_indices,
+                )
             }
             ColumnRule::Tokenize {
                 key_ref,
@@ -970,12 +993,14 @@ impl DeidTransform {
                 key_ref,
                 kind,
                 link_group,
+                ..
             } => {
+                let effective_key_col = consistency_key_column.or(entity_key_column);
                 let (key, ent, key_col, keys) = self.resolve_entity_key_context(
                     &col_plan.name,
                     key_ref,
                     entity_type,
-                    entity_key_column,
+                    effective_key_col,
                     ctx.batch,
                     &mut ctx.entity_keys,
                 )?;
@@ -1012,11 +1037,12 @@ impl DeidTransform {
                 generalize_over_89,
                 ..
             } => {
+                let effective_key_col = consistency_key_column.or(entity_key_column);
                 let (key, ent, key_col, keys) = self.resolve_entity_key_context(
                     &col_plan.name,
                     key_ref,
                     entity_type,
-                    entity_key_column,
+                    effective_key_col,
                     ctx.batch,
                     &mut ctx.entity_keys,
                 )?;
@@ -1122,6 +1148,7 @@ impl DeidTransform {
                 consistent,
                 key_ref,
                 preserve_nulls,
+                ..
             } => {
                 let key = if *consistent {
                     let kr = key_ref.as_deref().unwrap_or("");
@@ -1130,7 +1157,18 @@ impl DeidTransform {
                     None
                 };
                 let ent = entity_type.unwrap_or(&EntityType::Patient);
-                noise_array(
+                let ref_keys = if *consistent && let Some(key_col) = consistency_key_column {
+                    let ek = match ctx.entity_keys.entry(key_col) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            entry.insert(EntityKeyColumn::extract(ctx.batch, key_col)?)
+                        }
+                    };
+                    Some(&*ek)
+                } else {
+                    None
+                };
+                noise_array_with_ref(
                     &col_plan.name,
                     src_arr.as_ref(),
                     *mode,
@@ -1140,6 +1178,8 @@ impl DeidTransform {
                     *preserve_nulls,
                     ent,
                     key,
+                    ref_keys,
+                    row_indices,
                 )
             }
             ColumnRule::Constant {
@@ -1156,6 +1196,7 @@ impl DeidTransform {
                 consistent,
                 key_ref,
                 max_categories,
+                ..
             } => {
                 let key = if *consistent {
                     let kr = key_ref.as_deref().unwrap_or("");
@@ -1164,7 +1205,9 @@ impl DeidTransform {
                     None
                 };
                 let ent = entity_type.unwrap_or(&EntityType::Patient);
-                let entity_keys = if *consistent && let Some(key_col) = entity_key_column {
+                let use_ref_domain = consistency_key_column.is_some();
+                let effective_key_col = consistency_key_column.or(entity_key_column);
+                let entity_keys = if *consistent && let Some(key_col) = effective_key_col {
                     let ek = match ctx.entity_keys.entry(key_col) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
@@ -1184,6 +1227,7 @@ impl DeidTransform {
                         entity_keys,
                         row_indices,
                         key,
+                        use_ref_domain,
                     )
                 } else {
                     let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
@@ -1198,6 +1242,7 @@ impl DeidTransform {
                         entity_keys,
                         row_indices,
                         key,
+                        use_ref_domain,
                     )
                 }
             }
@@ -1205,6 +1250,7 @@ impl DeidTransform {
                 values,
                 consistent,
                 key_ref,
+                ..
             } => {
                 let table = WeightedCategoryTable::from_entries(
                     &self.plan.table.to_string(),
@@ -1218,7 +1264,9 @@ impl DeidTransform {
                     None
                 };
                 let ent = entity_type.unwrap_or(&EntityType::Patient);
-                let entity_keys = if *consistent && let Some(key_col) = entity_key_column {
+                let use_ref_domain = consistency_key_column.is_some();
+                let effective_key_col = consistency_key_column.or(entity_key_column);
+                let entity_keys = if *consistent && let Some(key_col) = effective_key_col {
                     let ek = match ctx.entity_keys.entry(key_col) {
                         Entry::Occupied(entry) => entry.into_mut(),
                         Entry::Vacant(entry) => {
@@ -1237,6 +1285,7 @@ impl DeidTransform {
                     entity_keys,
                     row_indices,
                     key,
+                    use_ref_domain,
                 )
             }
         }
@@ -1486,6 +1535,7 @@ mod tests {
                             max_days: 180,
                             entity_type: None,
                             generalize_over_89: true,
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -1495,6 +1545,7 @@ mod tests {
                             max_days: 180,
                             entity_type: None,
                             generalize_over_89: false,
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -1504,6 +1555,7 @@ mod tests {
                             max_days: 180,
                             entity_type: None,
                             generalize_over_89: false,
+                            consistent_with: None,
                         },
                     ),
                 ],
@@ -1634,6 +1686,7 @@ mod tests {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::FirstName,
                             link_group: None,
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -1650,6 +1703,7 @@ mod tests {
                             max_days: 90,
                             entity_type: None,
                             generalize_over_89: false,
+                            consistent_with: None,
                         },
                     ),
                 ],
@@ -1662,6 +1716,7 @@ mod tests {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::FullName,
                             link_group: None,
+                            consistent_with: None,
                         },
                     },
                     // Sparse override (3/30 rows, with NULLs in `tag`) on `name` using Fake.
@@ -1672,6 +1727,7 @@ mod tests {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::LastName,
                             link_group: None,
+                            consistent_with: None,
                         },
                     },
                     // Full-match single override on `ssn` (matches all 30 rows via != 'NOPE' on non-null col?
@@ -1693,6 +1749,7 @@ mod tests {
                             max_days: 30,
                             entity_type: None,
                             generalize_over_89: false,
+                            consistent_with: None,
                         },
                     },
                 ],
@@ -1867,6 +1924,7 @@ mod tests {
                             max_days: 180,
                             entity_type: None,
                             generalize_over_89: false,
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -1880,6 +1938,7 @@ mod tests {
                                         max_days: 180,
                                         entity_type: None,
                                         generalize_over_89: false,
+                                        consistent_with: None,
                                     }),
                                 },
                                 PathMaskRule {
@@ -1889,6 +1948,7 @@ mod tests {
                                         max_days: 180,
                                         entity_type: None,
                                         generalize_over_89: false,
+                                        consistent_with: None,
                                     }),
                                 },
                             ],
@@ -1906,6 +1966,7 @@ mod tests {
                                         max_days: 180,
                                         entity_type: None,
                                         generalize_over_89: false,
+                                        consistent_with: None,
                                     }),
                                 },
                                 PathMaskRule {
@@ -1915,6 +1976,7 @@ mod tests {
                                         max_days: 180,
                                         entity_type: None,
                                         generalize_over_89: false,
+                                        consistent_with: None,
                                     }),
                                 },
                             ],
@@ -1934,6 +1996,7 @@ mod tests {
                                     max_days: 180,
                                     entity_type: None,
                                     generalize_over_89: false,
+                                    consistent_with: None,
                                 }),
                             },
                             PathMaskRule {
@@ -2069,6 +2132,7 @@ mod tests {
                                     max_days: 180,
                                     entity_type: None,
                                     generalize_over_89: false,
+                                    consistent_with: None,
                                 }),
                             }],
                             on_parse_error: ParseErrorFallback::FailRun,
@@ -2084,6 +2148,7 @@ mod tests {
                                     max_days: 180,
                                     entity_type: None,
                                     generalize_over_89: false,
+                                    consistent_with: None,
                                 }),
                             }],
                             on_parse_error: ParseErrorFallback::FailRun,
@@ -2232,6 +2297,7 @@ mod tests {
                     rule: base_rule,
                     entity_type: Some(EntityType::Patient),
                     entity_key_column: None,
+                    consistency_key_column: None,
                     link_group: None,
                 }],
                 hidden_columns: vec![],
@@ -2291,6 +2357,7 @@ mod tests {
                 },
                 entity_type: None,
                 entity_key_column: None,
+                consistency_key_column: None,
             }],
         );
         assert!(matches!(
@@ -2359,6 +2426,7 @@ mod tests {
                             kind: FakeKind::FirstName,
                             // Intentional surrounding spaces to verify trimmed cache-key matching.
                             link_group: Some(" person_group ".to_owned()),
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -2367,6 +2435,7 @@ mod tests {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::LastName,
                             link_group: Some("person_group".to_owned()),
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -2375,6 +2444,7 @@ mod tests {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::Email,
                             link_group: Some("person_group".to_owned()),
+                            consistent_with: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -2387,6 +2457,7 @@ mod tests {
                                         key_ref: "k-fake".to_owned(),
                                         kind: FakeKind::FirstName,
                                         link_group: Some("person_group".to_owned()),
+                                        consistent_with: None,
                                     }),
                                 },
                                 PathMaskRule {
@@ -2395,6 +2466,7 @@ mod tests {
                                         key_ref: "k-fake".to_owned(),
                                         kind: FakeKind::LastName,
                                         link_group: Some(" person_group ".to_owned()),
+                                        consistent_with: None,
                                     }),
                                 },
                                 PathMaskRule {
@@ -2403,6 +2475,7 @@ mod tests {
                                         key_ref: "k-fake".to_owned(),
                                         kind: FakeKind::Email,
                                         link_group: Some("person_group".to_owned()),
+                                        consistent_with: None,
                                     }),
                                 },
                             ],
@@ -2418,6 +2491,7 @@ mod tests {
                                     key_ref: "k-fake".to_owned(),
                                     kind: FakeKind::FullName,
                                     link_group: Some("person_group".to_owned()),
+                                    consistent_with: None,
                                 }),
                             }],
                             on_parse_error: ParseErrorFallback::FailRun,
@@ -2432,6 +2506,7 @@ mod tests {
                             key_ref: "k-fake".to_owned(),
                             kind: FakeKind::FullName,
                             link_group: Some("person_group".to_owned()),
+                            consistent_with: None,
                         },
                     },
                     RowRule::ConditionalColumn {
@@ -2445,6 +2520,7 @@ mod tests {
                                         key_ref: "k-fake".to_owned(),
                                         kind: FakeKind::FullName,
                                         link_group: Some("person_group".to_owned()),
+                                        consistent_with: None,
                                     }),
                                 },
                                 PathMaskRule {
@@ -2714,6 +2790,7 @@ mod tests {
             rule,
             entity_type: Some(entity_type),
             entity_key_column: Some(entity_key_column.to_owned()),
+            consistency_key_column: None,
             link_group: link_group.map(str::to_owned),
         };
 
@@ -2746,6 +2823,7 @@ mod tests {
                         key_ref: "k-fake".to_owned(),
                         kind: FakeKind::FirstName,
                         link_group: Some("group_a".to_owned()),
+                        consistent_with: None,
                     },
                     EntityType::Patient,
                     "patient_id",
@@ -2757,6 +2835,7 @@ mod tests {
                         key_ref: "k-fake".to_owned(),
                         kind: FakeKind::LastName,
                         link_group: Some("group_a".to_owned()),
+                        consistent_with: None,
                     },
                     EntityType::Patient,
                     "patient_id",
@@ -2768,6 +2847,7 @@ mod tests {
                         key_ref: "k-fake".to_owned(),
                         kind: FakeKind::FirstName,
                         link_group: Some("group_b".to_owned()),
+                        consistent_with: None,
                     },
                     EntityType::Patient,
                     "patient_id",
@@ -2779,6 +2859,7 @@ mod tests {
                         key_ref: "k-shift".to_owned(),
                         kind: FakeKind::FirstName,
                         link_group: Some("group_a".to_owned()),
+                        consistent_with: None,
                     },
                     EntityType::Patient,
                     "patient_id",
@@ -2790,6 +2871,7 @@ mod tests {
                         key_ref: "k-fake".to_owned(),
                         kind: FakeKind::FirstName,
                         link_group: Some("group_a".to_owned()),
+                        consistent_with: None,
                     },
                     EntityType::Member,
                     "patient_id",
@@ -2801,6 +2883,7 @@ mod tests {
                         key_ref: "k-fake".to_owned(),
                         kind: FakeKind::FirstName,
                         link_group: Some("group_a".to_owned()),
+                        consistent_with: None,
                     },
                     EntityType::Patient,
                     "member_id",
@@ -2812,6 +2895,7 @@ mod tests {
                         key_ref: "k-fake".to_owned(),
                         kind: FakeKind::FirstName,
                         link_group: None,
+                        consistent_with: None,
                     },
                     EntityType::Patient,
                     "patient_id",
@@ -3403,6 +3487,7 @@ mod tests {
                 rule: ColumnRule::Keep,
                 entity_type: None,
                 entity_key_column: None,
+                consistency_key_column: None,
                 link_group: None,
             }],
             hidden_columns: vec![],
@@ -4022,6 +4107,7 @@ mod tests {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::LastName,
                     link_group: Some("grp".to_owned()),
+                    consistent_with: None,
                 },
             },
             RowRule::ConditionalColumn {
@@ -4031,6 +4117,7 @@ mod tests {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::FullName,
                     link_group: Some("grp".to_owned()),
+                    consistent_with: None,
                 },
             },
             RowRule::ConditionalColumn {
@@ -4041,6 +4128,7 @@ mod tests {
                     max_days: 60,
                     entity_type: None,
                     generalize_over_89: false,
+                    consistent_with: None,
                 },
             },
             RowRule::ConditionalColumn {
@@ -4051,6 +4139,7 @@ mod tests {
                     max_days: 15,
                     entity_type: None,
                     generalize_over_89: true,
+                    consistent_with: None,
                 },
             },
         ];
@@ -4063,6 +4152,7 @@ mod tests {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::FirstName,
                     link_group: Some("grp".to_owned()),
+                    consistent_with: None,
                 },
             ),
             ColumnPolicy::new(
@@ -4072,6 +4162,7 @@ mod tests {
                     max_days: 120,
                     entity_type: None,
                     generalize_over_89: false,
+                    consistent_with: None,
                 },
             ),
         ];
@@ -4170,5 +4261,393 @@ mod tests {
             xform.apply_inner(&unshadowed_batch),
             Err(DeidError::ParseError { ref column, .. }) if column == "val"
         ));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn consistent_with_is_deterministic_across_batches_domain_separated_and_hides_ref_col() {
+        use arrow_array::Float64Array;
+        use unbak_policy::{CustomCategoryValue, FiniteF64, NoiseMode};
+
+        let keys = test_keys().await;
+        keys.wrap_and_store("k-tok", "tokenize", &[0x33_u8; 32])
+            .await
+            .expect("tok key");
+        let table = TableId::new("dbo", "invoices");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "account_id", LogicalType::Utf8, true),
+                col_meta(1, "billing_amount", LogicalType::Float64, true),
+                col_meta(2, "claim_code", LogicalType::Utf8, true),
+                col_meta(3, "plan_tier", LogicalType::Utf8, true),
+                col_meta(4, "region", LogicalType::Utf8, true),
+                col_meta(5, "service_date", LogicalType::Date32, true),
+                col_meta(6, "contact_name", LogicalType::Utf8, true),
+            ],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            estimated_rows: Some(10),
+            estimated_bytes: None,
+        };
+
+        let spec = PolicySpec {
+            id: "pol-cw-e2e".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table: table.clone(),
+                mode: TableMode::DeIdentify,
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                columns: vec![
+                    ColumnPolicy::new(
+                        "billing_amount",
+                        ColumnRule::Noise {
+                            mode: NoiseMode::Multiplicative,
+                            scale: FiniteF64::new(0.05).unwrap(),
+                            min: Some(FiniteF64::new(0.0).unwrap()),
+                            max: Some(FiniteF64::new(50_000.0).unwrap()),
+                            consistent: true,
+                            key_ref: Some("k-tok".to_owned()),
+                            consistent_with: Some("account_id".to_owned()),
+                            preserve_nulls: true,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "claim_code",
+                        ColumnRule::CharacterScramble {
+                            preserve_case: true,
+                            consistent: true,
+                            key_ref: Some("k-tok".to_owned()),
+                            consistent_with: Some("account_id".to_owned()),
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "plan_tier",
+                        ColumnRule::CustomCategorical {
+                            values: vec![
+                                CustomCategoryValue {
+                                    value: "Gold".to_owned(),
+                                    weight: Some(50),
+                                },
+                                CustomCategoryValue {
+                                    value: "Silver".to_owned(),
+                                    weight: Some(30),
+                                },
+                                CustomCategoryValue {
+                                    value: "Bronze".to_owned(),
+                                    weight: Some(20),
+                                },
+                            ],
+                            consistent: true,
+                            key_ref: Some("k-tok".to_owned()),
+                            consistent_with: Some("account_id".to_owned()),
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "region",
+                        ColumnRule::Categorical {
+                            consistent: true,
+                            key_ref: Some("k-tok".to_owned()),
+                            consistent_with: Some("account_id".to_owned()),
+                            max_categories: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "service_date",
+                        ColumnRule::DateShift {
+                            key_ref: "k-shift".to_owned(),
+                            max_days: 90,
+                            entity_type: None,
+                            generalize_over_89: false,
+                            consistent_with: Some("account_id".to_owned()),
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "contact_name",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::FullName,
+                            link_group: None,
+                            consistent_with: Some("account_id".to_owned()),
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+            }],
+            subsetting: None,
+        };
+
+        let classifications = BTreeMap::from([
+            ("billing_amount".to_owned(), ClassificationLabel::PhiQuasi),
+            ("claim_code".to_owned(), ClassificationLabel::PhiDirect),
+            ("plan_tier".to_owned(), ClassificationLabel::PhiQuasi),
+            ("region".to_owned(), ClassificationLabel::PhiQuasi),
+            ("service_date".to_owned(), ClassificationLabel::PhiQuasi),
+            ("contact_name".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+
+        let compiled = PolicyCompiler::compile(&spec, &meta, &classifications).expect("compile");
+        let mut xform = DeidTransform::from_plan(compiled, &keys)
+            .await
+            .expect("from_plan");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("account_id", DataType::Utf8, true),
+            Field::new("billing_amount", DataType::Float64, true),
+            Field::new("claim_code", DataType::Utf8, true),
+            Field::new("plan_tier", DataType::Utf8, true),
+            Field::new("region", DataType::Utf8, true),
+            Field::new("service_date", DataType::Date32, true),
+            Field::new("contact_name", DataType::Utf8, true),
+        ]));
+
+        // Row 0 & Row 2 share account_id = "ACC-1"; Row 1 has NULL target cells;
+        // Row 3 has NULL account_id; Row 4 has empty-string "" account_id (must not collide with NULL!).
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("ACC-1"),
+                    Some("ACC-1"),
+                    Some("ACC-1"),
+                    None,
+                    Some(""),
+                ])),
+                Arc::new(Float64Array::from(vec![
+                    Some(1000.0),
+                    None,
+                    Some(1000.0),
+                    Some(500.0),
+                    Some(500.0),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("CLM-1234"),
+                    None,
+                    Some("CLM-9876"),
+                    Some("CLM-5555"),
+                    Some("CLM-5555"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("Gold"),
+                    None,
+                    Some("Bronze"),
+                    Some("Silver"),
+                    Some("Silver"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("US-East"),
+                    None,
+                    Some("US-West"),
+                    Some("EU-Central"),
+                    Some("EU-Central"),
+                ])),
+                Arc::new(Date32Array::from(vec![
+                    Some(19_000),
+                    None,
+                    Some(19_000),
+                    Some(19_100),
+                    Some(19_100),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("Alice"),
+                    None,
+                    Some("Bob"),
+                    Some("Carol"),
+                    Some("Carol"),
+                ])),
+            ],
+        )
+        .expect("batch1");
+
+        // Second independent batch with the same account_id = "ACC-1" at row 0.
+        let batch2 = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![Some("ACC-1")])),
+                Arc::new(Float64Array::from(vec![Some(1000.0)])),
+                Arc::new(StringArray::from(vec![Some("CLM-1234")])),
+                Arc::new(StringArray::from(vec![Some("Silver")])),
+                Arc::new(StringArray::from(vec![Some("EU-Central")])),
+                Arc::new(Date32Array::from(vec![Some(19_000)])),
+                Arc::new(StringArray::from(vec![Some("Dave")])),
+            ],
+        )
+        .expect("batch2");
+
+        xform.profile_batch(&batch1).expect("profile batch1");
+        xform.profile_batch(&batch2).expect("profile batch2");
+        xform.finalize_categorical_profiles();
+
+        let out1 = xform.apply(batch1).expect("apply batch1");
+        let out2 = xform.apply(batch2).expect("apply batch2");
+
+        // Deny-by-default: hidden `account_id` must NOT appear in output batch.
+        assert!(out1.schema().index_of("account_id").is_err());
+        assert_eq!(out1.num_columns(), 6);
+
+        let b1_amt = out1
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let b2_amt = out2
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let b1_clm = out1
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let b2_clm = out2
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let b1_tier = out1
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let b2_tier = out2
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let b1_reg = out1
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let b2_reg = out2
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let b1_date = out1
+            .column(4)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .unwrap();
+        let b2_date = out2
+            .column(4)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .unwrap();
+        let b1_name = out1
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let b2_name = out2
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+
+        // NULL targets preserved as NULL across all 6 generators.
+        assert!(b1_amt.is_null(1));
+        assert!(b1_clm.is_null(1));
+        assert!(b1_tier.is_null(1));
+        assert!(b1_reg.is_null(1));
+        assert!(b1_date.is_null(1));
+        assert!(b1_name.is_null(1));
+
+        // Cross-batch determinism for identical `account_id = "ACC-1"`.
+        assert_eq!(b1_amt.value(0), b1_amt.value(2));
+        assert_eq!(b1_amt.value(0), b2_amt.value(0));
+        assert_eq!(b1_clm.value(0), b2_clm.value(0));
+        // Even with different input values in row 0 vs row 2, same account_id produces identical
+        // scrambled output for same character shape ("CLM-1234" vs "CLM-9876")!
+        assert_eq!(b1_clm.value(0), b1_clm.value(2));
+        assert_eq!(b1_tier.value(0), b1_tier.value(2));
+        assert_eq!(b1_tier.value(0), b2_tier.value(0));
+        assert_eq!(b1_reg.value(0), b1_reg.value(2));
+        assert_eq!(b1_reg.value(0), b2_reg.value(0));
+        assert_eq!(b1_date.value(0), b1_date.value(2));
+        assert_eq!(b1_date.value(0), b2_date.value(0));
+        assert_eq!(b1_name.value(0), b1_name.value(2));
+        assert_eq!(b1_name.value(0), b2_name.value(0));
+
+        // NULL reference key (row 3) vs empty-string "" reference key (row 4) must NOT collide.
+        assert_ne!(b1_amt.value(3), b1_amt.value(4));
+        assert_ne!(b1_clm.value(3), b1_clm.value(4));
+        assert_ne!(b1_date.value(3), b1_date.value(4));
+        assert_ne!(b1_name.value(3), b1_name.value(4));
+
+        // Domain separation: self-consistent scramble/noise on identical input ("ACC-1" / 1000.0)
+        // must differ from cross-column consistent_with output.
+        let self_spec = PolicySpec {
+            id: "pol-self".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table,
+                mode: TableMode::DeIdentify,
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                columns: vec![
+                    ColumnPolicy::new(
+                        "billing_amount",
+                        ColumnRule::Noise {
+                            mode: NoiseMode::Multiplicative,
+                            scale: FiniteF64::new(0.05).unwrap(),
+                            min: Some(FiniteF64::new(0.0).unwrap()),
+                            max: Some(FiniteF64::new(50_000.0).unwrap()),
+                            consistent: true,
+                            key_ref: Some("k-tok".to_owned()),
+                            consistent_with: None,
+                            preserve_nulls: true,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "claim_code",
+                        ColumnRule::CharacterScramble {
+                            preserve_case: true,
+                            consistent: true,
+                            key_ref: Some("k-tok".to_owned()),
+                            consistent_with: None,
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+            }],
+            subsetting: None,
+        };
+        let self_compiled =
+            PolicyCompiler::compile(&self_spec, &meta, &classifications).expect("self compile");
+        let self_xform = DeidTransform::from_plan(self_compiled, &keys)
+            .await
+            .expect("self from_plan");
+        let self_schema = Arc::new(Schema::new(vec![
+            Field::new("billing_amount", DataType::Float64, true),
+            Field::new("claim_code", DataType::Utf8, true),
+        ]));
+        let self_batch = RecordBatch::try_new(
+            self_schema,
+            vec![
+                Arc::new(Float64Array::from(vec![Some(1000.0)])),
+                Arc::new(StringArray::from(vec![Some("ACC-1")])),
+            ],
+        )
+        .expect("self batch");
+        let self_out = self_xform.apply(self_batch).expect("self apply");
+        let self_amt = self_out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let self_clm = self_out
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_ne!(self_amt.value(0), b1_amt.value(0));
+        assert_ne!(self_clm.value(0), b1_clm.value(0));
     }
 }

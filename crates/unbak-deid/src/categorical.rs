@@ -24,8 +24,9 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::downcast;
 use crate::entity::{
-    DOMAIN_CATEGORICAL, DOMAIN_CUSTOM_CATEGORICAL, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
-    EntityKeyColumn, FramedHmacPrefix,
+    DOMAIN_CATEGORICAL, DOMAIN_CATEGORICAL_REF, DOMAIN_CUSTOM_CATEGORICAL,
+    DOMAIN_CUSTOM_CATEGORICAL_REF, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn,
+    FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
 
@@ -391,6 +392,7 @@ fn uniform_u64_from_seed(seed: &[u8; 32], total_weight: u64) -> u64 {
 /// Returns [`DeidError::UnsupportedType`] for non-UTF-8 columns, [`DeidError::LengthMismatch`] if
 /// `entity_keys` length mismatches `array.len()`, or [`DeidError::RngFailed`] if the OS CSPRNG
 /// fails in unkeyed mode.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn categorical_array_with_profile(
     column: &str,
     array: &dyn Array,
@@ -399,6 +401,7 @@ pub(crate) fn categorical_array_with_profile(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
+    use_ref_domain: bool,
 ) -> Result<ArrayRef> {
     if let Some(keys) = entity_keys {
         let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
@@ -410,13 +413,18 @@ pub(crate) fn categorical_array_with_profile(
             });
         }
     }
+    let domain = if use_ref_domain {
+        DOMAIN_CATEGORICAL_REF
+    } else {
+        DOMAIN_CATEGORICAL
+    };
     match array.data_type() {
         DataType::Utf8 => {
             let arr = downcast::<GenericStringArray<i32>>(array, column, "categorical")?;
             let out = resample_string_array::<i32, _>(
                 column,
                 "categorical",
-                DOMAIN_CATEGORICAL,
+                domain,
                 arr,
                 profile.total_weight(),
                 |draw| profile.pick(draw).unwrap_or(""),
@@ -432,7 +440,7 @@ pub(crate) fn categorical_array_with_profile(
             let out = resample_string_array::<i64, _>(
                 column,
                 "categorical",
-                DOMAIN_CATEGORICAL,
+                domain,
                 arr,
                 profile.total_weight(),
                 |draw| profile.pick(draw).unwrap_or(""),
@@ -458,6 +466,7 @@ pub(crate) fn categorical_array_with_profile(
 /// Returns [`DeidError::UnsupportedType`] for non-UTF-8 columns, [`DeidError::LengthMismatch`] if
 /// `entity_keys` length mismatches `array.len()`, or [`DeidError::RngFailed`] if the OS CSPRNG
 /// fails in unkeyed mode.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn custom_categorical_array_with_table(
     column: &str,
     array: &dyn Array,
@@ -466,6 +475,7 @@ pub(crate) fn custom_categorical_array_with_table(
     entity_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
     key: Option<&SecretBytes>,
+    use_ref_domain: bool,
 ) -> Result<ArrayRef> {
     if let Some(keys) = entity_keys {
         let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
@@ -477,13 +487,18 @@ pub(crate) fn custom_categorical_array_with_table(
             });
         }
     }
+    let domain = if use_ref_domain {
+        DOMAIN_CUSTOM_CATEGORICAL_REF
+    } else {
+        DOMAIN_CUSTOM_CATEGORICAL
+    };
     match array.data_type() {
         DataType::Utf8 => {
             let arr = downcast::<GenericStringArray<i32>>(array, column, "custom_categorical")?;
             let out = resample_string_array::<i32, _>(
                 column,
                 "custom_categorical",
-                DOMAIN_CUSTOM_CATEGORICAL,
+                domain,
                 arr,
                 table.total_weight(),
                 |draw| table.pick(draw),
@@ -499,7 +514,7 @@ pub(crate) fn custom_categorical_array_with_table(
             let out = resample_string_array::<i64, _>(
                 column,
                 "custom_categorical",
-                DOMAIN_CUSTOM_CATEGORICAL,
+                domain,
                 arr,
                 table.total_weight(),
                 |draw| table.pick(draw),
@@ -539,6 +554,7 @@ pub fn categorical_array(
         ek_col.as_ref(),
         None,
         key,
+        false,
     )
 }
 
@@ -565,6 +581,7 @@ pub fn custom_categorical_array(
         ek_col.as_ref(),
         None,
         key,
+        false,
     )
 }
 
@@ -747,6 +764,7 @@ mod tests {
                             consistent: true,
                             key_ref: Some("cat_key".into()),
                             max_categories: None,
+                            consistent_with: None,
                         },
                     ),
                 ],
@@ -918,6 +936,7 @@ mod tests {
             Some(&EntityKeyColumn::from_slice(&ekeys)),
             None,
             Some(&key),
+            false,
         )
         .expect("custom categorical");
 

@@ -58,6 +58,8 @@ pub struct CompiledColumnPlan {
     pub entity_key_column: Option<String>,
     /// Optional normalized link group name for [`ColumnRule::Fake`].
     pub link_group: Option<String>,
+    /// Optional reference column in the same table supplying the cross-column consistency key.
+    pub consistency_key_column: Option<String>,
 }
 
 /// Compiled conditional column override evaluated per row.
@@ -73,6 +75,8 @@ pub struct CompiledConditionalRule {
     pub entity_type: Option<EntityType>,
     /// Source entity key column for this override rule (when applicable).
     pub entity_key_column: Option<String>,
+    /// Optional reference column in the same table supplying the cross-column consistency key.
+    pub consistency_key_column: Option<String>,
 }
 
 /// Compiled, validated execution plan for one allow-listed table.
@@ -290,16 +294,23 @@ impl PolicyCompiler {
                 }
             })?;
 
-            let (output_type, nullable, entity_type, entity_key_column, link_group) =
-                validate_column_rule(
-                    &table_name,
-                    col_meta,
-                    &col_pol.rule,
-                    col_pol.entity_override.as_ref(),
-                    table_policy.entity_binding.as_ref(),
-                    &entity_keys,
-                    &mut required_key_refs,
-                )?;
+            let ValidatedColumnRule {
+                output_type,
+                nullable,
+                entity_type,
+                entity_key_column,
+                link_group,
+                consistency_key_column,
+            } = validate_column_rule(
+                &table_name,
+                col_meta,
+                &col_pol.rule,
+                col_pol.entity_override.as_ref(),
+                table_policy.entity_binding.as_ref(),
+                &entity_keys,
+                &catalog_cols,
+                &mut required_key_refs,
+            )?;
 
             if let (Some(group), ColumnRule::Fake { key_ref, .. }, Some(ent)) =
                 (link_group.as_deref(), &col_pol.rule, entity_type.as_ref())
@@ -325,12 +336,16 @@ impl PolicyCompiler {
             if let Some(ref key_col) = entity_key_column {
                 helper_cols.insert(key_col.clone());
             }
+            if let Some(ref ref_col) = consistency_key_column {
+                helper_cols.insert(ref_col.clone());
+            }
 
             let compiled_rule = match &col_pol.rule {
                 ColumnRule::Fake { key_ref, kind, .. } => ColumnRule::Fake {
                     key_ref: key_ref.clone(),
                     kind: *kind,
                     link_group: link_group.clone(),
+                    consistent_with: consistency_key_column.clone(),
                 },
                 other => other.clone(),
             };
@@ -345,6 +360,7 @@ impl PolicyCompiler {
                 entity_type,
                 entity_key_column,
                 link_group,
+                consistency_key_column,
             });
         }
 
@@ -452,16 +468,23 @@ impl PolicyCompiler {
                         }
                     })?;
 
-                    let (cond_out_type, cond_nullable, entity_type, entity_key_column, link_group) =
-                        validate_column_rule(
-                            &table_name,
-                            col_meta,
-                            rule,
-                            target_entity_type.as_ref(),
-                            table_policy.entity_binding.as_ref(),
-                            &entity_keys,
-                            &mut required_key_refs,
-                        )?;
+                    let ValidatedColumnRule {
+                        output_type: cond_out_type,
+                        nullable: cond_nullable,
+                        entity_type,
+                        entity_key_column,
+                        link_group,
+                        consistency_key_column,
+                    } = validate_column_rule(
+                        &table_name,
+                        col_meta,
+                        rule,
+                        target_entity_type.as_ref(),
+                        table_policy.entity_binding.as_ref(),
+                        &entity_keys,
+                        &catalog_cols,
+                        &mut required_key_refs,
+                    )?;
 
                     if let (Some(group), ColumnRule::Fake { key_ref, .. }, Some(ent)) =
                         (link_group.as_deref(), rule, entity_type.as_ref())
@@ -499,12 +522,16 @@ impl PolicyCompiler {
                     if let Some(ref key_col) = entity_key_column {
                         helper_cols.insert(key_col.clone());
                     }
+                    if let Some(ref ref_col) = consistency_key_column {
+                        helper_cols.insert(ref_col.clone());
+                    }
 
                     let compiled_rule = match rule {
                         ColumnRule::Fake { key_ref, kind, .. } => ColumnRule::Fake {
                             key_ref: key_ref.clone(),
                             kind: *kind,
                             link_group,
+                            consistent_with: consistency_key_column.clone(),
                         },
                         other => other.clone(),
                     };
@@ -515,6 +542,7 @@ impl PolicyCompiler {
                         rule: compiled_rule,
                         entity_type,
                         entity_key_column,
+                        consistency_key_column,
                     });
                 }
             }
@@ -848,6 +876,33 @@ fn require_key_ref(
     Ok(())
 }
 
+fn validate_consistent_with(
+    table_name: &str,
+    col_name: &str,
+    rule_label: &str,
+    consistent_with: Option<&str>,
+    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
+) -> Result<Option<String>> {
+    let Some(raw) = consistent_with else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!("`{rule_label}` `consistent_with` must be a non-empty column name"),
+        });
+    }
+    if !catalog_cols.contains_key(trimmed) {
+        return Err(PolicyError::UnknownColumn {
+            table: table_name.to_owned(),
+            column: trimmed.to_owned(),
+        });
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 #[expect(clippy::too_many_arguments)]
 fn validate_date_shift(
     table_name: &str,
@@ -855,11 +910,13 @@ fn validate_date_shift(
     key_ref: &str,
     max_days: u16,
     entity_type: Option<&EntityType>,
+    consistent_with: Option<&str>,
     entity_override: Option<&EntityType>,
     default_entity: Option<EntityType>,
     entity_keys: &BTreeMap<EntityType, String>,
+    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
     required_key_refs: &mut BTreeSet<String>,
-) -> Result<(LogicalType, bool, Option<EntityType>, Option<String>)> {
+) -> Result<ValidatedColumnRule> {
     require_key_ref(
         table_name,
         &col_meta.name,
@@ -890,18 +947,34 @@ fn validate_date_shift(
     if let Some(ent) = entity_type {
         ent.validate()?;
     }
+    let consistency_key_column = validate_consistent_with(
+        table_name,
+        &col_meta.name,
+        "date_shift",
+        consistent_with,
+        catalog_cols,
+    )?;
     let preferred = entity_type
         .cloned()
         .or_else(|| entity_override.cloned())
         .or(default_entity);
-    let (effective, key_col) =
-        resolve_entity_key(table_name, &col_meta.name, preferred, entity_keys)?;
-    Ok((
-        col_meta.logical_type.clone(),
-        col_meta.nullable,
-        Some(effective),
-        Some(key_col),
-    ))
+    let (effective, key_col) = if consistency_key_column.is_some() {
+        let ent = preferred.unwrap_or(EntityType::Patient);
+        let key_col = entity_keys.get(&ent).cloned();
+        (ent, key_col)
+    } else {
+        let (ent, key_col) =
+            resolve_entity_key(table_name, &col_meta.name, preferred, entity_keys)?;
+        (ent, Some(key_col))
+    };
+    Ok(ValidatedColumnRule {
+        output_type: col_meta.logical_type.clone(),
+        nullable: col_meta.nullable,
+        entity_type: Some(effective),
+        entity_key_column: key_col,
+        link_group: None,
+        consistency_key_column,
+    })
 }
 
 fn register_link_group(
@@ -944,19 +1017,27 @@ fn register_link_group(
     Ok(())
 }
 
-type ValidatedColumnRule = (
-    LogicalType,
-    bool,
-    Option<EntityType>,
-    Option<String>,
-    Option<String>,
-);
-
-fn plain_rule(ty: LogicalType, nullable: bool) -> ValidatedColumnRule {
-    (ty, nullable, None, None, None)
+struct ValidatedColumnRule {
+    output_type: LogicalType,
+    nullable: bool,
+    entity_type: Option<EntityType>,
+    entity_key_column: Option<String>,
+    link_group: Option<String>,
+    consistency_key_column: Option<String>,
 }
 
-#[expect(clippy::too_many_lines)]
+const fn plain_rule(ty: LogicalType, nullable: bool) -> ValidatedColumnRule {
+    ValidatedColumnRule {
+        output_type: ty,
+        nullable,
+        entity_type: None,
+        entity_key_column: None,
+        link_group: None,
+        consistency_key_column: None,
+    }
+}
+
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 fn validate_column_rule(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -964,6 +1045,7 @@ fn validate_column_rule(
     entity_override: Option<&EntityType>,
     primary_binding: Option<&EntityBinding>,
     entity_keys: &BTreeMap<EntityType, String>,
+    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
     required_key_refs: &mut BTreeSet<String>,
 ) -> Result<ValidatedColumnRule> {
     if let Some(ent) = entity_override {
@@ -993,6 +1075,7 @@ fn validate_column_rule(
         ColumnRule::CharacterScramble {
             consistent,
             key_ref,
+            consistent_with,
             ..
         } => {
             require_utf8(table_name, col_meta, "character_scramble")?;
@@ -1005,17 +1088,25 @@ fn validate_column_rule(
                     kr,
                     required_key_refs,
                 )?;
+                let consistency_key_column = validate_consistent_with(
+                    table_name,
+                    &col_meta.name,
+                    "character_scramble",
+                    consistent_with.as_deref(),
+                    catalog_cols,
+                )?;
                 let effective_entity = entity_override
                     .cloned()
                     .or(default_entity)
                     .unwrap_or(EntityType::Patient);
-                Ok((
-                    col_meta.logical_type.clone(),
-                    col_meta.nullable,
-                    Some(effective_entity),
-                    None,
-                    None,
-                ))
+                Ok(ValidatedColumnRule {
+                    output_type: col_meta.logical_type.clone(),
+                    nullable: col_meta.nullable,
+                    entity_type: Some(effective_entity),
+                    entity_key_column: None,
+                    link_group: None,
+                    consistency_key_column,
+                })
             } else {
                 if let Some(kr) = key_ref.as_deref()
                     && !kr.trim().is_empty()
@@ -1024,6 +1115,13 @@ fn validate_column_rule(
                         table: table_name.to_owned(),
                         column: col_meta.name.clone(),
                         reason: "`character_scramble` cannot specify `key_ref` when `consistent` is false".to_owned(),
+                    });
+                }
+                if consistent_with.is_some() {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason: "`character_scramble` cannot specify `consistent_with` when `consistent` is false".to_owned(),
                     });
                 }
                 Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
@@ -1047,47 +1145,51 @@ fn validate_column_rule(
                 .cloned()
                 .or(default_entity)
                 .unwrap_or(EntityType::Patient);
-            Ok((
-                col_meta.logical_type.clone(),
-                col_meta.nullable,
-                Some(effective_entity),
-                None,
-                None,
-            ))
+            Ok(ValidatedColumnRule {
+                output_type: col_meta.logical_type.clone(),
+                nullable: col_meta.nullable,
+                entity_type: Some(effective_entity),
+                entity_key_column: None,
+                link_group: None,
+                consistency_key_column: None,
+            })
         }
         ColumnRule::Fake {
             key_ref,
             link_group,
+            consistent_with,
             ..
         } => validate_fake(
             table_name,
             col_meta,
             key_ref,
             link_group.as_deref(),
+            consistent_with.as_deref(),
             entity_override,
             default_entity,
             entity_keys,
+            catalog_cols,
             required_key_refs,
         ),
         ColumnRule::DateShift {
             key_ref,
             max_days,
             entity_type,
+            consistent_with,
             ..
-        } => {
-            let (out_type, nullable, effective, key_col) = validate_date_shift(
-                table_name,
-                col_meta,
-                key_ref,
-                *max_days,
-                entity_type.as_ref(),
-                entity_override,
-                default_entity,
-                entity_keys,
-                required_key_refs,
-            )?;
-            Ok((out_type, nullable, effective, key_col, None))
-        }
+        } => validate_date_shift(
+            table_name,
+            col_meta,
+            key_ref,
+            *max_days,
+            entity_type.as_ref(),
+            consistent_with.as_deref(),
+            entity_override,
+            default_entity,
+            entity_keys,
+            catalog_cols,
+            required_key_refs,
+        ),
         ColumnRule::Generalize { mode } => {
             validate_generalize(table_name, col_meta, *mode)?;
             Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
@@ -1145,6 +1247,7 @@ fn validate_column_rule(
             consistent,
             key_ref,
             preserve_nulls,
+            consistent_with,
             ..
         } => {
             if !is_numeric_logical_type(&col_meta.logical_type) {
@@ -1170,18 +1273,35 @@ fn validate_column_rule(
             )?;
             let nullable = col_meta.nullable && *preserve_nulls;
             if *consistent {
+                let consistency_key_column = validate_consistent_with(
+                    table_name,
+                    &col_meta.name,
+                    "noise",
+                    consistent_with.as_deref(),
+                    catalog_cols,
+                )?;
                 let effective_entity = entity_override
                     .cloned()
                     .or(default_entity)
                     .unwrap_or(EntityType::Patient);
-                Ok((
-                    col_meta.logical_type.clone(),
+                Ok(ValidatedColumnRule {
+                    output_type: col_meta.logical_type.clone(),
                     nullable,
-                    Some(effective_entity),
-                    None,
-                    None,
-                ))
+                    entity_type: Some(effective_entity),
+                    entity_key_column: None,
+                    link_group: None,
+                    consistency_key_column,
+                })
             } else {
+                if consistent_with.is_some() {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason:
+                            "`noise` cannot specify `consistent_with` when `consistent` is false"
+                                .to_owned(),
+                    });
+                }
                 Ok(plain_rule(col_meta.logical_type.clone(), nullable))
             }
         }
@@ -1205,6 +1325,7 @@ fn validate_column_rule(
             consistent,
             key_ref,
             max_categories,
+            consistent_with,
         } => {
             require_utf8(table_name, col_meta, "categorical")?;
             validate_max_categories(*max_categories).map_err(|reason| {
@@ -1220,9 +1341,11 @@ fn validate_column_rule(
                 "categorical",
                 *consistent,
                 key_ref.as_deref(),
+                consistent_with.as_deref(),
                 entity_override,
                 default_entity,
                 entity_keys,
+                catalog_cols,
                 required_key_refs,
             )
         }
@@ -1230,6 +1353,7 @@ fn validate_column_rule(
             values,
             consistent,
             key_ref,
+            consistent_with,
         } => {
             require_utf8(table_name, col_meta, "custom_categorical")?;
             validate_custom_categories(values).map_err(|reason| PolicyError::InvalidRule {
@@ -1243,9 +1367,11 @@ fn validate_column_rule(
                 "custom_categorical",
                 *consistent,
                 key_ref.as_deref(),
+                consistent_with.as_deref(),
                 entity_override,
                 default_entity,
                 entity_keys,
+                catalog_cols,
                 required_key_refs,
             )
         }
@@ -1259,9 +1385,11 @@ fn validate_optional_consistent_key(
     rule_label: &str,
     consistent: bool,
     key_ref: Option<&str>,
+    consistent_with: Option<&str>,
     entity_override: Option<&EntityType>,
     default_entity: Option<EntityType>,
     entity_keys: &BTreeMap<EntityType, String>,
+    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
     required_key_refs: &mut BTreeSet<String>,
 ) -> Result<ValidatedColumnRule> {
     if consistent {
@@ -1273,6 +1401,13 @@ fn validate_optional_consistent_key(
             kr,
             required_key_refs,
         )?;
+        let consistency_key_column = validate_consistent_with(
+            table_name,
+            &col_meta.name,
+            rule_label,
+            consistent_with,
+            catalog_cols,
+        )?;
         let preferred = entity_override.cloned().or(default_entity);
         let (effective, key_col) = if let Some(ent) = preferred {
             let (resolved_ent, resolved_col) =
@@ -1281,13 +1416,14 @@ fn validate_optional_consistent_key(
         } else {
             (EntityType::Patient, None)
         };
-        Ok((
-            col_meta.logical_type.clone(),
-            col_meta.nullable,
-            Some(effective),
-            key_col,
-            None,
-        ))
+        Ok(ValidatedColumnRule {
+            output_type: col_meta.logical_type.clone(),
+            nullable: col_meta.nullable,
+            entity_type: Some(effective),
+            entity_key_column: key_col,
+            link_group: None,
+            consistency_key_column,
+        })
     } else {
         if let Some(kr) = key_ref
             && !kr.trim().is_empty()
@@ -1297,6 +1433,15 @@ fn validate_optional_consistent_key(
                 column: col_meta.name.clone(),
                 reason: format!(
                     "`{rule_label}` cannot specify `key_ref` when `consistent` is false"
+                ),
+            });
+        }
+        if consistent_with.is_some() {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason: format!(
+                    "`{rule_label}` cannot specify `consistent_with` when `consistent` is false"
                 ),
             });
         }
@@ -1310,9 +1455,11 @@ fn validate_fake(
     col_meta: &ColumnMeta,
     key_ref: &str,
     link_group: Option<&str>,
+    consistent_with: Option<&str>,
     entity_override: Option<&EntityType>,
     default_entity: Option<EntityType>,
     entity_keys: &BTreeMap<EntityType, String>,
+    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
     required_key_refs: &mut BTreeSet<String>,
 ) -> Result<ValidatedColumnRule> {
     require_key_ref(
@@ -1333,19 +1480,31 @@ fn validate_fake(
         ),
         None => None,
     };
-    let (effective, key_col) = resolve_entity_key(
+    let consistency_key_column = validate_consistent_with(
         table_name,
         &col_meta.name,
-        entity_override.cloned().or(default_entity),
-        entity_keys,
+        "fake",
+        consistent_with,
+        catalog_cols,
     )?;
-    Ok((
-        col_meta.logical_type.clone(),
-        col_meta.nullable,
-        Some(effective),
-        Some(key_col),
-        normalized_group,
-    ))
+    let preferred = entity_override.cloned().or(default_entity);
+    let (effective, key_col) = if consistency_key_column.is_some() {
+        let ent = preferred.unwrap_or(EntityType::Patient);
+        let key_col = entity_keys.get(&ent).cloned();
+        (ent, key_col)
+    } else {
+        let (ent, key_col) =
+            resolve_entity_key(table_name, &col_meta.name, preferred, entity_keys)?;
+        (ent, Some(key_col))
+    };
+    Ok(ValidatedColumnRule {
+        output_type: col_meta.logical_type.clone(),
+        nullable: col_meta.nullable,
+        entity_type: Some(effective),
+        entity_key_column: key_col,
+        link_group: normalized_group,
+        consistency_key_column,
+    })
 }
 
 #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1380,8 +1539,18 @@ fn validate_composite_leaf_rule(
         ColumnRule::CharacterScramble {
             consistent,
             key_ref,
+            consistent_with,
             ..
         } => {
+            if consistent_with.is_some() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`character_scramble` at {location} cannot specify `consistent_with` inside a composite rule"
+                    ),
+                });
+            }
             if *consistent {
                 let kr = key_ref.as_deref().unwrap_or("");
                 require_key_ref(
@@ -1422,7 +1591,20 @@ fn validate_composite_leaf_rule(
                 );
             }
         }
-        ColumnRule::Fake { key_ref, .. } => {
+        ColumnRule::Fake {
+            key_ref,
+            consistent_with,
+            ..
+        } => {
+            if consistent_with.is_some() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`fake` at {location} cannot specify `consistent_with` inside a composite rule"
+                    ),
+                });
+            }
             require_key_ref(table_name, col_name, "fake", key_ref, required_key_refs)?;
             let (effective, key_col) = resolve_entity_key(
                 table_name,
@@ -1437,8 +1619,18 @@ fn validate_composite_leaf_rule(
             key_ref,
             max_days,
             entity_type,
+            consistent_with,
             ..
         } => {
+            if consistent_with.is_some() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`date_shift` at {location} cannot specify `consistent_with` inside a composite rule"
+                    ),
+                });
+            }
             require_key_ref(
                 table_name,
                 col_name,
@@ -1485,8 +1677,18 @@ fn validate_composite_leaf_rule(
             max,
             consistent,
             key_ref,
+            consistent_with,
             ..
         } => {
+            if consistent_with.is_some() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`noise` at {location} cannot specify `consistent_with` inside a composite rule"
+                    ),
+                });
+            }
             validate_noise_params(
                 table_name,
                 col_name,
@@ -1514,7 +1716,17 @@ fn validate_composite_leaf_rule(
             values,
             consistent,
             key_ref,
+            consistent_with,
         } => {
+            if consistent_with.is_some() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`custom_categorical` at {location} cannot specify `consistent_with` inside a composite rule"
+                    ),
+                });
+            }
             validate_custom_categories(values).map_err(|reason| PolicyError::InvalidRule {
                 table: table_name.to_owned(),
                 column: col_name.to_owned(),
@@ -1598,13 +1810,14 @@ fn validate_semi_structured_mask(
     }
 
     let nullable = col_meta.nullable || matches!(on_parse_error, ParseErrorFallback::Null);
-    Ok((
-        col_meta.logical_type.clone(),
+    Ok(ValidatedColumnRule {
+        output_type: col_meta.logical_type.clone(),
         nullable,
-        resolved_entity,
-        resolved_key_col,
-        None,
-    ))
+        entity_type: resolved_entity,
+        entity_key_column: resolved_key_col,
+        link_group: None,
+        consistency_key_column: None,
+    })
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1668,13 +1881,14 @@ fn validate_regex_mask(
     }
 
     let nullable = col_meta.nullable || matches!(on_no_match, NoMatchFallback::Null);
-    Ok((
-        col_meta.logical_type.clone(),
+    Ok(ValidatedColumnRule {
+        output_type: col_meta.logical_type.clone(),
         nullable,
-        resolved_entity,
-        resolved_key_col,
-        None,
-    ))
+        entity_type: resolved_entity,
+        entity_key_column: resolved_key_col,
+        link_group: None,
+        consistency_key_column: None,
+    })
 }
 
 const fn is_numeric_logical_type(ty: &LogicalType) -> bool {
@@ -2233,6 +2447,7 @@ mod semi_structured_tests {
             consistent: true,
             key_ref: Some("finance-noise-key".to_owned()),
             preserve_nulls: true,
+            consistent_with: None,
         };
 
         // Valid across all numeric logical types including Decimal.
@@ -2279,6 +2494,7 @@ mod semi_structured_tests {
             consistent: false,
             key_ref: None,
             preserve_nulls: true,
+            consistent_with: None,
         };
         assert!(
             compile_typed(
@@ -2322,6 +2538,7 @@ mod semi_structured_tests {
             consistent: false,
             key_ref: None,
             preserve_nulls: true,
+            consistent_with: None,
         };
         assert!(
             compile_typed(
@@ -2342,6 +2559,7 @@ mod semi_structured_tests {
             consistent: true,
             key_ref: None,
             preserve_nulls: true,
+            consistent_with: None,
         };
         assert!(
             compile_typed(
@@ -2360,6 +2578,7 @@ mod semi_structured_tests {
             consistent: false,
             key_ref: Some("k".to_owned()),
             preserve_nulls: true,
+            consistent_with: None,
         };
         assert!(
             compile_typed(
@@ -2425,5 +2644,215 @@ mod semi_structured_tests {
         )
         .expect_err("invalid int constant must be rejected");
         assert!(!err.to_string().contains(secret_bad));
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn consistent_with_compiles_projects_hidden_reference_and_rejects_invalid_configs() {
+        use crate::model::{CustomCategoryValue, FakeKind, FiniteF64, NoiseMode};
+
+        let col =
+            |ordinal: u32, name: &str, logical_type: LogicalType, nullable: bool| ColumnMeta {
+                name: name.to_owned(),
+                logical_type,
+                native_type: NativeType::new("text"),
+                nullable,
+                is_primary_key: false,
+                ordinal,
+            };
+
+        let table = TableId::new("dbo", "invoices");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col(0, "account_id", LogicalType::Int64, true),
+                col(1, "billing_amount", LogicalType::Float64, true),
+                col(2, "claim_code", LogicalType::Utf8, true),
+                col(3, "plan_tier", LogicalType::Utf8, true),
+                col(4, "region", LogicalType::Utf8, true),
+                col(5, "service_date", LogicalType::Date32, true),
+                col(6, "contact_name", LogicalType::Utf8, true),
+            ],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(100),
+            estimated_bytes: None,
+        };
+
+        let make_policy = |cols: Vec<ColumnPolicy>| PolicySpec {
+            id: "pol-cw".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table: table.clone(),
+                mode: TableMode::DeIdentify,
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                columns: cols,
+                row_rules: vec![],
+            }],
+            subsetting: None,
+        };
+
+        // Valid policy: `account_id` is omitted from output (hidden), yet referenced by `consistent_with`
+        // across all 6 supported rules.
+        let valid_spec = make_policy(vec![
+            ColumnPolicy::new(
+                "billing_amount",
+                ColumnRule::Noise {
+                    mode: NoiseMode::Multiplicative,
+                    scale: FiniteF64::new(0.05).unwrap(),
+                    min: Some(FiniteF64::new(0.0).unwrap()),
+                    max: Some(FiniteF64::new(50_000.0).unwrap()),
+                    consistent: true,
+                    key_ref: Some("k-noise".to_owned()),
+                    consistent_with: Some("account_id".to_owned()),
+                    preserve_nulls: true,
+                },
+            ),
+            ColumnPolicy::new(
+                "claim_code",
+                ColumnRule::CharacterScramble {
+                    preserve_case: true,
+                    consistent: true,
+                    key_ref: Some("k-scramble".to_owned()),
+                    consistent_with: Some("account_id".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "plan_tier",
+                ColumnRule::CustomCategorical {
+                    values: vec![
+                        CustomCategoryValue {
+                            value: "Gold".to_owned(),
+                            weight: Some(60),
+                        },
+                        CustomCategoryValue {
+                            value: "Silver".to_owned(),
+                            weight: Some(40),
+                        },
+                    ],
+                    consistent: true,
+                    key_ref: Some("k-cat".to_owned()),
+                    consistent_with: Some("account_id".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "region",
+                ColumnRule::Categorical {
+                    consistent: true,
+                    key_ref: Some("k-cat".to_owned()),
+                    consistent_with: Some("account_id".to_owned()),
+                    max_categories: None,
+                },
+            ),
+            ColumnPolicy::new(
+                "service_date",
+                ColumnRule::DateShift {
+                    key_ref: "k-shift".to_owned(),
+                    max_days: 90,
+                    entity_type: None,
+                    generalize_over_89: false,
+                    consistent_with: Some("account_id".to_owned()),
+                },
+            ),
+            ColumnPolicy::new(
+                "contact_name",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FullName,
+                    link_group: None,
+                    consistent_with: Some("account_id".to_owned()),
+                },
+            ),
+        ]);
+
+        let classifications = BTreeMap::from([
+            ("billing_amount".to_owned(), ClassificationLabel::PhiQuasi),
+            ("claim_code".to_owned(), ClassificationLabel::PhiDirect),
+            ("plan_tier".to_owned(), ClassificationLabel::PhiQuasi),
+            ("region".to_owned(), ClassificationLabel::PhiQuasi),
+            ("service_date".to_owned(), ClassificationLabel::PhiQuasi),
+            ("contact_name".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+
+        let tplan = PolicyCompiler::compile(&valid_spec, &meta, &classifications)
+            .expect("valid consistent_with policy should compile");
+        assert!(
+            tplan
+                .selection
+                .projection
+                .columns()
+                .iter()
+                .any(|c| c == "account_id"),
+            "hidden reference column must be projected"
+        );
+        assert!(
+            tplan.hidden_columns.iter().any(|c| c == "account_id"),
+            "hidden reference column must remain in hidden_columns"
+        );
+        let out_schema = tplan.output_schema().expect("output_schema");
+        assert!(
+            out_schema.index_of("account_id").is_err(),
+            "hidden reference column must not appear in output_schema"
+        );
+        for col_plan in &tplan.output_columns {
+            assert_eq!(
+                col_plan.consistency_key_column.as_deref(),
+                Some("account_id"),
+                "column {} should record consistency_key_column",
+                col_plan.name
+            );
+        }
+
+        // Unknown column rejected with PolicyError::UnknownColumn.
+        let unknown_spec = make_policy(vec![ColumnPolicy::new(
+            "claim_code",
+            ColumnRule::CharacterScramble {
+                preserve_case: true,
+                consistent: true,
+                key_ref: Some("k-scramble".to_owned()),
+                consistent_with: Some("nonexistent_col".to_owned()),
+            },
+        )]);
+        assert!(matches!(
+            PolicyCompiler::compile(&unknown_spec, &meta, &classifications),
+            Err(PolicyError::UnknownColumn { ref column, .. }) if column == "nonexistent_col"
+        ));
+
+        // Blank consistent_with rejected with PolicyError::InvalidRule.
+        let blank_spec = make_policy(vec![ColumnPolicy::new(
+            "claim_code",
+            ColumnRule::CharacterScramble {
+                preserve_case: true,
+                consistent: true,
+                key_ref: Some("k-scramble".to_owned()),
+                consistent_with: Some("   ".to_owned()),
+            },
+        )]);
+        assert!(matches!(
+            PolicyCompiler::compile(&blank_spec, &meta, &classifications),
+            Err(PolicyError::InvalidRule { .. })
+        ));
+
+        // consistent: false with consistent_with rejected with PolicyError::InvalidRule.
+        let inconsistent_spec = make_policy(vec![ColumnPolicy::new(
+            "billing_amount",
+            ColumnRule::Noise {
+                mode: NoiseMode::Additive,
+                scale: FiniteF64::new(5.0).unwrap(),
+                min: None,
+                max: None,
+                consistent: false,
+                key_ref: None,
+                consistent_with: Some("account_id".to_owned()),
+                preserve_nulls: true,
+            },
+        )]);
+        assert!(matches!(
+            PolicyCompiler::compile(&inconsistent_spec, &meta, &classifications),
+            Err(PolicyError::InvalidRule { .. })
+        ));
     }
 }

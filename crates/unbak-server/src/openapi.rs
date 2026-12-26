@@ -3920,6 +3920,7 @@ fn build_schemas() -> Value {
                 "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] },
                 "preserve_case": { "type": ["boolean", "null"] },
                 "consistent": { "type": ["boolean", "null"] },
+                "consistent_with": { "type": ["string", "null"], "minLength": 1 },
                 "regex_rules": {
                     "oneOf": [
                         {

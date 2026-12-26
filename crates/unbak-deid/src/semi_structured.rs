@@ -233,6 +233,7 @@ impl CompiledLeafRule {
                 preserve_case,
                 consistent,
                 key_ref,
+                ..
             } => {
                 let consistent_prefix = if *consistent {
                     let kr = key_ref.as_deref().unwrap_or("");
@@ -265,6 +266,7 @@ impl CompiledLeafRule {
                 key_ref,
                 kind,
                 link_group,
+                ..
             } => Self::compile_fake(
                 column,
                 key_ref,
@@ -278,6 +280,7 @@ impl CompiledLeafRule {
                 max_days,
                 entity_type,
                 generalize_over_89,
+                ..
             } => {
                 let key = lookup_key(keys, key_ref)?;
                 let eff_entity = entity_type.as_ref().unwrap_or(column_entity_type).clone();
@@ -300,6 +303,7 @@ impl CompiledLeafRule {
                 consistent,
                 key_ref,
                 preserve_nulls,
+                ..
             } => {
                 let consistent_prefix = if *consistent {
                     let kr = key_ref.as_deref().unwrap_or("");
@@ -341,6 +345,7 @@ impl CompiledLeafRule {
                 values,
                 consistent,
                 key_ref,
+                ..
             } => {
                 let table = WeightedCategoryTable::from_entries("<runtime>", column, values)?;
                 let consistent_prefix = if *consistent {
@@ -2126,6 +2131,7 @@ mod tests {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::FullName,
                     link_group: None,
+                    consistent_with: None,
                 }),
             },
             PathMaskRule {
@@ -2135,6 +2141,7 @@ mod tests {
                     max_days: 180,
                     entity_type: None,
                     generalize_over_89: false,
+                    consistent_with: None,
                 }),
             },
         ];
@@ -2185,6 +2192,7 @@ mod tests {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::FullName,
                     link_group: None,
+                    consistent_with: None,
                 }),
             },
             PathMaskRule {
@@ -2853,6 +2861,7 @@ mod tests {
                     max_days: 180,
                     entity_type: Some(EntityType::Member),
                     generalize_over_89: true,
+                    consistent_with: None,
                 }),
             },
         ];
@@ -2922,6 +2931,7 @@ mod tests {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::FullName,
                     link_group: None,
+                    consistent_with: None,
                 }),
             },
             PathMaskRule {
@@ -2930,6 +2940,7 @@ mod tests {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::FirstName,
                     link_group: Some("person".to_owned()),
+                    consistent_with: None,
                 }),
             },
             PathMaskRule {
@@ -2938,6 +2949,7 @@ mod tests {
                     key_ref: "k-fake".to_owned(),
                     kind: FakeKind::LastName,
                     link_group: Some("person".to_owned()),
+                    consistent_with: None,
                 }),
             },
             PathMaskRule {
@@ -2947,6 +2959,7 @@ mod tests {
                     max_days: 180,
                     entity_type: None,
                     generalize_over_89: true,
+                    consistent_with: None,
                 }),
             },
             PathMaskRule {
@@ -2956,6 +2969,7 @@ mod tests {
                     max_days: 180,
                     entity_type: None,
                     generalize_over_89: false,
+                    consistent_with: None,
                 }),
             },
         ];
@@ -3766,6 +3780,7 @@ mod tests {
                 max_days: 30,
                 entity_type: None,
                 generalize_over_89: false,
+                consistent_with: None,
             },
             &EntityType::Patient,
             &keys,
@@ -3840,6 +3855,7 @@ mod tests {
                 preserve_case: true,
                 consistent: true,
                 key_ref: Some("k-tok".to_owned()),
+                consistent_with: None,
             },
             &EntityType::Patient,
             &keys,
@@ -4139,6 +4155,7 @@ mod tests {
             max_days: 30,
             entity_type: None,
             generalize_over_89: false,
+            consistent_with: None,
         };
 
         let cases: Vec<(&str, &str, Vec<PathMaskRule>)> = vec![
@@ -4215,6 +4232,7 @@ mod tests {
             max_days: 30,
             entity_type: None,
             generalize_over_89: false,
+            consistent_with: None,
         };
 
         let cases: Vec<(&str, &str, Vec<PathMaskRule>)> = vec![

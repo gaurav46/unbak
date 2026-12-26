@@ -22,12 +22,15 @@ use arrow_array::{
     Int32Array, Int64Array, UInt8Array,
 };
 use arrow_schema::DataType;
-use unbak_core::SecretBytes;
+use unbak_core::{SecretBytes, Sensitive};
 use unbak_policy::{EntityType, FiniteF64, NoiseMode};
 use zeroize::Zeroizing;
 
 use crate::downcast;
-use crate::entity::{DOMAIN_NOISE, FramedHmacPrefix};
+use crate::entity::{
+    DOMAIN_NOISE, DOMAIN_NOISE_REF, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn,
+    FramedHmacPrefix,
+};
 use crate::error::{DeidError, Result};
 
 /// Map an arbitrary `u64` uniformly onto `[-1.0, 1.0]` using the top 53 bits of IEEE 754 precision.
@@ -183,19 +186,90 @@ fn clamp_to_decimal128(v: f64, precision: u8, scale: i8) -> i128 {
     }
 }
 
+enum NoiseSampler<'a> {
+    Unkeyed,
+    SelfConsistent(FramedHmacPrefix),
+    CrossColumn {
+        present_prefix: FramedHmacPrefix,
+        absent_u: f64,
+        ref_keys: &'a EntityKeyColumn<'a>,
+        row_indices: Option<&'a [usize]>,
+    },
+}
+
+impl<'a> NoiseSampler<'a> {
+    fn new(
+        column: &str,
+        entity_type: &EntityType,
+        key: Option<&SecretBytes>,
+        ref_keys: Option<&'a EntityKeyColumn<'a>>,
+        row_indices: Option<&'a [usize]>,
+    ) -> Self {
+        match (key, ref_keys) {
+            (Some(k), Some(keys)) => {
+                let ref_base = FramedHmacPrefix::new(k, DOMAIN_NOISE_REF)
+                    .with_part(entity_type.domain_tag().as_bytes())
+                    .with_part(column.as_bytes());
+                let present_prefix = ref_base.with_part(ENTITY_KEY_PRESENT_TAG);
+                let absent_digest = ref_base.finalize_with(&[ENTITY_KEY_ABSENT_TAG]);
+                let mut absent_raw = Zeroizing::new([0_u8; 8]);
+                absent_raw.copy_from_slice(&absent_digest[..8]);
+                let absent_u = u64_to_unit_signed(u64::from_be_bytes(*absent_raw));
+                Self::CrossColumn {
+                    present_prefix,
+                    absent_u,
+                    ref_keys: keys,
+                    row_indices,
+                }
+            }
+            (Some(k), None) => Self::SelfConsistent(
+                FramedHmacPrefix::new(k, DOMAIN_NOISE)
+                    .with_part(entity_type.domain_tag().as_bytes()),
+            ),
+            (None, _) => Self::Unkeyed,
+        }
+    }
+
+    fn sample(&self, column: &str, row: usize, canonical_value_bytes: &[u8]) -> Result<f64> {
+        match self {
+            Self::Unkeyed => sample_unit_signed(column, canonical_value_bytes, None),
+            Self::SelfConsistent(prefix) => {
+                sample_unit_signed(column, canonical_value_bytes, Some(prefix))
+            }
+            Self::CrossColumn {
+                present_prefix,
+                absent_u,
+                ref_keys,
+                row_indices,
+            } => {
+                let row_idx = row_indices.map_or(row, |idxs| idxs[row]);
+                match ref_keys.get(row_idx) {
+                    Some(ref_val) => {
+                        let digest = present_prefix.finalize_with(&[ref_val.as_bytes()]);
+                        let mut raw = Zeroizing::new([0_u8; 8]);
+                        raw.copy_from_slice(&digest[..8]);
+                        Ok(u64_to_unit_signed(u64::from_be_bytes(*raw)))
+                    }
+                    None => Ok(*absent_u),
+                }
+            }
+        }
+    }
+}
+
 /// Apply numeric noise perturbation to an Arrow numeric array.
 ///
 /// Supports `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `Float32`, `Float64`, and `Decimal128`.
 ///
+/// When `ref_keys` and `key` are both `Some`, derives deterministic noise factors from the
+/// reference column cell using [`DOMAIN_NOISE_REF`] and [`ENTITY_KEY_PRESENT_TAG`] /
+/// [`ENTITY_KEY_ABSENT_TAG`] framing instead of hashing each target cell's own value.
+///
 /// # Errors
 /// - [`DeidError::UnsupportedType`] if `array` is not a supported numeric Arrow type.
+/// - [`DeidError::LengthMismatch`] if `ref_keys` length mismatches `array.len()`.
 /// - [`DeidError::RngFailed`] if OS CSPRNG fails in unkeyed mode.
-#[expect(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation
-)]
+#[expect(clippy::too_many_arguments)]
 pub fn noise_array(
     column: &str,
     array: &dyn Array,
@@ -206,14 +280,64 @@ pub fn noise_array(
     preserve_nulls: bool,
     entity_type: &EntityType,
     key: Option<&SecretBytes>,
+    ref_keys: Option<&[Option<Sensitive<String>>]>,
 ) -> Result<ArrayRef> {
+    let ek_col = ref_keys.map(EntityKeyColumn::from_slice);
+    noise_array_with_ref(
+        column,
+        array,
+        mode,
+        scale,
+        min,
+        max,
+        preserve_nulls,
+        entity_type,
+        key,
+        ek_col.as_ref(),
+        None,
+    )
+}
+
+/// Apply numeric noise perturbation to an Arrow numeric array with an optional borrowed
+/// [`EntityKeyColumn`] reference array and optional conditional-override row index map.
+///
+/// # Errors
+/// - [`DeidError::UnsupportedType`] if `array` is not a supported numeric Arrow type.
+/// - [`DeidError::LengthMismatch`] if `ref_keys` length mismatches `array.len()`.
+/// - [`DeidError::RngFailed`] if OS CSPRNG fails in unkeyed mode.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation
+)]
+pub(crate) fn noise_array_with_ref(
+    column: &str,
+    array: &dyn Array,
+    mode: NoiseMode,
+    scale: FiniteF64,
+    min: Option<FiniteF64>,
+    max: Option<FiniteF64>,
+    preserve_nulls: bool,
+    entity_type: &EntityType,
+    key: Option<&SecretBytes>,
+    ref_keys: Option<&EntityKeyColumn<'_>>,
+    row_indices: Option<&[usize]>,
+) -> Result<ArrayRef> {
+    if let Some(keys) = ref_keys {
+        let expected_len = row_indices.map_or(array.len(), <[usize]>::len);
+        if row_indices.is_none() && keys.len() != expected_len {
+            return Err(DeidError::LengthMismatch {
+                column: column.to_owned(),
+                expected: expected_len,
+                actual: keys.len(),
+            });
+        }
+    }
     let scale_f = scale.get();
     let min_f = min.map(FiniteF64::get);
     let max_f = max.map(FiniteF64::get);
-    let consistent_prefix = key.map(|k| {
-        FramedHmacPrefix::new(k, DOMAIN_NOISE).with_part(entity_type.domain_tag().as_bytes())
-    });
-    let prefix_ref = consistent_prefix.as_ref();
+    let sampler = NoiseSampler::new(column, entity_type, key, ref_keys, row_indices);
     let n = array.len();
 
     match array.data_type() {
@@ -225,13 +349,13 @@ pub fn noise_array(
                     if preserve_nulls {
                         builder.append_null();
                     } else {
-                        let u = sample_unit_signed(column, &[0_u8], prefix_ref)?;
+                        let u = sampler.sample(column, i, &[0_u8])?;
                         let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
                         builder.append_value(clamp_to_i8(p));
                     }
                 } else {
                     let v = typed.value(i);
-                    let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                    let u = sampler.sample(column, i, &v.to_be_bytes())?;
                     let p = apply_perturbation(f64::from(v), mode, scale_f, min_f, max_f, u);
                     builder.append_value(clamp_to_i8(p));
                 }
@@ -246,13 +370,13 @@ pub fn noise_array(
                     if preserve_nulls {
                         builder.append_null();
                     } else {
-                        let u = sample_unit_signed(column, &0_i16.to_be_bytes(), prefix_ref)?;
+                        let u = sampler.sample(column, i, &0_i16.to_be_bytes())?;
                         let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
                         builder.append_value(clamp_to_i16(p));
                     }
                 } else {
                     let v = typed.value(i);
-                    let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                    let u = sampler.sample(column, i, &v.to_be_bytes())?;
                     let p = apply_perturbation(f64::from(v), mode, scale_f, min_f, max_f, u);
                     builder.append_value(clamp_to_i16(p));
                 }
@@ -267,13 +391,13 @@ pub fn noise_array(
                     if preserve_nulls {
                         builder.append_null();
                     } else {
-                        let u = sample_unit_signed(column, &0_i32.to_be_bytes(), prefix_ref)?;
+                        let u = sampler.sample(column, i, &0_i32.to_be_bytes())?;
                         let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
                         builder.append_value(clamp_to_i32(p));
                     }
                 } else {
                     let v = typed.value(i);
-                    let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                    let u = sampler.sample(column, i, &v.to_be_bytes())?;
                     let p = apply_perturbation(f64::from(v), mode, scale_f, min_f, max_f, u);
                     builder.append_value(clamp_to_i32(p));
                 }
@@ -288,13 +412,13 @@ pub fn noise_array(
                     if preserve_nulls {
                         builder.append_null();
                     } else {
-                        let u = sample_unit_signed(column, &0_i64.to_be_bytes(), prefix_ref)?;
+                        let u = sampler.sample(column, i, &0_i64.to_be_bytes())?;
                         let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
                         builder.append_value(clamp_to_i64(p));
                     }
                 } else {
                     let v = typed.value(i);
-                    let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                    let u = sampler.sample(column, i, &v.to_be_bytes())?;
                     let p = apply_perturbation(v as f64, mode, scale_f, min_f, max_f, u);
                     builder.append_value(clamp_to_i64(p));
                 }
@@ -309,13 +433,13 @@ pub fn noise_array(
                     if preserve_nulls {
                         builder.append_null();
                     } else {
-                        let u = sample_unit_signed(column, &[0_u8], prefix_ref)?;
+                        let u = sampler.sample(column, i, &[0_u8])?;
                         let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
                         builder.append_value(clamp_to_u8(p));
                     }
                 } else {
                     let v = typed.value(i);
-                    let u = sample_unit_signed(column, &[v], prefix_ref)?;
+                    let u = sampler.sample(column, i, &[v])?;
                     let p = apply_perturbation(f64::from(v), mode, scale_f, min_f, max_f, u);
                     builder.append_value(clamp_to_u8(p));
                 }
@@ -330,7 +454,7 @@ pub fn noise_array(
                     if preserve_nulls {
                         builder.append_null();
                     } else {
-                        let u = sample_unit_signed(column, &0.0_f64.to_be_bytes(), prefix_ref)?;
+                        let u = sampler.sample(column, i, &0.0_f64.to_be_bytes())?;
                         let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
                         builder
                             .append_value(p.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32);
@@ -339,7 +463,7 @@ pub fn noise_array(
                     let raw_v = typed.value(i);
                     if raw_v.is_finite() {
                         let v = f64::from(if raw_v == 0.0 { 0.0 } else { raw_v });
-                        let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                        let u = sampler.sample(column, i, &v.to_be_bytes())?;
                         let p = apply_perturbation(v, mode, scale_f, min_f, max_f, u);
                         builder
                             .append_value(p.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32);
@@ -358,7 +482,7 @@ pub fn noise_array(
                     if preserve_nulls {
                         builder.append_null();
                     } else {
-                        let u = sample_unit_signed(column, &0.0_f64.to_be_bytes(), prefix_ref)?;
+                        let u = sampler.sample(column, i, &0.0_f64.to_be_bytes())?;
                         let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
                         builder.append_value(p);
                     }
@@ -366,7 +490,7 @@ pub fn noise_array(
                     let raw_v = typed.value(i);
                     if raw_v.is_finite() {
                         let v = if raw_v == 0.0 { 0.0 } else { raw_v };
-                        let u = sample_unit_signed(column, &v.to_be_bytes(), prefix_ref)?;
+                        let u = sampler.sample(column, i, &v.to_be_bytes())?;
                         let p = apply_perturbation(v, mode, scale_f, min_f, max_f, u);
                         builder.append_value(p);
                     } else {
@@ -388,14 +512,14 @@ pub fn noise_array(
                     if preserve_nulls {
                         builder.append_null();
                     } else {
-                        let u = sample_unit_signed(column, &0_i128.to_be_bytes(), prefix_ref)?;
+                        let u = sampler.sample(column, i, &0_i128.to_be_bytes())?;
                         let p = apply_perturbation(0.0, mode, scale_f, min_f, max_f, u);
                         builder.append_value(clamp_to_decimal128(p, precision, dec_scale));
                     }
                 } else {
                     let raw_unscaled = typed.value(i);
                     let v = (raw_unscaled as f64) / factor;
-                    let u = sample_unit_signed(column, &raw_unscaled.to_be_bytes(), prefix_ref)?;
+                    let u = sampler.sample(column, i, &raw_unscaled.to_be_bytes())?;
                     let p = apply_perturbation(v, mode, scale_f, min_f, max_f, u);
                     builder.append_value(clamp_to_decimal128(p, precision, dec_scale));
                 }
@@ -441,6 +565,7 @@ mod tests {
             true,
             &EntityType::Patient,
             Some(&key),
+            None,
         )
         .expect("decimal noise succeeds");
         let out2 = noise_array(
@@ -453,6 +578,7 @@ mod tests {
             true,
             &EntityType::Patient,
             Some(&key),
+            None,
         )
         .expect("second decimal noise succeeds");
         let dec1 = out1.as_any().downcast_ref::<Decimal128Array>().unwrap();
@@ -475,6 +601,7 @@ mod tests {
             false,
             &EntityType::Patient,
             Some(&key),
+            None,
         )
         .expect("overwrite nulls succeeds");
         let dec_ow = out_overwrite
@@ -496,6 +623,7 @@ mod tests {
             true,
             &EntityType::Patient,
             None,
+            None,
         )
         .expect("i8 noise succeeds");
         assert_eq!(i8_out.len(), 2);
@@ -511,6 +639,7 @@ mod tests {
                 None,
                 true,
                 &EntityType::Patient,
+                None,
                 None,
             )
             .is_ok()
@@ -533,6 +662,7 @@ mod tests {
                 true,
                 &EntityType::Patient,
                 Some(&key),
+                None,
             )
             .expect("numeric noise succeeds");
             assert_eq!(res.len(), 1);

@@ -176,6 +176,11 @@ export function KeyReferenceField({
   );
 }
 
+export interface TableColumnOption {
+  name: string;
+  dataType?: string;
+}
+
 export interface LeafTransformParamsEditorProps {
   action: ColumnAction;
   params: TransformParams | null | undefined;
@@ -189,9 +194,101 @@ export interface LeafTransformParamsEditorProps {
   extraFakeContent?: ReactNode;
   /** Optional ref populated with a flush callback that resolves & clears pending numeric drafts. */
   flushRef?: RefObject<(() => TransformParams | null) | null>;
+  /** All columns in the current table (including hidden/catalog columns) for `consistent_with` selection. */
+  tableColumns?: readonly TableColumnOption[];
+  /** Current column name being edited (excluded from cross-column reference options). */
+  currentColumnName?: string;
 }
 
 const MAX_SHIFT_DAYS = 3650;
+
+interface ConsistentWithSelectorProps {
+  action:
+    'character_scramble' | 'noise' | 'categorical' | 'custom_categorical' | 'date_shift' | 'fake';
+  value: string | null | undefined;
+  tableColumns: readonly TableColumnOption[];
+  currentColumnName?: string;
+  editable: boolean;
+  indented?: boolean;
+  onChange: (nextRef: string | undefined) => void;
+}
+
+function ConsistentWithSelector({
+  action,
+  value,
+  tableColumns,
+  currentColumnName,
+  editable,
+  indented = true,
+  onChange,
+}: ConsistentWithSelectorProps) {
+  const selectId = useId();
+  const trimmedValue = value?.trim() ?? '';
+  const options = tableColumns.filter((c) => c.name !== currentColumnName);
+  const isUnknownRef = trimmedValue.length > 0 && !options.some((c) => c.name === trimmedValue);
+  const isEntityKeyDefault = action === 'date_shift' || action === 'fake';
+  const emptyOptionLabel = isEntityKeyDefault ? 'Table entity key (default)' : 'Self (this column)';
+
+  const outputNoun =
+    action === 'noise'
+      ? 'deterministic noise'
+      : action === 'date_shift'
+        ? 'deterministic date shift'
+        : action === 'fake'
+          ? 'deterministic fake values'
+          : 'deterministic output';
+
+  return (
+    <div
+      className={
+        indented
+          ? 'ml-3 pl-3.5 pr-3 py-2.5 rounded-lg bg-emerald-50/50 border border-emerald-200/80 space-y-1.5'
+          : 'p-3 rounded-lg bg-emerald-50/40 border border-emerald-200/70 space-y-1.5'
+      }
+    >
+      <div className="space-y-1">
+        <label htmlFor={selectId} className="block text-xs font-medium text-slate-700">
+          Consistent with
+        </label>
+        <Select
+          id={selectId}
+          disabled={!editable}
+          value={trimmedValue}
+          onChange={(e) => onChange(e.target.value ? e.target.value : undefined)}
+          className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+        >
+          <option value="">{emptyOptionLabel}</option>
+          {isUnknownRef && <option value={trimmedValue}>{trimmedValue} (unknown column)</option>}
+          {options.map((col) => (
+            <option key={col.name} value={col.name}>
+              {col.dataType ? `${col.name} (${col.dataType})` : col.name}
+            </option>
+          ))}
+        </Select>
+      </div>
+      <p className="text-[11px] text-slate-600 leading-snug">
+        {trimmedValue ? (
+          <>
+            Derives {outputNoun} from{' '}
+            <code className="font-mono text-slate-800">{trimmedValue}</code> instead of{' '}
+            {isEntityKeyDefault ? "the table's default entity key" : "this column's own value"}.
+            Hidden columns are projected automatically.
+          </>
+        ) : isEntityKeyDefault ? (
+          <>
+            Uses the table&apos;s default entity key column. Choose another column in this table to
+            override the consistency key.
+          </>
+        ) : (
+          <>
+            Derives {outputNoun} from this column&apos;s own value. Choose another column in this
+            table to keep related rows consistent.
+          </>
+        )}
+      </p>
+    </div>
+  );
+}
 
 export function LeafTransformParamsEditor({
   action,
@@ -204,6 +301,8 @@ export function LeafTransformParamsEditor({
   onChange,
   extraFakeContent,
   flushRef,
+  tableColumns,
+  currentColumnName,
 }: LeafTransformParamsEditorProps) {
   const [keepLastDraft, setKeepLastDraft] = useState<NumericDraft | null>(null);
   const [maxDaysDraft, setMaxDaysDraft] = useState<NumericDraft | null>(null);
@@ -614,6 +713,21 @@ export function LeafTransformParamsEditor({
           </label>
         </div>
         {extraFakeContent}
+        {!compact && tableColumns && tableColumns.length > 0 && (
+          <ConsistentWithSelector
+            action="fake"
+            value={params?.consistent_with}
+            tableColumns={tableColumns}
+            currentColumnName={currentColumnName}
+            editable={editable}
+            indented={false}
+            onChange={(nextRef) => {
+              const next: TransformParams = { ...params, consistent_with: nextRef };
+              if (!nextRef) delete next.consistent_with;
+              onChange(Object.keys(next).length > 0 ? next : null);
+            }}
+          />
+        )}
       </div>
     );
   }
@@ -693,6 +807,21 @@ export function LeafTransformParamsEditor({
               : 'Generalize age > 89 (HIPAA Safe Harbor)'}
           </span>
         </label>
+        {!compact && tableColumns && tableColumns.length > 0 && (
+          <ConsistentWithSelector
+            action="date_shift"
+            value={params?.consistent_with}
+            tableColumns={tableColumns}
+            currentColumnName={currentColumnName}
+            editable={editable}
+            indented={false}
+            onChange={(nextRef) => {
+              const next: TransformParams = { ...params, consistent_with: nextRef };
+              if (!nextRef) delete next.consistent_with;
+              onChange(Object.keys(next).length > 0 ? next : null);
+            }}
+          />
+        )}
       </div>
     );
   }
@@ -986,18 +1115,37 @@ export function LeafTransformParamsEditor({
           <Checkbox
             disabled={!editable}
             checked={consistent}
-            onChange={(e) =>
-              onChange({
+            onChange={(e) => {
+              const nextChecked = e.target.checked;
+              const next: TransformParams = {
                 ...params,
-                consistent: e.target.checked,
-              })
-            }
+                consistent: nextChecked,
+              };
+              if (!nextChecked) {
+                delete next.consistent_with;
+              }
+              onChange(next);
+            }}
             className={compact ? undefined : 'mt-0.5'}
           />
           <span className="text-xs text-slate-700 leading-snug">
             {compact ? 'Consistent' : 'Consistent (deterministic keyed scramble)'}
           </span>
         </label>
+        {!compact && consistent && tableColumns && tableColumns.length > 0 && (
+          <ConsistentWithSelector
+            action="character_scramble"
+            value={params?.consistent_with}
+            tableColumns={tableColumns}
+            currentColumnName={currentColumnName}
+            editable={editable}
+            onChange={(nextRef) => {
+              const next: TransformParams = { ...params, consistent_with: nextRef };
+              if (!nextRef) delete next.consistent_with;
+              onChange(next);
+            }}
+          />
+        )}
       </div>
     );
   }
@@ -1213,18 +1361,38 @@ export function LeafTransformParamsEditor({
           <Checkbox
             disabled={!editable}
             checked={consistent}
-            onChange={(e) =>
-              onChange({
+            onChange={(e) => {
+              const nextChecked = e.target.checked;
+              const next: TransformParams = {
                 ...params,
-                consistent: e.target.checked,
-              })
-            }
+                consistent: nextChecked,
+              };
+              if (!nextChecked) {
+                delete next.consistent_with;
+              }
+              onChange(next);
+            }}
             className={compact ? undefined : 'mt-0.5'}
           />
           <span className="text-xs text-slate-700 leading-snug">
             {compact ? 'Consistent (keyed)' : 'Consistent output (keyed)'}
           </span>
         </label>
+
+        {!compact && consistent && tableColumns && tableColumns.length > 0 && (
+          <ConsistentWithSelector
+            action="noise"
+            value={params?.consistent_with}
+            tableColumns={tableColumns}
+            currentColumnName={currentColumnName}
+            editable={editable}
+            onChange={(nextRef) => {
+              const next: TransformParams = { ...params, consistent_with: nextRef };
+              if (!nextRef) delete next.consistent_with;
+              onChange(next);
+            }}
+          />
+        )}
 
         <label
           className={
@@ -1323,18 +1491,37 @@ export function LeafTransformParamsEditor({
           <Checkbox
             disabled={!editable}
             checked={consistent}
-            onChange={(e) =>
-              onChange({
+            onChange={(e) => {
+              const nextChecked = e.target.checked;
+              const next: TransformParams = {
                 ...params,
-                consistent: e.target.checked,
-              })
-            }
+                consistent: nextChecked,
+              };
+              if (!nextChecked) {
+                delete next.consistent_with;
+              }
+              onChange(next);
+            }}
             className={compact ? undefined : 'mt-0.5'}
           />
           <span className="text-xs text-slate-700 leading-snug">
             {compact ? 'Consistent per entity' : 'Consistent per entity (keyed deterministic)'}
           </span>
         </label>
+        {!compact && consistent && tableColumns && tableColumns.length > 0 && (
+          <ConsistentWithSelector
+            action="categorical"
+            value={params?.consistent_with}
+            tableColumns={tableColumns}
+            currentColumnName={currentColumnName}
+            editable={editable}
+            onChange={(nextRef) => {
+              const next: TransformParams = { ...params, consistent_with: nextRef };
+              if (!nextRef) delete next.consistent_with;
+              onChange(next);
+            }}
+          />
+        )}
         <label className={labelClass}>
           Max distinct categories
           <TextInput
@@ -1472,17 +1659,40 @@ export function LeafTransformParamsEditor({
           <Checkbox
             disabled={!editable}
             checked={consistent}
-            onChange={(e) =>
-              onChange({
+            onChange={(e) => {
+              const nextChecked = e.target.checked;
+              const next: TransformParams = {
                 ...params,
                 values: entries,
-                consistent: e.target.checked,
-              })
-            }
+                consistent: nextChecked,
+              };
+              if (!nextChecked) {
+                delete next.consistent_with;
+              }
+              onChange(next);
+            }}
             className={compact ? undefined : 'mt-0.5'}
           />
           <span className="text-xs text-slate-700 leading-snug">Consistent per entity</span>
         </label>
+        {!compact && consistent && tableColumns && tableColumns.length > 0 && (
+          <ConsistentWithSelector
+            action="custom_categorical"
+            value={params?.consistent_with}
+            tableColumns={tableColumns}
+            currentColumnName={currentColumnName}
+            editable={editable}
+            onChange={(nextRef) => {
+              const next: TransformParams = {
+                ...params,
+                values: entries,
+                consistent_with: nextRef,
+              };
+              if (!nextRef) delete next.consistent_with;
+              onChange(next);
+            }}
+          />
+        )}
         <p className="text-[11px] text-slate-500 leading-snug">
           Use action &apos;categorical&apos; to preserve observed column frequencies.
         </p>

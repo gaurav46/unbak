@@ -8785,6 +8785,13 @@
               "null"
             ]
           },
+          "consistent_with": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "format_preserving": {
             "type": [
               "boolean",

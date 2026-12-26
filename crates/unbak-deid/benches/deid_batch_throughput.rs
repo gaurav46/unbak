@@ -214,6 +214,7 @@ async fn build_transform(
                         key_ref: KEY_FAKE.to_owned(),
                         kind: FakeKind::FirstName,
                         link_group: None,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -222,6 +223,7 @@ async fn build_transform(
                         key_ref: KEY_FAKE.to_owned(),
                         kind: FakeKind::LastName,
                         link_group: None,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -244,6 +246,7 @@ async fn build_transform(
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: true,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -253,6 +256,7 @@ async fn build_transform(
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: false,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -262,6 +266,7 @@ async fn build_transform(
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: false,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new("program_flag", ColumnRule::Keep),
@@ -384,6 +389,7 @@ async fn build_semi_structured_transform(
                         key_ref: KEY_FAKE.to_owned(),
                         kind: FakeKind::FullName,
                         link_group: None,
+                        consistent_with: None,
                     }),
                 },
                 PathMaskRule {
@@ -393,6 +399,7 @@ async fn build_semi_structured_transform(
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: true,
+                        consistent_with: None,
                     }),
                 },
                 PathMaskRule {
@@ -402,6 +409,7 @@ async fn build_semi_structured_transform(
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: false,
+                        consistent_with: None,
                     }),
                 },
                 PathMaskRule {
@@ -411,6 +419,7 @@ async fn build_semi_structured_transform(
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: false,
+                        consistent_with: None,
                     }),
                 },
             ],
@@ -443,6 +452,7 @@ async fn build_semi_structured_transform(
                         key_ref: KEY_FAKE.to_owned(),
                         kind: FakeKind::FullName,
                         link_group: None,
+                        consistent_with: None,
                     }),
                 },
                 PathMaskRule {
@@ -452,6 +462,7 @@ async fn build_semi_structured_transform(
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: true,
+                        consistent_with: None,
                     }),
                 },
                 PathMaskRule {
@@ -461,6 +472,7 @@ async fn build_semi_structured_transform(
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: false,
+                        consistent_with: None,
                     }),
                 },
                 PathMaskRule {
@@ -470,6 +482,7 @@ async fn build_semi_structured_transform(
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: false,
+                        consistent_with: None,
                     }),
                 },
             ],
@@ -497,6 +510,7 @@ async fn build_semi_structured_transform(
                         max_days: 180,
                         entity_type: None,
                         generalize_over_89: false,
+                        consistent_with: None,
                     },
                 ),
                 ColumnPolicy::new("payload_json", json_rule),
@@ -668,6 +682,7 @@ async fn build_leaf_rules_transform(meta: &TableMeta, keys: &EnvelopeKeyProvider
                                     preserve_case: true,
                                     consistent: true,
                                     key_ref: Some(KEY_TOKENIZE.to_owned()),
+                                    consistent_with: None,
                                 }),
                             },
                         ],
@@ -713,6 +728,7 @@ async fn build_leaf_rules_transform(meta: &TableMeta, keys: &EnvelopeKeyProvider
                                     preserve_case: true,
                                     consistent: true,
                                     key_ref: Some(KEY_TOKENIZE.to_owned()),
+                                    consistent_with: None,
                                 }),
                             },
                         ],
@@ -739,6 +755,7 @@ async fn build_leaf_rules_transform(meta: &TableMeta, keys: &EnvelopeKeyProvider
                                     preserve_case: true,
                                     consistent: true,
                                     key_ref: Some(KEY_TOKENIZE.to_owned()),
+                                    consistent_with: None,
                                 },
                             ],
                         }],
@@ -948,6 +965,7 @@ async fn build_linked_fake_transform(
                 key_ref: KEY_FAKE.to_owned(),
                 kind: FakeKind::FirstName,
                 link_group: group.clone(),
+                consistent_with: None,
             },
         ),
         ColumnPolicy::new(
@@ -956,6 +974,7 @@ async fn build_linked_fake_transform(
                 key_ref: KEY_FAKE.to_owned(),
                 kind: FakeKind::LastName,
                 link_group: group.clone(),
+                consistent_with: None,
             },
         ),
         ColumnPolicy::new(
@@ -964,6 +983,7 @@ async fn build_linked_fake_transform(
                 key_ref: KEY_FAKE.to_owned(),
                 kind: FakeKind::FullName,
                 link_group: group.clone(),
+                consistent_with: None,
             },
         ),
         ColumnPolicy::new(
@@ -972,6 +992,7 @@ async fn build_linked_fake_transform(
                 key_ref: KEY_FAKE.to_owned(),
                 kind: FakeKind::Email,
                 link_group: group.clone(),
+                consistent_with: None,
             },
         ),
     ];
@@ -994,6 +1015,7 @@ async fn build_linked_fake_transform(
                             key_ref: KEY_FAKE.to_owned(),
                             kind: FakeKind::FirstName,
                             link_group: group.clone(),
+                            consistent_with: None,
                         }),
                     },
                     PathMaskRule {
@@ -1002,6 +1024,7 @@ async fn build_linked_fake_transform(
                             key_ref: KEY_FAKE.to_owned(),
                             kind: FakeKind::LastName,
                             link_group: group.clone(),
+                            consistent_with: None,
                         }),
                     },
                     PathMaskRule {
@@ -1010,6 +1033,7 @@ async fn build_linked_fake_transform(
                             key_ref: KEY_FAKE.to_owned(),
                             kind: FakeKind::Email,
                             link_group: group,
+                            consistent_with: None,
                         }),
                     },
                 ],
@@ -1810,7 +1834,7 @@ fn main() {
                     key_ref: KEY_FAKE.to_owned(),
                     kind: FakeKind::FullName,
                     link_group: None,
-                },
+                 consistent_with: None, },
             },
         ];
         let t_sparse = build_transform(&meta_i64, &keys, sparse_rules).await;

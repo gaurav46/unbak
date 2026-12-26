@@ -996,4 +996,137 @@ describe('policyJson and policyDiff with transform_params', () => {
       ]);
     }
   });
+
+  it('sanitizes, summarizes, diffs, and parses consistent_with across supported actions', () => {
+    expect(
+      sanitizeTransformParamsForAction('noise', {
+        noise_mode: 'multiplicative',
+        scale: 0.05,
+        consistent: true,
+        consistent_with: '  account_id  ',
+      }),
+    ).toEqual({
+      noise_mode: 'multiplicative',
+      scale: 0.05,
+      consistent: true,
+      consistent_with: 'account_id',
+    });
+
+    // Strips consistent_with when consistent is false on toggleable actions.
+    expect(
+      sanitizeTransformParamsForAction('character_scramble', {
+        preserve_case: true,
+        consistent: false,
+        consistent_with: 'account_id',
+      }),
+    ).toEqual({
+      preserve_case: true,
+      consistent: false,
+    });
+
+    // Preserves consistent_with on date_shift and fake.
+    expect(
+      sanitizeTransformParamsForAction('date_shift', {
+        max_days: 90,
+        consistent_with: 'account_id',
+      }),
+    ).toEqual({
+      max_days: 90,
+      consistent_with: 'account_id',
+    });
+
+    // Parameter summary includes `keyed by <column>`.
+    expect(
+      summarizeColumnParams({
+        column: 'billing_amount',
+        action: 'noise',
+        key_name: 'finance-noise-key',
+        transform_params: {
+          noise_mode: 'multiplicative',
+          scale: 0.05,
+          min: 0,
+          max: 50000,
+          consistent: true,
+          consistent_with: 'account_id',
+        },
+      }),
+    ).toBe('±5% · [0, 50000] · keyed by account_id');
+
+    expect(
+      summarizeColumnParams({
+        column: 'plan_tier',
+        action: 'custom_categorical',
+        transform_params: {
+          values: [
+            { value: 'Gold', weight: 60 },
+            { value: 'Silver', weight: 30 },
+            { value: 'Bronze', weight: 10 },
+          ],
+          consistent: true,
+          consistent_with: 'account_id',
+        },
+      }),
+    ).toBe('3 values · Consistent · keyed by account_id');
+
+    expect(
+      formatTransformParamsForDiff({
+        consistent: true,
+        consistent_with: 'account_id',
+      }),
+    ).toEqual(['consistent=true', 'consistent_with=account_id']);
+
+    // Policy JSON import accepts valid consistent_with and rejects blank values.
+    const validImport = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Invoices',
+            columns: [
+              {
+                column: 'billing_amount',
+                action: 'noise',
+                classification: 'phi.direct',
+                key_name: 'finance-noise-key',
+                transform_params: {
+                  noise_mode: 'multiplicative',
+                  scale: 0.05,
+                  consistent: true,
+                  consistent_with: 'account_id',
+                },
+              },
+            ],
+            rows: [],
+          },
+        ],
+      }),
+    );
+    expect(validImport.ok).toBe(true);
+
+    const blankImport = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Invoices',
+            columns: [
+              {
+                column: 'billing_amount',
+                action: 'noise',
+                classification: 'phi.direct',
+                transform_params: {
+                  noise_mode: 'multiplicative',
+                  scale: 0.05,
+                  consistent: true,
+                  consistent_with: '   ',
+                },
+              },
+            ],
+            rows: [],
+          },
+        ],
+      }),
+    );
+    expect(blankImport.ok).toBe(false);
+  });
 });
