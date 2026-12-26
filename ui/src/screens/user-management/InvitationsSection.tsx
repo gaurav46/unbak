@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type SubmitEvent } from 'react';
+import { useCallback, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -33,19 +33,14 @@ import {
 } from '../../components/FormControls';
 import { formatRoleLabel } from '../../context/SessionContext';
 import {
-  DELEGABLE_APPROVER_PERMISSIONS,
-  HIGH_RISK_PERMISSIONS,
   HighRiskConfirmationBanner,
   InlineErrorAlert,
   PendingOverridePrompt,
   PermissionOverridesEditor,
-  canApplyOverrideDraft,
-  computeLocalEffectivePermissions,
-  hasFullAdminPermissions,
   isDelegatedApproverRole,
   missingGrantablePermissions,
-  usePermissionOverrideDraft,
 } from './shared';
+import { SEPARATION_OF_DUTIES_NOTE, useUserAccessRbacState } from './useUserAccessRbacState';
 
 function deliveryBadgeMeta(status: InvitationDeliveryStatus): {
   label: string;
@@ -362,11 +357,6 @@ export function InviteUserForm({
   const [username, setUsername] = useState('');
   const [usernameTouched, setUsernameTouched] = useState(false);
   const [expiresInHours, setExpiresInHours] = useState('72');
-  const [selectedRoles, setSelectedRoles] = useState<string[]>(['viewer']);
-  const [overrides, setOverrides] = useState<PermissionOverride[]>([]);
-  const overrideDraft = usePermissionOverrideDraft('grant');
-  const [showPendingOverridePrompt, setShowPendingOverridePrompt] = useState(false);
-  const [highRiskConfirmed, setHighRiskConfirmed] = useState(false);
   const [fieldErrors, setFieldErrors] = useState<{
     email?: string;
     displayName?: string;
@@ -377,56 +367,28 @@ export function InviteUserForm({
   const [error, setError] = useState<string | null>(null);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
 
-  const canApplyDraft = canApplyOverrideDraft(
-    callerPermissions,
-    overrideDraft.permission,
-    overrideDraft.effect,
-    false,
-  );
-
-  const effectiveMap = useMemo(
-    () => computeLocalEffectivePermissions(selectedRoles, overrides, roles),
-    [selectedRoles, overrides, roles],
-  );
-  const grantedHighRisk = useMemo(
-    () =>
-      [...effectiveMap.entries()]
-        .filter(([perm, src]) => src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm))
-        .map(([perm]) => perm),
-    [effectiveMap],
-  );
-  const includesDelegatedApprover = useMemo(
-    () =>
-      hasFullAdminPermissions(callerPermissions) &&
-      [...effectiveMap.entries()].some(
-        ([perm, src]) =>
-          src !== 'deny' &&
-          DELEGABLE_APPROVER_PERMISSIONS.has(perm) &&
-          !callerPermissions.includes(perm),
-      ),
-    [callerPermissions, effectiveMap],
-  );
-
-  const toggleRole = (roleName: string) => {
+  const clearRoleError = useCallback(() => {
     setFieldErrors((prev) => (prev.roles ? { ...prev, roles: undefined } : prev));
-    setSelectedRoles((prev) =>
-      prev.includes(roleName) ? prev.filter((r) => r !== roleName) : [...prev, roleName],
-    );
-  };
+  }, []);
+  const clearHighRiskError = useCallback(() => {
+    setFieldErrors((prev) => (prev.highRisk ? { ...prev, highRisk: undefined } : prev));
+  }, []);
+
+  const rbac = useUserAccessRbacState({
+    initialRoles: ['viewer'],
+    defaultOverrideEffect: 'grant',
+    roles,
+    callerPermissions,
+    onClearRoleError: clearRoleError,
+    onClearHighRiskError: clearHighRiskError,
+  });
 
   const submitInvite = async (effectiveOverrides: PermissionOverride[]) => {
     setError(null);
     const trimmedEmail = email.trim().toLowerCase();
     const trimmedDisplayName = displayName.trim();
     const trimmedUsername = username.trim();
-    const nextEffective = computeLocalEffectivePermissions(
-      selectedRoles,
-      effectiveOverrides,
-      roles,
-    );
-    const nextGrantedHighRisk = [...nextEffective.entries()]
-      .filter(([perm, src]) => src !== 'deny' && HIGH_RISK_PERMISSIONS.has(perm))
-      .map(([perm]) => perm);
+    const nextGrantedHighRisk = rbac.evaluateHighRiskForOverrides(effectiveOverrides);
 
     const nextErrors: {
       email?: string;
@@ -444,10 +406,10 @@ export function InviteUserForm({
     if (!trimmedUsername) {
       nextErrors.username = 'Username is required.';
     }
-    if (selectedRoles.length === 0) {
+    if (rbac.selectedRoles.length === 0) {
       nextErrors.roles = 'Select at least one role.';
     }
-    if (nextGrantedHighRisk.length > 0 && !highRiskConfirmed) {
+    if (nextGrantedHighRisk.length > 0 && !rbac.highRiskConfirmed) {
       nextErrors.highRisk = 'Confirm granting high-risk permissions before inviting this user.';
     }
     if (Object.keys(nextErrors).length > 0) {
@@ -469,7 +431,7 @@ export function InviteUserForm({
         email: trimmedEmail,
         display_name: trimmedDisplayName,
         username: trimmedUsername,
-        roles: selectedRoles,
+        roles: rbac.selectedRoles,
         permission_overrides: effectiveOverrides,
         expires_in_hours: Number(expiresInHours),
       });
@@ -480,11 +442,7 @@ export function InviteUserForm({
 
   const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (overrideDraft.hasPendingDraft) {
-      setShowPendingOverridePrompt(true);
-      return;
-    }
-    void submitInvite(overrides);
+    rbac.guardSubmitWithPendingOverride(submitInvite);
   };
 
   return (
@@ -615,7 +573,7 @@ export function InviteUserForm({
               false,
             );
             const ungrantable = missingPerms.length > 0;
-            const checked = selectedRoles.includes(role.name);
+            const checked = rbac.selectedRoles.includes(role.name);
             const delegatedApprover = isDelegatedApproverRole(role, callerPermissions, false);
             const checkboxId = `invite-role-${role.id}`;
             return (
@@ -634,7 +592,7 @@ export function InviteUserForm({
                   id={checkboxId}
                   checked={checked}
                   disabled={ungrantable}
-                  onChange={() => toggleRole(role.name)}
+                  onChange={() => rbac.toggleRole(role.name)}
                   className="mt-0.5"
                 />
                 <span className="min-w-0 font-semibold text-slate-900">
@@ -655,14 +613,14 @@ export function InviteUserForm({
       </fieldset>
 
       <PermissionOverridesEditor
-        overrides={overrides}
+        overrides={rbac.overrides}
         permissions={permissions}
         callerPermissions={callerPermissions}
         isSelf={false}
         defaultEffect="grant"
-        draft={overrideDraft}
-        onChange={setOverrides}
-        onDraftApplied={() => setShowPendingOverridePrompt(false)}
+        draft={rbac.overrideDraft}
+        onChange={rbac.setOverrides}
+        onDraftApplied={rbac.dismissPendingOverridePrompt}
         heading="Optional per-user permission overrides (deny always overrides grant)"
         permissionAriaLabel="Invite override permission"
         effectAriaLabel="Invite override effect"
@@ -672,45 +630,23 @@ export function InviteUserForm({
         removeAriaLabel={(permission) => `Remove invite override ${permission}`}
       />
 
-      {showPendingOverridePrompt && overrideDraft.hasPendingDraft && (
+      {rbac.showPendingOverridePrompt && rbac.overrideDraft.hasPendingDraft && (
         <PendingOverridePrompt
-          draft={overrideDraft}
-          canApply={canApplyDraft}
+          draft={rbac.overrideDraft}
+          canApply={rbac.canApplyDraft}
           pending={pending}
-          onApplyAndSave={() => {
-            if (!canApplyDraft) return;
-            const nextOverrides = [
-              ...overrides.filter((ov) => ov.permission !== overrideDraft.permission),
-              overrideDraft.buildOverride(),
-            ];
-            setOverrides(nextOverrides);
-            overrideDraft.clearDraft();
-            setShowPendingOverridePrompt(false);
-            void submitInvite(nextOverrides);
-          }}
-          onClearDraft={() => {
-            overrideDraft.clearDraft();
-            setShowPendingOverridePrompt(false);
-          }}
+          onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitInvite)}
+          onClearDraft={rbac.clearPendingOverride}
         />
       )}
 
       <HighRiskConfirmationBanner
-        permissions={grantedHighRisk}
+        permissions={rbac.grantedHighRisk}
         headingPrefix="High-risk permissions selected"
         confirmationLabel="I confirm granting these high-risk permissions (recorded in the signed audit log)."
-        note={
-          includesDelegatedApprover
-            ? 'Separation of duties enforced: you cannot assign Approver to yourself, and policy authors cannot approve their own versions.'
-            : undefined
-        }
-        confirmed={highRiskConfirmed}
-        onConfirmedChange={(next) => {
-          setHighRiskConfirmed(next);
-          if (next && fieldErrors.highRisk) {
-            setFieldErrors((prev) => ({ ...prev, highRisk: undefined }));
-          }
-        }}
+        note={rbac.includesDelegatedApprover ? SEPARATION_OF_DUTIES_NOTE : undefined}
+        confirmed={rbac.highRiskConfirmed}
+        onConfirmedChange={rbac.setHighRiskConfirmed}
         checkboxId="invite-user-high-risk-confirm"
         error={fieldErrors.highRisk}
       />
