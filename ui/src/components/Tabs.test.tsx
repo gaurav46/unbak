@@ -3,6 +3,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { Tabs, type TabItem } from './Tabs';
+import { UnsavedChangesDialog } from './UnsavedChangesDialog';
 
 type DemoTab = 'alpha' | 'beta' | 'gamma';
 
@@ -431,5 +432,290 @@ describe('Tabs', () => {
     await user.keyboard('{Home}');
     expect(alphaTab).toHaveFocus();
     expect(alphaTab).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('keeps focus on the active tab when onTabChange rejects Arrow, Home, or End switches', async () => {
+    const user = userEvent.setup();
+    const onTabChange = vi.fn();
+
+    render(
+      <Tabs
+        tabs={THREE_TABS}
+        activeTab="beta"
+        onTabChange={onTabChange}
+        ariaLabel="Guarded sections"
+        renderPanel={(tabId) => <p>{`Panel content for ${tabId}`}</p>}
+      />,
+    );
+
+    const alphaTab = screen.getByRole('tab', { name: 'Alpha' });
+    const betaTab = screen.getByRole('tab', { name: 'Beta' });
+    const gammaTab = screen.getByRole('tab', { name: 'Gamma' });
+
+    betaTab.focus();
+    expect(betaTab).toHaveFocus();
+
+    for (const [key, expectedTarget] of [
+      ['{ArrowRight}', 'gamma'],
+      ['{ArrowLeft}', 'alpha'],
+      ['{Home}', 'alpha'],
+      ['{End}', 'gamma'],
+    ] as const) {
+      await user.keyboard(key);
+      expect(onTabChange).toHaveBeenLastCalledWith(expectedTarget);
+      expect(betaTab).toHaveFocus();
+      expect(betaTab).toHaveAttribute('aria-selected', 'true');
+      expect(betaTab).toHaveAttribute('tabindex', '0');
+      expect(alphaTab).toHaveAttribute('aria-selected', 'false');
+      expect(alphaTab).toHaveAttribute('tabindex', '-1');
+      expect(gammaTab).toHaveAttribute('aria-selected', 'false');
+      expect(gammaTab).toHaveAttribute('tabindex', '-1');
+    }
+  });
+
+  it('restores focus to the active tab on Stay or Escape in UnsavedChangesDialog and does not replay stale focus later', async () => {
+    const user = userEvent.setup();
+
+    function GuardedTabsDemo() {
+      const [active, setActive] = useState<DemoTab>('alpha');
+      const [pendingTab, setPendingTab] = useState<DemoTab | null>(null);
+
+      return (
+        <div>
+          <Tabs
+            tabs={THREE_TABS}
+            activeTab={active}
+            onTabChange={(nextTab) => {
+              if (nextTab !== active) {
+                setPendingTab(nextTab);
+              }
+            }}
+            ariaLabel="Guarded modal tabs"
+            renderPanel={(tabId) => <p>{`Panel content for ${tabId}`}</p>}
+          />
+          <button type="button" onClick={() => setActive('beta')}>
+            Programmatically open Beta
+          </button>
+          <UnsavedChangesDialog
+            open={pendingTab !== null}
+            title="Unsaved changes"
+            description="Discard or save your edits before switching tabs."
+            saving={false}
+            saveError={null}
+            onStay={() => setPendingTab(null)}
+            onDiscard={() => {
+              if (pendingTab) {
+                setActive(pendingTab);
+              }
+              setPendingTab(null);
+            }}
+            onSaveAndContinue={() => {
+              if (pendingTab) {
+                setActive(pendingTab);
+              }
+              setPendingTab(null);
+            }}
+          />
+        </div>
+      );
+    }
+
+    render(<GuardedTabsDemo />);
+
+    const alphaTab = screen.getByRole('tab', { name: 'Alpha' });
+    const betaTab = screen.getByRole('tab', { name: 'Beta' });
+
+    // Cancel via Stay button.
+    alphaTab.focus();
+    await user.keyboard('{ArrowRight}');
+    const stayButton = screen.getByRole('button', { name: 'Stay' });
+    expect(stayButton).toHaveFocus();
+    expect(alphaTab).toHaveAttribute('aria-selected', 'true');
+    expect(betaTab).toHaveAttribute('aria-selected', 'false');
+
+    await user.click(stayButton);
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(alphaTab).toHaveFocus();
+    expect(alphaTab).toHaveAttribute('tabindex', '0');
+
+    // Cancel via Escape key.
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByRole('button', { name: 'Stay' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(alphaTab).toHaveFocus();
+    expect(alphaTab).toHaveAttribute('tabindex', '0');
+
+    // A later programmatic switch to the previously requested tab must not replay stale focus.
+    const externalTrigger = screen.getByRole('button', { name: 'Programmatically open Beta' });
+    await user.click(externalTrigger);
+    expect(betaTab).toHaveAttribute('aria-selected', 'true');
+    expect(betaTab).toHaveAttribute('tabindex', '0');
+    expect(externalTrigger).toHaveFocus();
+    expect(betaTab).not.toHaveFocus();
+  });
+
+  it('focuses the newly active tab after Discard or Save & continue in UnsavedChangesDialog', async () => {
+    const user = userEvent.setup();
+
+    function DeferredTabsDemo() {
+      const [active, setActive] = useState<DemoTab>('alpha');
+      const [pendingTab, setPendingTab] = useState<DemoTab | null>(null);
+
+      return (
+        <div>
+          <Tabs
+            tabs={THREE_TABS}
+            activeTab={active}
+            onTabChange={(nextTab) => {
+              if (nextTab !== active) {
+                setPendingTab(nextTab);
+              }
+            }}
+            ariaLabel="Deferred modal tabs"
+            renderPanel={(tabId) => <p>{`Panel content for ${tabId}`}</p>}
+          />
+          <UnsavedChangesDialog
+            open={pendingTab !== null}
+            title="Unsaved changes"
+            description="Discard or save your edits before switching tabs."
+            saving={false}
+            saveError={null}
+            onStay={() => setPendingTab(null)}
+            onDiscard={() => {
+              if (pendingTab) {
+                setActive(pendingTab);
+              }
+              setPendingTab(null);
+            }}
+            onSaveAndContinue={() => {
+              if (pendingTab) {
+                setActive(pendingTab);
+              }
+              setPendingTab(null);
+            }}
+          />
+        </div>
+      );
+    }
+
+    render(<DeferredTabsDemo />);
+
+    const alphaTab = screen.getByRole('tab', { name: 'Alpha' });
+    const betaTab = screen.getByRole('tab', { name: 'Beta' });
+    const gammaTab = screen.getByRole('tab', { name: 'Gamma' });
+
+    // Confirm with Discard changes.
+    alphaTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Discard changes' }));
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(betaTab).toHaveAttribute('aria-selected', 'true');
+    expect(betaTab).toHaveAttribute('tabindex', '0');
+    expect(betaTab).toHaveFocus();
+
+    // Confirm with Save & continue.
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save & continue' }));
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(gammaTab).toHaveAttribute('aria-selected', 'true');
+    expect(gammaTab).toHaveAttribute('tabindex', '0');
+    expect(gammaTab).toHaveFocus();
+  });
+
+  it('clears stale pending keyboard focus when activeTab changes externally or a tab is clicked', async () => {
+    const user = userEvent.setup();
+
+    function ExternalChangeTabsDemo() {
+      const [active, setActive] = useState<DemoTab>('alpha');
+      const [blockChange, setBlockChange] = useState(true);
+
+      return (
+        <div>
+          <Tabs
+            tabs={THREE_TABS}
+            activeTab={active}
+            onTabChange={(nextTab) => {
+              if (!blockChange) {
+                setActive(nextTab);
+              }
+            }}
+            ariaLabel="External change tabs"
+            renderPanel={(tabId) => <p>{`Panel content for ${tabId}`}</p>}
+          />
+          <button type="button" onClick={() => setActive('gamma')}>
+            Switch to Gamma
+          </button>
+          <button type="button" onClick={() => setActive('beta')}>
+            Switch to Beta
+          </button>
+          <button type="button" onClick={() => setBlockChange(false)}>
+            Allow switches
+          </button>
+        </div>
+      );
+    }
+
+    render(<ExternalChangeTabsDemo />);
+
+    const alphaTab = screen.getByRole('tab', { name: 'Alpha' });
+    const betaTab = screen.getByRole('tab', { name: 'Beta' });
+    const gammaTab = screen.getByRole('tab', { name: 'Gamma' });
+
+    // Request Beta via keyboard while blocked, then switch externally to Gamma and later Beta.
+    alphaTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(alphaTab).toHaveFocus();
+
+    const switchGamma = screen.getByRole('button', { name: 'Switch to Gamma' });
+    await user.click(switchGamma);
+    expect(gammaTab).toHaveAttribute('aria-selected', 'true');
+    expect(switchGamma).toHaveFocus();
+
+    const switchBeta = screen.getByRole('button', { name: 'Switch to Beta' });
+    await user.click(switchBeta);
+    expect(betaTab).toHaveAttribute('aria-selected', 'true');
+    expect(switchBeta).toHaveFocus();
+    expect(betaTab).not.toHaveFocus();
+
+    // Request Gamma via keyboard while blocked, then click Alpha to clear pending target.
+    betaTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(betaTab).toHaveFocus();
+
+    await user.click(alphaTab);
+    await user.click(screen.getByRole('button', { name: 'Allow switches' }));
+    await user.click(switchGamma);
+    expect(gammaTab).toHaveAttribute('aria-selected', 'true');
+    expect(switchGamma).toHaveFocus();
+    expect(gammaTab).not.toHaveFocus();
+  });
+
+  it('keeps focus on active tab without calling onTabChange when Home or End targets the already-active tab', async () => {
+    const user = userEvent.setup();
+    const onTabChange = vi.fn();
+
+    render(
+      <Tabs
+        tabs={THREE_TABS}
+        activeTab="alpha"
+        onTabChange={onTabChange}
+        ariaLabel="No-op boundary tabs"
+        renderPanel={(tabId) => <p>{`Panel content for ${tabId}`}</p>}
+      />,
+    );
+
+    const alphaTab = screen.getByRole('tab', { name: 'Alpha' });
+    alphaTab.focus();
+    await user.keyboard('{Home}');
+
+    expect(onTabChange).not.toHaveBeenCalled();
+    expect(alphaTab).toHaveFocus();
+    expect(alphaTab).toHaveAttribute('aria-selected', 'true');
+    expect(alphaTab).toHaveAttribute('tabindex', '0');
   });
 });
