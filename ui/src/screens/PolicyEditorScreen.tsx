@@ -183,9 +183,8 @@ import {
   actionSupportsKeyName,
   applyRuleActionChange,
   compactRowOverride,
-  defaultPathRulesForAction,
-  defaultRegexRules,
   normalizeRowOverride,
+  seedTransformParamsForAction,
   summarizeColumnParams,
 } from '../lib/transformParams';
 import {
@@ -4852,25 +4851,13 @@ function TableRuleEditor({
       environment,
       classification: rule.columns.find((c) => c.column === effectiveRuleColumn)?.classification,
     };
-    const initialOverride: RowColumnOverride =
-      ruleAction === 'json_mask' || ruleAction === 'xml_mask'
-        ? {
-            action: ruleAction,
-            transform_params: {
-              path_rules: defaultPathRulesForAction(ruleAction, rowColumnContext),
-              on_parse_error: 'null',
-            },
-          }
-        : ruleAction === 'regex_mask'
-          ? {
-              action: ruleAction,
-              transform_params: {
-                regex_rules: defaultRegexRules(rowColumnContext),
-                replace_all: true,
-                on_no_match: 'null',
-              },
-            }
-          : ruleAction;
+    const seededParams = seedTransformParamsForAction(ruleAction, null, rowColumnContext);
+    const initialOverride: RowColumnOverride = seededParams
+      ? {
+          action: ruleAction,
+          transform_params: seededParams,
+        }
+      : ruleAction;
     const next: PolicyRowRule =
       ruleKind === 'exclude_when'
         ? { exclude_when: expr, column_overrides: {} }

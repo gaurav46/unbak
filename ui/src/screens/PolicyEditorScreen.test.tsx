@@ -4927,4 +4927,48 @@ describe('PolicyEditorScreen', () => {
       /showing 3 matching columns/i,
     );
   });
+
+  it('seeds default custom_categorical values when adding a conditional row override and saves cleanly', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
+    const exprInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
+    await user.click(exprInput);
+    await user.paste("region = 'EU'");
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
+    await user.selectOptions(
+      within(rowRulesSection).getByLabelText(/override action/i),
+      'custom_categorical',
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    expect(within(rowRulesSection).getByText('mrn → custom_categorical')).toBeInTheDocument();
+
+    // Open the override drawer and verify Gold/Silver/Bronze are persisted (no empty-state warning).
+    await user.click(
+      within(rowRulesSection).getByRole('button', {
+        name: /^edit mrn override in row rule 1$/i,
+      }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /configure conditional override/i });
+    expect(within(dialog).getByLabelText('Category value 1')).toHaveValue('Gold');
+    expect(within(dialog).getByLabelText('Category value 2')).toHaveValue('Silver');
+    expect(within(dialog).getByLabelText('Category value 3')).toHaveValue('Bronze');
+    expect(within(dialog).queryByText(/load default categories/i)).not.toBeInTheDocument();
+
+    expect(await within(dialog).findByText(/compiler check passed/i)).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: /apply override/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /configure conditional override/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    // Save draft against MSW validation (which now rejects custom_categorical without values).
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    expect(await screen.findByText('v4')).toBeInTheDocument();
+  });
 });

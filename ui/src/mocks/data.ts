@@ -1474,6 +1474,9 @@ export function validateTransformParams(
     if (action === 'regex_mask') {
       return `${context}: \`regex_mask\` requires at least one regex rule`;
     }
+    if (action === 'custom_categorical') {
+      return `${context}: \`custom_categorical\` requires \`transform_params.values\` with at least one category value`;
+    }
     return null;
   }
 
@@ -1570,8 +1573,26 @@ export function validateTransformParams(
   if (hasCustomCategorical && action !== 'custom_categorical') {
     return `${context}: custom_categorical parameter (\`values\`) is only valid for action \`custom_categorical\`, not \`${action}\``;
   }
-  if (action === 'custom_categorical' && (!params.values || params.values.length === 0)) {
-    return `${context}: \`custom_categorical\` requires at least one category value`;
+  if (action === 'custom_categorical') {
+    if (!params.values || params.values.length === 0) {
+      return `${context}: \`custom_categorical\` requires at least one category value`;
+    }
+    if (params.values.length > 1024) {
+      return `${context}: \`custom_categorical\` exceeds maximum of 1024 values (got ${params.values.length})`;
+    }
+    for (let i = 0; i < params.values.length; i += 1) {
+      const entry = params.values[i]!;
+      if (!entry.value) {
+        return `${context}: \`custom_categorical\` values[${i}] must be non-empty`;
+      }
+      if (
+        entry.weight !== undefined &&
+        entry.weight !== null &&
+        (!Number.isInteger(entry.weight) || entry.weight < 1)
+      ) {
+        return `${context}: \`custom_categorical\` values[${i}] weight must be >= 1 (got ${entry.weight})`;
+      }
+    }
   }
   if (isSemiStructured) {
     if (!params.path_rules || params.path_rules.length === 0) {
