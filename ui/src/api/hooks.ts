@@ -1467,23 +1467,25 @@ export function usePolicyDecision() {
           };
         },
       );
+      // Keep `refetchType: 'none'` for the decided version (already patched in place above when the
+      // decision response includes both `policy_version` and `approval`).
+      void queryClient.invalidateQueries({
+        queryKey: ['policies', variables.policyId, 'versions', variables.version],
+        exact: true,
+        refetchType: 'none',
+      });
       if (variables.decision === 'approve') {
+        // Approved predecessors are retired server-side by this approval and are not included in
+        // the mutation response, so active observers must refetch to observe `retired`.
         void queryClient.invalidateQueries({
           queryKey: ['policies', variables.policyId, 'versions'],
-          refetchType: 'none',
           predicate: (query) => {
             if (query.queryKey.length === 4 && query.queryKey[3] === variables.version) {
-              return true;
+              return false;
             }
             const cached = query.state.data as PolicyExport | undefined;
             return cached?.version?.state === 'approved';
           },
-        });
-      } else {
-        void queryClient.invalidateQueries({
-          queryKey: ['policies', variables.policyId, 'versions', variables.version],
-          exact: true,
-          refetchType: 'none',
         });
       }
       void queryClient.invalidateQueries({

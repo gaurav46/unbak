@@ -795,7 +795,6 @@ function RecommendedRulesDrawerContent({
             error: message,
           },
         }));
-        announce(`Masked preview failed for ${key}: ${message}`);
       } finally {
         if (previewRequestSeqRef.current[key] === requestSeq) {
           loadingPreviewKeysRef.current.delete(key);
