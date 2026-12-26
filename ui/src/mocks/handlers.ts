@@ -7583,8 +7583,19 @@ export const handlers: HttpHandler[] = [
       transform_params: p.transform_params ? { ...p.transform_params } : null,
     }));
   }),
-  route('get', '/transform-presets/usage', ({ caller }) => {
+  route('get', '/transform-presets/usage', ({ url, caller }) => {
     requirePermission(caller, 'catalog:read');
+    const rawIncludeOccurrences = url.searchParams.get('include_occurrences');
+    if (
+      rawIncludeOccurrences !== null &&
+      rawIncludeOccurrences !== 'true' &&
+      rawIncludeOccurrences !== 'false'
+    ) {
+      throw validation('include_occurrences must be a boolean');
+    }
+    const includeOccurrences = rawIncludeOccurrences !== 'false';
+    const filterPresetId = url.searchParams.get('preset_id')?.trim() || null;
+
     const normalizeKey = (value: string | null | undefined) => value?.trim() || null;
     const paramsEqual = (
       a: TransformParams | null | undefined,
@@ -7624,7 +7635,11 @@ export const handlers: HttpHandler[] = [
         } => Boolean(entry),
       );
 
-    return state.transformPresets.map((preset): TransformPresetUsage => {
+    const targetPresets = filterPresetId
+      ? state.transformPresets.filter((preset) => preset.id === filterPresetId)
+      : state.transformPresets;
+
+    return targetPresets.map((preset): TransformPresetUsage => {
       const occurrences: TransformPresetOccurrence[] = [];
       for (const { policy, latest } of latestByPolicy) {
         for (const table of latest.definition.tables) {
@@ -7674,12 +7689,22 @@ export const handlers: HttpHandler[] = [
       const baseline_count = occurrences.filter((o) => !o.is_override).length;
       const override_count = occurrences.filter((o) => o.is_override).length;
       const affected_policy_count = new Set(occurrences.map((o) => o.policy_id)).size;
+      if (includeOccurrences) {
+        occurrences.sort((a, b) => {
+          const nameCmp = a.policy_name.toLowerCase().localeCompare(b.policy_name.toLowerCase());
+          if (nameCmp !== 0) return nameCmp;
+          if (a.schema !== b.schema) return a.schema.localeCompare(b.schema);
+          if (a.table !== b.table) return a.table.localeCompare(b.table);
+          if (a.column !== b.column) return a.column.localeCompare(b.column);
+          return Number(a.is_row_override) - Number(b.is_row_override);
+        });
+      }
       return {
         preset_id: preset.id,
         baseline_count,
         override_count,
         affected_policy_count,
-        occurrences,
+        occurrences: includeOccurrences ? occurrences : [],
       };
     });
   }),

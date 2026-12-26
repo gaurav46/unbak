@@ -696,4 +696,70 @@ describe('TransformPresetsScreen', () => {
       expect(screen.queryByTestId('legacy-preset-consistent-with-banner')).not.toBeInTheDocument();
     });
   });
+
+  it('requests summary usage on mount, fetches detail only for selected preset, and shows accurate delete modal counts', async () => {
+    const user = userEvent.setup();
+    const usageRequests: Array<{ includeOccurrences: string | null; presetId: string | null }> = [];
+    const onRequestStart = ({ request }: { request: Request }) => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/transform-presets/usage')) {
+        usageRequests.push({
+          includeOccurrences: url.searchParams.get('include_occurrences'),
+          presetId: url.searchParams.get('preset_id'),
+        });
+      }
+    };
+    server.events.on('request:start', onRequestStart);
+
+    try {
+      renderAppAs('alex.steward', 'presets');
+
+      // Wait for catalog table and summary counts to load
+      const clinicalButton = await screen.findByRole('button', {
+        name: /Clinical Patient Token/i,
+      });
+      const clinicalRow = clinicalButton.closest('tr');
+      expect(clinicalRow).not.toBeNull();
+      await waitFor(() => {
+        expect(within(clinicalRow!).getByText('2')).toBeInTheDocument();
+        expect(within(clinicalRow!).getByText('1')).toBeInTheDocument();
+      });
+
+      // Verify initial mount requested summary counts (include_occurrences=false, no preset_id)
+      // and never requested unfiltered full occurrences for all presets.
+      expect(
+        usageRequests.some((r) => r.includeOccurrences === 'false' && r.presetId === null),
+      ).toBe(true);
+      expect(
+        usageRequests.some((r) => r.includeOccurrences !== 'false' && r.presetId === null),
+      ).toBe(false);
+
+      const initialDetailCount = usageRequests.filter((r) => r.presetId !== null).length;
+      expect(initialDetailCount).toBe(1);
+
+      // Select Clinical Patient Token -> fetches detail for that preset only
+      await user.click(clinicalButton);
+
+      const inspector = screen.getByRole('complementary', {
+        name: /preset details and usage audit/i,
+      });
+      await waitFor(() => {
+        expect(within(inspector).getByText(/Baseline matches \(2\)/i)).toBeInTheDocument();
+        expect(within(inspector).getByText(/Overrides \(1\)/i)).toBeInTheDocument();
+      });
+
+      const detailRequests = usageRequests.filter((r) => r.presetId !== null);
+      expect(detailRequests.length).toBe(2);
+      expect(detailRequests.every((r) => r.includeOccurrences === 'true')).toBe(true);
+      expect(new Set(detailRequests.map((r) => r.presetId)).size).toBe(2);
+
+      // Open Delete modal -> shows total occurrences (2 + 1 = 3 columns) from summary counts
+      await user.click(within(inspector).getByRole('button', { name: /^delete$/i }));
+      const deleteDialog = await screen.findByRole('dialog');
+      expect(within(deleteDialog).getByText(/3 columns/i)).toBeInTheDocument();
+      expect(within(deleteDialog).getByText(/2 policies/i)).toBeInTheDocument();
+    } finally {
+      server.events.removeListener('request:start', onRequestStart);
+    }
+  });
 });

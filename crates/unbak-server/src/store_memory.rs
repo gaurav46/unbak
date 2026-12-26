@@ -148,8 +148,9 @@ use crate::store::{
     MetadataStore, NewUser, NotificationRoutingSnapshot, NotificationRoutingSubscription,
     PasswordChangeRevocations, PipelineListParams, PipelineTimelineParams, RunListParams,
     RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SecretTargetBinding,
-    SessionClientMetadata, WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS,
-    WORKER_STALE_THRESHOLD_SECS, allowed_credential_secret_purposes_for_target,
+    SessionClientMetadata, TransformPresetUsageParams, WORKER_EVICTION_TTL_SECS,
+    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
+    allowed_credential_secret_purposes_for_target,
     apply_preset_params_preserving_consistent_with, builtin_classification_rule_packs,
     builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
     extract_secret_target_binding, extract_tls_client_secret_id, forbidden_actions_for_column,
@@ -782,6 +783,33 @@ fn distinct_policy_definition_key_names(definition: &PolicyDefinition) -> HashSe
         .flat_map(|t| t.columns.iter())
         .filter_map(|c| c.key_name.as_deref())
         .collect()
+}
+
+fn distinct_policy_definition_preset_ids(definition: &PolicyDefinition) -> Vec<Uuid> {
+    let mut seen = HashSet::new();
+    for table in &definition.tables {
+        for col in &table.columns {
+            if let Some(preset_id) = col.preset_id {
+                seen.insert(preset_id);
+            }
+        }
+        for row_rule in &table.rows {
+            for override_val in row_rule.column_overrides.values() {
+                if let RowColumnOverride::Detailed(spec) = override_val
+                    && let Some(preset_id) = spec.preset_id
+                {
+                    seen.insert(preset_id);
+                }
+            }
+        }
+    }
+    seen.into_iter().collect()
+}
+
+fn cmp_ascii_case_insensitive(a: &str, b: &str) -> std::cmp::Ordering {
+    a.bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .cmp(b.bytes().map(|byte| byte.to_ascii_lowercase()))
 }
 
 fn policy_versions_referencing_key_name(guard: &StoreInner, key_name: &str) -> Vec<SecretUsageRef> {
@@ -2917,6 +2945,8 @@ struct StoreInner {
     policy_version_key_by_id: HashMap<Uuid, (Uuid, u32)>,
     policy_version_targets: HashMap<Uuid, PolicyTargetIndex>,
     policies_by_key_name: HashMap<String, BTreeMap<Uuid, usize>>,
+    active_policies_by_preset: HashMap<Uuid, BTreeSet<Uuid>>,
+    indexed_presets_by_policy: HashMap<Uuid, Vec<Uuid>>,
     approvals: BTreeMap<Uuid, Vec<ApprovalRecord>>,
     pipelines: BTreeMap<Uuid, Pipeline>,
     pipeline_tags: BTreeMap<Uuid, PipelineTag>,
@@ -3276,6 +3306,8 @@ impl StoreInner {
             policy_version_key_by_id: HashMap::new(),
             policy_version_targets: HashMap::new(),
             policies_by_key_name: HashMap::new(),
+            active_policies_by_preset: HashMap::new(),
+            indexed_presets_by_policy: HashMap::new(),
             approvals: BTreeMap::new(),
             pipelines: BTreeMap::new(),
             pipeline_tags: BTreeMap::new(),
@@ -4229,6 +4261,53 @@ impl StoreInner {
         self.secrets.get(id)
     }
 
+    fn sync_policy_preset_index(&mut self, policy_id: Uuid) {
+        if let Some(previous_presets) = self.indexed_presets_by_policy.remove(&policy_id) {
+            for preset_id in previous_presets {
+                if let Some(policies) = self.active_policies_by_preset.get_mut(&preset_id) {
+                    policies.remove(&policy_id);
+                    if policies.is_empty() {
+                        self.active_policies_by_preset.remove(&preset_id);
+                    }
+                }
+            }
+        }
+
+        let Some(policy) = self.policies.get(&policy_id) else {
+            return;
+        };
+        if policy.archived_at.is_some() || policy.latest_version == 0 {
+            return;
+        }
+        let Some(pv) = self
+            .policy_versions
+            .get(&(policy_id, policy.latest_version))
+        else {
+            return;
+        };
+        let preset_ids = distinct_policy_definition_preset_ids(&pv.definition);
+        if preset_ids.is_empty() {
+            return;
+        }
+        for &preset_id in &preset_ids {
+            self.active_policies_by_preset
+                .entry(preset_id)
+                .or_default()
+                .insert(policy_id);
+        }
+        self.indexed_presets_by_policy.insert(policy_id, preset_ids);
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    fn rebuild_transform_preset_usage_index(&mut self) {
+        self.active_policies_by_preset.clear();
+        self.indexed_presets_by_policy.clear();
+        let policy_ids: Vec<Uuid> = self.policies.keys().copied().collect();
+        for policy_id in policy_ids {
+            self.sync_policy_preset_index(policy_id);
+        }
+    }
+
     fn insert_policy_version(&mut self, pv: PolicyVersion) {
         let target_index = PolicyTargetIndex::from_definition(&pv.definition);
         self.insert_policy_version_with_target_index(pv, target_index);
@@ -4250,6 +4329,7 @@ impl StoreInner {
         }
         self.policy_version_key_by_id.insert(pv_id, key);
         self.policy_version_targets.insert(pv_id, target_index);
+        self.sync_policy_preset_index(policy_id);
     }
 
     fn remove_policy_version(&mut self, key: (Uuid, u32)) -> Option<PolicyVersion> {
@@ -4257,6 +4337,7 @@ impl StoreInner {
         self.policy_version_key_by_id.remove(&prev.id);
         self.policy_version_targets.remove(&prev.id);
         self.unindex_policy_version_key_names(prev.policy_id, &prev.definition);
+        self.sync_policy_preset_index(prev.policy_id);
         Some(prev)
     }
 
@@ -9374,6 +9455,7 @@ fn commit_precomputed_preset_propagation(
                 policy.latest_version = prepared.next_version;
                 policy.latest_version_state = Some(PolicyVersionState::Draft);
             }
+            guard.sync_policy_preset_index(prepared.policy_id);
             drafts_created += 1;
             PropagatePolicyDraftOutcome::CreatedDraft
         };
@@ -11196,6 +11278,7 @@ impl MetadataStore for InMemoryStore {
                         }
                     }
                     guard.policies.remove(&policy_id);
+                    guard.sync_policy_preset_index(policy_id);
                 }
             }
 
@@ -14196,139 +14279,164 @@ impl MetadataStore for InMemoryStore {
         })
     }
 
-    async fn list_transform_preset_usage(&self) -> Result<Vec<TransformPresetUsage>> {
-        let guard = self.read()?;
-        let mut presets = builtin_transform_presets();
-        let mut custom: Vec<TransformPresetRecord> =
-            guard.custom_transform_presets.values().cloned().collect();
-        custom.sort_by(|a, b| {
-            a.name
-                .to_ascii_lowercase()
-                .cmp(&b.name.to_ascii_lowercase())
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        presets.extend(custom);
-
-        let presets_by_id: BTreeMap<Uuid, &TransformPresetRecord> =
-            presets.iter().map(|p| (p.id, p)).collect();
-        let mut occurrences_by_preset: BTreeMap<Uuid, Vec<TransformPresetOccurrence>> =
-            presets.iter().map(|p| (p.id, Vec::new())).collect();
-
-        for policy in guard.policies.values() {
-            if policy.archived_at.is_some() || policy.latest_version == 0 {
-                continue;
-            }
-            let Some(pv) = guard
-                .policy_versions
-                .get(&(policy.id, policy.latest_version))
-            else {
-                continue;
-            };
-            for table in &pv.definition.tables {
-                for col in &table.columns {
-                    let Some(preset_id) = col.preset_id else {
-                        continue;
-                    };
-                    let Some(preset) = presets_by_id.get(&preset_id) else {
-                        continue;
-                    };
-                    let is_baseline = transform_preset_config_matches(
-                        col.action,
-                        col.key_name.as_deref(),
-                        col.transform_params.as_ref(),
-                        preset.action,
-                        preset.key_name.as_deref(),
-                        preset.transform_params.as_ref(),
-                    );
-                    if let Some(list) = occurrences_by_preset.get_mut(&preset_id) {
-                        list.push(TransformPresetOccurrence {
-                            policy_id: policy.id,
-                            policy_name: policy.name.clone(),
-                            policy_version: pv.version,
-                            policy_version_state: pv.state,
-                            schema: table.schema_name.clone(),
-                            table: table.table_name.clone(),
-                            column: col.column.clone(),
-                            is_row_override: false,
-                            row_rule_when: None,
-                            is_override: !is_baseline,
-                            action: col.action,
-                            key_name: col.key_name.clone(),
-                            transform_params: col.transform_params.clone(),
-                        });
-                    }
+    async fn list_transform_preset_usage(
+        &self,
+        params: TransformPresetUsageParams,
+    ) -> Result<Vec<TransformPresetUsage>> {
+        let include_occurrences = params.include_occurrences.unwrap_or(true);
+        let mut results = {
+            let guard = self.read()?;
+            let presets: Vec<TransformPresetRecord> = if let Some(target_id) = params.preset_id {
+                if let Some(builtin) = builtin_transform_presets()
+                    .into_iter()
+                    .find(|p| p.id == target_id)
+                {
+                    vec![builtin]
+                } else if let Some(custom) = guard.custom_transform_presets.get(&target_id) {
+                    vec![custom.clone()]
+                } else {
+                    return Ok(Vec::new());
                 }
-                for row_rule in &table.rows {
-                    for (col_name, override_val) in &row_rule.column_overrides {
-                        let RowColumnOverride::Detailed(spec) = override_val else {
+            } else {
+                let mut presets = builtin_transform_presets();
+                let mut custom: Vec<TransformPresetRecord> =
+                    guard.custom_transform_presets.values().cloned().collect();
+                custom.sort_by(|a, b| {
+                    cmp_ascii_case_insensitive(&a.name, &b.name).then_with(|| a.id.cmp(&b.id))
+                });
+                presets.extend(custom);
+                presets
+            };
+
+            let mut results = Vec::with_capacity(presets.len());
+            for preset in &presets {
+                let mut baseline_count = 0usize;
+                let mut override_count = 0usize;
+                let mut affected_policy_count = 0usize;
+                let mut occurrences = Vec::new();
+
+                if let Some(policy_ids) = guard.active_policies_by_preset.get(&preset.id) {
+                    for &policy_id in policy_ids {
+                        let Some(policy) = guard.policies.get(&policy_id) else {
                             continue;
                         };
-                        let Some(preset_id) = spec.preset_id else {
+                        if policy.archived_at.is_some() || policy.latest_version == 0 {
+                            continue;
+                        }
+                        let Some(pv) = guard
+                            .policy_versions
+                            .get(&(policy.id, policy.latest_version))
+                        else {
                             continue;
                         };
-                        let Some(preset) = presets_by_id.get(&preset_id) else {
-                            continue;
-                        };
-                        let is_baseline = transform_preset_config_matches(
-                            spec.action,
-                            spec.key_name.as_deref(),
-                            spec.transform_params.as_ref(),
-                            preset.action,
-                            preset.key_name.as_deref(),
-                            preset.transform_params.as_ref(),
-                        );
-                        if let Some(list) = occurrences_by_preset.get_mut(&preset_id) {
-                            list.push(TransformPresetOccurrence {
-                                policy_id: policy.id,
-                                policy_name: policy.name.clone(),
-                                policy_version: pv.version,
-                                policy_version_state: pv.state,
-                                schema: table.schema_name.clone(),
-                                table: table.table_name.clone(),
-                                column: col_name.clone(),
-                                is_row_override: true,
-                                row_rule_when: row_rule.when.clone(),
-                                is_override: !is_baseline,
-                                action: spec.action,
-                                key_name: spec.key_name.clone(),
-                                transform_params: spec.transform_params.clone(),
-                            });
+
+                        let mut policy_matched = false;
+                        for table in &pv.definition.tables {
+                            for col in &table.columns {
+                                if col.preset_id != Some(preset.id) {
+                                    continue;
+                                }
+                                policy_matched = true;
+                                let is_baseline = transform_preset_config_matches(
+                                    col.action,
+                                    col.key_name.as_deref(),
+                                    col.transform_params.as_ref(),
+                                    preset.action,
+                                    preset.key_name.as_deref(),
+                                    preset.transform_params.as_ref(),
+                                );
+                                if is_baseline {
+                                    baseline_count += 1;
+                                } else {
+                                    override_count += 1;
+                                }
+                                if include_occurrences {
+                                    occurrences.push(TransformPresetOccurrence {
+                                        policy_id: policy.id,
+                                        policy_name: policy.name.clone(),
+                                        policy_version: pv.version,
+                                        policy_version_state: pv.state,
+                                        schema: table.schema_name.clone(),
+                                        table: table.table_name.clone(),
+                                        column: col.column.clone(),
+                                        is_row_override: false,
+                                        row_rule_when: None,
+                                        is_override: !is_baseline,
+                                        action: col.action,
+                                        key_name: col.key_name.clone(),
+                                        transform_params: col.transform_params.clone(),
+                                    });
+                                }
+                            }
+                            for row_rule in &table.rows {
+                                for (col_name, override_val) in &row_rule.column_overrides {
+                                    let RowColumnOverride::Detailed(spec) = override_val else {
+                                        continue;
+                                    };
+                                    if spec.preset_id != Some(preset.id) {
+                                        continue;
+                                    }
+                                    policy_matched = true;
+                                    let is_baseline = transform_preset_config_matches(
+                                        spec.action,
+                                        spec.key_name.as_deref(),
+                                        spec.transform_params.as_ref(),
+                                        preset.action,
+                                        preset.key_name.as_deref(),
+                                        preset.transform_params.as_ref(),
+                                    );
+                                    if is_baseline {
+                                        baseline_count += 1;
+                                    } else {
+                                        override_count += 1;
+                                    }
+                                    if include_occurrences {
+                                        occurrences.push(TransformPresetOccurrence {
+                                            policy_id: policy.id,
+                                            policy_name: policy.name.clone(),
+                                            policy_version: pv.version,
+                                            policy_version_state: pv.state,
+                                            schema: table.schema_name.clone(),
+                                            table: table.table_name.clone(),
+                                            column: col_name.clone(),
+                                            is_row_override: true,
+                                            row_rule_when: row_rule.when.clone(),
+                                            is_override: !is_baseline,
+                                            action: spec.action,
+                                            key_name: spec.key_name.clone(),
+                                            transform_params: spec.transform_params.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                        if policy_matched {
+                            affected_policy_count += 1;
                         }
                     }
                 }
-            }
-        }
 
-        let mut results = Vec::with_capacity(presets.len());
-        for preset in presets {
-            let mut occs = occurrences_by_preset.remove(&preset.id).unwrap_or_default();
-            occs.sort_by(|a, b| {
-                a.policy_name
-                    .to_ascii_lowercase()
-                    .cmp(&b.policy_name.to_ascii_lowercase())
-                    .then_with(|| a.schema.cmp(&b.schema))
-                    .then_with(|| a.table.cmp(&b.table))
-                    .then_with(|| a.column.cmp(&b.column))
-                    .then_with(|| a.is_row_override.cmp(&b.is_row_override))
-            });
-            let mut baseline_count = 0usize;
-            let mut override_count = 0usize;
-            let mut policy_ids = BTreeSet::new();
-            for occ in &occs {
-                policy_ids.insert(occ.policy_id);
-                if occ.is_override {
-                    override_count += 1;
-                } else {
-                    baseline_count += 1;
-                }
+                results.push(TransformPresetUsage {
+                    preset_id: preset.id,
+                    baseline_count,
+                    override_count,
+                    affected_policy_count,
+                    occurrences,
+                });
             }
-            results.push(TransformPresetUsage {
-                preset_id: preset.id,
-                baseline_count,
-                override_count,
-                affected_policy_count: policy_ids.len(),
-                occurrences: occs,
-            });
+            results
+        };
+
+        if include_occurrences {
+            for usage in &mut results {
+                usage.occurrences.sort_by(|a, b| {
+                    cmp_ascii_case_insensitive(&a.policy_name, &b.policy_name)
+                        .then_with(|| a.schema.cmp(&b.schema))
+                        .then_with(|| a.table.cmp(&b.table))
+                        .then_with(|| a.column.cmp(&b.column))
+                        .then_with(|| a.is_row_override.cmp(&b.is_row_override))
+                });
+            }
         }
         Ok(results)
     }
@@ -14916,6 +15024,7 @@ impl MetadataStore for InMemoryStore {
                 archived_by: None,
             };
             guard.policies.insert(cloned.id, cloned.clone());
+            guard.sync_policy_preset_index(cloned.id);
 
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -14989,6 +15098,7 @@ impl MetadataStore for InMemoryStore {
                 ..existing
             };
             guard.policies.insert(policy_id, archived.clone());
+            guard.sync_policy_preset_index(policy_id);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
@@ -15034,6 +15144,7 @@ impl MetadataStore for InMemoryStore {
                     ..existing
                 };
                 guard.policies.insert(policy_id, restored.clone());
+                guard.sync_policy_preset_index(policy_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -38769,6 +38880,417 @@ mod tests {
             .await
             .expect("delete key-beta after v1 removal");
         assert!(deleted_beta.deleted);
+    }
+
+    #[tokio::test]
+    async fn active_policies_by_preset_index_tracks_policy_lifecycle_and_hydration() {
+        use crate::models::{
+            ClonePolicyRequest, CreatePolicyRequest, CreatePolicyVersionRequest,
+            CreateTransformPresetRequest, PolicyColumnRule, PolicyDefinition, PolicyRowRule,
+            PolicyTableRule, PropagateTransformPresetRequest, RowColumnOverride,
+            RowColumnOverrideSpec, TableMode, UpdateTransformPresetRequest,
+        };
+
+        let store = InMemoryStore::new();
+        let steward = mk_user(&store, "preset-idx-steward", vec![Role::DataSteward]).await;
+        let op = mk_user(&store, "preset-idx-op", vec![Role::Operator]).await;
+        let admin = mk_user(&store, "preset-idx-admin", vec![Role::Admin]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "preset-idx-src".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("conn");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "preset-idx-dst".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: None,
+                },
+            )
+            .await
+            .expect("sink");
+
+        let preset_a = store
+            .create_transform_preset(
+                &steward,
+                CreateTransformPresetRequest {
+                    name: "Idx Preset A".to_owned(),
+                    description: "Preset A".to_owned(),
+                    action: ColumnAction::Redact,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        mask_char: Some("*".to_owned()),
+                        keep_last: Some(2),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("preset A");
+        let preset_b = store
+            .create_transform_preset(
+                &steward,
+                CreateTransformPresetRequest {
+                    name: "Idx Preset B".to_owned(),
+                    description: "Preset B".to_owned(),
+                    action: ColumnAction::Redact,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        mask_char: Some("#".to_owned()),
+                        keep_last: Some(4),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("preset B");
+
+        // 1. Policy creation (latest_version == 0) does not populate preset index.
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "Preset Index Policy".to_owned(),
+                    description: "test".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("policy");
+        {
+            let guard = store.read().expect("read lock");
+            assert!(!guard.active_policies_by_preset.contains_key(&preset_a.id));
+            assert!(!guard.active_policies_by_preset.contains_key(&preset_b.id));
+        }
+
+        // 2. Draft v1 referencing preset A (column) and preset B (row override) indexes both.
+        let mut row_overrides = BTreeMap::new();
+        row_overrides.insert(
+            "phone".to_owned(),
+            RowColumnOverride::Detailed(Box::new(RowColumnOverrideSpec {
+                action: ColumnAction::Redact,
+                key_name: None,
+                transform_params: Some(TransformParams {
+                    mask_char: Some("#".to_owned()),
+                    keep_last: Some(4),
+                    ..Default::default()
+                }),
+                preset_id: Some(preset_b.id),
+            })),
+        );
+        store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        subsetting: None,
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "users".to_owned(),
+                            mode: TableMode::DeIdentify,
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![PolicyColumnRule {
+                                column: "phone".to_owned(),
+                                classification: Some(ClassificationLabel::Public),
+                                action: ColumnAction::Redact,
+                                entity_type: None,
+                                key_name: None,
+                                transform_params: Some(TransformParams {
+                                    mask_char: Some("*".to_owned()),
+                                    keep_last: Some(2),
+                                    ..Default::default()
+                                }),
+                                preset_id: Some(preset_a.id),
+                                comment: None,
+                            }],
+                            rows: vec![PolicyRowRule {
+                                exclude_when: None,
+                                when: Some("tier = 'vip'".to_owned()),
+                                column_overrides: row_overrides,
+                            }],
+                        }],
+                    },
+                },
+            )
+            .await
+            .expect("v1");
+        {
+            let guard = store.read().expect("read lock");
+            assert!(
+                guard
+                    .active_policies_by_preset
+                    .get(&preset_a.id)
+                    .is_some_and(|s| s.contains(&policy.id))
+            );
+            assert!(
+                guard
+                    .active_policies_by_preset
+                    .get(&preset_b.id)
+                    .is_some_and(|s| s.contains(&policy.id))
+            );
+        }
+
+        // 3. New draft v2 dropping preset B prunes preset B from the index.
+        let v2 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        subsetting: None,
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "users".to_owned(),
+                            mode: TableMode::DeIdentify,
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![PolicyColumnRule {
+                                column: "phone".to_owned(),
+                                classification: Some(ClassificationLabel::Public),
+                                action: ColumnAction::Redact,
+                                entity_type: None,
+                                key_name: None,
+                                transform_params: Some(TransformParams {
+                                    mask_char: Some("*".to_owned()),
+                                    keep_last: Some(2),
+                                    ..Default::default()
+                                }),
+                                preset_id: Some(preset_a.id),
+                                comment: None,
+                            }],
+                            rows: Vec::new(),
+                        }],
+                    },
+                },
+            )
+            .await
+            .expect("v2");
+        {
+            let guard = store.read().expect("read lock");
+            assert!(
+                guard
+                    .active_policies_by_preset
+                    .get(&preset_a.id)
+                    .is_some_and(|s| s.contains(&policy.id))
+            );
+            assert!(!guard.active_policies_by_preset.contains_key(&preset_b.id));
+        }
+
+        // 4. Submit v2 and propagate updated preset A -> creates draft v3 and keeps index synced.
+        store
+            .submit_policy_version(&steward, policy.id, v2.version)
+            .await
+            .expect("submit v2");
+        store
+            .update_transform_preset(
+                &steward,
+                preset_a.id,
+                UpdateTransformPresetRequest {
+                    name: None,
+                    description: None,
+                    action: None,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        mask_char: Some("X".to_owned()),
+                        keep_last: Some(3),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("update preset A");
+        let prop = store
+            .propagate_transform_preset(
+                &steward,
+                preset_a.id,
+                PropagateTransformPresetRequest {
+                    policy_ids: vec![policy.id],
+                    include_overrides: true,
+                },
+            )
+            .await
+            .expect("propagate preset A");
+        assert_eq!(prop.drafts_created, 1);
+        let usage_after_prop = store
+            .list_transform_preset_usage(TransformPresetUsageParams {
+                include_occurrences: Some(false),
+                preset_id: Some(preset_a.id),
+            })
+            .await
+            .expect("usage after prop");
+        assert_eq!(usage_after_prop[0].baseline_count, 1);
+        assert_eq!(usage_after_prop[0].override_count, 0);
+        assert_eq!(usage_after_prop[0].affected_policy_count, 1);
+
+        // 5. Cloning with copy_rules indexes the cloned policy immediately.
+        let cloned = store
+            .clone_policy(
+                &steward,
+                policy.id,
+                ClonePolicyRequest {
+                    name: "Cloned Preset Policy".to_owned(),
+                    description: None,
+                    sink_id: None,
+                    environment: None,
+                    target_mode: None,
+                    source_version: None,
+                    copy_rules: true,
+                },
+            )
+            .await
+            .expect("clone policy");
+        {
+            let guard = store.read().expect("read lock");
+            let indexed = guard
+                .active_policies_by_preset
+                .get(&preset_a.id)
+                .expect("preset A indexed");
+            assert!(indexed.contains(&policy.id));
+            assert!(indexed.contains(&cloned.id));
+        }
+
+        // 6. Archiving removes policy from index; restoring adds it back.
+        store
+            .archive_policy(&steward, policy.id)
+            .await
+            .expect("archive");
+        {
+            let guard = store.read().expect("read lock");
+            let indexed = guard
+                .active_policies_by_preset
+                .get(&preset_a.id)
+                .expect("cloned still indexed");
+            assert!(!indexed.contains(&policy.id));
+            assert!(indexed.contains(&cloned.id));
+        }
+        store
+            .restore_policy(&steward, policy.id)
+            .await
+            .expect("restore");
+        {
+            let guard = store.read().expect("read lock");
+            let indexed = guard
+                .active_policies_by_preset
+                .get(&preset_a.id)
+                .expect("restored indexed");
+            assert!(indexed.contains(&policy.id));
+            assert!(indexed.contains(&cloned.id));
+        }
+
+        // 7. Removing latest version removes policy from index.
+        {
+            let mut guard = store.write().expect("write lock");
+            let latest = guard
+                .policies
+                .get(&cloned.id)
+                .expect("cloned")
+                .latest_version;
+            assert!(guard.remove_policy_version((cloned.id, latest)).is_some());
+            let indexed = guard
+                .active_policies_by_preset
+                .get(&preset_a.id)
+                .expect("original still indexed");
+            assert!(!indexed.contains(&cloned.id));
+            assert!(indexed.contains(&policy.id));
+
+            // 8. Hydration rebuild restores exact index from raw policies + policy_versions.
+            guard.active_policies_by_preset.clear();
+            guard.indexed_presets_by_policy.clear();
+            guard.rebuild_transform_preset_usage_index();
+            let rebuilt = guard
+                .active_policies_by_preset
+                .get(&preset_a.id)
+                .expect("rebuilt index");
+            assert_eq!(rebuilt.len(), 1);
+            assert!(rebuilt.contains(&policy.id));
+        }
+
+        // 9. Policy deletion via delete_sample_dataset cleans up index entries.
+        store
+            .seed_sample_dataset(Some(&admin))
+            .await
+            .expect("seed sample dataset");
+        let sample_policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "Sample Bound Preset Policy".to_owned(),
+                    description: "bound to sample dataset".to_owned(),
+                    connection_id: SAMPLE_CONNECTION_ID,
+                    sink_id: SAMPLE_SINK_ID,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("sample policy");
+        store
+            .create_policy_version(
+                &steward,
+                sample_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        subsetting: None,
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "sample_tbl".to_owned(),
+                            mode: TableMode::DeIdentify,
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![PolicyColumnRule {
+                                column: "col_a".to_owned(),
+                                classification: Some(ClassificationLabel::Public),
+                                action: ColumnAction::Redact,
+                                entity_type: None,
+                                key_name: None,
+                                transform_params: None,
+                                preset_id: Some(preset_b.id),
+                                comment: None,
+                            }],
+                            rows: Vec::new(),
+                        }],
+                    },
+                },
+            )
+            .await
+            .expect("sample policy v1");
+        {
+            let guard = store.read().expect("read lock");
+            assert!(
+                guard
+                    .active_policies_by_preset
+                    .get(&preset_b.id)
+                    .is_some_and(|s| s.contains(&sample_policy.id))
+            );
+        }
+        store
+            .delete_sample_dataset(&admin, true)
+            .await
+            .expect("delete sample dataset");
+        {
+            let guard = store.read().expect("read lock");
+            assert!(!guard.policies.contains_key(&sample_policy.id));
+            assert!(!guard.active_policies_by_preset.contains_key(&preset_b.id));
+        }
     }
 
     #[tokio::test]

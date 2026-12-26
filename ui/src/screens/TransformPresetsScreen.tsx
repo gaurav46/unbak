@@ -296,7 +296,7 @@ export function TransformPresetsScreen({
   const canReadKeys = hasPermission('keys:read');
 
   const presetsQuery = useTransformPresets(canRead);
-  const usageQuery = useTransformPresetUsage(canRead);
+  const usageQuery = useTransformPresetUsage({ includeOccurrences: false, enabled: canRead });
   const keysQuery = useKeys(canRead && canReadKeys);
 
   const createPreset = useCreateTransformPreset();
@@ -450,8 +450,18 @@ export function TransformPresetsScreen({
     getConsistentWithFromParams(draftParams) ??
     (editorMode === 'edit' ? getConsistentWithFromParams(editingPreset?.transform_params) : null);
 
+  const selectedUsageDetailQuery = useTransformPresetUsage({
+    includeOccurrences: true,
+    presetId: selectedPreset?.id,
+    enabled: canRead && Boolean(selectedPreset?.id),
+  });
+
   const selectedUsage = useMemo<TransformPresetUsage | null>(() => {
     if (!selectedPreset) return null;
+    const detail = selectedUsageDetailQuery.data?.find(
+      (item) => item.preset_id === selectedPreset.id,
+    );
+    if (detail) return detail;
     return (
       usageByPresetId.get(selectedPreset.id) ?? {
         preset_id: selectedPreset.id,
@@ -461,7 +471,7 @@ export function TransformPresetsScreen({
         occurrences: [],
       }
     );
-  }, [selectedPreset, usageByPresetId]);
+  }, [selectedPreset, selectedUsageDetailQuery.data, usageByPresetId]);
 
   const baselineOccurrences = useMemo(
     () => (selectedUsage?.occurrences ?? []).filter((occ) => !occ.is_override),
@@ -832,7 +842,9 @@ export function TransformPresetsScreen({
   const usageUnavailable = usageQuery.isLoading || usageQuery.isError;
   const deleteUsage =
     !usageUnavailable && deleteTarget ? usageByPresetId.get(deleteTarget.id) : null;
-  const deleteOccurrenceCount = deleteUsage?.occurrences.length ?? 0;
+  const deleteOccurrenceCount = deleteUsage
+    ? deleteUsage.baseline_count + deleteUsage.override_count
+    : 0;
   const deletePolicyCount = deleteUsage?.affected_policy_count ?? 0;
   const editorPending = createPreset.isPending || updatePreset.isPending;
 
@@ -920,6 +932,7 @@ export function TransformPresetsScreen({
           onRetry={() => {
             void presetsQuery.refetch();
             void usageQuery.refetch();
+            void selectedUsageDetailQuery.refetch();
           }}
         />
       )}
@@ -1278,16 +1291,19 @@ export function TransformPresetsScreen({
 
               {/* Policy Usage Audit */}
               <div className="p-5 space-y-5">
-                {usageQuery.isLoading ? (
+                {usageQuery.isLoading || selectedUsageDetailQuery.isLoading ? (
                   <LoadingStatus>Loading policy usage audit…</LoadingStatus>
-                ) : usageQuery.isError ? (
+                ) : usageQuery.isError || selectedUsageDetailQuery.isError ? (
                   <QueryErrorBanner
                     tone="warning"
                     compact
                     title="Usage audit unavailable"
-                    error={usageQuery.error}
-                    isRetrying={usageQuery.isFetching}
-                    onRetry={() => void usageQuery.refetch()}
+                    error={usageQuery.error ?? selectedUsageDetailQuery.error}
+                    isRetrying={usageQuery.isFetching || selectedUsageDetailQuery.isFetching}
+                    onRetry={() => {
+                      if (usageQuery.isError) void usageQuery.refetch();
+                      if (selectedUsageDetailQuery.isError) void selectedUsageDetailQuery.refetch();
+                    }}
                   />
                 ) : (
                   <>
