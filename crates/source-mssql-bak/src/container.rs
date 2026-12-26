@@ -580,57 +580,17 @@ impl BakContainer {
     /// `reader` into `out`, reusing a caller-provided `ByteBudget`-accounted `comp_scratch`
     /// buffer.
     ///
-    /// Compressed chunks are decoded directly into `out`; `_uncomp_scratch` is retained for
-    /// backwards-compatible API signatures and is not allocated or written to.
-    ///
-    /// Coalesces adjacent chunks separated by at most [`MAX_CHUNK_COALESCE_GAP_BYTES`] (28-byte
-    /// chunk headers) into bounded range reads capped at `comp_scratch.capacity()` (when pre-sized)
-    /// or [`DEFAULT_COALESCED_CHUNK_SPAN_BYTES`], then slices each chunk payload from
+    /// Decodes every chunk directly into `out` without an intermediate uncompressed staging
+    /// buffer. Coalesces adjacent chunks separated by at most [`MAX_CHUNK_COALESCE_GAP_BYTES`]
+    /// (28-byte chunk headers) into bounded range reads capped at `max_span_bytes` (for example,
+    /// [`DEFAULT_COALESCED_CHUNK_SPAN_BYTES`]), then slices each chunk payload from
     /// `comp_scratch` for decoding.
     ///
     /// # Errors
     /// Returns [`BakError`] if the range is invalid, reading fails, cancellation triggers, any
     /// chunk fails decompression, or `max_output_bytes` is exceeded.
     #[expect(clippy::too_many_arguments)]
-    pub fn decompress_chunk_range_from_reader<R: BakReadAt + ?Sized>(
-        &self,
-        reader: &R,
-        start_chunk: usize,
-        end_chunk: usize,
-        max_output_bytes: usize,
-        xpress_decoder: &mut XpressHuffmanDecoder,
-        zstd_decoder: &mut Option<ZstdChunkDecoder>,
-        comp_scratch: &mut Vec<u8>,
-        _uncomp_scratch: &mut Vec<u8>,
-        out: &mut Vec<u8>,
-        cancel: Option<&CancellationToken>,
-    ) -> BakResult<()> {
-        let max_span_bytes = if comp_scratch.capacity() > 0 {
-            comp_scratch
-                .capacity()
-                .min(DEFAULT_COALESCED_CHUNK_SPAN_BYTES)
-        } else {
-            DEFAULT_COALESCED_CHUNK_SPAN_BYTES
-        };
-        self.decompress_chunk_range_from_reader_with_cap(
-            reader,
-            start_chunk,
-            end_chunk,
-            max_output_bytes,
-            max_span_bytes,
-            xpress_decoder,
-            zstd_decoder,
-            comp_scratch,
-            out,
-            cancel,
-        )
-    }
-
-    /// Internal range-read and decompress helper with an explicit `ByteBudget`-planned
-    /// `max_span_bytes` cap for coalesced chunk payload reads. Decodes every chunk directly into
-    /// `out` without an intermediate uncompressed staging buffer.
-    #[expect(clippy::too_many_arguments)]
-    pub(crate) fn decompress_chunk_range_from_reader_with_cap<R: BakReadAt + ?Sized>(
+    pub fn decompress_chunk_range_from_reader_with_cap<R: BakReadAt + ?Sized>(
         &self,
         reader: &R,
         start_chunk: usize,
@@ -647,7 +607,7 @@ impl BakContainer {
             start_chunk,
             end_chunk,
             max_output_bytes,
-            "decompress_chunk_range_from_reader called on uncompressed MTF container",
+            "decompress_chunk_range_from_reader_with_cap called on uncompressed MTF container",
         )?;
 
         out.clear();
@@ -1341,17 +1301,16 @@ mod tests {
         let mut xpress = XpressHuffmanDecoder::new();
         let mut zstd = None;
         let mut comp_scratch = Vec::new();
-        let mut uncomp_scratch = Vec::new();
         let mut out = Vec::new();
-        c.decompress_chunk_range_from_reader(
+        c.decompress_chunk_range_from_reader_with_cap(
             &SliceReader(&buf),
             0,
             c.chunks.len(),
             1024 * 1024,
+            DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
             &mut xpress,
             &mut zstd,
             &mut comp_scratch,
-            &mut uncomp_scratch,
             &mut out,
             None,
         )
@@ -1454,18 +1413,17 @@ mod tests {
         let mut xpress = XpressHuffmanDecoder::new();
         let mut zstd = None;
         let mut comp_scratch = Vec::new();
-        let mut uncomp_scratch = Vec::new();
         let mut decoded = Vec::new();
         container
-            .decompress_chunk_range_from_reader(
+            .decompress_chunk_range_from_reader_with_cap(
                 &SliceReader(&buf),
                 0,
                 container.chunks.len(),
                 1024 * 1024,
+                DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
                 &mut xpress,
                 &mut zstd,
                 &mut comp_scratch,
-                &mut uncomp_scratch,
                 &mut decoded,
                 None,
             )
@@ -1485,15 +1443,15 @@ mod tests {
         bomb.extend_from_slice(&comp1);
         let bomb_container = BakContainer::parse(&bomb).expect("parse bomb container");
         assert!(matches!(
-            bomb_container.decompress_chunk_range_from_reader(
+            bomb_container.decompress_chunk_range_from_reader_with_cap(
                 &SliceReader(&bomb),
                 0,
                 bomb_container.chunks.len(),
                 1024 * 1024,
+                DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
                 &mut xpress,
                 &mut zstd,
                 &mut comp_scratch,
-                &mut uncomp_scratch,
                 &mut decoded,
                 None,
             ),
@@ -1856,20 +1814,19 @@ mod tests {
         let mut xpress = XpressHuffmanDecoder::new();
         let mut zstd = None;
         let mut comp_scratch = Vec::new();
-        let mut uncomp_scratch = Vec::new();
         let mut out = Vec::new();
 
         let max_out = usize::try_from(container.total_uncompressed_bytes).expect("usize");
         container
-            .decompress_chunk_range_from_reader(
+            .decompress_chunk_range_from_reader_with_cap(
                 &reader,
                 0,
                 container.chunks.len(),
                 max_out,
+                DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
                 &mut xpress,
                 &mut zstd,
                 &mut comp_scratch,
-                &mut uncomp_scratch,
                 &mut out,
                 None,
             )

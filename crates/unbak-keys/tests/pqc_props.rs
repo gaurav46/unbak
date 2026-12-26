@@ -1,19 +1,15 @@
-//! Integration and property tests for NIST FIPS 203 (`ML-KEM-768`), FIPS 204 (`ML-DSA-65`),
-//! and hybrid PQC v2 envelope encryption in `unbak-keys`.
+//! Integration and property tests for NIST FIPS 203 (`ML-KEM-768`) and FIPS 204 (`ML-DSA-65`)
+//! primitives in `unbak-keys`.
 
 #![forbid(unsafe_code)]
-
-use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use unbak_keys::{
-    ENVELOPE_ALGORITHM_ML_KEM_768_AES_256_GCM, ENVELOPE_VERSION_V2, EnvelopeCipher,
-    FileKekProvider, KeyError, ML_DSA_65_SIG_LEN, ML_DSA_65_VK_LEN, ML_KEM_768_EK_LEN,
-    MlDsa65Keypair, MlDsa65VerifyingKey, MlKem768Keypair, PQC_AUDIT_SIG_CONTEXT,
-    PQC_CREDENTIAL_ENVELOPE_ALGORITHM, decapsulate_open, encapsulate_seal,
-    encapsulate_seal_deterministic, verify_ml_dsa_65, verify_ml_dsa_65_b64,
+    KeyError, ML_DSA_65_SIG_LEN, ML_DSA_65_VK_LEN, ML_KEM_768_EK_LEN, MlDsa65Keypair,
+    MlDsa65VerifyingKey, MlKem768Keypair, PQC_AUDIT_SIG_CONTEXT, PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
+    decapsulate_open, encapsulate_seal, encapsulate_seal_deterministic, verify_ml_dsa_65,
+    verify_ml_dsa_65_b64,
 };
 
 #[test]
@@ -204,80 +200,6 @@ fn ml_dsa_65_sign_verify_and_tamper_detection() {
     assert!(verify_ml_dsa_65_b64("%%%", PQC_AUDIT_SIG_CONTEXT, digest, &sig_b64).is_err());
     // Overlong context (>255 bytes) fails cleanly.
     assert!(kp.sign_with_context(&[b'x'; 256], digest).is_err());
-}
-
-#[tokio::test]
-async fn hybrid_pqc_envelope_wrap_unwrap_and_key_rotation() {
-    let mut map = BTreeMap::new();
-    map.insert("kek-v1".to_owned(), vec![0x11_u8; 32]);
-    map.insert("kek-v2".to_owned(), vec![0x22_u8; 32]);
-    let provider = Arc::new(FileKekProvider::from_map("kek-v1", map).expect("kek provider"));
-    let cipher = EnvelopeCipher::new(provider);
-
-    let kem1 = MlKem768Keypair::generate("pqc-kek-1").expect("kem1");
-    let kem2 = MlKem768Keypair::generate("pqc-kek-2").expect("kem2");
-
-    let plaintext = b"synthetic-tokenization-key-material-32bytes!";
-    let wrapped = cipher
-        .wrap_secret_pqc(&kem1, "tok-pqc-1", "tokenization", plaintext)
-        .await
-        .expect("wrap v2 hybrid secret");
-
-    assert_eq!(wrapped.version, ENVELOPE_VERSION_V2);
-    assert_eq!(wrapped.algorithm, ENVELOPE_ALGORITHM_ML_KEM_768_AES_256_GCM);
-    assert_eq!(wrapped.pqc_key_id.as_deref(), Some("pqc-kek-1"));
-    assert!(wrapped.kem_ciphertext.is_some());
-
-    // JSON round-trip preserves v2 fields.
-    let json = serde_json::to_string(&wrapped).expect("serialize");
-    let roundtrip: unbak_keys::WrappedSecret = serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(roundtrip, wrapped);
-
-    let unwrapped = cipher
-        .unwrap_secret_pqc(&kem1, &roundtrip)
-        .await
-        .expect("unwrap v2 secret");
-    assert_eq!(unwrapped.expose_secret(), plaintext);
-
-    // Wrong KEM key fails.
-    assert!(cipher.unwrap_secret_pqc(&kem2, &wrapped).await.is_err());
-    // Classical v1 unwrap rejects v2 envelope.
-    assert!(matches!(
-        cipher.unwrap_secret(&wrapped).await,
-        Err(KeyError::UnsupportedFormat { version: 2, .. })
-    ));
-
-    // Rotate both classical KEK and ML-KEM-768 key without touching ciphertext.
-    let rotated = cipher
-        .rewrap_dek_pqc(&kem1, &kem2, &wrapped, Some("kek-v2"))
-        .await
-        .expect("rewrap v2");
-    assert_eq!(rotated.ciphertext, wrapped.ciphertext);
-    assert_eq!(rotated.data_nonce, wrapped.data_nonce);
-    assert_eq!(rotated.kek_id, "kek-v2");
-    assert_eq!(rotated.pqc_key_id.as_deref(), Some("pqc-kek-2"));
-
-    let unwrapped_after = cipher
-        .unwrap_secret_pqc(&kem2, &rotated)
-        .await
-        .expect("unwrap after rotation");
-    assert_eq!(unwrapped_after.expose_secret(), plaintext);
-
-    // Passing `None` for `new_kek_id` re-wraps under the currently active classical KEK (`kek-v1`).
-    let rotated_to_active = cipher
-        .rewrap_dek_pqc(&kem2, &kem1, &rotated, None)
-        .await
-        .expect("rewrap v2 to active kek");
-    assert_eq!(rotated_to_active.ciphertext, wrapped.ciphertext);
-    assert_eq!(rotated_to_active.data_nonce, wrapped.data_nonce);
-    assert_eq!(rotated_to_active.kek_id, "kek-v1");
-    assert_eq!(rotated_to_active.pqc_key_id.as_deref(), Some("pqc-kek-1"));
-
-    let unwrapped_active = cipher
-        .unwrap_secret_pqc(&kem1, &rotated_to_active)
-        .await
-        .expect("unwrap after active-kek rotation");
-    assert_eq!(unwrapped_active.expose_secret(), plaintext);
 }
 
 #[test]

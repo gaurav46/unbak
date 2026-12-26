@@ -25,6 +25,24 @@ pub const ICEBERG_FORMAT_VERSION: u8 = 2;
 /// Default Iceberg v2 `last-partition-id` for unpartitioned tables (per Iceberg spec).
 pub const DEFAULT_LAST_PARTITION_ID: i32 = 999;
 
+/// Iceberg v2 table property bounding the maximum number of entries retained in `metadata-log`.
+pub const PROP_METADATA_PREVIOUS_VERSIONS_MAX: &str = "write.metadata.previous-versions-max";
+
+/// Iceberg v2 table property bounding the maximum number of snapshots retained in `snapshots`.
+pub const PROP_MAX_SNAPSHOTS: &str = "history.expire.min-snapshots-to-keep";
+
+/// Table property bounding the maximum number of entries retained in `snapshot-log`.
+pub const PROP_MAX_SNAPSHOT_LOG: &str = "unbak.metadata.max-snapshot-log";
+
+/// Default maximum number of previous metadata file entries kept in `metadata-log`.
+pub const DEFAULT_METADATA_PREVIOUS_VERSIONS_MAX: usize = 100;
+
+/// Default maximum number of historical snapshots kept in `snapshots` (always `>= 1`).
+pub const DEFAULT_MAX_SNAPSHOTS: usize = 100;
+
+/// Default maximum number of entries kept in `snapshot-log` (always `>= 1`).
+pub const DEFAULT_MAX_SNAPSHOT_LOG: usize = 100;
+
 const TABLE_UUID_DOMAIN: &[u8] = b"unbak:iceberg:table-uuid:v1\0";
 const SNAPSHOT_ID_DOMAIN: &[u8] = b"unbak:iceberg:snapshot-id:v1\0";
 
@@ -147,8 +165,102 @@ pub struct DataFileEntry {
     pub column_metrics: Vec<ColumnMetric>,
 }
 
-/// Snapshot manifest file referenced by [`SnapshotV2::manifest_list`], listing all Parquet data
-/// files active in that snapshot.
+/// Immutable per-commit delta manifest file (`manifest-<snapshot_id>-v<sequence_number>.json`)
+/// storing only the [`DataFileEntry`] records added (or compacted) in that commit.
+///
+/// Records only structural identifiers, file paths, row counts, byte sizes, and column counts —
+/// never raw cell values or min/max value bounds (ADR 0009).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeltaManifest {
+    /// Iceberg format version (`2`).
+    #[serde(rename = "format-version")]
+    pub format_version: u8,
+    /// Snapshot ID that created this delta manifest.
+    #[serde(rename = "snapshot-id")]
+    pub snapshot_id: i64,
+    /// Monotonic table sequence number of this delta manifest.
+    #[serde(rename = "sequence-number")]
+    pub sequence_number: i64,
+    /// Schema ID active when this delta manifest was written.
+    #[serde(rename = "schema-id")]
+    pub schema_id: i32,
+    /// Ordered list of Parquet data files recorded in this delta manifest.
+    #[serde(rename = "data-files", default)]
+    pub data_files: Vec<DataFileEntry>,
+}
+
+impl DeltaManifest {
+    /// Serialize this delta manifest atomically with compact JSON to
+    /// `<metadata_dir>/manifest-<snapshot_id>-v<sequence_number>.json`.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] on JSON serialization failure or [`Error::Io`] on disk
+    /// failure.
+    pub fn write_atomic(&self, metadata_dir: &Path) -> Result<PathBuf> {
+        let json = serde_json::to_vec(self).map_err(|_| {
+            Error::data(
+                "DeltaManifest::write_atomic",
+                "failed to serialize delta manifest JSON",
+            )
+        })?;
+        let filename = format!(
+            "manifest-{}-v{}.json",
+            self.snapshot_id, self.sequence_number
+        );
+        let path = metadata_dir.join(filename);
+        atomic_write_bytes(&path, &json)?;
+        Ok(path)
+    }
+
+    /// Load and validate a [`DeltaManifest`] from disk.
+    ///
+    /// # Errors
+    /// Returns [`Error::Io`] if reading fails, or [`Error::InvalidInput`] if JSON parsing or
+    /// format-version validation fails.
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path)?;
+        let manifest: Self = serde_json::from_slice(&bytes).map_err(|_| {
+            Error::data(
+                "DeltaManifest::load_from_file",
+                "invalid Iceberg delta manifest JSON",
+            )
+        })?;
+        if manifest.format_version != ICEBERG_FORMAT_VERSION {
+            return Err(Error::data(
+                "DeltaManifest::load_from_file",
+                format!(
+                    "unsupported delta manifest format-version {}; expected {ICEBERG_FORMAT_VERSION}",
+                    manifest.format_version
+                ),
+            ));
+        }
+        Ok(manifest)
+    }
+}
+
+/// Compact reference to an immutable [`DeltaManifest`] stored inside a [`SnapshotManifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestFileRef {
+    /// Path or URI of the referenced [`DeltaManifest`] file.
+    #[serde(rename = "manifest-path")]
+    pub manifest_path: String,
+    /// Sequence number of the commit that created the referenced delta manifest.
+    #[serde(rename = "sequence-number")]
+    pub sequence_number: i64,
+    /// Number of data files recorded in the referenced delta manifest.
+    #[serde(rename = "added-files-count")]
+    pub added_files_count: u64,
+    /// Total row count across all data files in the referenced delta manifest.
+    #[serde(rename = "added-rows-count")]
+    pub added_rows_count: u64,
+    /// Total byte size across all data files in the referenced delta manifest.
+    #[serde(rename = "added-bytes-count")]
+    pub added_bytes_count: u64,
+}
+
+/// Snapshot manifest file referenced by [`SnapshotV2::manifest_list`], storing either a two-tier
+/// list of compact [`ManifestFileRef`] entries or (for legacy single-file fixtures) inline
+/// [`DataFileEntry`] records.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotManifest {
     /// Iceberg format version (`2`).
@@ -163,20 +275,25 @@ pub struct SnapshotManifest {
     /// Schema ID active when this snapshot was committed.
     #[serde(rename = "schema-id")]
     pub schema_id: i32,
-    /// Ordered list of active Parquet data files in this snapshot.
-    #[serde(rename = "data-files")]
+    /// Ordered list of active Parquet data files in this snapshot (inline for legacy single-file
+    /// manifests, or populated in-memory by [`TableMetadataV2::load_current_manifest`]).
+    #[serde(rename = "data-files", default, skip_serializing_if = "Vec::is_empty")]
     pub data_files: Vec<DataFileEntry>,
+    /// Ordered list of compact references to immutable [`DeltaManifest`] files composing this
+    /// snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub manifests: Vec<ManifestFileRef>,
 }
 
 impl SnapshotManifest {
-    /// Serialize this manifest atomically to
+    /// Serialize this manifest atomically with compact JSON to
     /// `<metadata_dir>/snap-<snapshot_id>-v<sequence_number>.manifest.json`.
     ///
     /// # Errors
     /// Returns [`Error::InvalidInput`] on JSON serialization failure or [`Error::Io`] on disk
     /// failure.
     pub fn write_atomic(&self, metadata_dir: &Path) -> Result<PathBuf> {
-        let json = serde_json::to_vec_pretty(self).map_err(|_| {
+        let json = serde_json::to_vec(self).map_err(|_| {
             Error::data(
                 "SnapshotManifest::write_atomic",
                 "failed to serialize snapshot manifest JSON",
@@ -269,6 +386,17 @@ pub struct MetadataLogEntry {
     pub metadata_file: String,
 }
 
+/// Aggregate active file, record, and byte totals recorded in a snapshot summary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotTotals {
+    /// Total active Parquet data files in the snapshot.
+    pub total_data_files: u64,
+    /// Total rows across all active data files in the snapshot.
+    pub total_records: u64,
+    /// Total byte size across all active data files in the snapshot.
+    pub total_files_size: u64,
+}
+
 /// Parameters required to append a new snapshot onto an existing [`TableMetadataV2`].
 #[derive(Debug, Clone)]
 pub struct SnapshotCommitParams<'a> {
@@ -282,8 +410,9 @@ pub struct SnapshotCommitParams<'a> {
     pub manifest_list_path: &'a str,
     /// Newly added data files in this commit.
     pub added_files: &'a [DataFileEntry],
-    /// Complete active set of data files after this commit.
-    pub total_files: &'a [DataFileEntry],
+    /// Optional explicit aggregate totals after this commit. When `None`, totals are computed
+    /// incrementally from the parent snapshot summary plus `added_files`.
+    pub totals: Option<SnapshotTotals>,
     /// Sanitized run identifier recorded in snapshot summary.
     pub run_id: &'a str,
     /// Number of distinct partitions committed in this run.
@@ -393,6 +522,18 @@ impl TableMetadataV2 {
             "write.parquet.compression-codec".to_owned(),
             "zstd".to_owned(),
         );
+        properties.insert(
+            PROP_METADATA_PREVIOUS_VERSIONS_MAX.to_owned(),
+            DEFAULT_METADATA_PREVIOUS_VERSIONS_MAX.to_string(),
+        );
+        properties.insert(
+            PROP_MAX_SNAPSHOTS.to_owned(),
+            DEFAULT_MAX_SNAPSHOTS.to_string(),
+        );
+        properties.insert(
+            PROP_MAX_SNAPSHOT_LOG.to_owned(),
+            DEFAULT_MAX_SNAPSHOT_LOG.to_string(),
+        );
 
         Ok(Self {
             format_version: ICEBERG_FORMAT_VERSION,
@@ -437,8 +578,9 @@ impl TableMetadataV2 {
         self.snapshots.iter().find(|s| s.snapshot_id == current_id)
     }
 
-    /// Load the [`SnapshotManifest`] referenced by the currently active snapshot, or `Ok(None)`
-    /// if the table has no committed snapshots yet.
+    /// Load the raw [`SnapshotManifest`] (manifest list) referenced by the currently active
+    /// snapshot without resolving referenced [`DeltaManifest`] files, or `Ok(None)` if the table
+    /// has no committed snapshots yet.
     ///
     /// Enforces that `manifest-list` resolves strictly inside `<table_location>/metadata/` before
     /// reading.
@@ -447,7 +589,15 @@ impl TableMetadataV2 {
     /// Returns [`Error::InvalidInput`] if `current_snapshot_id` points to a missing snapshot,
     /// `manifest-list` escapes `<table_location>/metadata/`, or manifest JSON is invalid; or
     /// [`Error::Io`] if reading the manifest fails.
-    pub fn load_current_manifest(&self) -> Result<Option<SnapshotManifest>> {
+    pub fn load_current_manifest_list(&self) -> Result<Option<SnapshotManifest>> {
+        let Some((manifest, _canonical_meta_dir)) = self.load_current_manifest_list_with_dir()?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(manifest))
+    }
+
+    fn load_current_manifest_list_with_dir(&self) -> Result<Option<(SnapshotManifest, PathBuf)>> {
         let Some(current_id) = self.current_snapshot_id else {
             return Ok(None);
         };
@@ -471,16 +621,58 @@ impl TableMetadataV2 {
             ));
         }
         let manifest = SnapshotManifest::load_from_file(&canonical_manifest)?;
+        Ok(Some((manifest, canonical_meta_dir)))
+    }
+
+    /// Load and resolve the [`SnapshotManifest`] referenced by the currently active snapshot, or
+    /// `Ok(None)` if the table has no committed snapshots yet.
+    ///
+    /// Supports both legacy single-file manifests (`data-files`) and two-tier manifest lists
+    /// (`manifests`), resolving every referenced [`DeltaManifest`] into
+    /// [`SnapshotManifest::data_files`]. Enforces canonical path containment inside
+    /// `<table_location>/metadata/` for both `manifest-list` and every referenced delta manifest.
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] if `current_snapshot_id` points to a missing snapshot,
+    /// `manifest-list` or any referenced delta manifest path escapes
+    /// `<table_location>/metadata/`, or manifest JSON is invalid; or [`Error::Io`] if reading a
+    /// manifest file fails.
+    pub fn load_current_manifest(&self) -> Result<Option<SnapshotManifest>> {
+        let Some((mut manifest, canonical_meta_dir)) =
+            self.load_current_manifest_list_with_dir()?
+        else {
+            return Ok(None);
+        };
+
+        if manifest.manifests.is_empty() {
+            return Ok(Some(manifest));
+        }
+
+        let mut resolved_files = std::mem::take(&mut manifest.data_files);
+        for manifest_ref in &manifest.manifests {
+            let canonical_delta = fs::canonicalize(&manifest_ref.manifest_path)?;
+            if !canonical_delta.starts_with(&canonical_meta_dir) {
+                return Err(Error::data(
+                    "TableMetadataV2::load_current_manifest",
+                    "delta manifest path escapes table metadata directory",
+                ));
+            }
+            let delta = DeltaManifest::load_from_file(&canonical_delta)?;
+            resolved_files.extend(delta.data_files);
+        }
+        manifest.data_files = resolved_files;
         Ok(Some(manifest))
     }
 
-    /// Produce an updated [`TableMetadataV2`] appending a new snapshot and recording both
-    /// `snapshot-log` and `metadata-log` entries.
+    /// Produce an updated [`TableMetadataV2`] by consuming `self`, appending a new snapshot,
+    /// recording `snapshot-log` and `metadata-log` entries, and enforcing configured metadata
+    /// history retention bounds.
     ///
     /// # Errors
-    /// Returns [`Error::InvalidInput`] on sequence-number mismatch or counter overflow.
+    /// Returns [`Error::InvalidInput`] on sequence-number mismatch, invalid retention property,
+    /// missing parent summary metrics when `params.totals` is `None`, or counter overflow.
     pub fn with_appended_snapshot(
-        &self,
+        mut self,
         params: &SnapshotCommitParams<'_>,
     ) -> Result<(Self, SnapshotV2)> {
         let expected_seq = self.next_sequence_number()?;
@@ -494,23 +686,51 @@ impl TableMetadataV2 {
             ));
         }
 
+        let max_previous_versions = parse_usize_property(
+            &self.properties,
+            PROP_METADATA_PREVIOUS_VERSIONS_MAX,
+            DEFAULT_METADATA_PREVIOUS_VERSIONS_MAX,
+        )?;
+        let max_snapshots =
+            parse_usize_property(&self.properties, PROP_MAX_SNAPSHOTS, DEFAULT_MAX_SNAPSHOTS)?
+                .max(1);
+        let max_snapshot_log = parse_usize_property(
+            &self.properties,
+            PROP_MAX_SNAPSHOT_LOG,
+            DEFAULT_MAX_SNAPSHOT_LOG,
+        )?
+        .max(1);
+
+        let added_file_count = u64::try_from(params.added_files.len()).map_err(|_| {
+            Error::data(
+                "TableMetadataV2::with_appended_snapshot",
+                "added data file count overflow",
+            )
+        })?;
         let (added_records, added_bytes) = sum_file_stats(params.added_files)?;
-        let (total_records, total_bytes) = sum_file_stats(params.total_files)?;
+
+        let totals = resolve_snapshot_totals(
+            self.current_snapshot(),
+            params.totals,
+            added_file_count,
+            added_records,
+            added_bytes,
+        )?;
 
         let mut summary = BTreeMap::new();
         summary.insert("operation".to_owned(), "append".to_owned());
-        summary.insert(
-            "added-data-files".to_owned(),
-            params.added_files.len().to_string(),
-        );
+        summary.insert("added-data-files".to_owned(), added_file_count.to_string());
         summary.insert("added-records".to_owned(), added_records.to_string());
         summary.insert("added-files-size".to_owned(), added_bytes.to_string());
         summary.insert(
             "total-data-files".to_owned(),
-            params.total_files.len().to_string(),
+            totals.total_data_files.to_string(),
         );
-        summary.insert("total-records".to_owned(), total_records.to_string());
-        summary.insert("total-files-size".to_owned(), total_bytes.to_string());
+        summary.insert("total-records".to_owned(), totals.total_records.to_string());
+        summary.insert(
+            "total-files-size".to_owned(),
+            totals.total_files_size.to_string(),
+        );
         summary.insert("unbak.run-id".to_owned(), params.run_id.to_owned());
         summary.insert(
             "unbak.partitions-committed".to_owned(),
@@ -527,31 +747,35 @@ impl TableMetadataV2 {
             schema_id: self.current_schema_id,
         };
 
-        let mut next = self.clone();
-        next.last_sequence_number = params.sequence_number;
-        next.last_updated_ms = params.timestamp_ms;
-        next.current_snapshot_id = Some(snapshot.snapshot_id);
-        next.snapshots.push(snapshot.clone());
-        next.snapshot_log.push(SnapshotLogEntry {
+        let previous_updated_ms = self.last_updated_ms;
+        self.last_sequence_number = params.sequence_number;
+        self.last_updated_ms = params.timestamp_ms;
+        self.current_snapshot_id = Some(snapshot.snapshot_id);
+        self.snapshots.push(snapshot.clone());
+        prune_vec_to_max(&mut self.snapshots, max_snapshots);
+        self.snapshot_log.push(SnapshotLogEntry {
             timestamp_ms: params.timestamp_ms,
             snapshot_id: snapshot.snapshot_id,
         });
-        next.metadata_log.push(MetadataLogEntry {
-            timestamp_ms: self.last_updated_ms,
+        prune_vec_to_max(&mut self.snapshot_log, max_snapshot_log);
+        self.metadata_log.push(MetadataLogEntry {
+            timestamp_ms: previous_updated_ms,
             metadata_file: params.previous_metadata_file.to_owned(),
         });
+        prune_vec_to_max(&mut self.metadata_log, max_previous_versions);
 
-        Ok((next, snapshot))
+        Ok((self, snapshot))
     }
 
-    /// Serialize this metadata atomically to `<metadata_dir>/v<seq>-<hash>.metadata.json`, where
-    /// `<hash>` is the first 16 lowercase hex characters of the JSON payload's SHA-256 digest.
+    /// Serialize this metadata atomically with compact JSON to
+    /// `<metadata_dir>/v<seq>-<hash>.metadata.json`, where `<hash>` is the first 16 lowercase hex
+    /// characters of the JSON payload's SHA-256 digest.
     ///
     /// # Errors
     /// Returns [`Error::InvalidInput`] on serialization failure or [`Error::Io`] on disk I/O
     /// failure.
     pub fn write_atomic(&self, metadata_dir: &Path) -> Result<PathBuf> {
-        let json = serde_json::to_vec_pretty(self).map_err(|_| {
+        let json = serde_json::to_vec(self).map_err(|_| {
             Error::data(
                 "TableMetadataV2::write_atomic",
                 "failed to serialize Iceberg v2 metadata JSON",
@@ -714,7 +938,7 @@ pub(crate) fn atomic_write_bytes(target_path: &Path, bytes: &[u8]) -> Result<()>
     Ok(())
 }
 
-fn sum_file_stats(files: &[DataFileEntry]) -> Result<(u64, u64)> {
+pub(crate) fn sum_file_stats(files: &[DataFileEntry]) -> Result<(u64, u64)> {
     let mut rows: u64 = 0;
     let mut bytes: u64 = 0;
     for file in files {
@@ -726,6 +950,103 @@ fn sum_file_stats(files: &[DataFileEntry]) -> Result<(u64, u64)> {
             .ok_or_else(|| Error::data("sum_file_stats", "snapshot file size counter overflow"))?;
     }
     Ok((rows, bytes))
+}
+
+pub(crate) fn parse_snapshot_totals(snapshot: &SnapshotV2) -> Option<SnapshotTotals> {
+    let total_data_files = snapshot
+        .summary
+        .get("total-data-files")?
+        .parse::<u64>()
+        .ok()?;
+    let total_records = snapshot.summary.get("total-records")?.parse::<u64>().ok()?;
+    let total_files_size = snapshot
+        .summary
+        .get("total-files-size")?
+        .parse::<u64>()
+        .ok()?;
+    Some(SnapshotTotals {
+        total_data_files,
+        total_records,
+        total_files_size,
+    })
+}
+
+fn parse_usize_property(
+    properties: &BTreeMap<String, String>,
+    key: &str,
+    default: usize,
+) -> Result<usize> {
+    let Some(raw) = properties.get(key) else {
+        return Ok(default);
+    };
+    raw.parse::<usize>().map_err(|_| {
+        Error::data(
+            "TableMetadataV2::with_appended_snapshot",
+            format!("invalid integer value for table property `{key}`"),
+        )
+    })
+}
+
+fn resolve_snapshot_totals(
+    parent_snapshot: Option<&SnapshotV2>,
+    explicit: Option<SnapshotTotals>,
+    added_file_count: u64,
+    added_records: u64,
+    added_bytes: u64,
+) -> Result<SnapshotTotals> {
+    if let Some(totals) = explicit {
+        return Ok(totals);
+    }
+    let prior = if let Some(parent) = parent_snapshot {
+        parse_snapshot_totals(parent).ok_or_else(|| {
+            Error::data(
+                "TableMetadataV2::with_appended_snapshot",
+                "parent snapshot summary is missing valid total metrics",
+            )
+        })?
+    } else {
+        SnapshotTotals {
+            total_data_files: 0,
+            total_records: 0,
+            total_files_size: 0,
+        }
+    };
+    Ok(SnapshotTotals {
+        total_data_files: prior
+            .total_data_files
+            .checked_add(added_file_count)
+            .ok_or_else(|| {
+                Error::data(
+                    "TableMetadataV2::with_appended_snapshot",
+                    "total data file count overflow",
+                )
+            })?,
+        total_records: prior
+            .total_records
+            .checked_add(added_records)
+            .ok_or_else(|| {
+                Error::data(
+                    "TableMetadataV2::with_appended_snapshot",
+                    "total record count overflow",
+                )
+            })?,
+        total_files_size: prior
+            .total_files_size
+            .checked_add(added_bytes)
+            .ok_or_else(|| {
+                Error::data(
+                    "TableMetadataV2::with_appended_snapshot",
+                    "total file size overflow",
+                )
+            })?,
+    })
+}
+
+fn prune_vec_to_max<T>(items: &mut Vec<T>, max_len: usize) {
+    if items.len() > max_len {
+        let excess = items.len() - max_len;
+        items.drain(..excess);
+    }
 }
 
 fn hash_str(hasher: &mut Sha256, value: &str) {
@@ -844,7 +1165,7 @@ mod tests {
                 sequence_number: seq,
                 manifest_list_path: "/warehouse/dbo/events/metadata/snap-1.manifest.json",
                 added_files: std::slice::from_ref(&data_file),
-                total_files: std::slice::from_ref(&data_file),
+                totals: None,
                 run_id: "run-01",
                 partitions_committed: 1,
                 timestamp_ms: 1_700_000_001_000,
@@ -895,6 +1216,7 @@ mod tests {
             sequence_number: 1,
             schema_id: 0,
             data_files: Vec::new(),
+            manifests: Vec::new(),
         };
         let outside_path = base.join("outside.manifest.json");
         fs::write(
@@ -930,7 +1252,7 @@ mod tests {
                 sequence_number: 1,
                 manifest_list_path: outside_path.to_str().expect("utf8"),
                 added_files: &[],
-                total_files: &[],
+                totals: None,
                 run_id: "run-1",
                 partitions_committed: 0,
                 timestamp_ms: 1_700_000_001_000,
@@ -978,13 +1300,13 @@ mod tests {
         assert!(meta.current_snapshot().is_none());
         assert!(meta.load_current_manifest().expect("no snap").is_none());
 
-        let wrong_seq = meta.with_appended_snapshot(&SnapshotCommitParams {
+        let wrong_seq = meta.clone().with_appended_snapshot(&SnapshotCommitParams {
             previous_metadata_file: "v0.json",
             snapshot_id: 1,
             sequence_number: 99,
             manifest_list_path: "snap-1.manifest.json",
             added_files: &[],
-            total_files: &[],
+            totals: None,
             run_id: "r1",
             partitions_committed: 0,
             timestamp_ms: 1_700_000_001_000,
@@ -1080,6 +1402,7 @@ mod tests {
             sequence_number: 1,
             schema_id: 0,
             data_files: vec![],
+            manifests: vec![],
         };
         let v1_manifest_path = base.join("v1.manifest.json");
         fs::write(
@@ -1117,6 +1440,311 @@ mod tests {
         assert!(matches!(
             atomic_write_bytes(&blocking_dir, b"{}"),
             Err(Error::Io(_))
+        ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn legacy_single_file_manifest_loads_exact_data_files() {
+        let base = std::env::temp_dir().join(format!(
+            "unbak-iceberg-legacy-manifest-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let table_dir = base.join("dbo").join("legacy_tbl");
+        let meta_dir = table_dir.join("metadata");
+        fs::create_dir_all(&meta_dir).expect("mkdir");
+
+        let expected_files = vec![
+            DataFileEntry {
+                file_path: table_dir
+                    .join("data/run1-p0-000000.parquet")
+                    .to_string_lossy()
+                    .into_owned(),
+                file_format: "PARQUET".to_owned(),
+                record_count: 15,
+                file_size_in_bytes: 1024,
+                partition: BTreeMap::new(),
+                column_metrics: vec![ColumnMetric {
+                    field_id: 1,
+                    column_size_bytes: 256,
+                    value_count: 15,
+                    null_value_count: 0,
+                    nan_value_count: 0,
+                }],
+            },
+            DataFileEntry {
+                file_path: table_dir
+                    .join("data/run1-p1-000000.parquet")
+                    .to_string_lossy()
+                    .into_owned(),
+                file_format: "PARQUET".to_owned(),
+                record_count: 25,
+                file_size_in_bytes: 2048,
+                partition: BTreeMap::new(),
+                column_metrics: vec![ColumnMetric {
+                    field_id: 1,
+                    column_size_bytes: 512,
+                    value_count: 25,
+                    null_value_count: 1,
+                    nan_value_count: 0,
+                }],
+            },
+        ];
+
+        // Hand-craft a legacy single-file manifest JSON with `data-files` and NO `manifests` key.
+        let legacy_json = serde_json::json!({
+            "format-version": ICEBERG_FORMAT_VERSION,
+            "snapshot-id": 77,
+            "sequence-number": 1,
+            "schema-id": 0,
+            "data-files": expected_files,
+        });
+        let legacy_manifest_path = meta_dir.join("snap-77-v1.manifest.json");
+        fs::write(
+            &legacy_manifest_path,
+            serde_json::to_vec_pretty(&legacy_json).expect("json"),
+        )
+        .expect("write legacy manifest");
+
+        let mapper = IcebergTypeMapper;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("dbo", "legacy_tbl"),
+            arrow_schema,
+            primary_key: vec!["id".to_owned()],
+            destination_naming: None,
+        };
+        let iceberg_schema = mapper
+            .build_iceberg_schema(&target, WriteMode::Raw)
+            .expect("schema");
+        let v0 = TableMetadataV2::new_empty(
+            deterministic_table_uuid("lake", "dbo", "legacy_tbl"),
+            table_dir.to_str().expect("utf8"),
+            iceberg_schema,
+            1_700_000_000_000,
+        )
+        .expect("v0");
+        let (v1, _) = v0
+            .with_appended_snapshot(&SnapshotCommitParams {
+                previous_metadata_file: "v0.metadata.json",
+                snapshot_id: 77,
+                sequence_number: 1,
+                manifest_list_path: legacy_manifest_path.to_str().expect("utf8"),
+                added_files: &expected_files,
+                totals: None,
+                run_id: "legacy-run",
+                partitions_committed: 2,
+                timestamp_ms: 1_700_000_001_000,
+            })
+            .expect("v1");
+
+        let loaded = v1
+            .load_current_manifest()
+            .expect("load legacy manifest")
+            .expect("manifest exists");
+        assert_eq!(loaded.manifests, Vec::new());
+        assert_eq!(loaded.data_files, expected_files);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_current_manifest_rejects_delta_manifest_path_escaping_metadata_dir() {
+        let base =
+            std::env::temp_dir().join(format!("unbak-iceberg-delta-escape-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let table_dir = base.join("dbo").join("events");
+        let meta_dir = table_dir.join("metadata");
+        fs::create_dir_all(&meta_dir).expect("mkdir");
+
+        // Write a valid DeltaManifest *outside* `<table_location>/metadata/`.
+        let outside_delta = DeltaManifest {
+            format_version: ICEBERG_FORMAT_VERSION,
+            snapshot_id: 99,
+            sequence_number: 1,
+            schema_id: 0,
+            data_files: Vec::new(),
+        };
+        let outside_delta_path = base.join("escaped-delta.json");
+        fs::write(
+            &outside_delta_path,
+            serde_json::to_vec(&outside_delta).expect("json"),
+        )
+        .expect("write outside delta");
+
+        // Write a SnapshotManifest *inside* `metadata/` referencing the escaping delta manifest.
+        let manifest_list = SnapshotManifest {
+            format_version: ICEBERG_FORMAT_VERSION,
+            snapshot_id: 99,
+            sequence_number: 1,
+            schema_id: 0,
+            data_files: Vec::new(),
+            manifests: vec![ManifestFileRef {
+                manifest_path: outside_delta_path.to_str().expect("utf8").to_owned(),
+                sequence_number: 1,
+                added_files_count: 0,
+                added_rows_count: 0,
+                added_bytes_count: 0,
+            }],
+        };
+        let manifest_list_path = manifest_list.write_atomic(&meta_dir).expect("write list");
+
+        let mapper = IcebergTypeMapper;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("dbo", "events"),
+            arrow_schema,
+            primary_key: vec!["id".to_owned()],
+            destination_naming: None,
+        };
+        let iceberg_schema = mapper
+            .build_iceberg_schema(&target, WriteMode::Raw)
+            .expect("schema");
+        let v0 = TableMetadataV2::new_empty(
+            deterministic_table_uuid("lake", "dbo", "events"),
+            table_dir.to_str().expect("utf8"),
+            iceberg_schema,
+            1_700_000_000_000,
+        )
+        .expect("v0");
+        let (v1, _) = v0
+            .with_appended_snapshot(&SnapshotCommitParams {
+                previous_metadata_file: "v0.metadata.json",
+                snapshot_id: 99,
+                sequence_number: 1,
+                manifest_list_path: manifest_list_path.to_str().expect("utf8"),
+                added_files: &[],
+                totals: None,
+                run_id: "run-escape",
+                partitions_committed: 0,
+                timestamp_ms: 1_700_000_001_000,
+            })
+            .expect("v1");
+
+        let err = v1
+            .load_current_manifest()
+            .expect_err("delta manifest outside metadata dir must be rejected");
+        assert!(matches!(err, Error::InvalidInput { .. }));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn with_appended_snapshot_enforces_retention_caps_and_incremental_totals() {
+        let mapper = IcebergTypeMapper;
+        let arrow_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("dbo", "bounded"),
+            arrow_schema,
+            primary_key: vec!["id".to_owned()],
+            destination_naming: None,
+        };
+        let iceberg_schema = mapper
+            .build_iceberg_schema(&target, WriteMode::Raw)
+            .expect("schema");
+        let mut meta = TableMetadataV2::new_empty(
+            deterministic_table_uuid("lake", "dbo", "bounded"),
+            "/warehouse/dbo/bounded",
+            iceberg_schema,
+            1_700_000_000_000,
+        )
+        .expect("v0");
+        meta.properties.insert(
+            PROP_METADATA_PREVIOUS_VERSIONS_MAX.to_owned(),
+            "3".to_owned(),
+        );
+        meta.properties
+            .insert(PROP_MAX_SNAPSHOTS.to_owned(), "4".to_owned());
+        meta.properties
+            .insert(PROP_MAX_SNAPSHOT_LOG.to_owned(), "5".to_owned());
+
+        for seq in 1..=10_i64 {
+            let file = DataFileEntry {
+                file_path: format!("/warehouse/dbo/bounded/data/f-{seq}.parquet"),
+                file_format: "PARQUET".to_owned(),
+                record_count: 10,
+                file_size_in_bytes: 100,
+                partition: BTreeMap::new(),
+                column_metrics: Vec::new(),
+            };
+            let prev_file = format!("/warehouse/dbo/bounded/metadata/v{}.metadata.json", seq - 1);
+            let manifest_path =
+                format!("/warehouse/dbo/bounded/metadata/snap-{seq}-v{seq}.manifest.json");
+            let (next_meta, snap) = meta
+                .with_appended_snapshot(&SnapshotCommitParams {
+                    previous_metadata_file: &prev_file,
+                    snapshot_id: seq * 100,
+                    sequence_number: seq,
+                    manifest_list_path: &manifest_path,
+                    added_files: std::slice::from_ref(&file),
+                    totals: None,
+                    run_id: "run-bounded",
+                    partitions_committed: 1,
+                    timestamp_ms: 1_700_000_000_000 + seq * 1_000,
+                })
+                .expect("append");
+            meta = next_meta;
+
+            assert_eq!(
+                snap.summary.get("total-data-files").map(String::as_str),
+                Some(seq.to_string().as_str())
+            );
+            assert_eq!(
+                snap.summary.get("total-records").map(String::as_str),
+                Some((seq * 10).to_string().as_str())
+            );
+            assert_eq!(
+                snap.summary.get("total-files-size").map(String::as_str),
+                Some((seq * 100).to_string().as_str())
+            );
+            assert!(meta.current_snapshot().is_some());
+        }
+
+        assert_eq!(meta.metadata_log.len(), 3);
+        assert_eq!(meta.snapshots.len(), 4);
+        assert_eq!(meta.snapshot_log.len(), 5);
+        assert_eq!(meta.current_snapshot_id, Some(1000));
+        assert_eq!(meta.snapshots.last().map(|s| s.snapshot_id), Some(1000));
+        assert_eq!(
+            meta.metadata_log.last().map(|m| m.metadata_file.as_str()),
+            Some("/warehouse/dbo/bounded/metadata/v9.metadata.json")
+        );
+    }
+
+    #[test]
+    fn delta_manifest_validation_rejects_corrupt_json_and_wrong_version() {
+        let base =
+            std::env::temp_dir().join(format!("unbak-iceberg-delta-errors-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).expect("mkdir");
+
+        let bad_json = base.join("bad-delta.json");
+        fs::write(&bad_json, b"{invalid").expect("write");
+        assert!(matches!(
+            DeltaManifest::load_from_file(&bad_json),
+            Err(Error::InvalidInput { .. })
+        ));
+
+        let v1_delta = DeltaManifest {
+            format_version: 1,
+            snapshot_id: 1,
+            sequence_number: 1,
+            schema_id: 0,
+            data_files: Vec::new(),
+        };
+        let v1_path = base.join("v1-delta.json");
+        fs::write(&v1_path, serde_json::to_vec(&v1_delta).expect("json")).expect("write");
+        assert!(matches!(
+            DeltaManifest::load_from_file(&v1_path),
+            Err(Error::InvalidInput { .. })
         ));
 
         let _ = fs::remove_dir_all(&base);

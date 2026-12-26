@@ -30,6 +30,7 @@ use arrow_array::types::{
 use arrow_array::{Array, RecordBatch};
 use arrow_ipc::writer::StreamWriter;
 use futures::TryStreamExt;
+use source_mssql_bak::container::DEFAULT_COALESCED_CHUNK_SPAN_BYTES;
 use source_mssql_bak::{
     BakContainer, ContainerFormat, MssqlBakConfig, MssqlBakSource, PAGE_SIZE, Page, SliceReader,
     XpressHuffmanDecoder, extract_mqda_pages, parse_record,
@@ -899,18 +900,17 @@ async fn self_contained_synthetic_pipeline_and_cancellation_always_run_in_ci() {
     let mut xpress = XpressHuffmanDecoder::new();
     let mut zstd = None;
     let mut comp_scratch = Vec::new();
-    let mut uncomp_scratch = Vec::new();
     let mut unpacked = Vec::new();
     container
-        .decompress_chunk_range_from_reader(
+        .decompress_chunk_range_from_reader_with_cap(
             &SliceReader(&bak),
             0,
             container.chunks.len(),
             1024 * 1024,
+            DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
             &mut xpress,
             &mut zstd,
             &mut comp_scratch,
-            &mut uncomp_scratch,
             &mut unpacked,
             None,
         )

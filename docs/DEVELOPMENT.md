@@ -497,7 +497,9 @@ cargo bench -p source-postgres --bench spawn_blocking_decode
 cargo bench -p sink-clickhouse --bench coalescing_throughput
 cargo bench -p sink-iceberg --bench distributed_commit_throughput
 cargo bench -p sink-iceberg --bench partition_writer_throughput
+cargo bench -p sink-iceberg --bench sequential_commit_throughput
 cargo bench -p unbak-classify --bench classify_wide_table
+cargo bench -p unbak-core --bench projection_lookup
 cargo bench -p unbak-deid --bench deid_batch_throughput
 cargo bench -p unbak-deid --bench deid_throughput_50k
 cargo bench -p unbak-policy --bench predicate_throughput

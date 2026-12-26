@@ -33,14 +33,16 @@ pub use duckdb::{
     render_duckdb_views_from_catalog, render_duckdb_views_sql,
 };
 pub use metadata::{
-    ColumnMetric, DEFAULT_LAST_PARTITION_ID, DataFileEntry, ICEBERG_FORMAT_VERSION,
-    MetadataLogEntry, PartitionFieldV2, PartitionSpecV2, SnapshotCommitParams, SnapshotLogEntry,
-    SnapshotManifest, SnapshotV2, SortFieldV2, SortOrderV2, TableMetadataV2, current_timestamp_ms,
-    deterministic_snapshot_id, deterministic_table_uuid,
+    ColumnMetric, DEFAULT_LAST_PARTITION_ID, DEFAULT_MAX_SNAPSHOT_LOG, DEFAULT_MAX_SNAPSHOTS,
+    DEFAULT_METADATA_PREVIOUS_VERSIONS_MAX, DataFileEntry, DeltaManifest, ICEBERG_FORMAT_VERSION,
+    ManifestFileRef, MetadataLogEntry, PROP_MAX_SNAPSHOT_LOG, PROP_MAX_SNAPSHOTS,
+    PROP_METADATA_PREVIOUS_VERSIONS_MAX, PartitionFieldV2, PartitionSpecV2, SnapshotCommitParams,
+    SnapshotLogEntry, SnapshotManifest, SnapshotTotals, SnapshotV2, SortFieldV2, SortOrderV2,
+    TableMetadataV2, current_timestamp_ms, deterministic_snapshot_id, deterministic_table_uuid,
 };
 pub use sink::{
-    DEFAULT_BATCH_BUDGET_BYTES, DEFAULT_MAX_ROW_GROUP_BYTES, DEFAULT_TARGET_FILE_SIZE_BYTES,
-    IcebergConfig, IcebergSink, MAX_TARGET_FILE_SIZE_BYTES,
+    DEFAULT_BATCH_BUDGET_BYTES, DEFAULT_MAX_DELTA_MANIFESTS, DEFAULT_MAX_ROW_GROUP_BYTES,
+    DEFAULT_TARGET_FILE_SIZE_BYTES, IcebergConfig, IcebergSink, MAX_TARGET_FILE_SIZE_BYTES,
 };
 pub use type_mapper::{
     IcebergField, IcebergPrimitiveType, IcebergSchema, IcebergTypeMapper, MAX_IDENT_LEN,
