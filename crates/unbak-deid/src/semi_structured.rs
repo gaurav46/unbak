@@ -719,6 +719,7 @@ pub(crate) fn apply_leaf_rule<'a>(
                 consistent_prefix.as_ref(),
                 ctx.entity_key,
                 scope_bytes,
+                &mut ctx.scratch.categorical_rng,
             )?;
             Ok(LeafActionResult::ReplaceStr(picked))
         }
@@ -4534,6 +4535,86 @@ mod tests {
             assert_eq!(scratch.path_automaton.active_states.as_ptr(), active_ptr);
             assert_eq!(scratch.path_automaton.active_states.capacity(), active_cap);
         }
+    }
+
+    #[test]
+    fn unkeyed_custom_categorical_leaves_reuse_single_scratch_csprng_seed() {
+        let keys = test_keys();
+        let leaf_rule = ColumnRule::CustomCategorical {
+            values: vec![
+                unbak_policy::CustomCategoryValue {
+                    value: "TierA".to_owned(),
+                    weight: Some(3),
+                },
+                unbak_policy::CustomCategoryValue {
+                    value: "TierB".to_owned(),
+                    weight: Some(7),
+                },
+            ],
+            consistent: false,
+            key_ref: None,
+        };
+        let rules = vec![
+            pmr("$.a", leaf_rule.clone()),
+            pmr("$.b", leaf_rule.clone()),
+            pmr("$.c", leaf_rule),
+        ];
+        let plan = CompiledSemiStructuredPlan::compile(
+            "payload_json",
+            SemiStructuredFormat::Json,
+            &rules,
+            &EntityType::Patient,
+            &keys,
+        )
+        .expect("compile plan");
+        let CompiledPathRules::Json(json_plan) = &plan.rules else {
+            panic!("expected json plan");
+        };
+
+        let mut scratch = SemiStructuredScratch::default();
+        assert_eq!(scratch.categorical_rng.seed_count(), 0);
+        let row = r#"{"a":"x","b":"y","c":"z"}"#;
+        for idx in 0..32 {
+            assert!(matches!(
+                test_mask_json_row(row, idx, 32, json_plan, &mut scratch),
+                DocumentMaskOutcome::Masked
+            ));
+        }
+        assert_eq!(
+            scratch.categorical_rng.seed_count(),
+            1,
+            "96 unkeyed custom_categorical leaf matches across 32 rows must seed OS RNG once"
+        );
+
+        // Single-weight custom_categorical leaf (total_weight == 1) skips OS RNG seeding.
+        let single_rule = vec![pmr(
+            "$.a",
+            ColumnRule::CustomCategorical {
+                values: vec![unbak_policy::CustomCategoryValue {
+                    value: "Only".to_owned(),
+                    weight: Some(1),
+                }],
+                consistent: false,
+                key_ref: None,
+            },
+        )];
+        let single_plan = CompiledSemiStructuredPlan::compile(
+            "payload_json",
+            SemiStructuredFormat::Json,
+            &single_rule,
+            &EntityType::Patient,
+            &keys,
+        )
+        .expect("compile single plan");
+        let CompiledPathRules::Json(single_json_plan) = &single_plan.rules else {
+            panic!("expected json plan");
+        };
+        let mut single_scratch = SemiStructuredScratch::default();
+        assert!(matches!(
+            test_mask_json_row(row, 0, 1, single_json_plan, &mut single_scratch),
+            DocumentMaskOutcome::Masked
+        ));
+        assert_eq!(single_scratch.categorical_rng.seed_count(), 0);
     }
 
     fn proptest_leaf_rule(kind: u8) -> ColumnRule {
