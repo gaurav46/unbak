@@ -1,4 +1,4 @@
-//! Pure-Rust ClickHouse `FORMAT Native` binary wire encoder bounded by [`ByteBudget`].
+//! Pure-Rust ClickHouse `FORMAT Native` binary wire encoder bounded by [`unbak_core::ByteBudget`].
 //!
 //! Wire format per block (ClickHouse `NativeReader` / `NativeWriter`):
 //! 1. `num_columns` as unsigned LEB128 varint.
@@ -23,54 +23,12 @@ use arrow_array::{
     TimestampNanosecondArray, UInt8Array,
 };
 use arrow_schema::{Field, SchemaRef};
-use tokio_util::sync::CancellationToken;
-use unbak_core::{BudgetPermit, ByteBudget, Error, Result, WriteMode};
+use unbak_core::{Error, Result, WriteMode};
 use unbak_types::{LogicalType, TypeMapper};
 
 use crate::type_mapper::{
     ClickHouseTypeMapper, DecimalWireWidth, decimal_wire_width, validate_ident,
 };
-
-/// Encoded ClickHouse `FORMAT Native` block paired with its [`BudgetPermit`].
-///
-/// The underlying [`BudgetPermit`] remains held until the `EncodedBlock` (or its extracted permit)
-/// is dropped, ensuring in-flight payloads remain accounted for inside the worker's [`ByteBudget`].
-#[derive(Debug)]
-pub struct EncodedBlock {
-    bytes: Vec<u8>,
-    permit: BudgetPermit,
-    rows: u64,
-}
-
-impl EncodedBlock {
-    /// Borrow the encoded ClickHouse `FORMAT Native` wire bytes.
-    pub fn as_bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-
-    /// Number of encoded wire bytes.
-    pub fn len(&self) -> usize {
-        self.bytes.len()
-    }
-
-    /// Returns `true` if the encoded buffer is empty.
-    pub fn is_empty(&self) -> bool {
-        self.bytes.is_empty()
-    }
-
-    /// Number of logical rows encoded in this block.
-    pub fn rows(&self) -> u64 {
-        self.rows
-    }
-
-    /// Consume this block into its owned payload bytes and its RAII [`BudgetPermit`].
-    ///
-    /// Callers must keep the returned [`BudgetPermit`] alive until the payload buffer is dropped
-    /// (for example after an in-flight HTTP request finishes).
-    pub fn into_parts(self) -> (Vec<u8>, BudgetPermit) {
-        (self.bytes, self.permit)
-    }
-}
 
 /// Compute the exact encoded length (in bytes) of `value` as an unsigned LEB128 varint.
 pub const fn leb128_u64_len(mut value: u64) -> usize {
@@ -127,21 +85,6 @@ pub fn encode_uuid_clickhouse(rfc4122_bytes: &[u8; 16]) -> [u8; 16] {
         hi_le[0], hi_le[1], hi_le[2], hi_le[3], hi_le[4], hi_le[5], hi_le[6], hi_le[7], lo_le[0],
         lo_le[1], lo_le[2], lo_le[3], lo_le[4], lo_le[5], lo_le[6], lo_le[7],
     ]
-}
-
-/// Encode an Arrow [`RecordBatch`] into ClickHouse `FORMAT Native` using [`WriteMode::Raw`]
-/// nullability semantics, reserving the exact wire byte length from `budget` before allocating.
-///
-/// # Errors
-/// Returns [`Error::Cancelled`] if `cancel` is triggered, [`Error::BudgetExceeded`] if the encoded
-/// block exceeds `budget.capacity()`, [`Error::Type`] for unsupported column types, or
-/// [`Error::InvalidInput`] for schema/data mismatches or decimal range overflow.
-pub async fn encode_record_batch(
-    batch: &RecordBatch,
-    budget: &ByteBudget,
-    cancel: &CancellationToken,
-) -> Result<EncodedBlock> {
-    encode_record_batch_with_options(batch, WriteMode::Raw, &[], None, budget, cancel).await
 }
 
 /// Validated per-schema ClickHouse Native column metadata cached across batches sharing the same
@@ -260,12 +203,13 @@ impl CachedNativeSchema {
 }
 
 /// Pre-validated and measured ClickHouse `FORMAT Native` block ready to be appended into a
-/// caller-owned payload buffer after reserving [`Self::encoded_bytes`] from a [`ByteBudget`].
+/// caller-owned payload buffer after reserving [`Self::encoded_bytes`] from a
+/// [`unbak_core::ByteBudget`].
 ///
 /// Separating measurement ([`Self::prepare`]) from serialization ([`Self::append_to`]) allows
 /// callers such as [`crate::ClickHouseSink`] to pack multiple blocks back-to-back into a single
-/// contiguous HTTP payload buffer while enforcing exact [`ByteBudget`] reservations before any
-/// payload allocation.
+/// contiguous HTTP payload buffer while enforcing exact [`unbak_core::ByteBudget`] reservations
+/// before any payload allocation.
 pub struct PreparedNativeBlock<'a> {
     columns: Vec<ColumnPlan<'a>>,
     num_rows: usize,
@@ -361,8 +305,8 @@ impl<'a> PreparedNativeBlock<'a> {
 
     /// Append this block's ClickHouse `FORMAT Native` wire representation directly to `out`.
     ///
-    /// Callers must reserve [`Self::encoded_bytes`] from a [`ByteBudget`] before calling this
-    /// method. Returns the exact number of bytes appended (equal to [`Self::encoded_bytes`]).
+    /// Callers must reserve [`Self::encoded_bytes`] from a [`unbak_core::ByteBudget`] before calling
+    /// this method. Returns the exact number of bytes appended (equal to [`Self::encoded_bytes`]).
     /// If an encoding error occurs partway through, `out` is truncated back to its original length.
     ///
     /// # Errors
@@ -406,48 +350,6 @@ impl<'a> PreparedNativeBlock<'a> {
 
         Ok(written)
     }
-}
-
-/// Encode an Arrow [`RecordBatch`] into ClickHouse `FORMAT Native` with explicit [`WriteMode`],
-/// primary key metadata (used in [`WriteMode::Lake`] to mark non-PK columns `Nullable`), and an
-/// optional per-block byte cap.
-///
-/// # Errors
-/// Returns [`Error::Cancelled`], [`Error::BudgetExceeded`], [`Error::BudgetClosed`],
-/// [`Error::Type`], [`Error::InvalidInput`], or [`Error::Invariant`].
-pub async fn encode_record_batch_with_options(
-    batch: &RecordBatch,
-    mode: WriteMode,
-    primary_key: &[String],
-    max_block_bytes: Option<usize>,
-    budget: &ByteBudget,
-    cancel: &CancellationToken,
-) -> Result<EncodedBlock> {
-    if cancel.is_cancelled() {
-        return Err(Error::Cancelled);
-    }
-
-    let prepared = PreparedNativeBlock::prepare(batch, mode, primary_key)?;
-    let exact_bytes = prepared.encoded_bytes();
-    if let Some(cap) = max_block_bytes
-        && exact_bytes > cap
-    {
-        return Err(Error::BudgetExceeded {
-            requested: exact_bytes,
-            capacity: cap,
-        });
-    }
-
-    let permit = budget.acquire_cancellable(exact_bytes, cancel).await?;
-
-    let mut buf = Vec::with_capacity(exact_bytes);
-    prepared.append_to(&mut buf)?;
-
-    Ok(EncodedBlock {
-        bytes: buf,
-        permit,
-        rows: prepared.rows(),
-    })
 }
 
 struct ColumnPlan<'a> {
@@ -1535,8 +1437,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn encodes_all_nineteen_logical_types_and_accounts_byte_budget() {
+    #[test]
+    fn encodes_all_nineteen_logical_types_and_accounts_byte_budget() {
         let uuid_bytes: [u8; 16] = [
             0x55, 0x0e, 0x84, 0x00, 0xe2, 0x9b, 0x41, 0xd4, 0xa7, 0x16, 0x44, 0x66, 0x55, 0x44,
             0x00, 0x00,
@@ -1646,15 +1548,30 @@ mod tests {
         )
         .unwrap();
 
-        let budget = ByteBudget::new(1024 * 1024).unwrap();
-        let cancel = CancellationToken::new();
-        let encoded = encode_record_batch(&batch, &budget, &cancel).await.unwrap();
+        let prepared = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[]).unwrap();
+        let mut encoded = Vec::with_capacity(prepared.encoded_bytes());
+        let written = prepared.append_to(&mut encoded).unwrap();
 
-        assert_eq!(encoded.rows(), 2);
-        assert_eq!(budget.stats().in_use, encoded.len());
+        assert_eq!(prepared.rows(), 2);
+        assert_eq!(written, prepared.encoded_bytes());
+        assert_eq!(encoded.len(), written);
+
+        let cached = CachedNativeSchema::prepare(batch.schema_ref(), WriteMode::Raw, &[]).unwrap();
+        let mut bounded = Vec::new();
+        let outcome = cached
+            .append_batch_bounded(&batch, &mut bounded, 1024 * 1024)
+            .unwrap();
+        assert_eq!(
+            outcome,
+            AppendBoundedOutcome::Appended {
+                bytes_written: written,
+                rows: 2,
+            }
+        );
+        assert_eq!(bounded, encoded);
 
         // Verify header + first column ("c_bool" Nullable(Bool)) wire bytes directly.
-        let (cols, rest) = read_leb128(encoded.as_bytes());
+        let (cols, rest) = read_leb128(&encoded);
         assert_eq!(cols, 21);
         let (rows, rest) = read_leb128(rest);
         assert_eq!(rows, 2);
@@ -1664,30 +1581,28 @@ mod tests {
         assert_eq!(ty, "Nullable(Bool)");
         // Null map: row 0 not null (0), row 1 null (1); values: row 0 true (1), row 1 default (0).
         assert_eq!(&rest[..4], &[0u8, 1u8, 1u8, 0u8]);
-
-        drop(encoded);
-        assert_eq!(budget.stats().in_use, 0);
     }
 
-    #[tokio::test]
-    async fn enforces_budget_exceeded_without_allocating_and_rejects_null_in_non_null_col() {
+    #[test]
+    fn enforces_budget_exceeded_without_allocating_and_rejects_null_in_non_null_col() {
         let schema = Arc::new(Schema::new(vec![
             LogicalType::Int64.to_arrow_field("id", false).unwrap(),
         ]));
         let batch =
             RecordBatch::try_new(schema, vec![Arc::new(Int64Array::from(vec![1, 2, 3]))]).unwrap();
 
-        let tiny_budget = ByteBudget::new(4).unwrap();
-        let cancel = CancellationToken::new();
-        let err = encode_record_batch(&batch, &tiny_budget, &cancel)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, Error::BudgetExceeded { .. }));
-        assert_eq!(tiny_budget.stats().in_use, 0);
+        let prepared = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[]).unwrap();
+        assert!(prepared.encoded_bytes() > 4);
 
-        let schema_nn = Arc::new(Schema::new(vec![
-            LogicalType::Int64.to_arrow_field("id", false).unwrap(),
-        ]));
+        let cached = CachedNativeSchema::prepare(batch.schema_ref(), WriteMode::Raw, &[]).unwrap();
+        let mut bounded_out = Vec::new();
+        let outcome = cached
+            .append_batch_bounded(&batch, &mut bounded_out, 4)
+            .unwrap();
+        assert_eq!(outcome, AppendBoundedOutcome::LimitExceeded);
+        assert!(bounded_out.is_empty());
+        assert_eq!(bounded_out.capacity(), 0);
+
         // RecordBatch::try_new enforces schema nullability; test Decimal32 overflow instead.
         let dec_schema = Arc::new(Schema::new(vec![
             LogicalType::decimal(9, 0)
@@ -1704,27 +1619,36 @@ mod tests {
             )],
         )
         .unwrap();
-        let ok_budget = ByteBudget::new(4096).unwrap();
-        let err = encode_record_batch(&dec_batch, &ok_budget, &cancel)
-            .await
+
+        let dec_prepared = PreparedNativeBlock::prepare(&dec_batch, WriteMode::Raw, &[]).unwrap();
+        let mut dec_out = vec![0xAA; 3];
+        let err = dec_prepared.append_to(&mut dec_out).unwrap_err();
+        assert!(matches!(err, Error::InvalidInput { .. }));
+        assert_eq!(dec_out, vec![0xAA; 3]);
+
+        let dec_cached =
+            CachedNativeSchema::prepare(dec_batch.schema_ref(), WriteMode::Raw, &[]).unwrap();
+        let err = dec_cached
+            .append_batch_bounded(&dec_batch, &mut dec_out, 4096)
             .unwrap_err();
         assert!(matches!(err, Error::InvalidInput { .. }));
-        assert_eq!(ok_budget.stats().in_use, 0);
-        let _ = schema_nn;
+        assert_eq!(dec_out, vec![0xAA; 3]);
     }
 
-    #[tokio::test]
-    async fn encodes_empty_batch_header_only() {
+    #[test]
+    fn encodes_empty_batch_header_only() {
         let schema = Arc::new(Schema::new(vec![
             LogicalType::Int32.to_arrow_field("id", false).unwrap(),
         ]));
         let batch = RecordBatch::new_empty(schema);
-        let budget = ByteBudget::new(1024).unwrap();
-        let cancel = CancellationToken::new();
 
-        let encoded = encode_record_batch(&batch, &budget, &cancel).await.unwrap();
-        assert_eq!(encoded.rows(), 0);
-        let (cols, rest) = read_leb128(encoded.as_bytes());
+        let prepared = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[]).unwrap();
+        let mut encoded = Vec::with_capacity(prepared.encoded_bytes());
+        let written = prepared.append_to(&mut encoded).unwrap();
+        assert_eq!(prepared.rows(), 0);
+        assert_eq!(written, prepared.encoded_bytes());
+        assert_eq!(encoded.len(), written);
+        let (cols, rest) = read_leb128(&encoded);
         let (rows, rest) = read_leb128(rest);
         let (name, rest) = read_str(rest);
         let (ty, rest) = read_str(rest);
@@ -1736,13 +1660,8 @@ mod tests {
         assert!(!encoded.is_empty());
     }
 
-    #[tokio::test]
-    async fn lake_mode_cancellation_max_block_bytes_nulls_and_overflow_checks() {
-        let budget = ByteBudget::new(1024 * 1024).unwrap();
-
-        // 1. Pre-cancelled token returns Error::Cancelled.
-        let cancelled = CancellationToken::new();
-        cancelled.cancel();
+    #[test]
+    fn lake_mode_cancellation_max_block_bytes_nulls_and_overflow_checks() {
         let simple_schema = Arc::new(Schema::new(vec![
             LogicalType::Int64.to_arrow_field("id", false).unwrap(),
             LogicalType::Utf8.to_arrow_field("note", false).unwrap(),
@@ -1755,26 +1674,16 @@ mod tests {
             ],
         )
         .unwrap();
-        assert!(matches!(
-            encode_record_batch(&simple_batch, &budget, &cancelled).await,
-            Err(Error::Cancelled)
-        ));
 
-        let cancel = CancellationToken::new();
-
-        // 2. WriteMode::Lake keeps PK non-nullable and wraps non-PK column in Nullable(...).
-        let lake_encoded = encode_record_batch_with_options(
-            &simple_batch,
-            WriteMode::Lake,
-            &["id".to_owned()],
-            None,
-            &budget,
-            &cancel,
-        )
-        .await
-        .unwrap();
+        // 1. WriteMode::Lake keeps PK non-nullable and wraps non-PK column in Nullable(...).
+        let lake_prepared =
+            PreparedNativeBlock::prepare(&simple_batch, WriteMode::Lake, &["id".to_owned()])
+                .unwrap();
+        let mut lake_encoded = Vec::with_capacity(lake_prepared.encoded_bytes());
+        let written = lake_prepared.append_to(&mut lake_encoded).unwrap();
+        assert_eq!(written, lake_prepared.encoded_bytes());
         assert!(!lake_encoded.is_empty());
-        let (_, rest) = read_leb128(lake_encoded.as_bytes());
+        let (_, rest) = read_leb128(&lake_encoded);
         let (_, rest) = read_leb128(rest);
         let (c0_name, rest) = read_str(rest);
         let (c0_ty, rest) = read_str(rest);
@@ -1785,23 +1694,17 @@ mod tests {
         let (c1_ty, _) = read_str(rest);
         assert_eq!(c1_name, "note");
         assert_eq!(c1_ty, "Nullable(String)");
-        drop(lake_encoded);
 
-        // 3. max_block_bytes cap exceeded returns BudgetExceeded without reserving permits.
-        let err = encode_record_batch_with_options(
-            &simple_batch,
-            WriteMode::Raw,
-            &[],
-            Some(4),
-            &budget,
-            &cancel,
-        )
-        .await
-        .unwrap_err();
-        assert!(matches!(err, Error::BudgetExceeded { .. }));
-        assert_eq!(budget.stats().in_use, 0);
+        // 2. Byte limit exceeded returns LimitExceeded and leaves output buffer unchanged.
+        let cached_raw = CachedNativeSchema::prepare(&simple_schema, WriteMode::Raw, &[]).unwrap();
+        let mut bounded_out = vec![0xBB; 2];
+        let outcome = cached_raw
+            .append_batch_bounded(&simple_batch, &mut bounded_out, 4)
+            .unwrap();
+        assert_eq!(outcome, AppendBoundedOutcome::LimitExceeded);
+        assert_eq!(bounded_out, vec![0xBB; 2]);
 
-        // 4. Nullable LargeUtf8, LargeBinary, and Decimal64 with NULL values.
+        // 3. Nullable LargeUtf8, LargeBinary, and Decimal64 with NULL values.
         let null_schema = Arc::new(Schema::new(vec![
             LogicalType::LargeUtf8
                 .to_arrow_field("c_lutf8", true)
@@ -1827,13 +1730,15 @@ mod tests {
             ],
         )
         .unwrap();
-        let encoded_nulls = encode_record_batch(&null_batch, &budget, &cancel)
-            .await
-            .unwrap();
-        assert_eq!(encoded_nulls.rows(), 2);
-        drop(encoded_nulls);
+        let prepared_nulls =
+            PreparedNativeBlock::prepare(&null_batch, WriteMode::Raw, &[]).unwrap();
+        let mut encoded_nulls = Vec::with_capacity(prepared_nulls.encoded_bytes());
+        let written = prepared_nulls.append_to(&mut encoded_nulls).unwrap();
+        assert_eq!(prepared_nulls.rows(), 2);
+        assert_eq!(written, prepared_nulls.encoded_bytes());
+        assert_eq!(encoded_nulls.len(), written);
 
-        // 5. Decimal64 overflow (> i64::MAX) rejected cleanly.
+        // 4. Decimal64 overflow (> i64::MAX) rejected cleanly and leaves output buffer unchanged.
         let dec64_schema = Arc::new(Schema::new(vec![
             LogicalType::decimal(18, 0)
                 .unwrap()
@@ -1849,11 +1754,14 @@ mod tests {
             )],
         )
         .unwrap();
+        let prepared_dec64 =
+            PreparedNativeBlock::prepare(&dec64_batch, WriteMode::Raw, &[]).unwrap();
+        let mut dec64_out = vec![0xCC; 2];
         assert!(matches!(
-            encode_record_batch(&dec64_batch, &budget, &cancel).await,
+            prepared_dec64.append_to(&mut dec64_out),
             Err(Error::InvalidInput { .. })
         ));
-        assert_eq!(budget.stats().in_use, 0);
+        assert_eq!(dec64_out, vec![0xCC; 2]);
     }
 
     #[test]
