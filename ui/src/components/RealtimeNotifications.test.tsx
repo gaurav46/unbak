@@ -493,7 +493,7 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
     expect(bell).toHaveFocus();
   });
 
-  it('shows Manage alerts link only when canManageAlerts is true and navigates to /security?tab=notifications', async () => {
+  it('shows Manage alerts link only when canManageAlerts is true and navigates to /alerts', async () => {
     const user = userEvent.setup();
     const onNavigate = vi.fn();
 
@@ -516,10 +516,7 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
     expect(manageButton).toBeInTheDocument();
     await user.click(manageButton);
 
-    expect(onNavigate).toHaveBeenCalledWith(
-      { screen: 'security', params: { tab: 'notifications' } },
-      expect.any(Object),
-    );
+    expect(onNavigate).toHaveBeenCalledWith({ screen: 'alerts', params: {} }, expect.any(Object));
   });
 
   it('moves focus to Clear live activity after activating Mark all notifications read', async () => {
@@ -850,14 +847,14 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
       </RealtimeTestProviders>,
     );
 
-    // Toast action button derives "View in PQC Key Management" from the resolved AppRoute even if event.screen is legacy "users".
-    const toastJump = screen.getByRole('button', { name: /view in pqc key management/i });
+    // Toast action button derives "View in Post-Quantum Keys" from the resolved AppRoute even if event.screen is legacy "users".
+    const toastJump = screen.getByRole('button', { name: /view in post-quantum keys/i });
     expect(toastJump).toBeInTheDocument();
 
-    // Popover action button displays "Open PQC Key Management", marks the item read, closes the popover, and navigates to /security?tab=pqc.
+    // Popover action button displays "Open Post-Quantum Keys", marks the item read, closes the popover, and navigates to /keys?tab=pqc.
     await user.click(screen.getByRole('button', { name: /live notifications \(1 unread\)/i }));
     const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
-    const rowJump = within(dialog).getByRole('button', { name: /open pqc key management/i });
+    const rowJump = within(dialog).getByRole('button', { name: /open post-quantum keys/i });
     await user.click(rowJump);
 
     expect(markReadSpy).toHaveBeenCalledWith(PQC_ROTATED_EVENT.id);
@@ -865,7 +862,7 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
       screen.queryByRole('dialog', { name: /live activity notifications/i }),
     ).not.toBeInTheDocument();
     expect(onNavigate).toHaveBeenCalledWith(
-      { screen: 'security', params: { tab: 'pqc' } },
+      { screen: 'keys', params: { tab: 'pqc' } },
       expect.any(Object),
     );
   });

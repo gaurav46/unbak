@@ -589,31 +589,26 @@ test.describe('WCAG 2.2 SC 1.4.11 non-text contrast across all 7 screens', () =>
       const rolesTabAudit = await auditScreenContrast(page, `${theme} / Users & Access (Roles)`);
       expect(rolesTabAudit.checkedControls).toBeGreaterThanOrEqual(4);
 
-      await page.getByRole('link', { name: /security & audit/i }).click();
-      await expect(page.getByRole('heading', { name: 'Security & Audit', level: 1 })).toBeVisible();
+      await page.getByRole('link', { name: /audit log/i }).click();
+      await expect(page.getByRole('heading', { name: 'Audit Log', level: 1 })).toBeVisible();
       await expect(page.getByRole('search', { name: /filter audit log/i })).toBeVisible();
-      const securityAuditLog = await auditScreenContrast(
-        page,
-        `${theme} / Security & Audit (Audit Log)`,
-      );
+      const securityAuditLog = await auditScreenContrast(page, `${theme} / Audit Log`);
       expect(securityAuditLog.checkedControls).toBeGreaterThanOrEqual(3);
       expect(securityAuditLog.checkedButtons).toBeGreaterThanOrEqual(1);
 
-      await page.getByRole('tab', { name: /^pqc key management$/i }).click();
+      await page.getByRole('link', { name: /keys & secrets/i }).click();
+      await page.getByRole('tab', { name: /^post-quantum keys$/i }).click();
       await expect(page.getByLabel(/rotation justification/i)).toBeVisible();
       const securityPqc = await auditScreenContrast(
         page,
-        `${theme} / Security & Audit (PQC Key Management)`,
+        `${theme} / Keys & Secrets (Post-Quantum Keys)`,
       );
       expect(securityPqc.checkedControls).toBeGreaterThanOrEqual(3);
       expect(securityPqc.checkedButtons).toBeGreaterThanOrEqual(1);
 
-      await page.getByRole('tab', { name: /alert channels/i }).click();
+      await page.getByRole('link', { name: /alerts & webhooks/i }).click();
       await expect(page.getByRole('switch').first()).toBeVisible();
-      const securityAlerts = await auditScreenContrast(
-        page,
-        `${theme} / Security & Audit (Alert Channels)`,
-      );
+      const securityAlerts = await auditScreenContrast(page, `${theme} / Alerts & Webhooks`);
       expect(securityAlerts.checkedSwitches).toBeGreaterThanOrEqual(1);
 
       // 8. Sign in as Approver to verify enabled Approvals textarea
@@ -733,7 +728,7 @@ test.describe('WCAG 2.2 AA color contrast regression checks', () => {
 
 test.describe('Mobile shell contrast in Light and Dark themes (390x844)', () => {
   for (const theme of ['Light', 'Dark'] as const) {
-    test(`#mobile-user-menu and nav scroll chevron buttons meet WCAG 2.2 AA contrast in ${theme} theme`, async ({
+    test(`#mobile-user-menu and mobile navigation drawer trigger meet WCAG 2.2 AA contrast in ${theme} theme`, async ({
       page,
     }) => {
       await page.setViewportSize({ width: 390, height: 844 });
@@ -742,13 +737,8 @@ test.describe('Mobile shell contrast in Light and Dark themes (390x844)', () => 
       await setTheme(page, theme);
       await signIn(page, 'casey.admin');
 
-      const scrollRightBtn = page.getByRole('button', { name: /scroll navigation right/i });
-      await expect(scrollRightBtn).toBeVisible();
-
-      // Scroll slightly so both left and right chevron buttons are visible simultaneously.
-      await scrollRightBtn.click();
-      const scrollLeftBtn = page.getByRole('button', { name: /scroll navigation left/i });
-      await expect(scrollLeftBtn).toBeVisible();
+      const navMenuTrigger = page.getByRole('button', { name: /open navigation menu/i });
+      await expect(navMenuTrigger).toBeVisible();
 
       const menuTrigger = page.getByRole('button', {
         name: /account and theme menu for casey\.admin/i,
@@ -757,7 +747,7 @@ test.describe('Mobile shell contrast in Light and Dark themes (390x844)', () => 
       await menuTrigger.click();
       await expect(page.locator('#mobile-user-menu')).toBeVisible();
 
-      // Axe text color-contrast audit across the open mobile menu, header, and nav rail.
+      // Axe text color-contrast audit across the open mobile menu and header.
       await expectZeroContrastViolations(
         page,
         `Mobile shell with #mobile-user-menu open (${theme})`,
@@ -867,13 +857,8 @@ test.describe('Mobile shell contrast in Light and Dark themes (390x844)', () => 
         }
 
         checkBorderAndIcon(
-          document.querySelector('button[aria-label="Scroll navigation left"]'),
-          'Scroll navigation left',
-          true,
-        );
-        checkBorderAndIcon(
-          document.querySelector('button[aria-label="Scroll navigation right"]'),
-          'Scroll navigation right',
+          document.querySelector('button[aria-label="Open navigation menu"]'),
+          'Open navigation menu trigger',
           true,
         );
         checkBorderAndIcon(

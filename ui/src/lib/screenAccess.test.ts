@@ -20,7 +20,9 @@ describe('screenAccess registry', () => {
       'pipelines',
       'keys',
       'users',
+      'alerts',
       'security',
+      'system',
       'account',
     ]);
     for (const screen of SCREEN_LANDING_PRIORITY) {
@@ -39,35 +41,49 @@ describe('screenAccess registry', () => {
     expect(canAccessScreen('pipelines', auditorPerms)).toBe(false);
     expect(canAccessScreen('keys', auditorPerms)).toBe(false);
     expect(canAccessScreen('users', auditorPerms)).toBe(false);
+    expect(canAccessScreen('alerts', auditorPerms)).toBe(false);
     expect(canAccessScreen('security', auditorPerms)).toBe(true);
+    expect(canAccessScreen('system', auditorPerms)).toBe(true);
     expect(canAccessScreen('account', auditorPerms)).toBe(true);
 
     expect(canAccessScreen('keys', ['keys:read'])).toBe(true);
+    expect(canAccessScreen('keys', ['keys:manage'])).toBe(true);
     expect(canAccessScreen('presets', ['catalog:read'])).toBe(true);
     expect(canAccessScreen('users', ['roles:manage'])).toBe(true);
-    expect(canAccessScreen('security', ['notifications:manage'])).toBe(true);
-    expect(canAccessScreen('security', ['catalog:read'])).toBe(true);
-    expect(canAccessScreen('security', [])).toBe(true);
+    expect(canAccessScreen('alerts', ['notifications:manage'])).toBe(true);
+    expect(canAccessScreen('security', ['notifications:manage'])).toBe(false);
+    expect(canAccessScreen('security', ['catalog:read'])).toBe(false);
+    expect(canAccessScreen('security', [])).toBe(false);
+    expect(canAccessScreen('system', [])).toBe(true);
     expect(canAccessScreen('account', [])).toBe(true);
   });
 
   it('resolves the first permitted screen in priority order and falls back to account', () => {
     expect(resolveDefaultScreen(['catalog:read', 'audit:read'])).toBe('connections');
     expect(resolveDefaultScreen(['keys:read', 'audit:read'])).toBe('keys');
+    expect(resolveDefaultScreen(['keys:manage'])).toBe('keys');
     expect(resolveDefaultScreen(['users:manage', 'audit:read'])).toBe('users');
     expect(resolveDefaultScreen(['roles:manage'])).toBe('users');
+    expect(resolveDefaultScreen(['notifications:manage'])).toBe('alerts');
     expect(resolveDefaultScreen(['audit:read'])).toBe('security');
-    expect(resolveDefaultScreen(['keys:manage'])).toBe('security');
-    expect(resolveDefaultScreen(['notifications:manage'])).toBe('security');
     expect(resolveDefaultScreen([])).toBe('account');
   });
 
   it('builds a primary return action pointing to the default permitted screen', () => {
     const onNavigate = vi.fn();
     const auditorAction = buildDefaultScreenAction('connections', ['audit:read'], onNavigate);
-    expect(auditorAction?.label).toBe('Go to Security & Audit');
+    expect(auditorAction?.label).toBe('Go to Audit Log');
     auditorAction?.onClick();
     expect(onNavigate).toHaveBeenCalledWith('security');
+
+    const alertsAction = buildDefaultScreenAction(
+      'connections',
+      ['notifications:manage'],
+      onNavigate,
+    );
+    expect(alertsAction?.label).toBe('Go to Alerts & Webhooks');
+    alertsAction?.onClick();
+    expect(onNavigate).toHaveBeenCalledWith('alerts');
 
     const zeroPermAction = buildDefaultScreenAction('policies', [], onNavigate);
     expect(zeroPermAction?.label).toBe('Go to Account Settings');

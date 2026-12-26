@@ -201,14 +201,14 @@ describe('sign-in', () => {
 });
 
 describe('navigation and Connections screen', () => {
-  it('renders all ten primary nav screens against the server API', async () => {
+  it('renders all twelve primary nav screens against the server API', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward');
 
     expect(await screen.findByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
     expect(document.title).toBe('Connections & Snapshots - unbak');
     const nav = screen.getByRole('navigation', { name: /primary navigation/i });
-    expect(within(nav).getAllByRole('link')).toHaveLength(10);
+    expect(within(nav).getAllByRole('link')).toHaveLength(12);
 
     expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
     expect(screen.getByText('clickhouse-lower-env')).toBeInTheDocument();
@@ -253,10 +253,10 @@ describe('navigation and Connections screen', () => {
     expect(window.location.pathname).toBe('/users');
     expect(document.title).toBe('Users & Access - unbak');
 
-    await user.click(within(nav).getByRole('link', { name: /security & audit/i }));
-    expect(await screen.findByRole('heading', { name: /security & audit/i })).toBeInTheDocument();
+    await user.click(within(nav).getByRole('link', { name: /audit log/i }));
+    expect(await screen.findByRole('heading', { name: /audit log/i })).toBeInTheDocument();
     expect(window.location.pathname).toBe('/security');
-    expect(document.title).toBe('Security & Audit - unbak');
+    expect(document.title).toBe('Audit Log - unbak');
   });
 
   it('lets an operator register a source connection and a sink', async () => {
@@ -736,7 +736,7 @@ describe('permission-aware landing and zero-403 catalog gating', () => {
       );
 
       expect(
-        await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+        await screen.findByRole('heading', { name: 'Audit Log', level: 1 }),
       ).toBeInTheDocument();
       expect(
         await screen.findByText(/end-to-end nist post-quantum cryptography active/i),
@@ -751,7 +751,7 @@ describe('permission-aware landing and zero-403 catalog gating', () => {
       expect(
         within(nav).getByRole('link', { name: 'Connections & Snapshots (restricted)' }),
       ).toBeInTheDocument();
-      expect(within(nav).getByRole('link', { name: /security & audit/i })).not.toHaveAttribute(
+      expect(within(nav).getByRole('link', { name: /audit log/i })).not.toHaveAttribute(
         'data-restricted',
       );
       unmount();
@@ -868,10 +868,10 @@ describe('permission-aware landing and zero-403 catalog gating', () => {
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     }
 
-    // Clicking the primary return button navigates to Security & Audit.
-    await user.click(screen.getByRole('button', { name: 'Go to Security & Audit' }));
+    // Clicking the primary return button navigates to Audit Log.
+    await user.click(screen.getByRole('button', { name: 'Go to Audit Log' }));
     expect(
-      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+      await screen.findByRole('heading', { name: 'Audit Log', level: 1 }),
     ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/security');
     expect(catalogApiCalls).toEqual([]);
@@ -929,7 +929,7 @@ describe('permission-aware landing and zero-403 catalog gating', () => {
     await user.click(screen.getByRole('button', { name: /^sign in$/i }));
 
     expect(
-      await screen.findByRole('heading', { name: 'Security & Audit', level: 1 }),
+      await screen.findByRole('heading', { name: 'Audit Log', level: 1 }),
     ).toBeInTheDocument();
     await waitFor(() => {
       expect(window.location.pathname).toBe('/security');
@@ -976,7 +976,7 @@ describe('permission-aware landing and zero-403 catalog gating', () => {
     expect(
       await screen.findByRole('heading', { level: 2, name: /catalog read permission required/i }),
     ).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Go to Security & Audit' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Go to Audit Log' })).toBeInTheDocument();
     unmount();
   });
 });

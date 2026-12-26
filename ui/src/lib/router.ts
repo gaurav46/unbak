@@ -4,8 +4,8 @@ import type { ScreenId } from './screenMeta';
 export type AccessTab = 'users' | 'roles';
 export type CatalogView = 'tree' | 'changes';
 export type ClassificationTab = 'queue' | 'rules';
+export type KeysTab = 'secrets' | 'pqc';
 export type PolicyPanel = 'recommendations';
-export type SecurityTab = 'audit' | 'pqc' | 'notifications' | 'system';
 export type KeysUnusedParam = 'true';
 
 const MAX_ROUTE_PARAM_LENGTH = 256;
@@ -26,7 +26,7 @@ interface RouteParams {
   unused?: KeysUnusedParam;
   userId?: string;
   roleId?: string;
-  tab?: AccessTab | ClassificationTab | SecurityTab;
+  tab?: AccessTab | ClassificationTab | KeysTab;
   view?: CatalogView;
   panel?: PolicyPanel;
 }
@@ -73,7 +73,9 @@ const SCREEN_PATHS: Record<ScreenId, string> = {
   pipelines: '/pipelines',
   keys: '/keys',
   users: '/users',
+  alerts: '/alerts',
   security: '/security',
+  system: '/system',
   account: '/account',
 };
 
@@ -87,7 +89,10 @@ const PATH_TO_SCREEN: Record<string, ScreenId> = {
   '/pipelines': 'pipelines',
   '/keys': 'keys',
   '/users': 'users',
+  '/alerts': 'alerts',
   '/security': 'security',
+  '/audit': 'security',
+  '/system': 'system',
   '/account': 'account',
 };
 
@@ -99,9 +104,11 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   presets: ['presetId'],
   approvals: ['policyId', 'versionId'],
   pipelines: ['runId', 'pipelineId', 'policyId'],
-  keys: ['secretId', 'purpose', 'unused'],
+  keys: ['tab', 'secretId', 'purpose', 'unused'],
   users: ['tab', 'userId', 'roleId'],
-  security: ['tab'],
+  alerts: [],
+  security: [],
+  system: [],
   account: [],
 };
 
@@ -115,13 +122,15 @@ const VALID_SCREENS = new Set<ScreenId>([
   'pipelines',
   'keys',
   'users',
+  'alerts',
   'security',
+  'system',
   'account',
 ]);
 
 const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'roles']);
 const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
-const VALID_SECURITY_TABS = new Set<SecurityTab>(['audit', 'pqc', 'notifications', 'system']);
+const VALID_KEYS_TABS = new Set<KeysTab>(['secrets', 'pqc']);
 const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
 const VALID_POLICY_PANELS = new Set<PolicyPanel>(['recommendations']);
 const VALID_KEYS_UNUSED = new Set<KeysUnusedParam>(['true']);
@@ -167,8 +176,20 @@ export function parseRoute(
     ? (PATH_TO_SCREEN[normalized] ?? fallbackScreen)
     : fallbackScreen;
   const searchParams = new URLSearchParams(search);
-  if (screen === 'users' && cleanParam(searchParams.get('tab')) === 'pqc') {
-    return { screen: 'security', params: { tab: 'pqc' } };
+  const rawTab = cleanParam(searchParams.get('tab'));
+  if (screen === 'users' && rawTab === 'pqc') {
+    return { screen: 'keys', params: { tab: 'pqc' } };
+  }
+  if (screen === 'security') {
+    if (rawTab === 'pqc') {
+      return { screen: 'keys', params: { tab: 'pqc' } };
+    }
+    if (rawTab === 'notifications') {
+      return { screen: 'alerts', params: {} };
+    }
+    if (rawTab === 'system') {
+      return { screen: 'system', params: {} };
+    }
   }
   const params: RouteParams = {};
 
@@ -183,8 +204,8 @@ export function parseRoute(
         VALID_CLASSIFICATION_TABS.has(raw as ClassificationTab)
       ) {
         params.tab = raw as ClassificationTab;
-      } else if (screen === 'security' && VALID_SECURITY_TABS.has(raw as SecurityTab)) {
-        params.tab = raw as SecurityTab;
+      } else if (screen === 'keys' && VALID_KEYS_TABS.has(raw as KeysTab)) {
+        params.tab = raw as KeysTab;
       }
     } else if (key === 'view') {
       if (VALID_CATALOG_VIEWS.has(raw as CatalogView)) {
@@ -408,6 +429,9 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       };
 
     case 'keys':
+      if (event.kind === 'pqc_keys_rotated' || event.resource_kind === 'pqc_key') {
+        return { screen: 'keys', params: { tab: 'pqc' } };
+      }
       return {
         screen: 'keys',
         params: {
@@ -428,19 +452,25 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
         };
       }
       if (event.kind === 'pqc_keys_rotated' || event.resource_kind === 'pqc_key') {
-        return { screen: 'security', params: { tab: 'pqc' } };
+        return { screen: 'keys', params: { tab: 'pqc' } };
       }
       return {
         screen: 'users',
         params: { tab: 'users', ...(resourceId ? { userId: resourceId } : {}) },
       };
 
+    case 'alerts':
+      return { screen: 'alerts', params: {} };
+
+    case 'system':
+      return { screen: 'system', params: {} };
+
     case 'security':
       if (event.kind === 'pqc_keys_rotated' || event.resource_kind === 'pqc_key') {
-        return { screen: 'security', params: { tab: 'pqc' } };
+        return { screen: 'keys', params: { tab: 'pqc' } };
       }
       if (event.kind === 'worker_fleet_updated' || event.resource_kind === 'worker') {
-        return { screen: 'security', params: { tab: 'system' } };
+        return { screen: 'system', params: {} };
       }
       if (
         event.kind === 'notification_channel_created' ||
@@ -450,7 +480,7 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
         event.resource_kind === 'notification_channel' ||
         event.resource_kind === 'notification_delivery'
       ) {
-        return { screen: 'security', params: { tab: 'notifications' } };
+        return { screen: 'alerts', params: {} };
       }
       return { screen: 'security', params: {} };
 

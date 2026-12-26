@@ -126,11 +126,12 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     await signIn(viewerPage, 'pat.viewer');
 
     await adminPage.getByRole('link', { name: /users & access/i }).click();
-    await viewerPage.getByRole('link', { name: /security & audit/i }).click();
+    await viewerPage.getByRole('link', { name: /audit log/i }).click();
 
-    // Viewer starts without audit:read: System Status is unlocked, Audit Log stays hidden.
-    await expect(viewerPage.getByTestId('system-status-panel')).toBeVisible();
-    await expect(viewerPage.getByTestId('security-tabs-permission-note')).toBeVisible();
+    // Viewer starts without audit:read: Audit Log shows PermissionGateNotice.
+    await expect(
+      viewerPage.getByRole('heading', { name: /audit log access requires audit:read/i }),
+    ).toBeVisible();
     await expect(
       viewerPage.getByRole('region', { name: /post-quantum signed audit log/i }),
     ).toHaveCount(0);
