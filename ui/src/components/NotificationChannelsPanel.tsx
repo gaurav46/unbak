@@ -613,6 +613,55 @@ interface ChannelFormSnapshot {
   pipelineIds: readonly string[];
 }
 
+interface ChannelFieldErrors {
+  name?: string;
+  url?: string;
+  recipients?: string;
+  events?: string;
+}
+
+interface SmtpFieldErrors {
+  host?: string;
+  port?: string;
+  fromAddress?: string;
+  testRecipient?: string;
+}
+
+interface ValidatedSmtpBasePayload {
+  host: string;
+  port: number;
+  tls_mode: SmtpTlsMode;
+  from_address: string;
+  username: string | null;
+  secret_id: string | null;
+}
+
+interface OptionCheckboxItemProps {
+  id: string;
+  label: string;
+  description: string;
+  checked: boolean;
+  onChange: () => void;
+}
+
+function OptionCheckboxItem({
+  id,
+  label,
+  description,
+  checked,
+  onChange,
+}: OptionCheckboxItemProps) {
+  return (
+    <div className="flex items-start gap-2.5 select-none">
+      <Checkbox id={id} checked={checked} onChange={onChange} className="mt-0.5" />
+      <label htmlFor={id} className="min-w-0 cursor-pointer">
+        <span className="block text-xs font-medium text-slate-900">{label}</span>
+        <span className="block text-[11px] text-slate-500">{description}</span>
+      </label>
+    </div>
+  );
+}
+
 export interface NotificationChannelsPanelProps {
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
@@ -736,13 +785,7 @@ export function NotificationChannelsPanel({
     pendingFocusFieldRef.current = null;
   }, [focusRequestSeq, webhookEditorTab]);
 
-  const [fieldErrors, setFieldErrors] = useState<{
-    name?: string;
-    url?: string;
-    recipients?: string;
-    events?: string;
-    payloadProperties?: string;
-  }>({});
+  const [fieldErrors, setFieldErrors] = useState<ChannelFieldErrors>({});
   const [formFeedback, setFormFeedback] = useState<{ kind: 'ok' | 'err'; text: string } | null>(
     null,
   );
@@ -776,12 +819,7 @@ export function NotificationChannelsPanel({
   const [smtpUsername, setSmtpUsername] = useState('');
   const [smtpSecretId, setSmtpSecretId] = useState('');
   const [smtpTestRecipient, setSmtpTestRecipient] = useState('');
-  const [smtpFieldErrors, setSmtpFieldErrors] = useState<{
-    host?: string;
-    port?: string;
-    fromAddress?: string;
-    testRecipient?: string;
-  }>({});
+  const [smtpFieldErrors, setSmtpFieldErrors] = useState<SmtpFieldErrors>({});
   const [smtpDialogFeedback, setSmtpDialogFeedback] = useState<{
     kind: 'ok' | 'err';
     text: string;
@@ -934,18 +972,17 @@ export function NotificationChannelsPanel({
     }
   };
 
-  const handleTestDraftSmtp = async () => {
-    setSmtpDialogFeedback(null);
+  const validateSmtpDraft = (options?: {
+    includeTestRecipient?: boolean;
+  }): {
+    payload: ValidatedSmtpBasePayload;
+    trimmedRecipient: string;
+  } | null => {
     const trimmedHost = smtpHost.trim();
     const parsedPort = Number.parseInt(smtpPort.trim(), 10);
     const trimmedFrom = smtpFromAddress.trim();
-    const trimmedRecipient = smtpTestRecipient.trim();
-    const nextErrors: {
-      host?: string;
-      port?: string;
-      fromAddress?: string;
-      testRecipient?: string;
-    } = {};
+    const trimmedRecipient = options?.includeTestRecipient ? smtpTestRecipient.trim() : '';
+    const nextErrors: SmtpFieldErrors = {};
     if (!trimmedHost) {
       nextErrors.host = 'SMTP relay host is required.';
     }
@@ -955,7 +992,11 @@ export function NotificationChannelsPanel({
     if (!isValidEmailAddress(trimmedFrom)) {
       nextErrors.fromAddress = 'Enter a valid RFC 5322 sender email address.';
     }
-    if (trimmedRecipient && !isValidEmailAddress(trimmedRecipient)) {
+    if (
+      options?.includeTestRecipient &&
+      trimmedRecipient &&
+      !isValidEmailAddress(trimmedRecipient)
+    ) {
       nextErrors.testRecipient = 'Enter a valid RFC 5322 test recipient email address.';
     }
     if (nextErrors.host || nextErrors.port || nextErrors.fromAddress || nextErrors.testRecipient) {
@@ -964,20 +1005,32 @@ export function NotificationChannelsPanel({
       else if (nextErrors.port) focusFieldById('smtp-relay-port');
       else if (nextErrors.fromAddress) focusFieldById('smtp-relay-from');
       else focusFieldById('smtp-relay-test-recipient');
-      return;
+      return null;
     }
     setSmtpFieldErrors({});
-    try {
-      const res = await testSmtpSettings.mutateAsync({
+    return {
+      payload: {
         host: trimmedHost,
         port: parsedPort,
         tls_mode: smtpTlsMode,
         from_address: trimmedFrom,
         username: smtpUsername.trim() ? smtpUsername.trim() : null,
         secret_id: trimmedSmtpSecretId ? trimmedSmtpSecretId : null,
-        test_recipient: trimmedRecipient ? trimmedRecipient : null,
+      },
+      trimmedRecipient,
+    };
+  };
+
+  const handleTestDraftSmtp = async () => {
+    setSmtpDialogFeedback(null);
+    const validated = validateSmtpDraft({ includeTestRecipient: true });
+    if (!validated) return;
+    try {
+      const res = await testSmtpSettings.mutateAsync({
+        ...validated.payload,
+        test_recipient: validated.trimmedRecipient ? validated.trimmedRecipient : null,
       });
-      setSmtpDialogFeedback(formatSmtpTestFeedback(res, trimmedRecipient || undefined));
+      setSmtpDialogFeedback(formatSmtpTestFeedback(res, validated.trimmedRecipient || undefined));
     } catch (err) {
       setSmtpDialogFeedback({ kind: 'err', text: errorMessage(err) });
     }
@@ -986,41 +1039,10 @@ export function NotificationChannelsPanel({
   const handleSaveSmtpSettings = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
     setSmtpDialogFeedback(null);
-    const trimmedHost = smtpHost.trim();
-    const parsedPort = Number.parseInt(smtpPort.trim(), 10);
-    const trimmedFrom = smtpFromAddress.trim();
-    const nextErrors: {
-      host?: string;
-      port?: string;
-      fromAddress?: string;
-      testRecipient?: string;
-    } = {};
-    if (!trimmedHost) {
-      nextErrors.host = 'SMTP relay host is required.';
-    }
-    if (!Number.isInteger(parsedPort) || parsedPort < 1 || parsedPort > 65535) {
-      nextErrors.port = 'Port must be an integer between 1 and 65535.';
-    }
-    if (!isValidEmailAddress(trimmedFrom)) {
-      nextErrors.fromAddress = 'Enter a valid RFC 5322 sender email address.';
-    }
-    if (nextErrors.host || nextErrors.port || nextErrors.fromAddress) {
-      setSmtpFieldErrors(nextErrors);
-      if (nextErrors.host) focusFieldById('smtp-relay-host');
-      else if (nextErrors.port) focusFieldById('smtp-relay-port');
-      else focusFieldById('smtp-relay-from');
-      return;
-    }
-    setSmtpFieldErrors({});
+    const validated = validateSmtpDraft();
+    if (!validated) return;
     try {
-      const saved = await updateSmtpSettings.mutateAsync({
-        host: trimmedHost,
-        port: parsedPort,
-        tls_mode: smtpTlsMode,
-        from_address: trimmedFrom,
-        username: smtpUsername.trim() ? smtpUsername.trim() : null,
-        secret_id: trimmedSmtpSecretId ? trimmedSmtpSecretId : null,
-      });
+      const saved = await updateSmtpSettings.mutateAsync(validated.payload);
       armInlineSmtpBannerFocusRestore();
       setSmtpDialogOpen(false);
       setSmtpFeedback({
@@ -1307,169 +1329,185 @@ export function NotificationChannelsPanel({
   ]);
   const canSave = saveDisabledReason === undefined;
 
-  const validateChannelFields = useCallback((): {
-    error: string | null;
-    effectiveRecipients: string[];
-    serializedHeaders: WebhookCustomHeader[];
-    serializedProperties: WebhookPayloadProperty[];
-  } => {
-    const trimmedName = name.trim();
-    const trimmedUrl = url.trim();
-    const nextFieldErrors: {
-      name?: string;
-      url?: string;
-      recipients?: string;
-      events?: string;
-      payloadProperties?: string;
-    } = {};
-    let effectiveRecipients = recipients;
-    if (!trimmedName) {
-      nextFieldErrors.name = 'Channel name is required.';
-    }
-    if (kind === 'email') {
-      const committed = commitRecipientDraft(recipientDraft);
-      effectiveRecipients = committed.next;
-      if (committed.next.length !== recipients.length) {
-        setRecipients(committed.next);
+  const validateChannelFields = useCallback(
+    (
+      mode: 'save' | 'draft_test' = 'save',
+    ): {
+      error: string | null;
+      effectiveRecipients: string[];
+      serializedHeaders: WebhookCustomHeader[];
+      serializedProperties: WebhookPayloadProperty[];
+    } => {
+      const trimmedName = name.trim();
+      const trimmedUrl = url.trim();
+      const nextFieldErrors: ChannelFieldErrors = {};
+      let effectiveRecipients = recipients;
+      if (mode === 'save' && !trimmedName) {
+        nextFieldErrors.name = 'Channel name is required.';
       }
-      if (committed.remainingDraft !== recipientDraft) {
-        setRecipientDraft(committed.remainingDraft);
+      if (kind === 'email') {
+        const committed = commitRecipientDraft(recipientDraft);
+        effectiveRecipients = committed.next;
+        if (committed.next.length !== recipients.length) {
+          setRecipients(committed.next);
+        }
+        if (committed.remainingDraft !== recipientDraft) {
+          setRecipientDraft(committed.remainingDraft);
+        }
+        if (committed.error) {
+          nextFieldErrors.recipients = committed.error;
+        } else if (effectiveRecipients.length === 0) {
+          nextFieldErrors.recipients = 'Add at least one valid recipient email address.';
+        }
+      } else if (!trimmedUrl.startsWith('https://')) {
+        nextFieldErrors.url =
+          'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
       }
-      if (committed.error) {
-        nextFieldErrors.recipients = committed.error;
-      } else if (effectiveRecipients.length === 0) {
-        nextFieldErrors.recipients = 'Add at least one valid recipient email address.';
+      if (mode === 'save' && selectedEvents.length === 0) {
+        nextFieldErrors.events = 'Select at least one subscribed event.';
       }
-    } else if (!trimmedUrl.startsWith('https://')) {
-      nextFieldErrors.url =
-        'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
-    }
-    if (selectedEvents.length === 0) {
-      nextFieldErrors.events = 'Select at least one subscribed event.';
-    }
 
-    const headerValidation =
-      kind === 'generic_webhook'
-        ? validateCustomHeadersDraft(customHeaders)
-        : { rowErrors: {}, firstError: null, firstErrorFieldId: null, serialized: [] };
-    const propValidation =
-      kind === 'generic_webhook'
-        ? validatePayloadPropertiesDraft(payloadMode, payloadProperties)
-        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
+      const headerValidation =
+        kind === 'generic_webhook'
+          ? validateCustomHeadersDraft(customHeaders)
+          : { rowErrors: {}, firstError: null, firstErrorFieldId: null, serialized: [] };
+      const propValidation =
+        kind === 'generic_webhook'
+          ? validatePayloadPropertiesDraft(payloadMode, payloadProperties)
+          : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
 
-    if (propValidation.firstError && !propValidation.firstErrorRowId) {
-      nextFieldErrors.payloadProperties = propValidation.firstError;
-    }
-
-    if (
-      nextFieldErrors.name ||
-      nextFieldErrors.url ||
-      nextFieldErrors.recipients ||
-      nextFieldErrors.events ||
-      headerValidation.firstError ||
-      propValidation.firstError
-    ) {
-      setFieldErrors(nextFieldErrors);
-      setHeaderRowErrors(headerValidation.rowErrors);
-      setPropertyRowErrors(propValidation.rowErrors);
-      if (nextFieldErrors.name) {
-        cancelPendingFieldFocus();
-        focusFieldById('notif-channel-name');
-        return {
-          error: nextFieldErrors.name,
-          effectiveRecipients,
-          serializedHeaders: [],
-          serializedProperties: [],
-        };
+      if (propValidation.firstError && !propValidation.firstErrorRowId) {
+        nextFieldErrors.payloadProperties = propValidation.firstError;
       }
-      if (nextFieldErrors.url) {
-        if (kind === 'generic_webhook') {
-          requestFieldFocus('notif-channel-url', 'settings');
+
+      if (
+        nextFieldErrors.name ||
+        nextFieldErrors.url ||
+        nextFieldErrors.recipients ||
+        nextFieldErrors.events ||
+        headerValidation.firstError ||
+        propValidation.firstError
+      ) {
+        if (mode === 'save') {
+          setFieldErrors(nextFieldErrors);
         } else {
+          setFieldErrors((prev) => ({
+            ...prev,
+            ...nextFieldErrors,
+            payloadProperties: nextFieldErrors.payloadProperties,
+          }));
+        }
+        setHeaderRowErrors(headerValidation.rowErrors);
+        setPropertyRowErrors(propValidation.rowErrors);
+        if (nextFieldErrors.name) {
           cancelPendingFieldFocus();
-          focusFieldById('notif-channel-url');
+          focusFieldById('notif-channel-name');
+          return {
+            error: nextFieldErrors.name,
+            effectiveRecipients,
+            serializedHeaders: [],
+            serializedProperties: [],
+          };
         }
-        return {
-          error: nextFieldErrors.url,
-          effectiveRecipients,
-          serializedHeaders: [],
-          serializedProperties: [],
-        };
-      }
-      if (nextFieldErrors.recipients) {
-        cancelPendingFieldFocus();
-        focusFieldById('notif-channel-recipients');
-        return {
-          error: nextFieldErrors.recipients,
-          effectiveRecipients,
-          serializedHeaders: [],
-          serializedProperties: [],
-        };
-      }
-      if (headerValidation.firstError) {
-        if (headerValidation.firstErrorFieldId) {
-          requestFieldFocus(headerValidation.firstErrorFieldId, 'settings');
-        } else if (kind === 'generic_webhook') {
-          setWebhookEditorTab('settings');
+        if (nextFieldErrors.url) {
+          if (kind === 'generic_webhook') {
+            requestFieldFocus('notif-channel-url', 'settings');
+          } else {
+            cancelPendingFieldFocus();
+            focusFieldById('notif-channel-url');
+          }
+          return {
+            error: nextFieldErrors.url,
+            effectiveRecipients,
+            serializedHeaders: [],
+            serializedProperties: [],
+          };
         }
-        return {
-          error: headerValidation.firstError,
-          effectiveRecipients,
-          serializedHeaders: [],
-          serializedProperties: [],
-        };
-      }
-      if (nextFieldErrors.events) {
-        const firstEventId = `notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`;
-        if (kind === 'generic_webhook') {
-          requestFieldFocus(firstEventId, 'settings');
-        } else {
+        if (nextFieldErrors.recipients) {
           cancelPendingFieldFocus();
-          focusFieldById(firstEventId);
+          focusFieldById('notif-channel-recipients');
+          return {
+            error: nextFieldErrors.recipients,
+            effectiveRecipients,
+            serializedHeaders: [],
+            serializedProperties: [],
+          };
         }
+        if (headerValidation.firstError) {
+          if (headerValidation.firstErrorFieldId) {
+            requestFieldFocus(headerValidation.firstErrorFieldId, 'settings');
+          } else if (kind === 'generic_webhook') {
+            setWebhookEditorTab('settings');
+          }
+          return {
+            error: headerValidation.firstError,
+            effectiveRecipients,
+            serializedHeaders: [],
+            serializedProperties: [],
+          };
+        }
+        if (nextFieldErrors.events) {
+          const firstEventId = `notif-event-${PRIMARY_EVENT_OPTIONS[0]!.kind}`;
+          if (kind === 'generic_webhook') {
+            requestFieldFocus(firstEventId, 'settings');
+          } else {
+            cancelPendingFieldFocus();
+            focusFieldById(firstEventId);
+          }
+          return {
+            error: nextFieldErrors.events,
+            effectiveRecipients,
+            serializedHeaders: [],
+            serializedProperties: [],
+          };
+        }
+        requestFieldFocus(
+          propValidation.firstErrorRowId
+            ? `notif-prop-key-${propValidation.firstErrorRowId}`
+            : 'notif-add-payload-property',
+          'body',
+        );
         return {
-          error: nextFieldErrors.events,
+          error: propValidation.firstError!,
           effectiveRecipients,
           serializedHeaders: [],
           serializedProperties: [],
         };
       }
-      requestFieldFocus(
-        propValidation.firstErrorRowId
-          ? `notif-prop-key-${propValidation.firstErrorRowId}`
-          : 'notif-add-payload-property',
-        'body',
-      );
+      if (mode === 'save') {
+        setFieldErrors({});
+      } else {
+        setFieldErrors((prev) => ({
+          ...prev,
+          url: undefined,
+          recipients: undefined,
+          payloadProperties: undefined,
+        }));
+      }
+      setHeaderRowErrors({});
+      setPropertyRowErrors({});
       return {
-        error: propValidation.firstError!,
+        error: null,
         effectiveRecipients,
-        serializedHeaders: [],
-        serializedProperties: [],
+        serializedHeaders: headerValidation.serialized,
+        serializedProperties: propValidation.serialized,
       };
-    }
-    setFieldErrors({});
-    setHeaderRowErrors({});
-    setPropertyRowErrors({});
-    return {
-      error: null,
-      effectiveRecipients,
-      serializedHeaders: headerValidation.serialized,
-      serializedProperties: propValidation.serialized,
-    };
-  }, [
-    kind,
-    name,
-    url,
-    recipients,
-    recipientDraft,
-    commitRecipientDraft,
-    customHeaders,
-    payloadMode,
-    payloadProperties,
-    selectedEvents.length,
-    requestFieldFocus,
-    cancelPendingFieldFocus,
-  ]);
+    },
+    [
+      kind,
+      name,
+      url,
+      recipients,
+      recipientDraft,
+      commitRecipientDraft,
+      customHeaders,
+      payloadMode,
+      payloadProperties,
+      selectedEvents.length,
+      requestFieldFocus,
+      cancelPendingFieldFocus,
+    ],
+  );
 
   const saveChannelAsync = useCallback(async () => {
     setFormFeedback(null);
@@ -1615,89 +1653,16 @@ export function NotificationChannelsPanel({
 
   const handleSendDraftTest = async () => {
     setFormFeedback(null);
-    const trimmedUrl = url.trim();
-    const nextFieldErrors: {
-      url?: string;
-      recipients?: string;
-    } = {};
-    let effectiveRecipients = recipients;
-    if (kind === 'email') {
-      const committed = commitRecipientDraft(recipientDraft);
-      effectiveRecipients = committed.next;
-      if (committed.next.length !== recipients.length) {
-        setRecipients(committed.next);
-      }
-      if (committed.remainingDraft !== recipientDraft) {
-        setRecipientDraft(committed.remainingDraft);
-      }
-      if (committed.error) {
-        nextFieldErrors.recipients = committed.error;
-      } else if (effectiveRecipients.length === 0) {
-        nextFieldErrors.recipients = 'Add at least one valid recipient email address.';
-      }
-    } else if (!trimmedUrl.startsWith('https://')) {
-      nextFieldErrors.url =
-        'Endpoint URL must start with https:// (plain HTTP is blocked in production).';
-    }
-    const headerValidation =
-      kind === 'generic_webhook'
-        ? validateCustomHeadersDraft(customHeaders)
-        : { rowErrors: {}, firstError: null, firstErrorFieldId: null, serialized: [] };
-    const propValidation =
-      kind === 'generic_webhook'
-        ? validatePayloadPropertiesDraft(payloadMode, payloadProperties)
-        : { rowErrors: {}, firstError: null, firstErrorRowId: null, serialized: [] };
-
-    if (
-      nextFieldErrors.url ||
-      nextFieldErrors.recipients ||
-      headerValidation.firstError ||
-      propValidation.firstError
-    ) {
-      setFieldErrors((prev) => ({
-        ...prev,
-        ...nextFieldErrors,
-        payloadProperties:
-          propValidation.firstError && !propValidation.firstErrorRowId
-            ? propValidation.firstError
-            : undefined,
-      }));
-      setHeaderRowErrors(headerValidation.rowErrors);
-      setPropertyRowErrors(propValidation.rowErrors);
-      if (nextFieldErrors.url) {
-        if (kind === 'generic_webhook') {
-          requestFieldFocus('notif-channel-url', 'settings');
-        } else {
-          cancelPendingFieldFocus();
-          focusFieldById('notif-channel-url');
-        }
-      } else if (nextFieldErrors.recipients) {
-        cancelPendingFieldFocus();
-        focusFieldById('notif-channel-recipients');
-      } else if (headerValidation.firstError) {
-        if (headerValidation.firstErrorFieldId) {
-          requestFieldFocus(headerValidation.firstErrorFieldId, 'settings');
-        } else if (kind === 'generic_webhook') {
-          setWebhookEditorTab('settings');
-        }
-      } else if (propValidation.firstError) {
-        requestFieldFocus(
-          propValidation.firstErrorRowId
-            ? `notif-prop-key-${propValidation.firstErrorRowId}`
-            : 'notif-add-payload-property',
-          'body',
-        );
-      }
+    const {
+      error: validationError,
+      effectiveRecipients,
+      serializedHeaders,
+      serializedProperties,
+    } = validateChannelFields('draft_test');
+    if (validationError) {
       return;
     }
-    setFieldErrors((prev) => ({
-      ...prev,
-      url: undefined,
-      recipients: undefined,
-      payloadProperties: undefined,
-    }));
-    setHeaderRowErrors({});
-    setPropertyRowErrors({});
+    const trimmedUrl = url.trim();
     try {
       const res = await testChannelDraft.mutateAsync({
         name: name.trim(),
@@ -1707,8 +1672,8 @@ export function NotificationChannelsPanel({
         events: selectedEvents,
         secret_id: kind === 'generic_webhook' && trimmedSecretId ? trimmedSecretId : null,
         channel_id: editingId ?? null,
-        custom_headers: kind === 'generic_webhook' ? headerValidation.serialized : [],
-        payload_properties: kind === 'generic_webhook' ? propValidation.serialized : [],
+        custom_headers: kind === 'generic_webhook' ? serializedHeaders : [],
+        payload_properties: kind === 'generic_webhook' ? serializedProperties : [],
       });
       setFormFeedback(formatDraftChannelTestFeedback(res));
     } catch (err) {
@@ -1972,6 +1937,57 @@ export function NotificationChannelsPanel({
   };
 
   const isSaving = createChannel.isPending || updateChannel.isPending;
+
+  const renderWebhookEndpointUrlField = (placeholder: string) => (
+    <FormField
+      id="notif-channel-url"
+      label="Endpoint URL"
+      labelClassName="block text-xs font-semibold text-slate-700"
+      hint={
+        isWebhookEndpointLocked ? (
+          <>
+            Endpoint URL requires <code className="font-mono">keys:manage</code> (Admin role) while
+            a signing or header secret is bound.
+          </>
+        ) : (
+          <>
+            Must use <code className="font-mono">https://</code>. Loopback, link-local, metadata,
+            and private IPs are blocked by server policy.
+          </>
+        )
+      }
+      error={fieldErrors.url}
+      className="space-y-1.5"
+    >
+      {(controlProps) => (
+        <div className="relative">
+          <TextInput
+            {...controlProps}
+            type="url"
+            disabled={isWebhookEndpointLocked}
+            value={url}
+            onChange={(ev) => {
+              setUrl(ev.target.value);
+              if (fieldErrors.url) {
+                setFieldErrors((prev) => ({ ...prev, url: undefined }));
+              }
+            }}
+            className={`w-full rounded-lg px-3 py-2 text-xs ${
+              isWebhookEndpointLocked ? 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed' : ''
+            }`}
+            placeholder={placeholder}
+            required
+          />
+          {isWebhookEndpointLocked && (
+            <Lock
+              className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+              aria-hidden="true"
+            />
+          )}
+        </div>
+      )}
+    </FormField>
+  );
 
   return (
     <div className="space-y-5">
@@ -2476,56 +2492,7 @@ export function NotificationChannelsPanel({
                   renderPanel={(activeTab) =>
                     activeTab === 'settings' ? (
                       <>
-                        <FormField
-                          id="notif-channel-url"
-                          label="Endpoint URL"
-                          labelClassName="block text-xs font-semibold text-slate-700"
-                          hint={
-                            isWebhookEndpointLocked ? (
-                              <>
-                                Endpoint URL requires <code className="font-mono">keys:manage</code>{' '}
-                                (Admin role) while a signing or header secret is bound.
-                              </>
-                            ) : (
-                              <>
-                                Must use <code className="font-mono">https://</code>. Loopback,
-                                link-local, metadata, and private IPs are blocked by server policy.
-                              </>
-                            )
-                          }
-                          error={fieldErrors.url}
-                          className="space-y-1.5"
-                        >
-                          {(controlProps) => (
-                            <div className="relative">
-                              <TextInput
-                                {...controlProps}
-                                type="url"
-                                disabled={isWebhookEndpointLocked}
-                                value={url}
-                                onChange={(ev) => {
-                                  setUrl(ev.target.value);
-                                  if (fieldErrors.url) {
-                                    setFieldErrors((prev) => ({ ...prev, url: undefined }));
-                                  }
-                                }}
-                                className={`w-full rounded-lg px-3 py-2 text-xs ${
-                                  isWebhookEndpointLocked
-                                    ? 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed'
-                                    : ''
-                                }`}
-                                placeholder="https://hooks.example.com/unbak-alerts"
-                                required
-                              />
-                              {isWebhookEndpointLocked && (
-                                <Lock
-                                  className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                                  aria-hidden="true"
-                                />
-                              )}
-                            </div>
-                          )}
-                        </FormField>
+                        {renderWebhookEndpointUrlField('https://hooks.example.com/unbak-alerts')}
 
                         {canReadKeys ? (
                           <div className="space-y-1.5">
@@ -3313,60 +3280,11 @@ export function NotificationChannelsPanel({
                 )}
               </div>
             ) : (
-              <FormField
-                id="notif-channel-url"
-                label="Endpoint URL"
-                labelClassName="block text-xs font-semibold text-slate-700"
-                hint={
-                  isWebhookEndpointLocked ? (
-                    <>
-                      Endpoint URL requires <code className="font-mono">keys:manage</code> (Admin
-                      role) while a signing or header secret is bound.
-                    </>
-                  ) : (
-                    <>
-                      Must use <code className="font-mono">https://</code>. Loopback, link-local,
-                      metadata, and private IPs are blocked by server policy.
-                    </>
-                  )
-                }
-                error={fieldErrors.url}
-                className="space-y-1.5"
-              >
-                {(controlProps) => (
-                  <div className="relative">
-                    <TextInput
-                      {...controlProps}
-                      type="url"
-                      disabled={isWebhookEndpointLocked}
-                      value={url}
-                      onChange={(ev) => {
-                        setUrl(ev.target.value);
-                        if (fieldErrors.url) {
-                          setFieldErrors((prev) => ({ ...prev, url: undefined }));
-                        }
-                      }}
-                      className={`w-full rounded-lg px-3 py-2 text-xs ${
-                        isWebhookEndpointLocked
-                          ? 'pr-8 bg-slate-100 text-slate-500 cursor-not-allowed'
-                          : ''
-                      }`}
-                      placeholder={
-                        kind === 'slack_webhook'
-                          ? 'https://hooks.slack.com/services/T000/B000/XXX'
-                          : 'https://hooks.example.com/unbak-alerts'
-                      }
-                      required
-                    />
-                    {isWebhookEndpointLocked && (
-                      <Lock
-                        className="pointer-events-none absolute right-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                        aria-hidden="true"
-                      />
-                    )}
-                  </div>
-                )}
-              </FormField>
+              renderWebhookEndpointUrlField(
+                kind === 'slack_webhook'
+                  ? 'https://hooks.slack.com/services/T000/B000/XXX'
+                  : 'https://hooks.example.com/unbak-alerts',
+              )
             )}
 
             {(kind !== 'generic_webhook' || webhookEditorTab === 'settings') && (
@@ -3384,57 +3302,32 @@ export function NotificationChannelsPanel({
                         : 'border-slate-200'
                     }`}
                   >
-                    {PRIMARY_EVENT_OPTIONS.map((opt) => {
-                      const inputId = `notif-event-${opt.kind}`;
-                      return (
-                        <div key={opt.kind} className="flex items-start gap-2.5 select-none">
-                          <Checkbox
-                            id={inputId}
-                            checked={selectedEvents.includes(opt.kind)}
-                            onChange={() => toggleEvent(opt.kind)}
-                            className="mt-0.5"
-                          />
-                          <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                            <span className="block text-xs font-medium text-slate-900">
-                              {opt.label}
-                            </span>
-                            <span className="block text-[11px] text-slate-500">
-                              {opt.description}
-                            </span>
-                          </label>
-                        </div>
-                      );
-                    })}
+                    {PRIMARY_EVENT_OPTIONS.map((opt) => (
+                      <OptionCheckboxItem
+                        key={opt.kind}
+                        id={`notif-event-${opt.kind}`}
+                        label={opt.label}
+                        description={opt.description}
+                        checked={selectedEvents.includes(opt.kind)}
+                        onChange={() => toggleEvent(opt.kind)}
+                      />
+                    ))}
 
                     <InlineDisclosure open={showMoreEvents} onOpenChange={setShowMoreEvents}>
                       {(disclosure) => (
                         <>
                           {disclosure.open && (
                             <div {...disclosure.panelProps} className="space-y-2">
-                              {ADDITIONAL_EVENT_OPTIONS.map((opt) => {
-                                const inputId = `notif-event-${opt.kind}`;
-                                return (
-                                  <div
-                                    key={opt.kind}
-                                    className="flex items-start gap-2.5 select-none"
-                                  >
-                                    <Checkbox
-                                      id={inputId}
-                                      checked={selectedEvents.includes(opt.kind)}
-                                      onChange={() => toggleEvent(opt.kind)}
-                                      className="mt-0.5"
-                                    />
-                                    <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                                      <span className="block text-xs font-medium text-slate-900">
-                                        {opt.label}
-                                      </span>
-                                      <span className="block text-[11px] text-slate-500">
-                                        {opt.description}
-                                      </span>
-                                    </label>
-                                  </div>
-                                );
-                              })}
+                              {ADDITIONAL_EVENT_OPTIONS.map((opt) => (
+                                <OptionCheckboxItem
+                                  key={opt.kind}
+                                  id={`notif-event-${opt.kind}`}
+                                  label={opt.label}
+                                  description={opt.description}
+                                  checked={selectedEvents.includes(opt.kind)}
+                                  onChange={() => toggleEvent(opt.kind)}
+                                />
+                              ))}
                             </div>
                           )}
 
@@ -3458,27 +3351,16 @@ export function NotificationChannelsPanel({
                     Environments (optional)
                   </legend>
                   <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/60 p-3">
-                    {ENVIRONMENT_OPTIONS.map((opt) => {
-                      const inputId = `notif-env-${opt.value}`;
-                      return (
-                        <div key={opt.value} className="flex items-start gap-2.5 select-none">
-                          <Checkbox
-                            id={inputId}
-                            checked={selectedEnvironments.includes(opt.value)}
-                            onChange={() => toggleEnvironment(opt.value)}
-                            className="mt-0.5"
-                          />
-                          <label htmlFor={inputId} className="min-w-0 cursor-pointer">
-                            <span className="block text-xs font-medium text-slate-900">
-                              {opt.label}
-                            </span>
-                            <span className="block text-[11px] text-slate-500">
-                              {opt.description}
-                            </span>
-                          </label>
-                        </div>
-                      );
-                    })}
+                    {ENVIRONMENT_OPTIONS.map((opt) => (
+                      <OptionCheckboxItem
+                        key={opt.value}
+                        id={`notif-env-${opt.value}`}
+                        label={opt.label}
+                        description={opt.description}
+                        checked={selectedEnvironments.includes(opt.value)}
+                        onChange={() => toggleEnvironment(opt.value)}
+                      />
+                    ))}
                   </div>
                   <p className="text-[11px] text-slate-500">
                     Leave unchecked to deliver matching events across all environments.
