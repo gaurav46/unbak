@@ -504,7 +504,7 @@ describe('AppShell sticky header offset', () => {
     expect(mobileMenuButton).toHaveFocus();
   });
 
-  it('renders the ephemeral-storage banner and rail footer indicator, supports session Hide, and notes ignored DATABASE_URL', async () => {
+  it('renders the plain-language temporary storage banner and rail footer indicator and supports session Hide', async () => {
     server.use(
       http.get(`${API_BASE}/system/status`, () =>
         HttpResponse.json({
@@ -519,11 +519,11 @@ describe('AppShell sticky header offset', () => {
     renderAppAs('casey.admin', 'connections');
 
     const banner = await screen.findByTestId('ephemeral-storage-banner');
-    expect(banner).toHaveTextContent(/ephemeral in-memory storage active/i);
     expect(banner).toHaveTextContent(
-      /connections, sinks, keys, roles, and policies reset when unbak-server restarts/i,
+      /temporary storage mode:\s*connections, policies, and keys clear when the server restarts\./i,
     );
-    expect(banner).toHaveTextContent(/DATABASE_URL is configured and ignored in this build/i);
+    expect(banner).not.toHaveTextContent(/unbak-server/i);
+    expect(banner).not.toHaveTextContent(/DATABASE_URL/);
 
     const railBadge = screen.getByTestId('rail-storage-mode-indicator');
     expect(railBadge).toHaveTextContent('In-memory');
@@ -572,19 +572,20 @@ describe('AppShell sticky header offset', () => {
 
     const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
 
-    // No standalone desktop header Sign out button is rendered, while role badges remain visible.
+    // No standalone desktop header Sign out button or inline role badges are rendered.
     expect(
       within(signedInRegion).queryByRole('button', { name: /sign out/i }),
     ).not.toBeInTheDocument();
-    expect(within(signedInRegion).getByRole('list', { name: 'Roles' })).toHaveTextContent(
-      'Data Steward',
-    );
+    expect(within(signedInRegion).queryByRole('list', { name: 'Roles' })).not.toBeInTheDocument();
 
-    // 1. Desktop user menu Sign out item opens UnsavedChangesDialog; Stay keeps user signed in.
+    // 1. Desktop user menu renders role badges and Sign out item; Stay keeps user signed in.
     await user.click(
       within(signedInRegion).getByRole('button', { name: /^alex\.steward account menu$/i }),
     );
     const desktopMenu = screen.getByRole('menu', { name: /^account menu$/i });
+    expect(within(desktopMenu).getByRole('list', { name: 'Roles' })).toHaveTextContent(
+      'Data Steward',
+    );
     await user.click(within(desktopMenu).getByRole('menuitem', { name: /sign out/i }));
     const menuDialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
     await user.click(within(menuDialog).getByRole('button', { name: /^stay$/i }));
