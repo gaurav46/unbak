@@ -49,9 +49,9 @@ columns:
   be added. A table can carry both, for example a claim with `patient_id` and `member_id`. Each
   de-identified column then says which entity it follows (default: the table's primary entity).
 - **Target**: sink, database/namespace, RAW or LAKE type mode, environment tag (`prod-analytics`,
-  `lower-env`). Lower-env policies forbid `keep`, `cast`, `generalize`, `categorical`, `noise` with
-  `scale <= 0.0`, and `redact` with `keep_last > 4` on `phi.direct` / `free_text_possible_phi`
-  columns (and additionally forbid any `redact` on `secret` columns), as well as unsafe
+  `lower-env`). Lower-env policies forbid `keep`, `cast`, `generalize`, `categorical`, `noise`, and
+  `redact` with `keep_last > 4` on `phi.direct` / `free_text_possible_phi` columns (and additionally
+  forbid any `redact` on `secret` columns), as well as unsafe
   `on_parse_error` / `on_no_match` fallbacks or leaf rules inside `json_mask`, `xml_mask`, and
   `regex_mask`. Violations are compile-time validation errors, not warnings.
 
