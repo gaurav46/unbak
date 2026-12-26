@@ -433,4 +433,13 @@ describe('Material 3 @theme inline palette remap & WCAG contrast contract', () =
       }
     }
   });
+
+  it('defines semantic Material 3 heading typography tokens for page, section, dialog, drawer, and card levels', () => {
+    const themeBlock = extractBlock(css, '@theme inline');
+    for (const level of ['page', 'section', 'dialog', 'drawer', 'card'] as const) {
+      expect(themeBlock).toMatch(new RegExp(`--text-heading-${level}\\s*:`));
+      expect(themeBlock).toMatch(new RegExp(`--text-heading-${level}--line-height\\s*:`));
+      expect(themeBlock).toMatch(new RegExp(`--text-heading-${level}--font-weight\\s*:`));
+    }
+  });
 });

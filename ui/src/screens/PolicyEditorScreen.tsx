@@ -106,6 +106,7 @@ import {
   Switch,
   TextInput,
   focusFieldById,
+  Heading,
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import {
@@ -468,20 +469,22 @@ export function PolicyEditorScreen({
             {({ open, triggerProps, panelProps, toggle }) => (
               <>
                 <div className="border-b border-slate-200 px-4 py-3 flex items-center justify-between gap-2">
-                  <h2
+                  <Heading
+                    level="card"
                     ref={policiesHeadingRef}
                     tabIndex={-1}
-                    className="text-sm font-semibold text-slate-900 focus-ring-visible"
+                    className="focus-ring-visible"
                   >
                     Policies
-                  </h2>
+                  </Heading>
                   <ActionButton
                     {...triggerProps}
                     disabled={!canAuthor}
                     disabledReason="Creating policies requires the Data Steward or Admin role."
                     onClick={toggle}
                     icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
+                    size="sm"
+                    className="whitespace-nowrap shrink-0"
                   >
                     New Policy
                   </ActionButton>
@@ -638,7 +641,6 @@ export function PolicyEditorScreen({
                     <ActionButton
                       onClick={() => setShowCreate(true)}
                       icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                     >
                       New Policy
                     </ActionButton>
@@ -883,7 +885,7 @@ function CreatePolicyForm({
         }
         pending={createPolicy.isPending}
         pendingLabel="Creating…"
-        className="rounded-full px-2.5 py-1 text-xs font-semibold"
+        size="sm"
       >
         Create Policy
       </ActionButton>
@@ -970,14 +972,14 @@ function BulkTableActionBar({
         <OutlinedButton
           disabled={!editable || selectedCount === 0}
           onClick={onBulkInclude}
-          className="rounded-md px-2.5 py-1 text-xs font-medium"
+          size="sm"
         >
           Include
         </OutlinedButton>
         <OutlinedButton
           disabled={!editable || selectedCount === 0}
           onClick={onBulkExclude}
-          className="rounded-md px-2.5 py-1 text-xs font-medium"
+          size="sm"
         >
           Exclude
         </OutlinedButton>
@@ -3091,7 +3093,7 @@ function PolicyVersionEditor({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <h2 className="text-base font-semibold text-slate-900">{policy.name}</h2>
+              <Heading level="section">{policy.name}</Heading>
               {isArchived && (
                 <span className="rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
                   Archived
@@ -3152,7 +3154,7 @@ function PolicyVersionEditor({
             <OutlinedButton
               disabled={policy.latest_version === 0}
               onClick={() => setHistoryOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+              size="sm"
             >
               <History className="h-3.5 w-3.5" aria-hidden="true" />
               Version History
@@ -3221,7 +3223,7 @@ function PolicyVersionEditor({
                   pendingLabel="Restoring…"
                   onClick={() => void handleRestorePolicy()}
                   icon={<ArchiveRestore className="h-3 w-3" aria-hidden="true" />}
-                  className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   Restore
                 </ActionButton>
@@ -3263,7 +3265,6 @@ function PolicyVersionEditor({
                   tone="outlined-primary"
                   onClick={() => setSelectedVersionNumber(null)}
                   icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
-                  className="rounded-full px-3 py-1.5 text-xs font-semibold"
                 >
                   Return to latest (v{policy.latest_version})
                 </ActionButton>
@@ -3276,7 +3277,6 @@ function PolicyVersionEditor({
                     pendingLabel="Saving…"
                     onClick={saveVersion}
                     icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
-                    className="rounded-full px-3 py-1.5 text-xs font-semibold"
                   >
                     Save as v{policy.latest_version + 1} (draft)
                   </ActionButton>
@@ -3284,7 +3284,6 @@ function PolicyVersionEditor({
                     <OutlinedButton
                       disabled={!editable || createVersion.isPending}
                       onClick={discardDraft}
-                      className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                     >
                       <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                       Discard draft
@@ -3299,7 +3298,6 @@ function PolicyVersionEditor({
                       pendingLabel="Submitting…"
                       onClick={openPreSubmitDialog}
                       icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3 py-1.5 text-xs font-semibold"
                     >
                       Submit v{policy.latest_version} for Approval
                     </ActionButton>
@@ -3319,7 +3317,6 @@ function PolicyVersionEditor({
                   aria-expanded={showBaselineDiff}
                   aria-controls={showBaselineDiff ? baselineDiffPanelId : undefined}
                   onClick={() => setShowBaselineDiff((v) => !v)}
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                 >
                   <GitCompare className="h-3.5 w-3.5" aria-hidden="true" />
                   {latestApprovedVersion
@@ -3332,11 +3329,7 @@ function PolicyVersionEditor({
                   )}
                 </OutlinedButton>
               )}
-              <OutlinedButton
-                disabled={!versionQuery.data}
-                onClick={exportPolicyJson}
-                className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-              >
+              <OutlinedButton disabled={!versionQuery.data} onClick={exportPolicyJson}>
                 <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 Export JSON
               </OutlinedButton>
@@ -3352,7 +3345,6 @@ function PolicyVersionEditor({
                           : undefined
                     }
                     onClick={() => importInputRef.current?.click()}
-                    className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                   >
                     <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                     Import JSON
@@ -3490,18 +3482,8 @@ function PolicyVersionEditor({
               </div>
               <FormErrorSummary error={editError} />
               <div className="flex items-center justify-end gap-2 border-t border-slate-200/80 pt-3">
-                <OutlinedButton
-                  onClick={() => setActivePanel('none')}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-medium"
-                >
-                  Cancel
-                </OutlinedButton>
-                <ActionButton
-                  type="submit"
-                  pending={updatePolicy.isPending}
-                  pendingLabel="Saving…"
-                  className="rounded-full px-4 py-1.5 text-xs font-medium"
-                >
+                <OutlinedButton onClick={() => setActivePanel('none')}>Cancel</OutlinedButton>
+                <ActionButton type="submit" pending={updatePolicy.isPending} pendingLabel="Saving…">
                   Save details
                 </ActionButton>
               </div>
@@ -3594,17 +3576,11 @@ function PolicyVersionEditor({
                   </span>
                 )}
                 <div className="flex items-center gap-2">
-                  <OutlinedButton
-                    onClick={() => setActivePanel('none')}
-                    className="rounded-full px-3.5 py-1.5 text-xs font-medium"
-                  >
-                    Cancel
-                  </OutlinedButton>
+                  <OutlinedButton onClick={() => setActivePanel('none')}>Cancel</OutlinedButton>
                   <ActionButton
                     type="submit"
                     pending={clonePolicy.isPending}
                     pendingLabel="Cloning…"
-                    className="rounded-full px-4 py-1.5 text-xs font-medium"
                   >
                     Create Clone
                   </ActionButton>
@@ -3636,17 +3612,11 @@ function PolicyVersionEditor({
                 </p>
               )}
               <div className="flex items-center justify-end gap-2">
-                <OutlinedButton
-                  onClick={() => setActivePanel('none')}
-                  className="rounded-full px-3.5 py-1.5 text-xs font-medium"
-                >
-                  Cancel
-                </OutlinedButton>
+                <OutlinedButton onClick={() => setActivePanel('none')}>Cancel</OutlinedButton>
                 <ActionButton
                   pending={archivePolicy.isPending}
                   pendingLabel="Archiving…"
                   onClick={() => void handleConfirmArchive()}
-                  className="rounded-full px-4 py-1.5 text-xs font-medium"
                 >
                   Confirm Archive
                 </ActionButton>
@@ -3684,11 +3654,7 @@ function PolicyVersionEditor({
               )}
             </span>
           </div>
-          <OutlinedButton
-            tone="primary"
-            onClick={() => setSelectedVersionNumber(null)}
-            className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
-          >
+          <OutlinedButton tone="primary" onClick={() => setSelectedVersionNumber(null)} size="sm">
             <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
             Return to latest (v{policy.latest_version})
           </OutlinedButton>
@@ -3867,7 +3833,6 @@ function PolicyVersionEditor({
             <OutlinedButton
               aria-expanded={showConflictDiff}
               onClick={() => setShowConflictDiff((v) => !v)}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
             >
               <GitCompare className="h-3.5 w-3.5" aria-hidden="true" />
               {showConflictDiff ? 'Hide comparison' : 'Compare changes'}
@@ -3878,15 +3843,10 @@ function PolicyVersionEditor({
               pendingLabel="Saving…"
               onClick={saveVersion}
               icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
-              className="rounded-full px-3 py-1.5 text-xs font-semibold"
             >
               Save my edits as v{policy.latest_version + 1}
             </ActionButton>
-            <OutlinedButton
-              disabled={createVersion.isPending}
-              onClick={reloadLatestVersion}
-              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
-            >
+            <OutlinedButton disabled={createVersion.isPending} onClick={reloadLatestVersion}>
               <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
               Reload v{latest.version}
             </OutlinedButton>
@@ -4498,18 +4458,10 @@ export function BulkColumnActionBar({
       <span className="text-xs font-semibold text-indigo-900">
         {formatNumber(selectedCount)} selected
       </span>
-      <OutlinedButton
-        disabled={!editable || selectedCount === 0}
-        onClick={onBulkAllow}
-        className="rounded-md px-2.5 py-1 text-xs font-medium"
-      >
+      <OutlinedButton disabled={!editable || selectedCount === 0} onClick={onBulkAllow} size="sm">
         Allow
       </OutlinedButton>
-      <OutlinedButton
-        disabled={!editable || selectedCount === 0}
-        onClick={onBulkDeny}
-        className="rounded-md px-2.5 py-1 text-xs font-medium"
-      >
+      <OutlinedButton disabled={!editable || selectedCount === 0} onClick={onBulkDeny} size="sm">
         Deny
       </OutlinedButton>
       <div className="hidden sm:block h-4 w-px bg-indigo-200" aria-hidden="true" />

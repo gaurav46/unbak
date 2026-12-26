@@ -468,7 +468,8 @@ export function InlinePipelineTagPicker({
                 disabled={isUpdating}
                 onClick={() => void handleQuickCreate()}
                 icon={<Plus className="h-3 w-3" aria-hidden="true" />}
-                className="w-full justify-center rounded-lg px-2.5 py-1 text-xs font-semibold"
+                size="sm"
+                className="w-full"
               >
                 Create &ldquo;{trimmedSearch}&rdquo;
               </ActionButton>
@@ -661,12 +662,7 @@ export function ManagePipelineTagsModal({
       }
       footer={
         <div className="flex items-center justify-end border-t border-slate-200 px-5 py-3">
-          <OutlinedButton
-            onClick={handleClose}
-            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-          >
-            Done
-          </OutlinedButton>
+          <OutlinedButton onClick={handleClose}>Done</OutlinedButton>
         </div>
       }
       bodyClassName="space-y-4 px-5 py-4"
@@ -696,7 +692,6 @@ export function ManagePipelineTagsModal({
             pendingLabel="Creating…"
             disabled={!newName.trim()}
             icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-            className="rounded-full px-3 py-1.5 text-xs font-semibold"
           >
             Create Tag
           </ActionButton>
@@ -764,7 +759,7 @@ export function ManagePipelineTagsModal({
                             setEditingId(null);
                             focusHandoff.requestFocus([`edit-btn:${tag.id}`]);
                           }}
-                          className="rounded-full px-2.5 py-1 text-xs font-medium"
+                          size="sm"
                         >
                           Cancel
                         </OutlinedButton>
@@ -774,7 +769,7 @@ export function ManagePipelineTagsModal({
                           pendingLabel="Saving…"
                           disabled={!editName.trim()}
                           onClick={() => handleSaveEdit(tag.id)}
-                          className="rounded-full px-3 py-1 text-xs font-semibold"
+                          size="sm"
                         >
                           Save
                         </ActionButton>
@@ -806,7 +801,7 @@ export function ManagePipelineTagsModal({
                               setConfirmDeleteId(null);
                               focusHandoff.requestFocus([`delete-btn:${tag.id}`]);
                             }}
-                            className="rounded-full px-2 py-0.5 text-[11px] font-medium"
+                            size="sm"
                           >
                             Cancel
                           </OutlinedButton>
@@ -816,7 +811,7 @@ export function ManagePipelineTagsModal({
                             pending={deleteTag.isPending}
                             pendingLabel="Deleting…"
                             onClick={() => handleConfirmDelete(tag.id, index)}
-                            className="rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+                            size="sm"
                           >
                             Delete
                           </ActionButton>
@@ -830,7 +825,7 @@ export function ManagePipelineTagsModal({
                             }}
                             aria-label={`Edit tag ${tag.name}`}
                             onClick={() => handleStartEdit(tag)}
-                            className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium"
+                            size="sm"
                           >
                             <Pencil className="h-3 w-3" aria-hidden="true" />
                             Edit
@@ -844,7 +839,7 @@ export function ManagePipelineTagsModal({
                               setConfirmDeleteId(tag.id);
                               focusHandoff.requestFocus([`delete-cancel:${tag.id}`]);
                             }}
-                            className="inline-flex items-center justify-center rounded-full p-1.5"
+                            iconOnly
                           >
                             <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                           </OutlinedButton>

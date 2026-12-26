@@ -1,5 +1,5 @@
 import { isValidElement, type ComponentType, type ReactNode, type Ref } from 'react';
-import { ActionButton } from './FormControls';
+import { ActionButton, Heading } from './FormControls';
 
 interface EmptyStateAction {
   label: string;
@@ -48,7 +48,7 @@ export interface EmptyStateProps {
   testId?: string;
 }
 
-const STRUCTURED_ACTION_CLASS = 'rounded-full px-5 py-2 text-xs font-semibold';
+const STRUCTURED_ACTION_LINK_CLASS = 'min-h-9 rounded-full px-4 py-2 text-xs leading-4 font-medium';
 
 function isEmptyStateAction(action: ReactNode | EmptyStateAction): action is EmptyStateAction {
   return (
@@ -85,7 +85,7 @@ function renderEmptyStateAction(action: ReactNode | EmptyStateAction): ReactNode
         href={action.href}
         onClick={action.onClick}
         title={action.title}
-        className={`inline-flex items-center justify-center gap-1.5 transition-colors ${STRUCTURED_ACTION_CLASS} ${
+        className={`inline-flex items-center justify-center gap-1.5 transition-colors ${STRUCTURED_ACTION_LINK_CLASS} ${
           variant === 'outlined'
             ? 'border border-outline bg-white text-slate-700 hover:bg-slate-50'
             : 'bg-indigo-600 text-white hover:bg-indigo-700'
@@ -102,7 +102,6 @@ function renderEmptyStateAction(action: ReactNode | EmptyStateAction): ReactNode
       onClick={action.onClick}
       disabled={action.disabled}
       title={action.title}
-      className={STRUCTURED_ACTION_CLASS}
     >
       {action.label}
     </ActionButton>
@@ -133,26 +132,19 @@ export function EmptyState({
   const resolvedHeading = headingAs ?? headingLevel ?? 'h3';
   const resolvedTabIndex = headingTabIndex ?? (headingRef ? -1 : undefined);
 
-  const headingClass = compact
-    ? 'rounded-sm text-sm font-semibold text-slate-900'
-    : 'rounded-sm text-sm font-bold text-slate-900';
-
   const surfaceClass = surface === 'card' ? 'rounded-xl border border-slate-200 bg-white' : '';
 
-  const heading =
-    resolvedHeading === 'h2' ? (
-      <h2 ref={headingRef} tabIndex={resolvedTabIndex} className={headingClass}>
-        {title}
-      </h2>
-    ) : resolvedHeading === 'p' ? (
-      <p ref={headingRef} tabIndex={resolvedTabIndex} className={headingClass}>
-        {title}
-      </p>
-    ) : (
-      <h3 ref={headingRef} tabIndex={resolvedTabIndex} className={headingClass}>
-        {title}
-      </h3>
-    );
+  const heading = (
+    <Heading
+      as={resolvedHeading}
+      level="card"
+      ref={headingRef}
+      tabIndex={resolvedTabIndex}
+      className="rounded-sm"
+    >
+      {title}
+    </Heading>
+  );
 
   const renderedIcon = icon
     ? isIconComponent(icon)

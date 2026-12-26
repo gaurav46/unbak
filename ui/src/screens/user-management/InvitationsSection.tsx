@@ -322,7 +322,7 @@ export function PendingInvitationsCard({
                   latestFreshLink.email,
                 )
               }
-              className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold shrink-0"
+              className="shrink-0"
             >
               {copiedId === latestFreshLink.invitationId ? (
                 <>
@@ -437,7 +437,7 @@ export function PendingInvitationsCard({
                       type="button"
                       disabled={isBusy}
                       onClick={() => void copyAbsoluteUrl(inv.id, freshPath, inv.email)}
-                      className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                      size="sm"
                     >
                       {copiedId === inv.id ? (
                         <>
@@ -457,7 +457,7 @@ export function PendingInvitationsCard({
                       type="button"
                       disabled={isBusy}
                       onClick={() => void onResend(inv)}
-                      className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                      size="sm"
                     >
                       <RefreshCw
                         className={`h-3.5 w-3.5 ${isResending ? 'animate-spin' : ''}`}
@@ -863,12 +863,7 @@ export function InviteUserForm({
       <InlineErrorAlert error={error} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-2 border-t border-slate-200">
-        <OutlinedButton
-          type="button"
-          onClick={onCancel}
-          disabled={pending}
-          className="rounded-full px-4 py-2 text-sm font-medium"
-        >
+        <OutlinedButton type="button" onClick={onCancel} disabled={pending} size="lg">
           Cancel
         </OutlinedButton>
         <ActionButton
@@ -879,7 +874,7 @@ export function InviteUserForm({
           disabled={rolesUnavailable}
           pendingLabel={smtpConfigured ? 'Sending invite…' : 'Creating link…'}
           icon={<Send className="h-4 w-4" aria-hidden="true" />}
-          className="rounded-full px-4 py-2 text-sm font-semibold"
+          size="lg"
         >
           {smtpConfigured ? 'Send invitation' : 'Create invite link'}
         </ActionButton>

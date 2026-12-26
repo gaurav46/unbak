@@ -139,6 +139,7 @@ import {
   Switch,
   TextInput,
   focusFieldById,
+  Heading,
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
@@ -1163,9 +1164,9 @@ export function PipelinesRunsScreen({
             <>
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <h2 id="pipelines-heading" className="text-base font-semibold text-slate-900">
+                  <Heading level="section" id="pipelines-heading">
                     Pipelines
-                  </h2>
+                  </Heading>
                   <span
                     data-testid="workspace-health-total"
                     className="font-mono text-xs text-slate-600 tabular-nums"
@@ -1261,7 +1262,7 @@ export function PipelinesRunsScreen({
                         setActionError(null);
                         setImportModalOpen(true);
                       }}
-                      className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                      className="whitespace-nowrap shrink-0"
                     >
                       <Upload className="h-3.5 w-3.5" aria-hidden="true" />
                       Import JSON
@@ -1272,7 +1273,7 @@ export function PipelinesRunsScreen({
                       disabledReason="Creating pipelines requires the Operator or Admin role."
                       onClick={toggle}
                       icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3.5 py-1.5 text-xs font-semibold whitespace-nowrap shrink-0"
+                      className="whitespace-nowrap shrink-0"
                     >
                       New Pipeline
                     </ActionButton>
@@ -1297,7 +1298,7 @@ export function PipelinesRunsScreen({
                     <OutlinedButton
                       onClick={handleSelectAllVisible}
                       disabled={filteredPipelines.length === 0 || bulkSchedule.isPending}
-                      className="rounded-full px-3 py-1 text-xs font-semibold"
+                      size="sm"
                     >
                       Select All Visible
                     </OutlinedButton>
@@ -1308,7 +1309,7 @@ export function PipelinesRunsScreen({
                       disabled={bulkSchedule.isPending}
                       onClick={() => handleBulkSchedule(false)}
                       icon={<Pause className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3 py-1 text-xs font-semibold"
+                      size="sm"
                     >
                       Pause Selected
                     </ActionButton>
@@ -1318,14 +1319,14 @@ export function PipelinesRunsScreen({
                       disabled={bulkSchedule.isPending}
                       onClick={() => handleBulkSchedule(true)}
                       icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="rounded-full px-3 py-1 text-xs font-semibold"
+                      size="sm"
                     >
                       Resume Selected
                     </ActionButton>
                     <OutlinedButton
                       onClick={handleClearSelection}
                       disabled={bulkSchedule.isPending}
-                      className="rounded-full px-3 py-1 text-xs font-semibold"
+                      size="sm"
                     >
                       Clear Selection
                     </OutlinedButton>
@@ -1832,7 +1833,7 @@ export function PipelinesRunsScreen({
                                   });
                                 }}
                                 aria-label={`Export JSON for ${pipe.name}`}
-                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium"
+                                size="sm"
                               >
                                 <Download className="h-3 w-3" aria-hidden="true" />
                                 {exportingPipelineId === pipe.id ? 'Exporting…' : 'Export JSON'}
@@ -1845,7 +1846,7 @@ export function PipelinesRunsScreen({
                                   setCloneSource(pipe);
                                 }}
                                 aria-label={`Clone ${pipe.name}`}
-                                className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium"
+                                size="sm"
                               >
                                 <Copy className="h-3 w-3" aria-hidden="true" />
                                 Clone
@@ -1856,9 +1857,8 @@ export function PipelinesRunsScreen({
                                 disabledReason="Editing pipelines requires the Operator or Admin role."
                                 onClick={toggleEdit}
                                 aria-label={`Edit ${pipe.name}`}
-                                className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-medium ${
-                                  isEditOpen ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
-                                }`}
+                                size="sm"
+                                className={`${isEditOpen ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''}`}
                               >
                                 <Pencil className="h-3 w-3" aria-hidden="true" />
                                 Edit
@@ -1872,7 +1872,7 @@ export function PipelinesRunsScreen({
                                   setDeleteTarget({ id: pipe.id, name: pipe.name });
                                 }}
                                 aria-label={`Delete ${pipe.name}`}
-                                className="inline-flex items-center justify-center rounded-full p-1.5"
+                                iconOnly
                               >
                                 <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                               </OutlinedButton>
@@ -1892,7 +1892,6 @@ export function PipelinesRunsScreen({
                                   : `Dry run (plan) ${pipe.name}`
                               }
                               icon={<ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />}
-                              className="rounded-full px-3 py-1.5 text-xs font-semibold"
                             >
                               Dry Run (Plan)
                             </ActionButton>
@@ -1906,7 +1905,6 @@ export function PipelinesRunsScreen({
                                 isStarting ? `Starting run ${pipe.name}` : `Start run ${pipe.name}`
                               }
                               icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
-                              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                             >
                               Start Run
                             </ActionButton>
@@ -1922,7 +1920,6 @@ export function PipelinesRunsScreen({
                                 setRunOptionsTarget({ pipeline: pipe });
                               }}
                               aria-label={`Run with options ${pipe.name}`}
-                              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                             >
                               <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                               Run with Options
@@ -1933,7 +1930,7 @@ export function PipelinesRunsScreen({
                               aria-label={`Status & History for ${pipe.name}`}
                               data-testid={`pipeline-status-toggle-${pipe.id}`}
                               onClick={() => togglePipelineStatusPanel(pipe.id)}
-                              className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold ${
+                              className={`${
                                 isStatusExpanded
                                   ? 'border-indigo-600 bg-indigo-50 text-indigo-700'
                                   : ''
@@ -1962,7 +1959,6 @@ export function PipelinesRunsScreen({
                                         <Play className="h-3.5 w-3.5" aria-hidden="true" />
                                       )
                                     }
-                                    className="rounded-full px-3 py-1.5 text-xs font-semibold"
                                   >
                                     {pipe.schedule_enabled ? 'Pause' : 'Resume'}
                                   </ActionButton>
@@ -1971,7 +1967,6 @@ export function PipelinesRunsScreen({
                                   {...scheduleTriggerProps}
                                   aria-label={`Edit schedule for ${pipe.name}`}
                                   onClick={toggleSchedule}
-                                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                                 >
                                   <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                                   Edit Schedule
@@ -1992,7 +1987,6 @@ export function PipelinesRunsScreen({
                               }}
                               aria-label={`Clear destination ${pipe.name}`}
                               data-testid={`clear-destination-btn-${pipe.id}`}
-                              className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-semibold"
                             >
                               <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
                               Clear Destination
@@ -2021,7 +2015,7 @@ export function PipelinesRunsScreen({
                                   pendingLabel="Resuming…"
                                   onClick={() => handleResetAndResume(pipe)}
                                   aria-label={`Reset and resume schedule for ${pipe.name}`}
-                                  className="shrink-0 rounded-full border-rose-600 bg-white px-3.5 py-1.5 text-xs font-semibold text-rose-800 hover:bg-rose-50"
+                                  className="shrink-0 border-rose-600 bg-white text-rose-800 hover:bg-rose-50"
                                 >
                                   Reset and Resume
                                 </ActionButton>
@@ -2129,9 +2123,9 @@ export function PipelinesRunsScreen({
 
       <section aria-labelledby="runs-heading" className="space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
-          <h2 id="runs-heading" className="text-base font-semibold text-slate-900">
+          <Heading level="section" id="runs-heading">
             Runs
-          </h2>
+          </Heading>
           <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
             <label htmlFor="runs-filter-start-date" className="sr-only">
               Start date
@@ -2232,10 +2226,7 @@ export function PipelinesRunsScreen({
                 containerClassName="flex-1 min-w-0 sm:w-52 sm:flex-none"
                 className="h-8 rounded-lg pr-2.5 font-mono text-xs"
               />
-              <OutlinedButton
-                type="submit"
-                className="h-8 rounded-full px-3 text-xs font-semibold shrink-0"
-              >
+              <OutlinedButton type="submit" size="sm" className="shrink-0">
                 Open
               </OutlinedButton>
             </form>
@@ -2396,7 +2387,9 @@ export function PipelinesRunsScreen({
                                 onClick={() => copyRunId(run.id)}
                                 aria-label={`Copy run ID ${run.id}`}
                                 title={isCopied ? 'Copied run ID' : `Copy ${run.id}`}
-                                className="inline-flex items-center justify-center rounded-md p-1 text-slate-600"
+                                size="sm"
+                                iconOnly
+                                className="text-slate-600"
                               >
                                 {isCopied ? (
                                   <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
@@ -2475,14 +2468,12 @@ export function PipelinesRunsScreen({
                     onClick={() =>
                       setRunsOffset(Math.max(0, effectiveRunsOffset - effectiveRunsLimit))
                     }
-                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                   >
                     Previous
                   </OutlinedButton>
                   <OutlinedButton
                     disabled={!hasMoreRuns}
                     onClick={() => setRunsOffset(effectiveRunsOffset + effectiveRunsLimit)}
-                    className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
                   >
                     Next
                   </OutlinedButton>
@@ -2813,9 +2804,9 @@ function ClearDestinationModal({
       <form noValidate onSubmit={handleSubmit} className="text-xs">
         <div className="px-5 pt-5 pb-3.5 border-b border-slate-100 flex items-start justify-between gap-3">
           <div>
-            <h2 id="clear-destination-title" className="text-base font-bold text-slate-900">
+            <Heading level="dialog" id="clear-destination-title">
               Clear Destination
-            </h2>
+            </Heading>
             <p className="text-xs text-slate-500 mt-0.5">
               Remove synced destination rows for{' '}
               <span className="font-medium text-slate-700">{pipeline.name}</span>
@@ -2965,12 +2956,7 @@ function ClearDestinationModal({
         </div>
 
         <div className="px-5 py-3.5 bg-slate-50/80 border-t border-slate-100 flex items-center justify-end gap-2.5">
-          <OutlinedButton
-            type="button"
-            disabled={isSubmitting}
-            onClick={onClose}
-            className="rounded-full px-4 py-1.5 text-xs font-medium"
-          >
+          <OutlinedButton type="button" disabled={isSubmitting} onClick={onClose}>
             Cancel
           </OutlinedButton>
           <ActionButton
@@ -2981,7 +2967,6 @@ function ClearDestinationModal({
             preserveFocusWhenPending
             pendingLabel="Clearing…"
             data-testid="clear-destination-submit"
-            className="rounded-full px-4 py-1.5 text-xs font-semibold"
           >
             Clear Destination
           </ActionButton>
@@ -3186,9 +3171,9 @@ function RunOptionsModal({
       <form noValidate onSubmit={handleSubmit} className="p-5 space-y-4 text-xs">
         <div className="flex items-start justify-between gap-3">
           <div>
-            <h2 id="run-options-title" className="text-base font-semibold text-slate-900">
+            <Heading level="dialog" id="run-options-title">
               Run with Options
-            </h2>
+            </Heading>
             <p className="mt-0.5 text-xs text-slate-600">
               Configure optional run overrides for{' '}
               <span className="font-mono font-semibold">{pipeline.name}</span>.
@@ -3517,7 +3502,6 @@ function RunOptionsModal({
               type="button"
               disabled={isSubmitting}
               onClick={onClose}
-              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
             >
               Cancel
             </OutlinedButton>
@@ -3529,7 +3513,6 @@ function RunOptionsModal({
               preserveFocusWhenPending
               pendingLabel="Starting…"
               icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
-              className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
             >
               {showSelectiveSubmitLabel ? 'Start Selective Run' : 'Start Run'}
             </ActionButton>
@@ -4107,9 +4090,9 @@ function ClonePipelineModal({
       header={
         <div className="flex items-start justify-between gap-3 border-b border-slate-200 px-5 py-4">
           <div className="min-w-0">
-            <h2 id="clone-pipeline-title" className="text-base font-semibold text-slate-900">
+            <Heading level="dialog" id="clone-pipeline-title">
               Clone Pipeline
-            </h2>
+            </Heading>
             <p className="mt-0.5 text-xs text-slate-600">
               Duplicate <span className="font-mono font-semibold">{source.name}</span> with optional
               overrides.
@@ -4133,12 +4116,7 @@ function ClonePipelineModal({
       bodyClassName="px-5 py-4 space-y-4 text-xs"
       footer={
         <div className="flex items-center justify-end gap-2 border-t border-slate-200 px-5 py-3.5">
-          <OutlinedButton
-            type="button"
-            disabled={clonePipeline.isPending}
-            onClick={onClose}
-            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-          >
+          <OutlinedButton type="button" disabled={clonePipeline.isPending} onClick={onClose}>
             Cancel
           </OutlinedButton>
           <ActionButton
@@ -4156,7 +4134,6 @@ function ClonePipelineModal({
             pending={clonePipeline.isPending}
             preserveFocusWhenPending
             pendingLabel="Cloning…"
-            className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
           >
             Clone Pipeline
           </ActionButton>
@@ -4756,11 +4733,7 @@ function EditPipelineForm({
       <FormErrorSummary error={error} />
 
       <div className="flex items-center justify-end gap-2">
-        <OutlinedButton
-          disabled={update.isPending}
-          onClick={onDone}
-          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
-        >
+        <OutlinedButton disabled={update.isPending} onClick={onDone}>
           Cancel
         </OutlinedButton>
         <ActionButton
@@ -4776,7 +4749,6 @@ function EditPipelineForm({
           pending={update.isPending}
           preserveFocusWhenPending
           pendingLabel="Saving…"
-          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
           Save Changes
         </ActionButton>
@@ -5115,7 +5087,7 @@ function MultiScheduleListEditor({
               ? `Maximum of ${MAX_PIPELINE_SCHEDULES} schedule configurations reached`
               : 'Add another schedule configuration'
           }
-          className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold"
+          size="sm"
         >
           <Plus className="h-3 w-3" aria-hidden="true" />
           Add Configuration
@@ -5876,11 +5848,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       <FormErrorSummary id={formErrorSummaryId} error={validationError ?? error} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
-        <OutlinedButton
-          type="button"
-          onClick={onClose}
-          className="rounded-full px-3 py-1.5 text-xs font-semibold"
-        >
+        <OutlinedButton type="button" onClick={onClose}>
           Cancel
         </OutlinedButton>
         <ActionButton
@@ -5889,7 +5857,6 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
           pending={updateSchedule.isPending}
           preserveFocusWhenPending
           pendingLabel="Saving…"
-          className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
         >
           Save Schedule
         </ActionButton>
@@ -6273,7 +6240,7 @@ function CreatePipelineForm({
                     onClick={() =>
                       onNavigate({ screen: 'policies', params: { policyId: policy.id } })
                     }
-                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+                    size="sm"
                   >
                     Open Policy Editor
                   </OutlinedButton>
@@ -6282,7 +6249,7 @@ function CreatePipelineForm({
                     onClick={() =>
                       onNavigate({ screen: 'approvals', params: { policyId: policy.id } })
                     }
-                    className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+                    size="sm"
                   >
                     Open Approvals
                   </OutlinedButton>
@@ -6298,7 +6265,7 @@ function CreatePipelineForm({
                       onSelectScreen?.('users');
                     }
                   }}
-                  className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   Open Users &amp; Access
                 </OutlinedButton>
@@ -6398,7 +6365,6 @@ function CreatePipelineForm({
           }
           pending={create.isPending}
           pendingLabel="Creating…"
-          className="rounded-full px-3 py-1.5 text-xs font-semibold"
         >
           Create Pipeline
         </ActionButton>
@@ -6587,7 +6553,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
             pendingLabel="Retrying…"
             onClick={() => onRetryPartition(p.partition_id)}
             aria-label={display.retryAriaLabel}
-            className="rounded-full px-2.5 py-1 text-xs font-semibold"
+            size="sm"
           >
             {display.retryButtonLabel}
           </ActionButton>
@@ -7482,10 +7448,7 @@ function RunDetail({
                 </span>
               );
             })()}
-            <OutlinedButton
-              onClick={() => onCopyId(run.id)}
-              className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold"
-            >
+            <OutlinedButton onClick={() => onCopyId(run.id)} size="sm">
               {isCopied ? (
                 <>
                   <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
@@ -7504,9 +7467,8 @@ function RunDetail({
                 onCopyValue(runLinkUrl);
                 announce(`Copied link to run ${run.id}`);
               }}
-              className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-semibold ${
-                isLinkCopied ? 'bg-indigo-50 text-indigo-800' : ''
-              }`}
+              size="sm"
+              className={`${isLinkCopied ? 'bg-indigo-50 text-indigo-800' : ''}`}
             >
               {isLinkCopied ? (
                 <>
@@ -7527,7 +7489,7 @@ function RunDetail({
               preserveFocusWhenPending
               onClick={handleDownloadLogs}
               icon={<Download className="h-3 w-3 shrink-0" aria-hidden="true" />}
-              className="rounded-full px-2.5 py-1 text-xs font-semibold"
+              size="sm"
             >
               Download Logs
             </ActionButton>
@@ -7574,7 +7536,6 @@ function RunDetail({
                 pendingLabel="Starting…"
                 onClick={handleRerun}
                 icon={<RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />}
-                className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
                 {rerunSelectedTables
                   ? `Re-run Selected Tables (${rerunSelectedTables.length})`
@@ -7598,7 +7559,6 @@ function RunDetail({
                 pendingLabel="Retrying…"
                 onClick={handleRetryAllFailed}
                 icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-                className="rounded-full px-3.5 py-1.5 text-xs font-semibold"
               >
                 Retry Failed Partitions ({failedPartitionsCount})
               </ActionButton>
@@ -7940,7 +7900,7 @@ function RunDetail({
                                           handleRetryTable(table.tableKey, tableFailedIds)
                                         }
                                         aria-label={`Retry table ${table.tableKey}`}
-                                        className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                                        size="sm"
                                       >
                                         Retry table
                                       </ActionButton>
@@ -7967,7 +7927,7 @@ function RunDetail({
                                               }
                                             }}
                                             aria-label={`Refresh table ${table.tableKey}`}
-                                            className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                                            size="sm"
                                           >
                                             Refresh table
                                           </ActionButton>
@@ -8115,7 +8075,7 @@ function RunDetail({
                                                             )
                                                           }
                                                           aria-label={display.retryAriaLabel}
-                                                          className="rounded-full px-2.5 py-1 text-xs font-semibold"
+                                                          size="sm"
                                                         >
                                                           {display.retryButtonLabel}
                                                         </ActionButton>
@@ -8282,7 +8242,7 @@ function RunDetail({
                       'text/csv; charset=utf-8',
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   Export CSV
@@ -8295,15 +8255,12 @@ function RunDetail({
                       'application/json; charset=utf-8',
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   Export JSON
                 </OutlinedButton>
-                <OutlinedButton
-                  onClick={handlePrintPdf}
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
-                >
+                <OutlinedButton onClick={handlePrintPdf} size="sm">
                   <Printer className="h-3.5 w-3.5" aria-hidden="true" />
                   Print PDF
                 </OutlinedButton>
@@ -8413,7 +8370,7 @@ function RunDetail({
                       'text/csv; charset=utf-8',
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   Export CSV
@@ -8426,7 +8383,7 @@ function RunDetail({
                       'application/json; charset=utf-8',
                     )
                   }
-                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-semibold"
+                  size="sm"
                 >
                   <Download className="h-3.5 w-3.5" aria-hidden="true" />
                   Export JSON
@@ -8896,11 +8853,7 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
 
           {showPaginationFooter && (
             <div className="flex flex-col items-center justify-center gap-1.5 pt-1">
-              <OutlinedButton
-                disabled={loadingMore}
-                onClick={() => void handleLoadMore()}
-                className="rounded-full px-4 py-1.5 text-xs font-semibold"
-              >
+              <OutlinedButton disabled={loadingMore} onClick={() => void handleLoadMore()}>
                 {loadingMore
                   ? hasKnownMoreLogs
                     ? 'Loading more…'

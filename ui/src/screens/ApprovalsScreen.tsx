@@ -25,7 +25,7 @@ import type { PolicyColumnRule, PolicyTableRule, TableMode } from '../api/types'
 import { AsyncSection } from '../components/AsyncSection';
 import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
 import { EmptyState } from '../components/EmptyState';
-import { Checkbox, OutlinedButton, TextArea } from '../components/FormControls';
+import { Checkbox, OutlinedButton, TextArea, Heading } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { NoApproverCallout } from '../components/NoApproverCallout';
@@ -795,7 +795,7 @@ const ApprovalCard = memo(function ApprovalCard({
               e.currentTarget,
             )
           }
-          className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
+          size="sm"
         >
           <Search className="h-3 w-3 shrink-0" aria-hidden="true" />
           Preview
@@ -817,13 +817,9 @@ const ApprovalCard = memo(function ApprovalCard({
       <div className="border-b border-slate-200 px-4 sm:px-5 py-4 flex flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <h2
-              ref={headingRef}
-              tabIndex={-1}
-              className="rounded-sm text-base font-semibold text-slate-900"
-            >
+            <Heading level="section" ref={headingRef} tabIndex={-1} className="rounded-sm">
               {policy.name} <span className="font-mono text-indigo-700">v{version.version}</span>
-            </h2>
+            </Heading>
             <PolicyStateBadge state={version.state} />
             <span className="rounded-full border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700">
               {policy.environment}
@@ -838,9 +834,8 @@ const ApprovalCard = memo(function ApprovalCard({
           <OutlinedButton
             tone={linkCopied ? 'primary' : 'neutral'}
             onClick={() => onCopyLink(shareUrl, `${policy.name} v${version.version}`)}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
-              linkCopied ? 'bg-indigo-50 text-indigo-800' : ''
-            }`}
+            size="sm"
+            className={`${linkCopied ? 'bg-indigo-50 text-indigo-800' : ''}`}
           >
             {linkCopied ? (
               <>
@@ -1014,11 +1009,7 @@ const ApprovalCard = memo(function ApprovalCard({
             {isWaitingForViewport ? (
               <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
                 <span>Policy rules load automatically when this card enters view.</span>
-                <OutlinedButton
-                  type="button"
-                  onClick={() => setUserExpanded(true)}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium"
-                >
+                <OutlinedButton type="button" onClick={() => setUserExpanded(true)} size="sm">
                   Load policy diff
                 </OutlinedButton>
               </div>
@@ -1069,11 +1060,7 @@ const ApprovalCard = memo(function ApprovalCard({
             {isWaitingForViewport ? (
               <div className="flex items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600">
                 <span>Full policy definition loads automatically when this card enters view.</span>
-                <OutlinedButton
-                  type="button"
-                  onClick={() => setUserExpanded(true)}
-                  className="rounded-md px-2.5 py-1 text-xs font-medium"
-                >
+                <OutlinedButton type="button" onClick={() => setUserExpanded(true)} size="sm">
                   Load full policy
                 </OutlinedButton>
               </div>
@@ -1468,7 +1455,7 @@ const FullPolicyColumnRow = memo(function FullPolicyColumnRow({
                 e.currentTarget,
               )
             }
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium"
+            size="sm"
           >
             <Search className="h-3 w-3 shrink-0" aria-hidden="true" />
             Preview

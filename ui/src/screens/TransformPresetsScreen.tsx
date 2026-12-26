@@ -61,6 +61,7 @@ import {
   TextArea,
   TextInput,
   focusFieldById,
+  Heading,
 } from '../components/FormControls';
 import {
   KeyReferenceField,
@@ -1070,9 +1071,7 @@ export function TransformPresetsScreen({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="space-y-1">
             <div className="flex items-center gap-2.5">
-              <h2 className="text-xl font-semibold tracking-tight text-slate-900">
-                Transform Presets
-              </h2>
+              <Heading level="section">Transform Presets</Heading>
               <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-600">
                 {presets.length} presets
               </span>
@@ -1091,7 +1090,6 @@ export function TransformPresetsScreen({
                   setImportResult(null);
                   setImportError(null);
                 }}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors"
               >
                 <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 Import JSON
@@ -1106,7 +1104,6 @@ export function TransformPresetsScreen({
               preserveFocusWhenPending
               icon={<Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
               onClick={() => void handleExportJson()}
-              className="rounded-lg px-3 py-2 text-xs font-medium"
             >
               Export JSON
             </ActionButton>
@@ -1115,7 +1112,6 @@ export function TransformPresetsScreen({
                 type="button"
                 onClick={openCreateModal}
                 icon={<Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
-                className="rounded-lg px-3.5 py-2 text-xs font-semibold"
               >
                 New preset
               </ActionButton>
@@ -1255,7 +1251,6 @@ export function TransformPresetsScreen({
                         setSourceFilter('all');
                         setActionFilter('all');
                       }}
-                      className="rounded-lg px-3 py-1.5 text-xs font-medium"
                     >
                       Clear filters
                     </OutlinedButton>
@@ -1326,7 +1321,7 @@ export function TransformPresetsScreen({
                       <OutlinedButton
                         type="button"
                         onClick={() => openEditModal(selectedPreset)}
-                        className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium"
+                        size="sm"
                       >
                         <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
                         Edit
@@ -1337,7 +1332,8 @@ export function TransformPresetsScreen({
                           setDeleteTarget(selectedPreset);
                           setDeleteError(null);
                         }}
-                        className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium text-rose-700 border-rose-200 hover:bg-rose-50"
+                        size="sm"
+                        className="text-rose-700 border-rose-200 hover:bg-rose-50"
                       >
                         <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
                         Delete
@@ -1716,7 +1712,7 @@ export function TransformPresetsScreen({
                       preserveFocusWhenPending
                       icon={<Send className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
                       onClick={() => void handlePropagate()}
-                      className="w-full rounded-lg px-4 py-2 text-xs font-semibold"
+                      className="w-full"
                     >
                       {`Propagate to ${activeSelectedPolicyIds.length} policy draft${activeSelectedPolicyIds.length === 1 ? '' : 's'}`}
                     </ActionButton>
@@ -1765,7 +1761,6 @@ export function TransformPresetsScreen({
               type="button"
               disabled={editorPending}
               onClick={() => setEditorMode(null)}
-              className="rounded-lg px-3 py-1.5 text-xs font-medium"
             >
               Cancel
             </OutlinedButton>
@@ -1774,7 +1769,6 @@ export function TransformPresetsScreen({
               pending={editorPending}
               pendingLabel="Saving…"
               preserveFocusWhenPending
-              className="rounded-lg px-3.5 py-1.5 text-xs font-semibold"
             >
               {editorMode === 'create' ? 'Create preset' : 'Save changes'}
             </ActionButton>
@@ -2021,7 +2015,6 @@ export function TransformPresetsScreen({
               type="button"
               disabled={deletePreset.isPending}
               onClick={() => setDeleteTarget(null)}
-              className="rounded-lg px-3 py-2 text-xs font-medium"
             >
               Cancel
             </OutlinedButton>
@@ -2032,7 +2025,7 @@ export function TransformPresetsScreen({
               pendingLabel="Deleting…"
               preserveFocusWhenPending
               onClick={() => void handleConfirmDelete()}
-              className="rounded-lg px-3.5 py-2 text-sm font-semibold"
+              size="lg"
             >
               Delete preset
             </ActionButton>
@@ -2077,7 +2070,6 @@ export function TransformPresetsScreen({
               type="button"
               disabled={importPresets.isPending}
               onClick={() => setImportOpen(false)}
-              className="rounded-lg px-3 py-1.5 text-xs font-medium"
             >
               Close
             </OutlinedButton>
@@ -2087,7 +2079,6 @@ export function TransformPresetsScreen({
               pending={importPresets.isPending}
               pendingLabel="Importing…"
               preserveFocusWhenPending
-              className="rounded-lg px-3.5 py-1.5 text-xs font-semibold"
             >
               Import presets
             </ActionButton>
@@ -2110,11 +2101,7 @@ export function TransformPresetsScreen({
             onChange={handleFileUpload}
             className="sr-only"
           />
-          <OutlinedButton
-            type="button"
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
-          >
+          <OutlinedButton type="button" onClick={() => fileInputRef.current?.click()}>
             <Upload className="h-3.5 w-3.5" aria-hidden="true" />
             Choose JSON file
           </OutlinedButton>

@@ -14,6 +14,7 @@ import {
   TextArea,
   TextInput,
   focusFieldById,
+  Heading,
 } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 import {
@@ -333,9 +334,9 @@ export function CreateSecretDialog({
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">
           <div className="flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-indigo-600" aria-hidden="true" />
-            <h2 id="create-secret-dialog-title" className="text-sm font-semibold text-slate-900">
+            <Heading level="dialog" id="create-secret-dialog-title">
               {title}
-            </h2>
+            </Heading>
           </div>
           <button
             type="button"
@@ -359,7 +360,7 @@ export function CreateSecretDialog({
           <OutlinedButton
             disabled={isSubmitting}
             onClick={handleClose}
-            className="rounded-full px-3.5 py-1.5 text-xs font-medium hover:bg-slate-100"
+            className="hover:bg-slate-100"
           >
             Cancel
           </OutlinedButton>
