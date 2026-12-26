@@ -346,8 +346,20 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
 
     // Reset conn-1 discovery-jobs fresh before testing snapshot_discovered.
     queryClient.setQueryData(['connections', 'conn-1', 'discovery-jobs'], []);
+    queryClient.setQueryData(['policies'], [{ id: 'pol-1' }]);
+    queryClient.setQueryData(['policies', 'pol-1', 'versions', 1], { version: { id: 'ver-1' } });
+    queryClient.setQueryData(['policies', 'pol-1', 'subset-estimate', 'hash-1'], { rows: 10 });
+    queryClient.setQueryData(['policies', 'pol-1', 'privacy-summary', 'hash-1'], {
+      policy_id: 'pol-1',
+      snapshot_id: 'snap-1',
+    });
+    queryClient.setQueryData(['policies', 'pol-2', 'privacy-summary', 'hash-2'], {
+      policy_id: 'pol-2',
+      snapshot_id: 'snap-2',
+    });
 
-    // 3. snapshot_discovered invalidates only parent connection's snapshots/discovery-jobs and ['snapshots', resource_id].
+    // 3. snapshot_discovered invalidates parent connection's snapshots/discovery-jobs, ['snapshots', resource_id],
+    //    and cached privacy-summary queries without invalidating unrelated policies or subset-estimate caches.
     applyResolvedInvalidations(
       queryClient,
       remoteEvent({
@@ -367,8 +379,14 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(
       queryClient.getQueryState(['snapshots', 'snap-1', 'classifications'])?.isInvalidated,
     ).toBe(true);
+    expect(
+      queryClient.getQueryState(['policies', 'pol-1', 'privacy-summary', 'hash-1'])?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['policies', 'pol-2', 'privacy-summary', 'hash-2'])?.isInvalidated,
+    ).toBe(true);
 
-    // Unrelated connection and snapshot caches remain untouched.
+    // Unrelated connection, snapshot, policy list, version, and subset-estimate caches remain untouched.
     expect(queryClient.getQueryState(['connections', 'conn-2', 'snapshots'])?.isInvalidated).toBe(
       false,
     );
@@ -380,6 +398,13 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     );
     expect(
       queryClient.getQueryState(['snapshots', 'snap-2', 'classifications'])?.isInvalidated,
+    ).toBe(false);
+    expect(queryClient.getQueryState(['policies'])?.isInvalidated).toBe(false);
+    expect(queryClient.getQueryState(['policies', 'pol-1', 'versions', 1])?.isInvalidated).toBe(
+      false,
+    );
+    expect(
+      queryClient.getQueryState(['policies', 'pol-1', 'subset-estimate', 'hash-1'])?.isInvalidated,
     ).toBe(false);
   });
 
@@ -1008,17 +1033,23 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     // Nothing has flushed yet during the 100 ms burst.
     expect(invalidateSpy).not.toHaveBeenCalled();
 
-    // Advance 200 ms trailing window -> operational ['snapshots'] flushes exactly once.
+    // Advance 200 ms trailing window -> operational ['snapshots'] and privacy-summary ['policies'] flush exactly once each.
     act(() => {
       vi.advanceTimersByTime(200);
     });
     const snapshotCalls = invalidateSpy.mock.calls.filter(
       ([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(['snapshots']),
     );
+    const privacySummaryCalls = invalidateSpy.mock.calls.filter(
+      ([arg]) =>
+        JSON.stringify(arg?.queryKey) === JSON.stringify(['policies']) &&
+        typeof arg?.predicate === 'function',
+    );
     const auditCallsBefore = invalidateSpy.mock.calls.filter(
       ([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(['audit']),
     );
     expect(snapshotCalls).toHaveLength(1);
+    expect(privacySummaryCalls).toHaveLength(1);
     expect(auditCallsBefore).toHaveLength(0);
 
     // Advance remaining 1300 ms to reach 1500 ms audit trailing window -> ['audit'] flushes once.
@@ -1029,7 +1060,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       ([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(['audit']),
     );
     expect(auditCallsAfter).toHaveLength(1);
-    expect(invalidateSpy).toHaveBeenCalledTimes(2);
+    expect(invalidateSpy).toHaveBeenCalledTimes(3);
 
     unmount();
     setBearerToken(null);
@@ -1667,9 +1698,11 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     setBearerToken(null);
   });
 
-  it('scopes classification_reviewed invalidations to route_context.snapshot_id and falls back to ["snapshots"] when absent', () => {
+  it('scopes classification_reviewed invalidations to route_context.snapshot_id and falls back to ["snapshots"] and all privacy-summary queries when absent', () => {
     const targetSnapId = '00000000-0000-4000-8004-000000000101';
     const otherSnapId = '00000000-0000-4000-8004-000000000102';
+    const policyId = '00000000-0000-4000-8006-000000000101';
+    const otherPolicyId = '00000000-0000-4000-8006-000000000102';
 
     const scopedTargets = resolveRealtimeInvalidations(
       remoteEvent({
@@ -1679,16 +1712,37 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
         route_context: { snapshot_id: targetSnapId },
       }),
     );
-    expect(scopedTargets.map((t) => t.filter)).toEqual([
-      { queryKey: ['snapshots', targetSnapId] },
-      { queryKey: ['audit'] },
+    expect(scopedTargets.map((t) => t.filter.queryKey)).toEqual([
+      ['snapshots', targetSnapId],
+      ['policies'],
+      ['audit'],
     ]);
+    expect(typeof scopedTargets[1]?.filter.predicate).toBe('function');
+    expect(scopedTargets[1]?.dedupeKey).toContain(`privacy-summary:${targetSnapId}`);
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     queryClient.setQueryData(['snapshots', targetSnapId, 'catalog'], { tables: [] });
     queryClient.setQueryData(['snapshots', targetSnapId, 'classifications'], []);
     queryClient.setQueryData(['snapshots', otherSnapId, 'catalog'], { tables: [] });
     queryClient.setQueryData(['snapshots', otherSnapId, 'classifications'], []);
+    queryClient.setQueryData(['policies'], [{ id: policyId }]);
+    queryClient.setQueryData(['policies', policyId, 'versions', 1], { version: { id: 'ver-1' } });
+    queryClient.setQueryData(['policies', policyId, 'subset-estimate', 'hash-1'], { rows: 100 });
+    queryClient.setQueryData(['policies', policyId, 'privacy-summary', 'hash-target'], {
+      policy_id: policyId,
+      snapshot_id: targetSnapId,
+    });
+    queryClient.setQueryData(['policies', policyId, 'privacy-summary', 'hash-null'], {
+      policy_id: policyId,
+      snapshot_id: null,
+    });
+    queryClient.setQueryData(['policies', policyId, 'privacy-summary', 'hash-absent'], {
+      policy_id: policyId,
+    });
+    queryClient.setQueryData(['policies', otherPolicyId, 'privacy-summary', 'hash-other'], {
+      policy_id: otherPolicyId,
+      snapshot_id: otherSnapId,
+    });
 
     applyResolvedInvalidations(
       queryClient,
@@ -1712,12 +1766,47 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(
       queryClient.getQueryState(['snapshots', otherSnapId, 'classifications'])?.isInvalidated,
     ).toBe(false);
+    expect(
+      queryClient.getQueryState(['policies', policyId, 'privacy-summary', 'hash-target'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['policies', policyId, 'privacy-summary', 'hash-null'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['policies', policyId, 'privacy-summary', 'hash-absent'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['policies', otherPolicyId, 'privacy-summary', 'hash-other'])
+        ?.isInvalidated,
+    ).toBe(false);
+    expect(queryClient.getQueryState(['policies'])?.isInvalidated).toBe(false);
+    expect(queryClient.getQueryState(['policies', policyId, 'versions', 1])?.isInvalidated).toBe(
+      false,
+    );
+    expect(
+      queryClient.getQueryState(['policies', policyId, 'subset-estimate', 'hash-1'])?.isInvalidated,
+    ).toBe(false);
 
-    // Fallback: missing, null, or empty route_context.snapshot_id invalidates the broad ['snapshots'] prefix.
+    // Fallback: missing, null, or empty route_context.snapshot_id invalidates ['snapshots'] and all privacy-summary queries.
     for (const routeContext of [undefined, null, { snapshot_id: null }, { snapshot_id: '' }]) {
       const fallbackClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       fallbackClient.setQueryData(['snapshots', targetSnapId, 'catalog'], { tables: [] });
       fallbackClient.setQueryData(['snapshots', otherSnapId, 'catalog'], { tables: [] });
+      fallbackClient.setQueryData(['policies'], [{ id: policyId }]);
+      fallbackClient.setQueryData(['policies', policyId, 'subset-estimate', 'hash-1'], {
+        rows: 100,
+      });
+      fallbackClient.setQueryData(['policies', policyId, 'privacy-summary', 'hash-target'], {
+        policy_id: policyId,
+        snapshot_id: targetSnapId,
+      });
+      fallbackClient.setQueryData(['policies', otherPolicyId, 'privacy-summary', 'hash-other'], {
+        policy_id: otherPolicyId,
+        snapshot_id: otherSnapId,
+      });
 
       const fallbackEvent = remoteEvent({
         kind: 'classification_reviewed',
@@ -1726,10 +1815,13 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
         route_context: routeContext,
       });
       const fallbackTargets = resolveRealtimeInvalidations(fallbackEvent);
-      expect(fallbackTargets.map((t) => t.filter)).toEqual([
-        { queryKey: ['snapshots'] },
-        { queryKey: ['audit'] },
+      expect(fallbackTargets.map((t) => t.filter.queryKey)).toEqual([
+        ['snapshots'],
+        ['policies'],
+        ['audit'],
       ]);
+      expect(typeof fallbackTargets[1]?.filter.predicate).toBe('function');
+      expect(fallbackTargets[1]?.dedupeKey).toContain('privacy-summary:all');
 
       applyResolvedInvalidations(fallbackClient, fallbackEvent);
       expect(
@@ -1738,6 +1830,19 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       expect(
         fallbackClient.getQueryState(['snapshots', otherSnapId, 'catalog'])?.isInvalidated,
       ).toBe(true);
+      expect(
+        fallbackClient.getQueryState(['policies', policyId, 'privacy-summary', 'hash-target'])
+          ?.isInvalidated,
+      ).toBe(true);
+      expect(
+        fallbackClient.getQueryState(['policies', otherPolicyId, 'privacy-summary', 'hash-other'])
+          ?.isInvalidated,
+      ).toBe(true);
+      expect(fallbackClient.getQueryState(['policies'])?.isInvalidated).toBe(false);
+      expect(
+        fallbackClient.getQueryState(['policies', policyId, 'subset-estimate', 'hash-1'])
+          ?.isInvalidated,
+      ).toBe(false);
     }
   });
 
@@ -1749,6 +1854,14 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     queryClient.setQueryData(['snapshots', targetSnapId, 'classifications'], []);
     queryClient.setQueryData(['snapshots', otherSnapId, 'catalog'], { tables: [] });
     queryClient.setQueryData(['snapshots', otherSnapId, 'classifications'], []);
+    queryClient.setQueryData(['policies', 'pol-echo-1', 'privacy-summary', 'hash-target'], {
+      policy_id: 'pol-echo-1',
+      snapshot_id: targetSnapId,
+    });
+    queryClient.setQueryData(['policies', 'pol-echo-2', 'privacy-summary', 'hash-other'], {
+      policy_id: 'pol-echo-2',
+      snapshot_id: otherSnapId,
+    });
 
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
     const stewardSession = issueMockSession('alex.steward');
@@ -1917,12 +2030,24 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       vi.advanceTimersByTime(200);
     });
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['snapshots', targetSnapId] });
+    const siblingPrivacySummaryCall = invalidateSpy.mock.calls.find(
+      ([arg]) => JSON.stringify(arg?.queryKey) === JSON.stringify(['policies']),
+    );
+    expect(typeof siblingPrivacySummaryCall?.[0]?.predicate).toBe('function');
     expect(queryClient.getQueryState(['snapshots', targetSnapId, 'catalog'])?.isInvalidated).toBe(
       true,
     );
     expect(queryClient.getQueryState(['snapshots', otherSnapId, 'catalog'])?.isInvalidated).toBe(
       false,
     );
+    expect(
+      queryClient.getQueryState(['policies', 'pol-echo-1', 'privacy-summary', 'hash-target'])
+        ?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['policies', 'pol-echo-2', 'privacy-summary', 'hash-other'])
+        ?.isInvalidated,
+    ).toBe(false);
 
     unmount();
     setBearerToken(null);
