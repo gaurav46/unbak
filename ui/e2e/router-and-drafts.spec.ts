@@ -32,6 +32,10 @@ test.describe('History API routing and guarded policy drafts', () => {
       '/approvals',
     );
 
+    // Navigate to Connections (Data Steward lands on Classification Queue per default landing permissions).
+    await nav.getByRole('link', { name: /connections/i }).click();
+    await expect(page).toHaveURL(/\/connections/);
+
     // Inspecting a snapshot pushes /catalog?connectionId=...&snapshotId=...
     await page
       .getByRole('button', { name: /inspect catalog of claims@2026-12-05T02:00:00Z/i })
