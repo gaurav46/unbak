@@ -4229,10 +4229,18 @@ impl StoreInner {
     }
 
     fn insert_policy_version(&mut self, pv: PolicyVersion) {
+        let target_index = PolicyTargetIndex::from_definition(&pv.definition);
+        self.insert_policy_version_with_target_index(pv, target_index);
+    }
+
+    fn insert_policy_version_with_target_index(
+        &mut self,
+        pv: PolicyVersion,
+        target_index: PolicyTargetIndex,
+    ) {
         let key = (pv.policy_id, pv.version);
         let pv_id = pv.id;
         let policy_id = pv.policy_id;
-        let target_index = PolicyTargetIndex::from_definition(&pv.definition);
         self.index_policy_version_key_names(policy_id, &pv.definition);
         if let Some(prev) = self.policy_versions.insert(key, pv) {
             self.policy_version_key_by_id.remove(&prev.id);
@@ -7254,6 +7262,8 @@ pub struct InMemoryStore {
     dry_run_estimate_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
     discovery_precompute_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
+    #[cfg(test)]
+    preset_propagate_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
 
 impl Default for InMemoryStore {
@@ -7428,6 +7438,8 @@ impl InMemoryStore {
             dry_run_estimate_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             discovery_precompute_blocking_gate: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            preset_propagate_blocking_gate: Arc::new(StdMutex::new(None)),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             store.spawn_audit_worker_on(&handle);
@@ -7616,6 +7628,20 @@ impl InMemoryStore {
         gate: Option<AuditVerifyBlockingGate>,
     ) {
         if let Ok(mut slot) = self.discovery_precompute_blocking_gate.lock() {
+            *slot = gate;
+        }
+    }
+
+    /// Test helper: install `(entered, release)` barriers executed inside the
+    /// `spawn_blocking` precomputation closure of `propagate_transform_preset_inner` to
+    /// deterministically verify that `StoreInner` locks are not held during policy
+    /// rewriting, validation, hashing, and target-index construction.
+    #[cfg(test)]
+    pub(crate) fn set_preset_propagate_blocking_gate_for_test(
+        &self,
+        gate: Option<AuditVerifyBlockingGate>,
+    ) {
+        if let Ok(mut slot) = self.preset_propagate_blocking_gate.lock() {
             *slot = gate;
         }
     }
@@ -8773,6 +8799,601 @@ fn mask_discovery_table_samples(
     out
 }
 
+const MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES: usize = 3;
+
+type LowerEnvClassificationSnapshot = BTreeMap<
+    Uuid,
+    BTreeMap<String, BTreeMap<String, BTreeMap<String, Option<ClassificationLabel>>>>,
+>;
+
+#[derive(Clone)]
+struct PresetPropagationFingerprint {
+    preset_id: Uuid,
+    built_in: bool,
+    preset_name: String,
+    action: ColumnAction,
+    key_name: Option<String>,
+    transform_params: Option<TransformParams>,
+    updated_at: Timestamp,
+    previous_configs: Vec<TransformPresetConfigSnapshot>,
+}
+
+#[derive(Clone)]
+struct LatestPolicyVersionFingerprint {
+    id: Uuid,
+    version: u32,
+    state: PolicyVersionState,
+    definition_hash: String,
+}
+
+#[derive(Clone)]
+struct TargetPolicyFingerprint {
+    policy_id: Uuid,
+    policy_name: String,
+    connection_id: Uuid,
+    environment: PolicyEnvironment,
+    latest_version: u32,
+    latest_pv: Option<LatestPolicyVersionFingerprint>,
+}
+
+struct ExistingPolicyVersionSnapshot {
+    id: Uuid,
+    version: u32,
+    state: PolicyVersionState,
+    created_at: Timestamp,
+    submitted_at: Option<Timestamp>,
+    finalized_at: Option<Timestamp>,
+    definition: PolicyDefinition,
+}
+
+struct TargetPolicySnapshot {
+    policy_id: Uuid,
+    policy_name: String,
+    connection_id: Uuid,
+    environment: PolicyEnvironment,
+    latest_version: u32,
+    latest_pv: Option<ExistingPolicyVersionSnapshot>,
+}
+
+struct PresetPropagationSnapshot {
+    preset: TransformPresetRecord,
+    previous_configs: Vec<TransformPresetConfigSnapshot>,
+    preset_fingerprint: PresetPropagationFingerprint,
+    targets: Vec<TargetPolicySnapshot>,
+    target_fingerprints: Vec<TargetPolicyFingerprint>,
+    lower_env_classifications: LowerEnvClassificationSnapshot,
+}
+
+struct PreparedPolicyUpdate {
+    policy_id: Uuid,
+    policy_name: String,
+    update_existing_draft: bool,
+    next_version: u32,
+    updated_columns: usize,
+    policy_version: PolicyVersion,
+    target_index: PolicyTargetIndex,
+}
+
+struct PrecomputedPresetPropagation {
+    skipped_results: Vec<PropagatePolicyDraftResult>,
+    prepared_updates: Vec<PreparedPolicyUpdate>,
+}
+
+enum PresetPropagateCommitOutcome {
+    Committed(PropagateTransformPresetResponse),
+    Retry,
+}
+
+fn capture_preset_propagation_snapshot(
+    guard: &StoreInner,
+    preset_id: Uuid,
+    deduped_policy_ids: &[Uuid],
+) -> Result<PresetPropagationSnapshot> {
+    let preset = builtin_transform_presets()
+        .into_iter()
+        .find(|p| p.id == preset_id)
+        .or_else(|| guard.custom_transform_presets.get(&preset_id).cloned())
+        .ok_or_else(|| ServerError::NotFound {
+            resource: "transform_preset",
+            id: preset_id.to_string(),
+        })?;
+
+    let previous_configs = guard
+        .previous_transform_preset_configs
+        .get(&preset_id)
+        .cloned()
+        .unwrap_or_default();
+
+    let preset_fingerprint = PresetPropagationFingerprint {
+        preset_id,
+        built_in: preset.built_in,
+        preset_name: preset.name.clone(),
+        action: preset.action,
+        key_name: preset.key_name.clone(),
+        transform_params: preset.transform_params.clone(),
+        updated_at: preset.updated_at,
+        previous_configs: previous_configs.clone(),
+    };
+
+    let mut targets = Vec::with_capacity(deduped_policy_ids.len());
+    let mut target_fingerprints = Vec::with_capacity(deduped_policy_ids.len());
+    let mut lower_env_classifications: LowerEnvClassificationSnapshot = BTreeMap::new();
+
+    for &policy_id in deduped_policy_ids {
+        let policy = guard
+            .policies
+            .get(&policy_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+        if policy.archived_at.is_some() {
+            return Err(ServerError::Conflict(format!(
+                "archived policy `{}` cannot be modified",
+                policy.name
+            )));
+        }
+
+        let (latest_pv_snap, latest_pv_fp) = if policy.latest_version == 0 {
+            (None, None)
+        } else {
+            let latest_pv = guard
+                .policy_versions
+                .get(&(policy_id, policy.latest_version))
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{policy_id}:v{}", policy.latest_version),
+                })?;
+
+            if policy.environment == PolicyEnvironment::LowerEnv {
+                let conn_entry = lower_env_classifications
+                    .entry(policy.connection_id)
+                    .or_default();
+                for table in &latest_pv.definition.tables {
+                    let schema_entry = conn_entry.entry(table.schema_name.clone()).or_default();
+                    let table_entry = schema_entry.entry(table.table_name.clone()).or_default();
+                    for col in &table.columns {
+                        table_entry.entry(col.column.clone()).or_insert_with(|| {
+                            guard.latest_classification_for_column_name(
+                                policy.connection_id,
+                                &table.schema_name,
+                                &table.table_name,
+                                &col.column,
+                            )
+                        });
+                    }
+                }
+            }
+
+            let snap = ExistingPolicyVersionSnapshot {
+                id: latest_pv.id,
+                version: latest_pv.version,
+                state: latest_pv.state,
+                created_at: latest_pv.created_at,
+                submitted_at: latest_pv.submitted_at,
+                finalized_at: latest_pv.finalized_at,
+                definition: latest_pv.definition.clone(),
+            };
+            let fp = LatestPolicyVersionFingerprint {
+                id: latest_pv.id,
+                version: latest_pv.version,
+                state: latest_pv.state,
+                definition_hash: latest_pv.definition_hash.clone(),
+            };
+            (Some(snap), Some(fp))
+        };
+
+        target_fingerprints.push(TargetPolicyFingerprint {
+            policy_id,
+            policy_name: policy.name.clone(),
+            connection_id: policy.connection_id,
+            environment: policy.environment,
+            latest_version: policy.latest_version,
+            latest_pv: latest_pv_fp,
+        });
+        targets.push(TargetPolicySnapshot {
+            policy_id,
+            policy_name: policy.name.clone(),
+            connection_id: policy.connection_id,
+            environment: policy.environment,
+            latest_version: policy.latest_version,
+            latest_pv: latest_pv_snap,
+        });
+    }
+
+    Ok(PresetPropagationSnapshot {
+        preset,
+        previous_configs,
+        preset_fingerprint,
+        targets,
+        target_fingerprints,
+        lower_env_classifications,
+    })
+}
+
+fn rewrite_definition_for_preset_propagation(
+    definition: &mut PolicyDefinition,
+    preset: &TransformPresetRecord,
+    previous_configs: &[TransformPresetConfigSnapshot],
+    include_overrides: bool,
+) -> usize {
+    let is_baseline_for_propagation =
+        |action: ColumnAction, key_name: Option<&str>, params: Option<&TransformParams>| -> bool {
+            if transform_preset_config_matches(
+                action,
+                key_name,
+                params,
+                preset.action,
+                preset.key_name.as_deref(),
+                preset.transform_params.as_ref(),
+            ) {
+                return true;
+            }
+            previous_configs
+                .iter()
+                .any(|(prev_action, prev_key, prev_params)| {
+                    transform_preset_config_matches(
+                        action,
+                        key_name,
+                        params,
+                        *prev_action,
+                        prev_key.as_deref(),
+                        prev_params.as_ref(),
+                    )
+                })
+        };
+
+    let mut updated_columns = 0usize;
+    for table in &mut definition.tables {
+        for col in &mut table.columns {
+            if col.preset_id != Some(preset.id) {
+                continue;
+            }
+            let already_matches = transform_preset_config_matches(
+                col.action,
+                col.key_name.as_deref(),
+                col.transform_params.as_ref(),
+                preset.action,
+                preset.key_name.as_deref(),
+                preset.transform_params.as_ref(),
+            );
+            if already_matches {
+                continue;
+            }
+            if include_overrides
+                || is_baseline_for_propagation(
+                    col.action,
+                    col.key_name.as_deref(),
+                    col.transform_params.as_ref(),
+                )
+            {
+                col.action = preset.action;
+                col.key_name.clone_from(&preset.key_name);
+                col.transform_params.clone_from(&preset.transform_params);
+                updated_columns += 1;
+            }
+        }
+        for row_rule in &mut table.rows {
+            for override_val in row_rule.column_overrides.values_mut() {
+                let RowColumnOverride::Detailed(spec) = override_val else {
+                    continue;
+                };
+                if spec.preset_id != Some(preset.id) {
+                    continue;
+                }
+                let already_matches = transform_preset_config_matches(
+                    spec.action,
+                    spec.key_name.as_deref(),
+                    spec.transform_params.as_ref(),
+                    preset.action,
+                    preset.key_name.as_deref(),
+                    preset.transform_params.as_ref(),
+                );
+                if already_matches {
+                    continue;
+                }
+                if include_overrides
+                    || is_baseline_for_propagation(
+                        spec.action,
+                        spec.key_name.as_deref(),
+                        spec.transform_params.as_ref(),
+                    )
+                {
+                    spec.action = preset.action;
+                    spec.key_name.clone_from(&preset.key_name);
+                    spec.transform_params.clone_from(&preset.transform_params);
+                    updated_columns += 1;
+                }
+            }
+        }
+    }
+    updated_columns
+}
+
+fn precompute_preset_propagation(
+    snapshot: PresetPropagationSnapshot,
+    actor_id: Uuid,
+    include_overrides: bool,
+) -> Result<PrecomputedPresetPropagation> {
+    let mut skipped_results = Vec::new();
+    let mut prepared_updates = Vec::new();
+
+    for target in snapshot.targets {
+        let Some(latest_pv) = target.latest_pv else {
+            skipped_results.push(PropagatePolicyDraftResult {
+                policy_id: target.policy_id,
+                policy_name: target.policy_name,
+                outcome: PropagatePolicyDraftOutcome::Skipped,
+                version: None,
+                version_id: None,
+                updated_columns: 0,
+            });
+            continue;
+        };
+
+        let mut next_def = latest_pv.definition;
+        let updated_columns = rewrite_definition_for_preset_propagation(
+            &mut next_def,
+            &snapshot.preset,
+            &snapshot.previous_configs,
+            include_overrides,
+        );
+
+        if updated_columns == 0 {
+            skipped_results.push(PropagatePolicyDraftResult {
+                policy_id: target.policy_id,
+                policy_name: target.policy_name,
+                outcome: PropagatePolicyDraftOutcome::Skipped,
+                version: None,
+                version_id: None,
+                updated_columns: 0,
+            });
+            continue;
+        }
+
+        match target.environment {
+            PolicyEnvironment::ProdAnalytics => {
+                validate_policy_definition(target.environment, &next_def)?;
+            }
+            PolicyEnvironment::LowerEnv => {
+                let conn_classifications = snapshot
+                    .lower_env_classifications
+                    .get(&target.connection_id);
+                validate_policy_definition_with_lookup(
+                    target.environment,
+                    &next_def,
+                    |schema, table, column| {
+                        conn_classifications
+                            .and_then(|schemas| schemas.get(schema))
+                            .and_then(|tables| tables.get(table))
+                            .and_then(|columns| columns.get(column))
+                            .copied()
+                            .flatten()
+                    },
+                )?;
+            }
+        }
+
+        let definition_hash = hash_policy_definition(&next_def)?;
+        let target_index = PolicyTargetIndex::from_definition(&next_def);
+        let update_existing_draft = latest_pv.state == PolicyVersionState::Draft;
+        let next_version = if update_existing_draft {
+            latest_pv.version
+        } else {
+            target
+                .latest_version
+                .checked_add(1)
+                .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?
+        };
+
+        let policy_version = if update_existing_draft {
+            PolicyVersion {
+                id: latest_pv.id,
+                policy_id: target.policy_id,
+                version: next_version,
+                state: latest_pv.state,
+                author_id: actor_id,
+                author_display_name: None,
+                author_username: None,
+                definition: next_def,
+                definition_hash,
+                created_at: latest_pv.created_at,
+                submitted_at: latest_pv.submitted_at,
+                finalized_at: latest_pv.finalized_at,
+            }
+        } else {
+            PolicyVersion {
+                id: Uuid::new_v4(),
+                policy_id: target.policy_id,
+                version: next_version,
+                state: PolicyVersionState::Draft,
+                author_id: actor_id,
+                author_display_name: None,
+                author_username: None,
+                definition: next_def,
+                definition_hash,
+                created_at: Timestamp::now(),
+                submitted_at: None,
+                finalized_at: None,
+            }
+        };
+
+        prepared_updates.push(PreparedPolicyUpdate {
+            policy_id: target.policy_id,
+            policy_name: target.policy_name,
+            update_existing_draft,
+            next_version,
+            updated_columns,
+            policy_version,
+            target_index,
+        });
+    }
+
+    Ok(PrecomputedPresetPropagation {
+        skipped_results,
+        prepared_updates,
+    })
+}
+
+fn preset_propagation_snapshot_is_fresh(
+    guard: &StoreInner,
+    preset_fp: &PresetPropagationFingerprint,
+    target_fps: &[TargetPolicyFingerprint],
+    lower_env_classifications: &LowerEnvClassificationSnapshot,
+) -> bool {
+    if !preset_fp.built_in {
+        let Some(current) = guard.custom_transform_presets.get(&preset_fp.preset_id) else {
+            return false;
+        };
+        if current.name != preset_fp.preset_name
+            || current.action != preset_fp.action
+            || current.key_name != preset_fp.key_name
+            || current.transform_params != preset_fp.transform_params
+            || current.updated_at != preset_fp.updated_at
+        {
+            return false;
+        }
+    }
+
+    let current_prev = guard
+        .previous_transform_preset_configs
+        .get(&preset_fp.preset_id)
+        .map_or(&[][..], Vec::as_slice);
+    if current_prev != preset_fp.previous_configs.as_slice() {
+        return false;
+    }
+
+    for target in target_fps {
+        let Some(policy) = guard.policies.get(&target.policy_id) else {
+            return false;
+        };
+        if policy.archived_at.is_some()
+            || policy.name != target.policy_name
+            || policy.connection_id != target.connection_id
+            || policy.environment != target.environment
+            || policy.latest_version != target.latest_version
+        {
+            return false;
+        }
+        match (&target.latest_pv, policy.latest_version) {
+            (None, 0) => {}
+            (Some(expected_pv), version) if version > 0 => {
+                let Some(current_pv) = guard.policy_versions.get(&(target.policy_id, version))
+                else {
+                    return false;
+                };
+                if current_pv.id != expected_pv.id
+                    || current_pv.version != expected_pv.version
+                    || current_pv.state != expected_pv.state
+                    || current_pv.definition_hash != expected_pv.definition_hash
+                {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    for (&connection_id, schemas) in lower_env_classifications {
+        for (schema_name, tables) in schemas {
+            for (table_name, columns) in tables {
+                for (column_name, &expected_label) in columns {
+                    if guard.latest_classification_for_column_name(
+                        connection_id,
+                        schema_name,
+                        table_name,
+                        column_name,
+                    ) != expected_label
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+
+    true
+}
+
+fn commit_precomputed_preset_propagation(
+    guard: &mut StoreInner,
+    actor: &AuthUser,
+    precomputed: PrecomputedPresetPropagation,
+    preset_id: Uuid,
+    preset_name: String,
+    include_overrides: bool,
+) -> (PropagateTransformPresetResponse, AuditEvent) {
+    let mut drafts_created = 0usize;
+    let mut drafts_updated = 0usize;
+    let mut total_columns_updated = 0usize;
+    let mut policy_results =
+        Vec::with_capacity(precomputed.skipped_results.len() + precomputed.prepared_updates.len());
+    policy_results.extend(precomputed.skipped_results);
+
+    let commit_ts = Timestamp::now();
+    for mut prepared in precomputed.prepared_updates {
+        let pv_id = prepared.policy_version.id;
+        let outcome = if prepared.update_existing_draft {
+            guard.insert_policy_version_with_target_index(
+                prepared.policy_version,
+                prepared.target_index,
+            );
+            drafts_updated += 1;
+            PropagatePolicyDraftOutcome::UpdatedDraft
+        } else {
+            prepared.policy_version.created_at = commit_ts;
+            guard.insert_policy_version_with_target_index(
+                prepared.policy_version,
+                prepared.target_index,
+            );
+            if let Some(policy) = guard.policies.get_mut(&prepared.policy_id) {
+                policy.latest_version = prepared.next_version;
+                policy.latest_version_state = Some(PolicyVersionState::Draft);
+            }
+            drafts_created += 1;
+            PropagatePolicyDraftOutcome::CreatedDraft
+        };
+
+        total_columns_updated += prepared.updated_columns;
+        policy_results.push(PropagatePolicyDraftResult {
+            policy_id: prepared.policy_id,
+            policy_name: prepared.policy_name,
+            outcome,
+            version: Some(prepared.next_version),
+            version_id: Some(pv_id),
+            updated_columns: prepared.updated_columns,
+        });
+    }
+
+    let response = PropagateTransformPresetResponse {
+        preset_id,
+        preset_name,
+        include_overrides,
+        drafts_created,
+        drafts_updated,
+        total_columns_updated,
+        policies: policy_results,
+    };
+
+    let audit_event = AuditEvent {
+        actor_id: Some(actor.id()),
+        actor_role: actor.primary_role_label(),
+        action: "transform_preset.propagate".to_owned(),
+        resource_kind: "transform_preset".to_owned(),
+        resource_id: preset_id.to_string(),
+        metadata: json!({
+            "preset_name": response.preset_name,
+            "include_overrides": response.include_overrides,
+            "drafts_created": response.drafts_created,
+            "drafts_updated": response.drafts_updated,
+            "total_columns_updated": response.total_columns_updated,
+            "policy_count": response.policies.len(),
+        }),
+    };
+
+    (response, audit_event)
+}
+
 impl InMemoryStore {
     #[expect(clippy::too_many_lines)]
     async fn complete_discovery_job_inner<F, Fut>(
@@ -9223,6 +9844,151 @@ impl InMemoryStore {
                     if let Some(samples) = recomputed_samples {
                         masked_samples = samples;
                     }
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
+    async fn propagate_transform_preset_inner<F, Fut>(
+        &self,
+        actor: &AuthUser,
+        preset_id: Uuid,
+        req: PropagateTransformPresetRequest,
+        after_precompute_hook: F,
+    ) -> Result<PropagateTransformPresetResponse>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        if req.policy_ids.is_empty() {
+            return Err(ServerError::Validation(
+                "policy_ids must contain at least one policy ID".to_owned(),
+            ));
+        }
+
+        let mut deduped_policy_ids = Vec::with_capacity(req.policy_ids.len());
+        let mut seen_policy_ids = BTreeSet::new();
+        for pid in req.policy_ids {
+            if seen_policy_ids.insert(pid) {
+                deduped_policy_ids.push(pid);
+            }
+        }
+
+        let include_overrides = req.include_overrides;
+        let actor_id = actor.id();
+        let mut after_precompute_hook = Some(after_precompute_hook);
+        let mut attempt = 0usize;
+
+        loop {
+            // Phase 1: Under a brief read lock, resolve the preset, previous preset configs,
+            // target policy metadata, latest PolicyVersion definitions, and reviewed LowerEnv
+            // column classifications, capturing concurrency fingerprints for Phase 3 validation.
+            let snapshot = {
+                let guard = self.read()?;
+                capture_preset_propagation_snapshot(&guard, preset_id, &deduped_policy_ids)?
+            };
+
+            let preset_fingerprint = snapshot.preset_fingerprint.clone();
+            let target_fingerprints = snapshot.target_fingerprints.clone();
+            let lower_env_classifications = snapshot.lower_env_classifications.clone();
+            let preset_name = snapshot.preset.name.clone();
+
+            #[cfg(test)]
+            let precompute_gate = self
+                .preset_propagate_blocking_gate
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+
+            // Phase 2: Release the read lock and run all CPU-heavy work (column/row-override
+            // rewriting, policy validation, SHA-256 JSON hashing, PolicyTargetIndex construction,
+            // and final PolicyVersion assembly) in `spawn_blocking`.
+            let precomputed = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some((entered, release)) = precompute_gate {
+                    entered.wait();
+                    release.wait();
+                }
+
+                precompute_preset_propagation(snapshot, actor_id, include_overrides)
+            })
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("preset propagation precompute task failed: {err}"))
+            })??;
+
+            // Hook point used by unit tests to inject concurrent mutations during the unlocked
+            // window before Phase 3 revalidation.
+            if let Some(hook) = after_precompute_hook.take() {
+                hook().await;
+            }
+
+            // Phase 3: Revalidate all captured fingerprints under a single write lock and commit
+            // all prebuilt PolicyVersions, PolicyTargetIndexes, and the single AuditEvent
+            // atomically. On concurrent mutation, release the write lock and retry Phases 1 & 2
+            // off-lock up to `MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES` times before falling back
+            // to locked recomputation so the request still finishes atomically.
+            let mut precomputed_slot = Some(precomputed);
+            let outcome = self
+                .audited_write_optional(|guard| {
+                    let is_fresh = preset_propagation_snapshot_is_fresh(
+                        guard,
+                        &preset_fingerprint,
+                        &target_fingerprints,
+                        &lower_env_classifications,
+                    );
+
+                    if !is_fresh {
+                        if attempt < MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES {
+                            return Ok((PresetPropagateCommitOutcome::Retry, None));
+                        }
+                        let fresh_snapshot = capture_preset_propagation_snapshot(
+                            guard,
+                            preset_id,
+                            &deduped_policy_ids,
+                        )?;
+                        let fresh_preset_name = fresh_snapshot.preset.name.clone();
+                        let fresh_precomputed = precompute_preset_propagation(
+                            fresh_snapshot,
+                            actor_id,
+                            include_overrides,
+                        )?;
+                        let (response, audit_event) = commit_precomputed_preset_propagation(
+                            guard,
+                            actor,
+                            fresh_precomputed,
+                            preset_id,
+                            fresh_preset_name,
+                            include_overrides,
+                        );
+                        return Ok((
+                            PresetPropagateCommitOutcome::Committed(response),
+                            Some(audit_event),
+                        ));
+                    }
+
+                    let ready = precomputed_slot.take().ok_or_else(|| {
+                        ServerError::Internal("missing precomputed preset propagation".to_owned())
+                    })?;
+                    let (response, audit_event) = commit_precomputed_preset_propagation(
+                        guard,
+                        actor,
+                        ready,
+                        preset_id,
+                        preset_name.clone(),
+                        include_overrides,
+                    );
+                    Ok((
+                        PresetPropagateCommitOutcome::Committed(response),
+                        Some(audit_event),
+                    ))
+                })
+                .await?;
+
+            match outcome {
+                PresetPropagateCommitOutcome::Committed(resp) => return Ok(resp),
+                PresetPropagateCommitOutcome::Retry => {
                     attempt += 1;
                 }
             }
@@ -13549,319 +14315,8 @@ impl MetadataStore for InMemoryStore {
         preset_id: Uuid,
         req: PropagateTransformPresetRequest,
     ) -> Result<PropagateTransformPresetResponse> {
-        if req.policy_ids.is_empty() {
-            return Err(ServerError::Validation(
-                "policy_ids must contain at least one policy ID".to_owned(),
-            ));
-        }
-
-        let mut deduped_policy_ids = Vec::with_capacity(req.policy_ids.len());
-        let mut seen_policy_ids = BTreeSet::new();
-        for pid in req.policy_ids {
-            if seen_policy_ids.insert(pid) {
-                deduped_policy_ids.push(pid);
-            }
-        }
-
-        self.audited_write(|guard| {
-            let preset = builtin_transform_presets()
-                .into_iter()
-                .find(|p| p.id == preset_id)
-                .or_else(|| guard.custom_transform_presets.get(&preset_id).cloned())
-                .ok_or_else(|| ServerError::NotFound {
-                    resource: "transform_preset",
-                    id: preset_id.to_string(),
-                })?;
-
-            let previous_configs = guard
-                .previous_transform_preset_configs
-                .get(&preset_id)
-                .cloned()
-                .unwrap_or_default();
-
-            let is_baseline_for_propagation = |action: ColumnAction,
-                                               key_name: Option<&str>,
-                                               params: Option<&TransformParams>|
-             -> bool {
-                if transform_preset_config_matches(
-                    action,
-                    key_name,
-                    params,
-                    preset.action,
-                    preset.key_name.as_deref(),
-                    preset.transform_params.as_ref(),
-                ) {
-                    return true;
-                }
-                previous_configs
-                    .iter()
-                    .any(|(prev_action, prev_key, prev_params)| {
-                        transform_preset_config_matches(
-                            action,
-                            key_name,
-                            params,
-                            *prev_action,
-                            prev_key.as_deref(),
-                            prev_params.as_ref(),
-                        )
-                    })
-            };
-
-            let mut drafts_created = 0usize;
-            let mut drafts_updated = 0usize;
-            let mut total_columns_updated = 0usize;
-            let mut policy_results = Vec::with_capacity(deduped_policy_ids.len());
-
-            // Pre-validate all target policies before mutating state so propagation is atomic.
-            struct PlannedPolicyUpdate {
-                policy_id: Uuid,
-                policy_name: String,
-                update_existing_draft: bool,
-                next_version: u32,
-                existing_draft: Option<PolicyVersion>,
-                next_definition: PolicyDefinition,
-                definition_hash: String,
-                updated_columns: usize,
-            }
-
-            let mut planned_updates: Vec<PlannedPolicyUpdate> = Vec::new();
-
-            for &policy_id in &deduped_policy_ids {
-                let policy =
-                    guard
-                        .policies
-                        .get(&policy_id)
-                        .ok_or_else(|| ServerError::NotFound {
-                            resource: "policy",
-                            id: policy_id.to_string(),
-                        })?;
-                if policy.archived_at.is_some() {
-                    return Err(ServerError::Conflict(format!(
-                        "archived policy `{}` cannot be modified",
-                        policy.name
-                    )));
-                }
-                if policy.latest_version == 0 {
-                    policy_results.push(PropagatePolicyDraftResult {
-                        policy_id,
-                        policy_name: policy.name.clone(),
-                        outcome: PropagatePolicyDraftOutcome::Skipped,
-                        version: None,
-                        version_id: None,
-                        updated_columns: 0,
-                    });
-                    continue;
-                }
-                let latest_pv = guard
-                    .policy_versions
-                    .get(&(policy_id, policy.latest_version))
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "policy_version",
-                        id: format!("{policy_id}:v{}", policy.latest_version),
-                    })?;
-
-                let mut next_def = latest_pv.definition.clone();
-                let mut updated_columns = 0usize;
-
-                for table in &mut next_def.tables {
-                    for col in &mut table.columns {
-                        if col.preset_id != Some(preset_id) {
-                            continue;
-                        }
-                        let already_matches = transform_preset_config_matches(
-                            col.action,
-                            col.key_name.as_deref(),
-                            col.transform_params.as_ref(),
-                            preset.action,
-                            preset.key_name.as_deref(),
-                            preset.transform_params.as_ref(),
-                        );
-                        if already_matches {
-                            continue;
-                        }
-                        if req.include_overrides
-                            || is_baseline_for_propagation(
-                                col.action,
-                                col.key_name.as_deref(),
-                                col.transform_params.as_ref(),
-                            )
-                        {
-                            col.action = preset.action;
-                            col.key_name.clone_from(&preset.key_name);
-                            col.transform_params.clone_from(&preset.transform_params);
-                            updated_columns += 1;
-                        }
-                    }
-                    for row_rule in &mut table.rows {
-                        for override_val in row_rule.column_overrides.values_mut() {
-                            let RowColumnOverride::Detailed(spec) = override_val else {
-                                continue;
-                            };
-                            if spec.preset_id != Some(preset_id) {
-                                continue;
-                            }
-                            let already_matches = transform_preset_config_matches(
-                                spec.action,
-                                spec.key_name.as_deref(),
-                                spec.transform_params.as_ref(),
-                                preset.action,
-                                preset.key_name.as_deref(),
-                                preset.transform_params.as_ref(),
-                            );
-                            if already_matches {
-                                continue;
-                            }
-                            if req.include_overrides
-                                || is_baseline_for_propagation(
-                                    spec.action,
-                                    spec.key_name.as_deref(),
-                                    spec.transform_params.as_ref(),
-                                )
-                            {
-                                spec.action = preset.action;
-                                spec.key_name.clone_from(&preset.key_name);
-                                spec.transform_params.clone_from(&preset.transform_params);
-                                updated_columns += 1;
-                            }
-                        }
-                    }
-                }
-
-                if updated_columns == 0 {
-                    policy_results.push(PropagatePolicyDraftResult {
-                        policy_id,
-                        policy_name: policy.name.clone(),
-                        outcome: PropagatePolicyDraftOutcome::Skipped,
-                        version: None,
-                        version_id: None,
-                        updated_columns: 0,
-                    });
-                    continue;
-                }
-
-                match policy.environment {
-                    PolicyEnvironment::ProdAnalytics => {
-                        validate_policy_definition(policy.environment, &next_def)?;
-                    }
-                    PolicyEnvironment::LowerEnv => {
-                        let connection_id = policy.connection_id;
-                        validate_policy_definition_with_lookup(
-                            policy.environment,
-                            &next_def,
-                            |schema, table, column| {
-                                guard.latest_classification_for_column_name(
-                                    connection_id,
-                                    schema,
-                                    table,
-                                    column,
-                                )
-                            },
-                        )?;
-                    }
-                }
-
-                let definition_hash = hash_policy_definition(&next_def)?;
-                let update_existing_draft = latest_pv.state == PolicyVersionState::Draft;
-                let next_version = if update_existing_draft {
-                    latest_pv.version
-                } else {
-                    policy.latest_version.checked_add(1).ok_or_else(|| {
-                        ServerError::Internal("policy version overflow".to_owned())
-                    })?
-                };
-
-                planned_updates.push(PlannedPolicyUpdate {
-                    policy_id,
-                    policy_name: policy.name.clone(),
-                    update_existing_draft,
-                    next_version,
-                    existing_draft: update_existing_draft.then(|| latest_pv.clone()),
-                    next_definition: next_def,
-                    definition_hash,
-                    updated_columns,
-                });
-            }
-
-            // Apply all validated draft creations/updates.
-            for plan in planned_updates {
-                let (outcome, pv_id) = if plan.update_existing_draft {
-                    let mut draft = plan.existing_draft.ok_or_else(|| {
-                        ServerError::Internal("missing existing draft version".to_owned())
-                    })?;
-                    draft.definition = plan.next_definition;
-                    draft.definition_hash = plan.definition_hash;
-                    draft.author_id = actor.id();
-                    draft.author_display_name = None;
-                    draft.author_username = None;
-                    let id = draft.id;
-                    guard.insert_policy_version(draft);
-                    drafts_updated += 1;
-                    (PropagatePolicyDraftOutcome::UpdatedDraft, id)
-                } else {
-                    let pv = PolicyVersion {
-                        id: Uuid::new_v4(),
-                        policy_id: plan.policy_id,
-                        version: plan.next_version,
-                        state: PolicyVersionState::Draft,
-                        author_id: actor.id(),
-                        author_display_name: None,
-                        author_username: None,
-                        definition: plan.next_definition,
-                        definition_hash: plan.definition_hash,
-                        created_at: Timestamp::now(),
-                        submitted_at: None,
-                        finalized_at: None,
-                    };
-                    let id = pv.id;
-                    guard.insert_policy_version(pv);
-                    if let Some(policy) = guard.policies.get_mut(&plan.policy_id) {
-                        policy.latest_version = plan.next_version;
-                        policy.latest_version_state = Some(PolicyVersionState::Draft);
-                    }
-                    drafts_created += 1;
-                    (PropagatePolicyDraftOutcome::CreatedDraft, id)
-                };
-
-                total_columns_updated += plan.updated_columns;
-                policy_results.push(PropagatePolicyDraftResult {
-                    policy_id: plan.policy_id,
-                    policy_name: plan.policy_name,
-                    outcome,
-                    version: Some(plan.next_version),
-                    version_id: Some(pv_id),
-                    updated_columns: plan.updated_columns,
-                });
-            }
-
-            let response = PropagateTransformPresetResponse {
-                preset_id,
-                preset_name: preset.name.clone(),
-                include_overrides: req.include_overrides,
-                drafts_created,
-                drafts_updated,
-                total_columns_updated,
-                policies: policy_results,
-            };
-
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "transform_preset.propagate".to_owned(),
-                resource_kind: "transform_preset".to_owned(),
-                resource_id: preset_id.to_string(),
-                metadata: json!({
-                    "preset_name": response.preset_name,
-                    "include_overrides": response.include_overrides,
-                    "drafts_created": response.drafts_created,
-                    "drafts_updated": response.drafts_updated,
-                    "total_columns_updated": response.total_columns_updated,
-                    "policy_count": response.policies.len(),
-                }),
-            };
-
-            Ok((response, audit_event))
-        })
-        .await
+        self.propagate_transform_preset_inner(actor, preset_id, req, || async {})
+            .await
     }
 
     async fn export_transform_presets(
@@ -52260,6 +52715,355 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn propagate_transform_preset_offloads_precomputation_without_blocking_store_locks() {
+        let store = Arc::new(InMemoryStore::new());
+        let op = mk_fast_user(&store, "prop-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "prop-steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "prop-approver", vec![Role::Approver]).await;
+
+        let conn = mk_discovery_connection(&store, &op, "prop-offload-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "prop-offload-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/prop-offload".to_owned()),
+                },
+            )
+            .await
+            .expect("create sink");
+
+        store
+            .register_snapshot(
+                conn.id,
+                "prop-offload-v1.bak".to_owned(),
+                Some("clinical_synth".to_owned()),
+                None,
+                vec![mk_catalog_table(
+                    "dbo",
+                    "patients",
+                    vec![
+                        (Uuid::new_v4(), "id", Some("public")),
+                        (Uuid::new_v4(), "ssn", Some("phi_direct")),
+                    ],
+                )],
+            )
+            .await
+            .expect("register snapshot");
+
+        let preset = store
+            .create_transform_preset(
+                &steward,
+                CreateTransformPresetRequest {
+                    name: "prop-offload-preset".to_owned(),
+                    description: "preset for offload concurrency test".to_owned(),
+                    action: ColumnAction::Redact,
+                    key_name: None,
+                    transform_params: None,
+                },
+            )
+            .await
+            .expect("create preset");
+
+        let mk_def = |preset_id: Option<Uuid>| PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "id".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                    },
+                    PolicyColumnRule {
+                        column: "ssn".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Redact,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id,
+                        comment: None,
+                    },
+                ],
+                rows: vec![],
+            }],
+            subsetting: None,
+        };
+
+        // Policy 1 (LowerEnv, approved v1): propagation should create a new v2 draft.
+        let policy_approved = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "prop-offload-approved".to_owned(),
+                    description: "approved policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create approved policy");
+        let pv1 = store
+            .create_policy_version(
+                &steward,
+                policy_approved.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_def(Some(preset.id)),
+                },
+            )
+            .await
+            .expect("create pv1");
+        store
+            .submit_policy_version(&steward, policy_approved.id, pv1.version)
+            .await
+            .expect("submit pv1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy_approved.id,
+                pv1.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv1");
+
+        // Policy 2 (ProdAnalytics, open v1 draft): propagation should update v1 draft in place.
+        let policy_draft = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "prop-offload-draft".to_owned(),
+                    description: "draft policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create draft policy");
+        let draft_pv = store
+            .create_policy_version(
+                &steward,
+                policy_draft.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_def(Some(preset.id)),
+                },
+            )
+            .await
+            .expect("create draft pv");
+
+        // Policy 3 (no preset reference): propagation should report Skipped.
+        let policy_skipped = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "prop-offload-skipped".to_owned(),
+                    description: "skipped policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create skipped policy");
+        store
+            .create_policy_version(
+                &steward,
+                policy_skipped.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_def(None),
+                },
+            )
+            .await
+            .expect("create skipped pv");
+
+        // Seed a pipeline, run, and leased partition to test concurrent heartbeat_partition.
+        let pipeline = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "prop-offload-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy_approved.id,
+                    policy_version: pv1.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("create pipeline");
+        let run = store
+            .start_run(
+                &op,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start run");
+        let leased_part = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "prop-hb-worker".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(3600),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease partition")
+            .expect("leased partition");
+
+        // Update preset action from Redact -> Null before propagating.
+        store
+            .update_transform_preset(
+                &steward,
+                preset.id,
+                UpdateTransformPresetRequest {
+                    action: Some(ColumnAction::Null),
+                    ..UpdateTransformPresetRequest::default()
+                },
+            )
+            .await
+            .expect("update preset");
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        store.set_preset_propagate_blocking_gate_for_test(Some((
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        )));
+
+        let store_for_task = Arc::clone(&store);
+        let steward_for_task = steward.clone();
+        let preset_id = preset.id;
+        let target_ids = vec![policy_approved.id, policy_draft.id, policy_skipped.id];
+        let prop_handle = tokio::spawn(async move {
+            store_for_task
+                .propagate_transform_preset(
+                    &steward_for_task,
+                    preset_id,
+                    PropagateTransformPresetRequest {
+                        policy_ids: target_ids,
+                        include_overrides: false,
+                    },
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for preset propagation precompute entry");
+
+        // While rewriting, validation, hashing, and target-index construction run in
+        // spawn_blocking, neither read nor write lock on StoreInner may be held.
+        assert!(
+            store.inner.try_write().is_ok(),
+            "StoreInner lock must not be held during preset propagation precomputation"
+        );
+
+        let policies = store
+            .list_policies(false)
+            .await
+            .expect("concurrent list_policies must succeed during preset propagation");
+        assert_eq!(policies.len(), 3);
+
+        let hb = store
+            .heartbeat_partition(
+                leased_part.id,
+                HeartbeatRequest {
+                    worker_id: "prop-hb-worker".to_owned(),
+                    lease_ttl_secs: Some(3600),
+                    checkpoint: None,
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("concurrent heartbeat_partition must succeed during preset propagation");
+        assert_eq!(hb.id, leased_part.id);
+
+        store.set_preset_propagate_blocking_gate_for_test(None);
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release preset propagation precompute gate");
+
+        let resp = prop_handle
+            .await
+            .expect("join propagate_transform_preset")
+            .expect("propagate_transform_preset succeeded");
+        assert_eq!(resp.drafts_created, 1);
+        assert_eq!(resp.drafts_updated, 1);
+        assert_eq!(resp.total_columns_updated, 2);
+        assert_eq!(resp.policies.len(), 3);
+        assert_eq!(resp.policies[0].policy_id, policy_skipped.id);
+        assert_eq!(
+            resp.policies[0].outcome,
+            PropagatePolicyDraftOutcome::Skipped
+        );
+        assert_eq!(resp.policies[1].policy_id, policy_approved.id);
+        assert_eq!(
+            resp.policies[1].outcome,
+            PropagatePolicyDraftOutcome::CreatedDraft
+        );
+        assert_eq!(resp.policies[1].version, Some(2));
+        assert_eq!(resp.policies[2].policy_id, policy_draft.id);
+        assert_eq!(
+            resp.policies[2].outcome,
+            PropagatePolicyDraftOutcome::UpdatedDraft
+        );
+        assert_eq!(resp.policies[2].version, Some(1));
+        assert_eq!(resp.policies[2].version_id, Some(draft_pv.id));
+
+        // Verify precomputed PolicyTargetIndex entries are populated for both committed drafts.
+        {
+            let guard = store.read().expect("read store");
+            for res in &resp.policies[1..] {
+                let pv_id = res.version_id.expect("committed version_id");
+                assert!(
+                    guard.policy_version_targets.contains_key(&pv_id),
+                    "missing PolicyTargetIndex for committed version {pv_id}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn store_inner_resolve_policy_definition_all_four_branches() {
         let store = InMemoryStore::new();
         let (steward, _approver, policy) = setup_lake_policy(&store, "lake-helper-def").await;
@@ -52358,6 +53162,408 @@ mod tests {
             assert_eq!(ver, 2);
             assert!(def.tables.is_empty());
             assert!(def.subsetting.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn propagate_transform_preset_phase3_revalidates_concurrent_mutations() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "prop-mut-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "prop-mut-steward", vec![Role::DataSteward]).await;
+
+        let conn = mk_discovery_connection(&store, &op, "prop-mut-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "prop-mut-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/prop-mut".to_owned()),
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let col_id_a = Uuid::new_v4();
+        let col_id_b = Uuid::new_v4();
+        let init_job = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue init job");
+        store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "w-prop-mut".to_owned(),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease init job")
+            .expect("leased init job");
+        let completed = store
+            .complete_discovery_job(
+                &op,
+                init_job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "w-prop-mut".to_owned(),
+                    snapshot_key: "prop-mut-v1.bak".to_owned(),
+                    database_name: Some("clinical_synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![mk_catalog_table(
+                        "dbo",
+                        "patients",
+                        vec![(col_id_a, "col_a", None), (col_id_b, "col_b", None)],
+                    )],
+                    suggestions: vec![
+                        crate::models::ReportedClassificationSuggestion {
+                            table_ref: "dbo.patients".to_owned(),
+                            column_name: "col_a".to_owned(),
+                            suggested_label: ClassificationLabel::Public,
+                            detector: "pattern".to_owned(),
+                            score: 0.9,
+                            match_rate: Some(1.0),
+                            masked_samples: vec![],
+                        },
+                        crate::models::ReportedClassificationSuggestion {
+                            table_ref: "dbo.patients".to_owned(),
+                            column_name: "col_b".to_owned(),
+                            suggested_label: ClassificationLabel::Public,
+                            detector: "pattern".to_owned(),
+                            score: 0.9,
+                            match_rate: Some(1.0),
+                            masked_samples: vec![],
+                        },
+                    ],
+                    table_samples: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete init discovery");
+
+        let suggestions = store
+            .list_classifications(completed.snapshot.id, false)
+            .await
+            .expect("list classifications");
+        let sug_a = suggestions
+            .iter()
+            .find(|s| s.column_id == col_id_a)
+            .expect("sug_a");
+        let sug_b = suggestions
+            .iter()
+            .find(|s| s.column_id == col_id_b)
+            .expect("sug_b");
+
+        for sug in [sug_a, sug_b] {
+            store
+                .review_classification(
+                    &steward,
+                    sug.id,
+                    ReviewClassificationRequest {
+                        decision: ReviewDecision::Override,
+                        label: Some(ClassificationLabel::Public),
+                        rationale: Some("initial public".to_owned()),
+                    },
+                )
+                .await
+                .expect("approve public");
+        }
+
+        let preset = store
+            .create_transform_preset(
+                &steward,
+                CreateTransformPresetRequest {
+                    name: "prop-mut-preset".to_owned(),
+                    description: "preset for concurrent mutation test".to_owned(),
+                    action: ColumnAction::Redact,
+                    key_name: None,
+                    transform_params: None,
+                },
+            )
+            .await
+            .expect("create preset");
+
+        let mk_policy_def = |preset_id: Uuid, col_b_action: ColumnAction| PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "col_a".to_owned(),
+                        classification: None,
+                        action: ColumnAction::Redact,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: Some(preset_id),
+                        comment: None,
+                    },
+                    PolicyColumnRule {
+                        column: "col_b".to_owned(),
+                        classification: None,
+                        action: col_b_action,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                    },
+                ],
+                rows: vec![],
+            }],
+            subsetting: None,
+        };
+
+        let policy_a = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "prop-mut-policy-a".to_owned(),
+                    description: "policy A".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy_a");
+        store
+            .create_policy_version(
+                &steward,
+                policy_a.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_policy_def(preset.id, ColumnAction::Keep),
+                },
+            )
+            .await
+            .expect("create policy_a v1");
+
+        let policy_b = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "prop-mut-policy-b".to_owned(),
+                    description: "policy B".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy_b");
+        store
+            .create_policy_version(
+                &steward,
+                policy_b.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_policy_def(preset.id, ColumnAction::Keep),
+                },
+            )
+            .await
+            .expect("create policy_b v1");
+
+        // 1. Concurrent edit to a target policy's open draft + concurrent preset update during
+        // the unlocked window: Phase 3 detects the mutations, retries off-lock, preserves the
+        // concurrent draft edit, and applies the updated preset action (`Drop`).
+        store
+            .update_transform_preset(
+                &steward,
+                preset.id,
+                UpdateTransformPresetRequest {
+                    action: Some(ColumnAction::Null),
+                    ..UpdateTransformPresetRequest::default()
+                },
+            )
+            .await
+            .expect("update preset to Null");
+
+        let resp = store
+            .propagate_transform_preset_inner(
+                &steward,
+                preset.id,
+                PropagateTransformPresetRequest {
+                    policy_ids: vec![policy_a.id, policy_b.id],
+                    include_overrides: false,
+                },
+                || async {
+                    // Concurrently create a new draft version v2 on policy_a (changing col_b to
+                    // Null) and update the preset from Null -> Drop.
+                    store
+                        .create_policy_version(
+                            &steward,
+                            policy_a.id,
+                            CreatePolicyVersionRequest {
+                                definition: mk_policy_def(preset.id, ColumnAction::Null),
+                            },
+                        )
+                        .await
+                        .expect("concurrently create policy_a v2 draft");
+                    store
+                        .update_transform_preset(
+                            &steward,
+                            preset.id,
+                            UpdateTransformPresetRequest {
+                                action: Some(ColumnAction::Drop),
+                                ..UpdateTransformPresetRequest::default()
+                            },
+                        )
+                        .await
+                        .expect("concurrently update preset to Drop");
+                },
+            )
+            .await
+            .expect("propagation retries and commits updated preset");
+        assert_eq!(resp.drafts_updated, 2);
+        assert_eq!(resp.total_columns_updated, 2);
+
+        {
+            let guard = store.read().expect("read store");
+            let pv_a = guard
+                .policy_versions
+                .get(&(policy_a.id, 2))
+                .expect("policy_a v2");
+            assert_eq!(
+                pv_a.definition.tables[0].columns[0].action,
+                ColumnAction::Drop
+            );
+            assert_eq!(
+                pv_a.definition.tables[0].columns[1].action,
+                ColumnAction::Null,
+                "concurrent draft edit on col_b must be preserved after retry"
+            );
+        }
+
+        // 2. Concurrent LowerEnv classification upgrade (Public -> PhiDirect) when propagating
+        // `Keep`: Phase 3 detects the classification change, retries, returns Validation error,
+        // and commits zero drafts / zero audit events.
+        store
+            .update_transform_preset(
+                &steward,
+                preset.id,
+                UpdateTransformPresetRequest {
+                    action: Some(ColumnAction::Keep),
+                    ..UpdateTransformPresetRequest::default()
+                },
+            )
+            .await
+            .expect("update preset to Keep");
+
+        let count_propagate_audits = || {
+            let store_ref = &store;
+            async move {
+                store_ref
+                    .list_audit(AuditListParams {
+                        limit: Some(1000),
+                        ..AuditListParams::default()
+                    })
+                    .await
+                    .expect("list_audit")
+                    .entries
+                    .into_iter()
+                    .filter(|e| e.action == "transform_preset.propagate")
+                    .count()
+            }
+        };
+        let audit_before_val_err = count_propagate_audits().await;
+
+        let err = store
+            .propagate_transform_preset_inner(
+                &steward,
+                preset.id,
+                PropagateTransformPresetRequest {
+                    policy_ids: vec![policy_a.id, policy_b.id],
+                    include_overrides: false,
+                },
+                || async {
+                    store
+                        .review_classification(
+                            &steward,
+                            sug_a.id,
+                            ReviewClassificationRequest {
+                                decision: ReviewDecision::Override,
+                                label: Some(ClassificationLabel::PhiDirect),
+                                rationale: Some("upgraded to PhiDirect".to_owned()),
+                            },
+                        )
+                        .await
+                        .expect("upgrade col_a to PhiDirect");
+                },
+            )
+            .await
+            .expect_err("LowerEnv validation must reject Keep on PhiDirect after retry");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        let audit_after_val_err = count_propagate_audits().await;
+        assert_eq!(
+            audit_before_val_err, audit_after_val_err,
+            "failed propagation must emit no audit event"
+        );
+        // Both policies must remain at Drop (atomic all-or-nothing).
+        {
+            let guard = store.read().expect("read store");
+            for (pid, ver) in [(policy_a.id, 2), (policy_b.id, 1)] {
+                let pv = guard.policy_versions.get(&(pid, ver)).expect("get pv");
+                assert_eq!(
+                    pv.definition.tables[0].columns[0].action,
+                    ColumnAction::Drop
+                );
+            }
+        }
+
+        // 3. Concurrent archive of a target policy during the unlocked window: Phase 3 detects
+        // `archived_at` change, retries, returns Conflict, and commits zero drafts / zero audits.
+        store
+            .update_transform_preset(
+                &steward,
+                preset.id,
+                UpdateTransformPresetRequest {
+                    action: Some(ColumnAction::Redact),
+                    ..UpdateTransformPresetRequest::default()
+                },
+            )
+            .await
+            .expect("update preset to Redact");
+
+        let err = store
+            .propagate_transform_preset_inner(
+                &steward,
+                preset.id,
+                PropagateTransformPresetRequest {
+                    policy_ids: vec![policy_a.id, policy_b.id],
+                    include_overrides: false,
+                },
+                || async {
+                    store
+                        .archive_policy(&steward, policy_b.id)
+                        .await
+                        .expect("concurrently archive policy_b");
+                },
+            )
+            .await
+            .expect_err("concurrent archive must return Conflict after retry");
+        assert!(matches!(err, ServerError::Conflict(_)));
+
+        let audit_after_archive_err = count_propagate_audits().await;
+        assert_eq!(audit_before_val_err, audit_after_archive_err);
+        {
+            let guard = store.read().expect("read store");
+            let pv_a_after = guard
+                .policy_versions
+                .get(&(policy_a.id, 2))
+                .expect("get policy_a v2 after conflict");
+            assert_eq!(
+                pv_a_after.definition.tables[0].columns[0].action,
+                ColumnAction::Drop,
+                "policy_a must remain untouched when policy_b was archived concurrently"
+            );
         }
     }
 }
