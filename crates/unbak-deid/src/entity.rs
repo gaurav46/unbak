@@ -496,6 +496,31 @@ impl<'a> EntityKeyColumn<'a> {
         }
     }
 
+    /// Validate that the effective key count matches `expected_rows`.
+    ///
+    /// When `row_indices` is `Some`, its length is compared against `expected_rows`; otherwise
+    /// `self.len()` is compared.
+    ///
+    /// # Errors
+    /// Returns [`DeidError::LengthMismatch`] if the effective key count differs from
+    /// `expected_rows`.
+    pub(crate) fn validate_len(
+        &self,
+        column: &str,
+        expected_rows: usize,
+        row_indices: Option<&[usize]>,
+    ) -> Result<()> {
+        let actual = row_indices.map_or_else(|| self.len(), <[usize]>::len);
+        if actual != expected_rows {
+            return Err(DeidError::LengthMismatch {
+                column: column.to_owned(),
+                expected: expected_rows,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
     /// Borrow the canonical entity-key string for `row`, or `None` if the cell is `NULL` or out
     /// of bounds.
     #[must_use]
@@ -756,5 +781,55 @@ mod tests {
             assert!(!dbg.contains("large-secret-key"));
             assert!(!dbg.contains("00abff"));
         }
+    }
+
+    #[test]
+    fn validate_len_checks_dense_keys_and_sparse_row_indices() {
+        let keys = vec![
+            Some(Sensitive::new("k1".to_owned())),
+            None,
+            Some(Sensitive::new("k3".to_owned())),
+        ];
+        let col = EntityKeyColumn::from_slice(&keys);
+
+        // Dense matching length.
+        assert!(col.validate_len("email", 3, None).is_ok());
+
+        // Dense shorter than expected.
+        let err_short = col.validate_len("email", 5, None);
+        assert!(matches!(
+            err_short,
+            Err(DeidError::LengthMismatch {
+                ref column,
+                expected: 5,
+                actual: 3,
+            }) if column == "email"
+        ));
+
+        // Dense longer than expected.
+        let err_long = col.validate_len("dob", 1, None);
+        assert!(matches!(
+            err_long,
+            Err(DeidError::LengthMismatch {
+                ref column,
+                expected: 1,
+                actual: 3,
+            }) if column == "dob"
+        ));
+
+        // Sparse row_indices matching expected_rows (even though col.len() == 3).
+        let indices = [0_usize, 2];
+        assert!(col.validate_len("email", 2, Some(&indices)).is_ok());
+
+        // Sparse row_indices mismatched against expected_rows.
+        let err_sparse = col.validate_len("ssn", 3, Some(&indices));
+        assert!(matches!(
+            err_sparse,
+            Err(DeidError::LengthMismatch {
+                ref column,
+                expected: 3,
+                actual: 2,
+            }) if column == "ssn"
+        ));
     }
 }
