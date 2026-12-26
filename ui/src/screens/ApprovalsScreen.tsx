@@ -46,7 +46,13 @@ import {
   type PolicyDiffEntry,
 } from '../lib/policyDiff';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
-import { formatActorName, formatColumnAction, formatTableMode } from '../lib/presentation';
+import {
+  formatActorName,
+  formatColumnAction,
+  formatLookupTableMode,
+  formatOutOfSubsetTableMode,
+  formatTableMode,
+} from '../lib/presentation';
 import {
   buildAbsoluteRouteUrl,
   isModifiedClick,
@@ -1136,22 +1142,47 @@ const ApprovalCard = memo(function ApprovalCard({
                               ))}
                             </ul>
                           )}
-                          <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px]">
-                            <span>seed={subsetting.seed_ref}</span>
-                            <span>lookup={subsetting.lookup_mode ?? 'full'}</span>
-                            <span>out_of_subset={subsetting.out_of_subset_mode ?? 'full'}</span>
+                          <dl className="grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-3 text-xs">
+                            <div className="min-w-0">
+                              <dt className="text-[11px] font-medium text-slate-600">
+                                Deterministic seed
+                              </dt>
+                              <dd className="mt-0.5 font-mono text-[11px] text-slate-900 wrap-break-word">
+                                {subsetting.seed_ref}
+                              </dd>
+                            </div>
+                            <div className="min-w-0">
+                              <dt className="text-[11px] font-medium text-slate-600">
+                                Upstream lookup tables
+                              </dt>
+                              <dd className="mt-0.5 text-slate-900">
+                                {formatLookupTableMode(subsetting.lookup_mode)}
+                              </dd>
+                            </div>
+                            <div className="min-w-0">
+                              <dt className="text-[11px] font-medium text-slate-600">
+                                Out-of-subset tables
+                              </dt>
+                              <dd className="mt-0.5 text-slate-900">
+                                {formatOutOfSubsetTableMode(subsetting.out_of_subset_mode)}
+                              </dd>
+                            </div>
                             {cycleBreaks.length > 0 && (
-                              <span>
-                                cycle_breaks=
-                                {cycleBreaks
-                                  .map(
-                                    (edge) =>
-                                      `${edge.from_schema}.${edge.from_table}:${edge.constraint_name}`,
-                                  )
-                                  .join(', ')}
-                              </span>
+                              <div className="min-w-0 sm:col-span-3">
+                                <dt className="text-[11px] font-medium text-slate-600">
+                                  Cycle-break edges
+                                </dt>
+                                <dd className="mt-0.5 font-mono text-[11px] text-slate-900 wrap-break-word">
+                                  {cycleBreaks
+                                    .map(
+                                      (edge) =>
+                                        `${edge.from_schema}.${edge.from_table}:${edge.constraint_name}`,
+                                    )
+                                    .join(', ')}
+                                </dd>
+                              </div>
                             )}
-                          </div>
+                          </dl>
                           {virtualFks.length > 0 && (
                             <div>
                               <span className="font-semibold text-slate-700">
