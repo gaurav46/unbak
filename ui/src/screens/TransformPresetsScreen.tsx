@@ -17,12 +17,13 @@ import {
 } from 'lucide-react';
 import {
   useCallback,
+  useEffect,
   useId,
   useMemo,
   useRef,
   useState,
   type ChangeEvent,
-  type FormEvent,
+  type SubmitEvent,
 } from 'react';
 import { errorMessage } from '../api/client';
 import {
@@ -52,18 +53,22 @@ import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  FormErrorSummary,
   FormField,
   OutlinedButton,
   Select,
+  TextArea,
   TextInput,
+  focusFieldById,
 } from '../components/FormControls';
 import {
   KeyReferenceField,
   LeafTransformParamsEditor,
 } from '../components/LeafTransformParamsEditor';
-import { LoadingStatus } from '../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
+import type { PickerQueryStatus } from '../components/PickerQueryState';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -72,7 +77,13 @@ import { formatTimestamp } from '../lib/format';
 import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
-import { actionSupportsKeyName, sanitizeTransformParamsForAction } from '../lib/transformParams';
+import {
+  actionSupportsKeyName,
+  LEAF_COLUMN_ACTIONS,
+  sanitizeTransformParamsForAction,
+  seedTransformParamsForAction,
+} from '../lib/transformParams';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 export interface TransformPresetsScreenProps {
   selectedPresetId?: string | null;
@@ -94,6 +105,16 @@ const FORBIDDEN_SECRET_KEYS = new Set([
 ]);
 
 const VALID_ACTIONS = new Set<string>(POLICY_COLUMN_ACTIONS);
+
+const COMPOSITE_ACTIONS: ReadonlySet<ColumnAction> = new Set([
+  'json_mask',
+  'xml_mask',
+  'regex_mask',
+]);
+
+function isCompositeAction(action: ColumnAction): boolean {
+  return COMPOSITE_ACTIONS.has(action);
+}
 
 function formatActionLabel(action: ColumnAction): string {
   return action.replace(/_/g, ' ');
@@ -308,8 +329,11 @@ export function TransformPresetsScreen({
   const [draftParams, setDraftParams] = useState<TransformParams | null>({
     format_preserving: false,
   });
-  const [editorError, setEditorError] = useState<string | null>(null);
+  const [editorNameError, setEditorNameError] = useState<string | null>(null);
+  const [editorSubmitError, setEditorSubmitError] = useState<string | null>(null);
   const flushParamsRef = useRef<(() => TransformParams | null) | null>(null);
+  const exportButtonRef = useRef<HTMLButtonElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   // Delete confirmation modal state
   const [deleteTarget, setDeleteTarget] = useState<TransformPresetRecord | null>(null);
@@ -363,6 +387,25 @@ export function TransformPresetsScreen({
     }
     return map;
   }, [usageQuery.data]);
+
+  const {
+    isLoading: keysLoading,
+    error: keysError,
+    isFetching: keysFetching,
+    refetch: refetchKeys,
+  } = keysQuery;
+  const keysQueryStatus = useMemo<PickerQueryStatus | undefined>(
+    () =>
+      canReadKeys
+        ? {
+            isLoading: keysLoading,
+            error: keysError,
+            isFetching: keysFetching,
+            onRetry: () => void refetchKeys(),
+          }
+        : undefined,
+    [canReadKeys, keysLoading, keysError, keysFetching, refetchKeys],
+  );
 
   const tokenizationKeys = useMemo(
     () => (keysQuery.data ?? []).filter((k) => k.purpose === 'tokenization'),
@@ -490,6 +533,38 @@ export function TransformPresetsScreen({
     [parsedImport.presets, existingNameSet],
   );
 
+  const hasActiveFilters = Boolean(searchText) || sourceFilter !== 'all' || actionFilter !== 'all';
+  const isClearFiltersVisible =
+    !presetsQuery.isLoading && filteredPresets.length === 0 && hasActiveFilters;
+  const armClearFiltersFocusRestore = useDismissFocusRestore({
+    isVisible: isClearFiltersVisible,
+    returnFocusRef: searchInputRef,
+  });
+
+  const hasFilteredRef = useRef(false);
+  const prevFilterKeyRef = useRef(`${searchText}\0${sourceFilter}\0${actionFilter}`);
+
+  useEffect(() => {
+    const nextFilterKey = `${searchText}\0${sourceFilter}\0${actionFilter}`;
+    if (prevFilterKeyRef.current !== nextFilterKey) {
+      hasFilteredRef.current = true;
+      prevFilterKeyRef.current = nextFilterKey;
+    }
+    if (!hasFilteredRef.current || presetsQuery.isLoading) return;
+    const timer = window.setTimeout(() => {
+      announce(`Showing ${filteredPresets.length} of ${presets.length} presets.`);
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [
+    actionFilter,
+    announce,
+    filteredPresets.length,
+    presets.length,
+    presetsQuery.isLoading,
+    searchText,
+    sourceFilter,
+  ]);
+
   const openCreateModal = () => {
     setEditorMode('create');
     setEditingPresetId(null);
@@ -498,7 +573,8 @@ export function TransformPresetsScreen({
     setDraftAction('tokenize');
     setDraftKeyName(null);
     setDraftParams({ format_preserving: false });
-    setEditorError(null);
+    setEditorNameError(null);
+    setEditorSubmitError(null);
   };
 
   const openEditModal = (preset: TransformPresetRecord) => {
@@ -509,28 +585,37 @@ export function TransformPresetsScreen({
     setDraftAction(preset.action);
     setDraftKeyName(preset.key_name ?? null);
     setDraftParams(preset.transform_params ? { ...preset.transform_params } : null);
-    setEditorError(null);
+    setEditorNameError(null);
+    setEditorSubmitError(null);
   };
 
   const handleActionChange = (nextAction: ColumnAction) => {
+    const nextParams = seedTransformParamsForAction(nextAction, draftParams);
     setDraftAction(nextAction);
-    if (!actionSupportsKeyName(nextAction)) {
+    setDraftParams(nextParams);
+    if (!actionSupportsKeyName(nextAction, nextParams)) {
       setDraftKeyName(null);
     }
-    setDraftParams(sanitizeTransformParamsForAction(nextAction, draftParams));
   };
 
-  const handleSubmitEditor = async (event: FormEvent<HTMLFormElement>) => {
+  const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setEditorError(null);
+    setEditorNameError(null);
+    setEditorSubmitError(null);
     const trimmedName = draftName.trim();
     if (!trimmedName) {
-      setEditorError('Preset name is required.');
+      setEditorNameError('Preset name is required.');
+      focusFieldById(nameFieldId);
       return;
     }
-    const flushedParams = flushParamsRef.current ? flushParamsRef.current() : draftParams;
+    const flushedParams =
+      !isCompositeAction(draftAction) && flushParamsRef.current
+        ? flushParamsRef.current()
+        : draftParams;
     const sanitizedParams = sanitizeTransformParamsForAction(draftAction, flushedParams);
-    const keyName = actionSupportsKeyName(draftAction) ? draftKeyName?.trim() || null : null;
+    const keyName = actionSupportsKeyName(draftAction, sanitizedParams)
+      ? draftKeyName?.trim() || null
+      : null;
 
     try {
       if (editorMode === 'create') {
@@ -560,7 +645,7 @@ export function TransformPresetsScreen({
         announce(`Updated transform preset ${updated.name}.`);
       }
     } catch (err) {
-      setEditorError(errorMessage(err));
+      setEditorSubmitError(errorMessage(err));
     }
   };
 
@@ -621,12 +706,15 @@ export function TransformPresetsScreen({
     event.target.value = '';
   };
 
-  const handleRunImport = async (event: FormEvent<HTMLFormElement>) => {
+  const handleRunImport = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     setImportError(null);
     setImportResult(null);
     if (parsedImport.error || parsedImport.presets.length === 0) {
-      setImportError(parsedImport.error ?? 'Provide at least one preset to import.');
+      if (!parsedImport.error) {
+        setImportError('Provide at least one preset to import.');
+      }
+      focusFieldById(importTextareaId);
       return;
     }
     try {
@@ -736,100 +824,96 @@ export function TransformPresetsScreen({
     );
   }
 
-  const deleteUsage = deleteTarget ? usageByPresetId.get(deleteTarget.id) : null;
+  const usageUnavailable = usageQuery.isLoading || usageQuery.isError;
+  const deleteUsage =
+    !usageUnavailable && deleteTarget ? usageByPresetId.get(deleteTarget.id) : null;
   const deleteOccurrenceCount = deleteUsage
     ? deleteUsage.baseline_count + deleteUsage.override_count
     : 0;
   const deletePolicyCount = deleteUsage?.affected_policy_count ?? 0;
+  const editorPending = createPreset.isPending || updatePreset.isPending;
+
+  const isEditingComposite = editorMode === 'edit' && isCompositeAction(draftAction);
+  const modalActionOptions: readonly ColumnAction[] =
+    editorMode === 'edit' && !LEAF_COLUMN_ACTIONS.includes(draftAction)
+      ? [draftAction, ...LEAF_COLUMN_ACTIONS]
+      : LEAF_COLUMN_ACTIONS;
 
   return (
     <div className="flex flex-col gap-5 p-6">
       {/* Screen Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1">
-          <div className="flex items-center gap-2.5">
-            <h2 className="text-xl font-semibold tracking-tight text-slate-900">
-              Transform Presets
-            </h2>
-            <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-600">
-              {presets.length} presets
-            </span>
+      <div className="flex flex-col">
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2.5">
+              <h2 className="text-xl font-semibold tracking-tight text-slate-900">
+                Transform Presets
+              </h2>
+              <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-600">
+                {presets.length} presets
+              </span>
+            </div>
+            <p className="text-sm text-slate-600">
+              Manage reusable masking presets, audit policy usage, and propagate updates safely
+            </p>
           </div>
-          <p className="text-sm text-slate-600">
-            Manage reusable masking presets, audit policy usage, and propagate updates safely
-          </p>
-        </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {canAuthor && (
+          <div className="flex flex-wrap items-center gap-2">
+            {canAuthor && (
+              <OutlinedButton
+                type="button"
+                onClick={() => {
+                  setImportOpen(true);
+                  setImportResult(null);
+                  setImportError(null);
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors"
+              >
+                <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                Import JSON
+              </OutlinedButton>
+            )}
             <OutlinedButton
+              ref={exportButtonRef}
               type="button"
-              onClick={() => {
-                setImportOpen(true);
-                setImportResult(null);
-                setImportError(null);
-              }}
+              disabled={exportPresets.isPending}
+              onClick={() => void handleExportJson()}
               className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors"
             >
-              <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              Import JSON
+              <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              {exportPresets.isPending ? 'Exporting…' : 'Export JSON'}
             </OutlinedButton>
-          )}
-          <OutlinedButton
-            type="button"
-            disabled={exportPresets.isPending}
-            onClick={() => void handleExportJson()}
-            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition-colors"
-          >
-            <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-            {exportPresets.isPending ? 'Exporting…' : 'Export JSON'}
-          </OutlinedButton>
-          {canAuthor && (
-            <ActionButton
-              type="button"
-              onClick={openCreateModal}
-              icon={<Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
-              className="rounded-lg px-3.5 py-2 text-xs font-semibold"
-            >
-              New preset
-            </ActionButton>
-          )}
+            {canAuthor && (
+              <ActionButton
+                type="button"
+                onClick={openCreateModal}
+                icon={<Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />}
+                className="rounded-lg px-3.5 py-2 text-xs font-semibold"
+              >
+                New preset
+              </ActionButton>
+            )}
+          </div>
         </div>
+
+        <LiveStatusRegion
+          message={exportError ?? exportStatus}
+          tone={exportError ? 'error' : 'success'}
+          onDismiss={() => {
+            setExportStatus(null);
+            setExportError(null);
+          }}
+          dismissLabel="Dismiss export notice"
+          returnFocusRef={exportButtonRef}
+          className="mt-4"
+        />
       </div>
 
-      {exportStatus && (
-        <div
-          role="status"
-          className="flex items-center justify-between gap-3 rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-sm text-emerald-900"
-        >
-          <span className="inline-flex items-center gap-2">
-            <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
-            {exportStatus}
-          </span>
-          <button
-            type="button"
-            aria-label="Dismiss export notice"
-            onClick={() => setExportStatus(null)}
-            className="rounded p-1 text-emerald-700 hover:bg-emerald-100"
-          >
-            <X className="h-4 w-4" aria-hidden="true" />
-          </button>
-        </div>
-      )}
-
-      {exportError && (
-        <div
-          role="alert"
-          className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-2.5 text-sm text-rose-800"
-        >
-          {exportError}
-        </div>
-      )}
-
-      {(presetsQuery.isError || usageQuery.isError || selectedUsageDetailQuery.isError) && (
+      {presetsQuery.isError && (
         <QueryErrorBanner
           title="Could not load transform presets"
-          error={presetsQuery.error ?? usageQuery.error ?? selectedUsageDetailQuery.error}
+          error={presetsQuery.error}
+          isRetrying={presetsQuery.isFetching}
           onRetry={() => {
             void presetsQuery.refetch();
             void usageQuery.refetch();
@@ -856,6 +940,7 @@ export function TransformPresetsScreen({
                 aria-hidden="true"
               />
               <TextInput
+                ref={searchInputRef}
                 id={searchInputId}
                 type="search"
                 value={searchText}
@@ -901,6 +986,19 @@ export function TransformPresetsScreen({
             </div>
           </div>
 
+          {!presetsQuery.isError && usageQuery.isError && (
+            <div className="border-b border-slate-200 px-4 py-2.5">
+              <QueryErrorBanner
+                tone="warning"
+                compact
+                title="Policy usage audit unavailable"
+                error={usageQuery.error}
+                isRetrying={usageQuery.isFetching}
+                onRetry={() => void usageQuery.refetch()}
+              />
+            </div>
+          )}
+
           {presetsQuery.isLoading ? (
             <div className="p-8">
               <LoadingStatus>Loading transform presets…</LoadingStatus>
@@ -911,15 +1009,16 @@ export function TransformPresetsScreen({
                 icon={<Settings2 className="h-5 w-5" />}
                 title="No matching transform presets"
                 description={
-                  searchText || sourceFilter !== 'all' || actionFilter !== 'all'
+                  hasActiveFilters
                     ? 'Try clearing your search or filter criteria.'
                     : 'Create a custom preset or import a JSON bundle to standardize masking rules across policies.'
                 }
                 action={
-                  searchText || sourceFilter !== 'all' || actionFilter !== 'all' ? (
+                  hasActiveFilters ? (
                     <OutlinedButton
                       type="button"
                       onClick={() => {
+                        armClearFiltersFocusRestore();
                         setSearchText('');
                         setSourceFilter('all');
                         setActionFilter('all');
@@ -1003,15 +1102,37 @@ export function TransformPresetsScreen({
                           )}
                         </td>
                         <td className="px-3 py-3 text-right tabular-nums text-slate-700">
-                          {baseline}
+                          {usageUnavailable ? (
+                            <span
+                              role="img"
+                              className="text-slate-600"
+                              aria-label={
+                                usageQuery.isLoading ? 'Loading usage' : 'Usage unavailable'
+                              }
+                            >
+                              —
+                            </span>
+                          ) : (
+                            baseline
+                          )}
                         </td>
                         <td className="px-4 py-3 text-right tabular-nums">
-                          {overrides > 0 ? (
+                          {usageUnavailable ? (
+                            <span
+                              role="img"
+                              className="text-slate-600"
+                              aria-label={
+                                usageQuery.isLoading ? 'Loading usage' : 'Usage unavailable'
+                              }
+                            >
+                              —
+                            </span>
+                          ) : overrides > 0 ? (
                             <span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-xs font-semibold text-amber-800">
                               {overrides}
                             </span>
                           ) : (
-                            <span className="text-slate-400">0</span>
+                            <span className="text-slate-600">0</span>
                           )}
                         </td>
                       </tr>
@@ -1094,15 +1215,17 @@ export function TransformPresetsScreen({
                   )}
                 </div>
 
-                {recentEditPresetId === selectedPreset.id && affectedPolicies.length > 0 && (
-                  <div
-                    role="status"
-                    className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900"
-                  >
-                    Preset updated. Use the propagation bar below to roll this change into policy
-                    drafts for four-eyes approval.
-                  </div>
-                )}
+                {recentEditPresetId === selectedPreset.id &&
+                  !usageUnavailable &&
+                  affectedPolicies.length > 0 && (
+                    <div
+                      role="status"
+                      className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-900"
+                    >
+                      Preset updated. Use the propagation bar below to roll this change into policy
+                      drafts for four-eyes approval.
+                    </div>
+                  )}
               </div>
 
               {/* Configuration Card */}
@@ -1134,124 +1257,143 @@ export function TransformPresetsScreen({
 
               {/* Policy Usage Audit */}
               <div className="p-5 space-y-5">
-                {/* Baseline matches */}
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
-                      Baseline matches ({baselineOccurrences.length})
-                    </h4>
-                  </div>
-                  {baselineOccurrences.length === 0 ? (
-                    <p className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-xs text-slate-500">
-                      No columns currently match this preset&apos;s exact baseline configuration.
-                    </p>
-                  ) : (
-                    <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
-                      {baselineOccurrences.map((occ, index) => {
-                        const tableKey = `${occ.schema}.${occ.table}`;
-                        const href = serializeRoute({
-                          screen: 'policies',
-                          params: { policyId: occ.policy_id, table: tableKey },
-                        });
-                        return (
-                          <li
-                            key={`${occ.policy_id}-${tableKey}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`}
-                            className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-1.5">
-                                <span className="font-medium text-slate-900 truncate">
-                                  {occ.policy_name}
-                                </span>
-                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                                  v{occ.policy_version} ·{' '}
-                                  {formatPolicyStateLabel(occ.policy_version_state)}
-                                </span>
-                              </div>
-                              <div className="mt-0.5 font-mono text-[11px] text-slate-600 truncate">
-                                {tableKey}.{occ.column}
-                                {occ.row_rule_when ? ` (when ${occ.row_rule_when})` : ''}
-                              </div>
-                            </div>
-                            <a
-                              href={href}
-                              onClick={(e) => handleOpenOccurrence(e, occ)}
-                              className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
-                            >
-                              Open
-                              <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                            </a>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
+                {usageQuery.isLoading || selectedUsageDetailQuery.isLoading ? (
+                  <LoadingStatus>Loading policy usage audit…</LoadingStatus>
+                ) : usageQuery.isError || selectedUsageDetailQuery.isError ? (
+                  <QueryErrorBanner
+                    tone="warning"
+                    compact
+                    title="Usage audit unavailable"
+                    error={usageQuery.error ?? selectedUsageDetailQuery.error}
+                    isRetrying={usageQuery.isFetching || selectedUsageDetailQuery.isFetching}
+                    onRetry={() => {
+                      if (usageQuery.isError) void usageQuery.refetch();
+                      if (selectedUsageDetailQuery.isError) void selectedUsageDetailQuery.refetch();
+                    }}
+                  />
+                ) : (
+                  <>
+                    {/* Baseline matches */}
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                          Baseline matches ({baselineOccurrences.length})
+                        </h4>
+                      </div>
+                      {baselineOccurrences.length === 0 ? (
+                        <p className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-xs text-slate-500">
+                          No columns currently match this preset&apos;s exact baseline
+                          configuration.
+                        </p>
+                      ) : (
+                        <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
+                          {baselineOccurrences.map((occ, index) => {
+                            const tableKey = `${occ.schema}.${occ.table}`;
+                            const href = serializeRoute({
+                              screen: 'policies',
+                              params: { policyId: occ.policy_id, table: tableKey },
+                            });
+                            return (
+                              <li
+                                key={`${occ.policy_id}-${tableKey}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`}
+                                className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-medium text-slate-900 truncate">
+                                      {occ.policy_name}
+                                    </span>
+                                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                      v{occ.policy_version} ·{' '}
+                                      {formatPolicyStateLabel(occ.policy_version_state)}
+                                    </span>
+                                  </div>
+                                  <div className="mt-0.5 font-mono text-[11px] text-slate-600 truncate">
+                                    {tableKey}.{occ.column}
+                                    {occ.row_rule_when ? ` (when ${occ.row_rule_when})` : ''}
+                                  </div>
+                                </div>
+                                <a
+                                  href={href}
+                                  onClick={(e) => handleOpenOccurrence(e, occ)}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
+                                >
+                                  Open
+                                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                </a>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
 
-                {/* Overrides */}
-                <div className="space-y-2.5">
-                  <div className="flex items-center justify-between">
-                    <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
-                      Overrides ({overrideOccurrences.length})
-                    </h4>
-                  </div>
-                  {overrideOccurrences.length === 0 ? (
-                    <p className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-xs text-slate-500">
-                      No columns have diverged from this preset&apos;s configuration.
-                    </p>
-                  ) : (
-                    <ul className="divide-y divide-amber-100 rounded-lg border border-amber-200 bg-amber-50/30">
-                      {overrideOccurrences.map((occ, index) => {
-                        const tableKey = `${occ.schema}.${occ.table}`;
-                        const href = serializeRoute({
-                          screen: 'policies',
-                          params: { policyId: occ.policy_id, table: tableKey },
-                        });
-                        return (
-                          <li
-                            key={`${occ.policy_id}-${tableKey}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`}
-                            className="flex items-start justify-between gap-3 px-3 py-2.5 text-xs"
-                          >
-                            <div className="min-w-0 space-y-0.5">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span className="font-medium text-slate-900 truncate">
-                                  {occ.policy_name}
-                                </span>
-                                <span className="rounded-full border border-amber-200 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
-                                  Custom params
-                                </span>
-                                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
-                                  v{occ.policy_version}
-                                </span>
-                              </div>
-                              <div className="font-mono text-[11px] text-slate-700 truncate">
-                                {tableKey}.{occ.column}
-                                {occ.row_rule_when ? ` (when ${occ.row_rule_when})` : ''}
-                              </div>
-                              <div className="font-mono text-[11px] text-amber-900/90 wrap-break-word">
-                                {occ.action}
-                                {occ.key_name ? ` · key=${occ.key_name}` : ''} ·{' '}
-                                {formatParamsSummary(occ.transform_params)}
-                              </div>
-                            </div>
-                            <a
-                              href={href}
-                              onClick={(e) => handleOpenOccurrence(e, occ)}
-                              className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
-                            >
-                              Open
-                              <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
-                            </a>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  )}
-                </div>
+                    {/* Overrides */}
+                    <div className="space-y-2.5">
+                      <div className="flex items-center justify-between">
+                        <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-600">
+                          Overrides ({overrideOccurrences.length})
+                        </h4>
+                      </div>
+                      {overrideOccurrences.length === 0 ? (
+                        <p className="rounded-lg border border-dashed border-slate-200 px-3 py-2.5 text-xs text-slate-500">
+                          No columns have diverged from this preset&apos;s configuration.
+                        </p>
+                      ) : (
+                        <ul className="divide-y divide-amber-100 rounded-lg border border-amber-200 bg-amber-50/30">
+                          {overrideOccurrences.map((occ, index) => {
+                            const tableKey = `${occ.schema}.${occ.table}`;
+                            const href = serializeRoute({
+                              screen: 'policies',
+                              params: { policyId: occ.policy_id, table: tableKey },
+                            });
+                            return (
+                              <li
+                                key={`${occ.policy_id}-${tableKey}-${occ.column}-${occ.row_rule_when ?? 'col'}-${index}`}
+                                className="flex items-start justify-between gap-3 px-3 py-2.5 text-xs"
+                              >
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="font-medium text-slate-900 truncate">
+                                      {occ.policy_name}
+                                    </span>
+                                    <span className="rounded-full border border-amber-200 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                                      Custom params
+                                    </span>
+                                    <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600">
+                                      v{occ.policy_version}
+                                    </span>
+                                  </div>
+                                  <div className="font-mono text-[11px] text-slate-700 truncate">
+                                    {tableKey}.{occ.column}
+                                    {occ.row_rule_when ? ` (when ${occ.row_rule_when})` : ''}
+                                  </div>
+                                  <div className="font-mono text-[11px] text-amber-900/90 wrap-break-word">
+                                    {occ.action}
+                                    {occ.key_name ? ` · key=${occ.key_name}` : ''} ·{' '}
+                                    {formatParamsSummary(occ.transform_params)}
+                                  </div>
+                                </div>
+                                <a
+                                  href={href}
+                                  onClick={(e) => handleOpenOccurrence(e, occ)}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50"
+                                >
+                                  Open
+                                  <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                                </a>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
 
               {/* Sticky Bottom Propagation Bar */}
-              {canAuthor && affectedPolicies.length > 0 && (
+              {canAuthor && !usageUnavailable && affectedPolicies.length > 0 && (
                 <div className="border-t border-slate-200 bg-slate-50/90 p-4 space-y-3">
                   <div className="space-y-1.5">
                     <div className="text-xs font-semibold text-slate-800">
@@ -1391,107 +1533,34 @@ export function TransformPresetsScreen({
         open={editorMode !== null}
         onClose={() => setEditorMode(null)}
         labelledBy={editorTitleId}
-        className="max-w-xl"
-      >
-        <form onSubmit={(e) => void handleSubmitEditor(e)} className="flex flex-col">
+        preventClose={editorPending}
+        className="w-full max-w-xl rounded-xl border border-slate-200 bg-white shadow-xl"
+        header={
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
             <h3 id={editorTitleId} className="text-base font-semibold text-slate-900">
               {editorMode === 'create' ? 'New Transform Preset' : 'Edit Transform Preset'}
             </h3>
             <button
               type="button"
+              disabled={editorPending}
               aria-label="Close preset editor"
               onClick={() => setEditorMode(null)}
-              className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              className="rounded-md p-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
-
-          <div className="space-y-4 p-5 max-h-[70vh] overflow-y-auto">
-            {editorError && (
-              <div
-                role="alert"
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-              >
-                {editorError}
-              </div>
-            )}
-
-            <FormField id={nameFieldId} label="Preset name">
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  value={draftName}
-                  onChange={(e) => setDraftName(e.target.value)}
-                  placeholder="e.g. Email Deterministic Token"
-                  maxLength={128}
-                  required
-                  className="w-full rounded-lg px-3 py-2 text-sm"
-                />
-              )}
-            </FormField>
-
-            <FormField id={descFieldId} label="Description">
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  value={draftDescription}
-                  onChange={(e) => setDraftDescription(e.target.value)}
-                  placeholder="Short governance note describing intended use"
-                  maxLength={512}
-                  className="w-full rounded-lg px-3 py-2 text-sm"
-                />
-              )}
-            </FormField>
-
-            <FormField id={actionFieldId} label="Transform action">
-              {(controlProps) => (
-                <Select
-                  {...controlProps}
-                  value={draftAction}
-                  onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
-                  className="w-full rounded-lg px-3 py-2 text-sm"
-                >
-                  {POLICY_COLUMN_ACTIONS.map((action) => (
-                    <option key={action} value={action}>
-                      {action} ({formatActionLabel(action)})
-                    </option>
-                  ))}
-                </Select>
-              )}
-            </FormField>
-
-            {actionSupportsKeyName(draftAction) && (
-              <KeyReferenceField
-                label="Logical key name (optional)"
-                emptyOptionLabel="No default key (use policy/column key)"
-                placeholder="e.g. patient-token-key"
-                value={draftKeyName}
-                tokenizationKeys={tokenizationKeys}
-                canReadKeys={canReadKeys}
-                editable={true}
-                onChange={setDraftKeyName}
-              />
-            )}
-
-            <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
-              <div className="text-xs font-semibold text-slate-700 mb-2">Transform parameters</div>
-              <LeafTransformParamsEditor
-                action={draftAction}
-                params={draftParams}
-                editable={true}
-                maxKeepLast={64}
-                draftSourceKey={`${editorMode ?? 'closed'}:${editingPresetId ?? 'new'}:${draftAction}`}
-                onChange={setDraftParams}
-                flushRef={flushParamsRef}
-              />
-            </div>
-          </div>
-
+        }
+        formProps={{
+          noValidate: true,
+          onSubmit: (e) => void handleSubmitEditor(e),
+        }}
+        bodyClassName="space-y-4 p-5"
+        footer={
           <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
             <OutlinedButton
               type="button"
+              disabled={editorPending}
               onClick={() => setEditorMode(null)}
               className="rounded-lg px-3 py-1.5 text-xs font-medium"
             >
@@ -1499,17 +1568,110 @@ export function TransformPresetsScreen({
             </OutlinedButton>
             <ActionButton
               type="submit"
-              disabled={createPreset.isPending || updatePreset.isPending}
+              pending={editorPending}
+              pendingLabel="Saving…"
               className="rounded-lg px-3.5 py-1.5 text-xs font-semibold"
             >
-              {createPreset.isPending || updatePreset.isPending
-                ? 'Saving…'
-                : editorMode === 'create'
-                  ? 'Create preset'
-                  : 'Save changes'}
+              {editorMode === 'create' ? 'Create preset' : 'Save changes'}
             </ActionButton>
           </div>
-        </form>
+        }
+      >
+        <FormErrorSummary error={editorSubmitError} />
+
+        <FormField id={nameFieldId} label="Preset name" error={editorNameError}>
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              value={draftName}
+              onChange={(e) => {
+                setDraftName(e.target.value);
+                if (editorNameError) setEditorNameError(null);
+              }}
+              placeholder="e.g. Email Deterministic Token"
+              maxLength={128}
+              required
+              className="w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
+
+        <FormField id={descFieldId} label="Description">
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              value={draftDescription}
+              onChange={(e) => setDraftDescription(e.target.value)}
+              placeholder="Short governance note describing intended use"
+              maxLength={512}
+              className="w-full rounded-lg px-3 py-2 text-sm"
+            />
+          )}
+        </FormField>
+
+        <FormField
+          id={actionFieldId}
+          label="Transform action"
+          hint="Leaf transform actions only; edit JSON, XML, and regex rules in Policy Editor."
+        >
+          {(controlProps) => (
+            <Select
+              {...controlProps}
+              value={draftAction}
+              disabled={isEditingComposite}
+              onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
+              className="w-full rounded-lg px-3 py-2 text-sm"
+            >
+              {modalActionOptions.map((action) => (
+                <option key={action} value={action}>
+                  {action} ({formatActionLabel(action)})
+                </option>
+              ))}
+            </Select>
+          )}
+        </FormField>
+
+        {actionSupportsKeyName(draftAction, draftParams) && (
+          <div className="space-y-1">
+            <KeyReferenceField
+              label="Logical key name (optional)"
+              emptyOptionLabel="No default key (use policy/column key)"
+              placeholder="e.g. patient-token-key"
+              value={draftKeyName}
+              tokenizationKeys={tokenizationKeys}
+              canReadKeys={canReadKeys}
+              keysQueryStatus={keysQueryStatus}
+              editable={true}
+              onChange={setDraftKeyName}
+            />
+            {draftParams?.consistent === true && (
+              <p className="text-[11px] text-slate-500">
+                Preserved when Consistent mode is enabled
+              </p>
+            )}
+          </div>
+        )}
+
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
+          <div className="text-xs font-semibold text-slate-700 mb-2">Transform parameters</div>
+          {isEditingComposite ? (
+            <p className="text-xs leading-relaxed text-slate-600">
+              Composite transform rules (<code className="font-mono">{draftAction}</code>) must be
+              edited in the Policy Editor drawer. Saving here updates preset metadata while
+              preserving its existing rules.
+            </p>
+          ) : (
+            <LeafTransformParamsEditor
+              action={draftAction}
+              params={draftParams}
+              editable={true}
+              maxKeepLast={64}
+              draftSourceKey={`${editorMode ?? 'closed'}:${editingPresetId ?? 'new'}:${draftAction}`}
+              onChange={setDraftParams}
+              flushRef={flushParamsRef}
+            />
+          )}
+        </div>
       </ModalDialog>
 
       {/* Delete Confirmation Modal */}
@@ -1517,7 +1679,9 @@ export function TransformPresetsScreen({
         open={deleteTarget !== null}
         onClose={() => setDeleteTarget(null)}
         labelledBy={deleteTitleId}
-        className="max-w-md"
+        returnFocusRef={searchInputRef}
+        preventClose={deletePreset.isPending}
+        className="w-full max-w-md rounded-xl border border-slate-200 bg-white shadow-xl"
       >
         <div className="p-5 space-y-4">
           <div className="flex items-start gap-3">
@@ -1528,39 +1692,58 @@ export function TransformPresetsScreen({
               <h3 id={deleteTitleId} className="text-base font-semibold text-slate-900">
                 Delete preset &ldquo;{deleteTarget?.name}&rdquo;?
               </h3>
-              <p className="text-sm text-slate-600">
-                {deleteOccurrenceCount > 0 ? (
-                  <>
-                    This preset is currently referenced by{' '}
-                    <strong>
-                      {deleteOccurrenceCount} column{deleteOccurrenceCount === 1 ? '' : 's'}
-                    </strong>{' '}
-                    across{' '}
-                    <strong>
-                      {deletePolicyCount} polic{deletePolicyCount === 1 ? 'y' : 'ies'}
-                    </strong>
-                    . Existing policy versions keep their snapshotted transform configuration intact
-                    and will not be modified.
-                  </>
-                ) : (
-                  'This custom preset is not currently referenced by any active policy. Existing policy snapshots remain unaffected.'
-                )}
-              </p>
+              {usageQuery.isLoading ? (
+                <div className="space-y-2">
+                  <p className="text-sm text-amber-800">
+                    Policy usage is currently unverified while the usage audit is loading. Existing
+                    policy snapshots remain unaffected.
+                  </p>
+                  <LoadingStatus>Loading policy usage audit…</LoadingStatus>
+                </div>
+              ) : usageQuery.isError ? (
+                <div className="space-y-2">
+                  <p className="text-sm text-amber-800">
+                    Policy usage is unverified because the usage audit failed to load. Deleting now
+                    proceeds without reference counts; existing policy snapshots remain unaffected.
+                  </p>
+                  <QueryErrorBanner
+                    tone="warning"
+                    compact
+                    title="Policy usage audit unavailable"
+                    error={usageQuery.error}
+                    isRetrying={usageQuery.isFetching}
+                    onRetry={() => void usageQuery.refetch()}
+                  />
+                </div>
+              ) : (
+                <p className="text-sm text-slate-600">
+                  {deleteOccurrenceCount > 0 ? (
+                    <>
+                      This preset is currently referenced by{' '}
+                      <strong>
+                        {deleteOccurrenceCount} column{deleteOccurrenceCount === 1 ? '' : 's'}
+                      </strong>{' '}
+                      across{' '}
+                      <strong>
+                        {deletePolicyCount} polic{deletePolicyCount === 1 ? 'y' : 'ies'}
+                      </strong>
+                      . Existing policy versions keep their snapshotted transform configuration
+                      intact and will not be modified.
+                    </>
+                  ) : (
+                    'This custom preset is not currently referenced by any active policy. Existing policy snapshots remain unaffected.'
+                  )}
+                </p>
+              )}
             </div>
           </div>
 
-          {deleteError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-            >
-              {deleteError}
-            </div>
-          )}
+          <FormErrorSummary error={deleteError} />
 
           <div className="flex items-center justify-end gap-2 pt-2">
             <OutlinedButton
               type="button"
+              disabled={deletePreset.isPending}
               onClick={() => setDeleteTarget(null)}
               className="rounded-lg px-3 py-2 text-xs font-medium"
             >
@@ -1583,9 +1766,9 @@ export function TransformPresetsScreen({
         open={importOpen}
         onClose={() => setImportOpen(false)}
         labelledBy={importTitleId}
-        className="max-w-xl"
-      >
-        <form onSubmit={(e) => void handleRunImport(e)} className="flex flex-col">
+        preventClose={importPresets.isPending}
+        className="w-full max-w-xl rounded-xl border border-slate-200 bg-white shadow-xl"
+        header={
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
             <div className="flex items-center gap-2">
               <FileJson className="h-5 w-5 text-indigo-700" aria-hidden="true" />
@@ -1595,152 +1778,25 @@ export function TransformPresetsScreen({
             </div>
             <button
               type="button"
+              disabled={importPresets.isPending}
               aria-label="Close import dialog"
               onClick={() => setImportOpen(false)}
-              className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600"
+              className="rounded-md p-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
-
-          <div className="space-y-4 p-5 max-h-[70vh] overflow-y-auto">
-            <p className="text-xs text-slate-600">
-              Upload or paste a JSON bundle exported from Unbak. Raw key material is never exported
-              or accepted; only logical <code className="font-mono">key_name</code> references are
-              imported.
-            </p>
-
-            <div className="flex items-center gap-2">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".json,application/json"
-                onChange={handleFileUpload}
-                className="sr-only"
-                aria-label="Upload JSON file"
-              />
-              <OutlinedButton
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
-              >
-                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                Choose JSON file
-              </OutlinedButton>
-            </div>
-
-            <FormField id={importTextareaId} label="Preset bundle JSON">
-              {({ invalid: isInvalid, ...textareaProps }) => (
-                <textarea
-                  {...textareaProps}
-                  aria-invalid={isInvalid || undefined}
-                  rows={7}
-                  value={importJsonText}
-                  onChange={(e) => {
-                    setImportJsonText(e.target.value);
-                    setImportResult(null);
-                    setImportError(null);
-                  }}
-                  placeholder='{"schema_version": 1, "presets": [{"name": "Email Token", "action": "tokenize", "key_name": "pii-key"}]}'
-                  className="w-full rounded-lg border border-outline bg-white px-3 py-2 font-mono text-xs text-slate-900 focus:border-indigo-600 focus:outline-none focus:ring-2 focus:ring-indigo-600/20"
-                />
-              )}
-            </FormField>
-
-            {parsedImport.error && (
-              <div
-                role="alert"
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-              >
-                {parsedImport.error}
-              </div>
-            )}
-
-            {!parsedImport.error && parsedImport.presets.length > 0 && (
-              <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
-                Detected <strong>{parsedImport.presets.length}</strong> preset
-                {parsedImport.presets.length === 1 ? '' : 's'}
-                {importCollisions > 0 ? (
-                  <>
-                    {' '}
-                    ·{' '}
-                    <span className="font-medium text-amber-800">
-                      {importCollisions} name collision{importCollisions === 1 ? '' : 's'} with
-                      existing presets
-                    </span>
-                  </>
-                ) : (
-                  ' · no name collisions'
-                )}
-              </div>
-            )}
-
-            <FormField id={conflictModeId} label="On name collision">
-              {(controlProps) => (
-                <Select
-                  {...controlProps}
-                  value={importConflictMode}
-                  onChange={(e) =>
-                    setImportConflictMode(e.target.value as PresetImportConflictMode)
-                  }
-                  className="w-full rounded-lg px-3 py-2 text-sm"
-                >
-                  <option value="skip">Skip colliding presets</option>
-                  <option value="rename">Auto-rename colliding presets (e.g. Name (2))</option>
-                </Select>
-              )}
-            </FormField>
-
-            {importError && (
-              <div
-                role="alert"
-                className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
-              >
-                {importError}
-              </div>
-            )}
-
-            {importResult && (
-              <div
-                role="status"
-                className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-2"
-              >
-                <div className="font-semibold text-slate-900">
-                  Import summary: {importResult.created_count} created ·{' '}
-                  {importResult.renamed_count} renamed · {importResult.skipped_count} skipped ·{' '}
-                  {importResult.error_count} failed
-                </div>
-                <ul className="space-y-1">
-                  {importResult.results.map((item) => (
-                    <li
-                      key={`${item.index}-${item.original_name}`}
-                      className="flex items-start justify-between gap-2"
-                    >
-                      <span className="font-medium text-slate-800">
-                        {item.final_name ?? (item.original_name || `Item #${item.index + 1}`)}
-                      </span>
-                      <span
-                        className={
-                          item.status === 'error'
-                            ? 'text-rose-700'
-                            : item.status === 'skipped'
-                              ? 'text-amber-800'
-                              : 'text-emerald-700'
-                        }
-                      >
-                        {item.status}
-                        {item.error ? ` — ${item.error}` : ''}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
-          </div>
-
+        }
+        formProps={{
+          noValidate: true,
+          onSubmit: (e) => void handleRunImport(e),
+        }}
+        bodyClassName="space-y-4 p-5"
+        footer={
           <div className="flex items-center justify-end gap-2 border-t border-slate-200 bg-slate-50 px-5 py-3">
             <OutlinedButton
               type="button"
+              disabled={importPresets.isPending}
               onClick={() => setImportOpen(false)}
               className="rounded-lg px-3 py-1.5 text-xs font-medium"
             >
@@ -1748,17 +1804,139 @@ export function TransformPresetsScreen({
             </OutlinedButton>
             <ActionButton
               type="submit"
-              disabled={
-                importPresets.isPending ||
-                Boolean(parsedImport.error) ||
-                parsedImport.presets.length === 0
-              }
+              disabled={Boolean(parsedImport.error) || parsedImport.presets.length === 0}
+              pending={importPresets.isPending}
+              pendingLabel="Importing…"
               className="rounded-lg px-3.5 py-1.5 text-xs font-semibold"
             >
-              {importPresets.isPending ? 'Importing…' : 'Import presets'}
+              Import presets
             </ActionButton>
           </div>
-        </form>
+        }
+      >
+        <p className="text-xs text-slate-600">
+          Upload or paste a JSON bundle exported from Unbak. Raw key material is never exported or
+          accepted; only logical <code className="font-mono">key_name</code> references are
+          imported.
+        </p>
+
+        <div className="flex items-center gap-2">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".json,application/json"
+            tabIndex={-1}
+            aria-hidden="true"
+            onChange={handleFileUpload}
+            className="sr-only"
+          />
+          <OutlinedButton
+            type="button"
+            onClick={() => fileInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium"
+          >
+            <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+            Choose JSON file
+          </OutlinedButton>
+        </div>
+
+        <FormField
+          id={importTextareaId}
+          label="Preset bundle JSON"
+          error={parsedImport.error}
+          errorLive="polite"
+        >
+          {(controlProps) => (
+            <TextArea
+              {...controlProps}
+              rows={7}
+              value={importJsonText}
+              onChange={(e) => {
+                setImportJsonText(e.target.value);
+                setImportResult(null);
+                setImportError(null);
+              }}
+              placeholder='{"schema_version": 1, "presets": [{"name": "Email Token", "action": "tokenize", "key_name": "pii-key"}]}'
+              className="w-full rounded-lg px-3 py-2 font-mono text-xs"
+            />
+          )}
+        </FormField>
+
+        {!parsedImport.error && parsedImport.presets.length > 0 && (
+          <div
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
+          >
+            Detected <strong>{parsedImport.presets.length}</strong> preset
+            {parsedImport.presets.length === 1 ? '' : 's'}
+            {importCollisions > 0 ? (
+              <>
+                {' '}
+                ·{' '}
+                <span className="font-medium text-amber-800">
+                  {importCollisions} name collision{importCollisions === 1 ? '' : 's'} with existing
+                  presets
+                </span>
+              </>
+            ) : (
+              ' · no name collisions'
+            )}
+          </div>
+        )}
+
+        <FormField id={conflictModeId} label="On name collision">
+          {(controlProps) => (
+            <Select
+              {...controlProps}
+              value={importConflictMode}
+              onChange={(e) => setImportConflictMode(e.target.value as PresetImportConflictMode)}
+              className="w-full rounded-lg px-3 py-2 text-sm"
+            >
+              <option value="skip">Skip colliding presets</option>
+              <option value="rename">Auto-rename colliding presets (e.g. Name (2))</option>
+            </Select>
+          )}
+        </FormField>
+
+        <FormErrorSummary error={importError} />
+
+        {importResult && (
+          <div
+            role="status"
+            className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs space-y-2"
+          >
+            <div className="font-semibold text-slate-900">
+              Import summary: {importResult.created_count} created · {importResult.renamed_count}{' '}
+              renamed · {importResult.skipped_count} skipped · {importResult.error_count} failed
+            </div>
+            <ul className="space-y-1">
+              {importResult.results.map((item) => (
+                <li
+                  key={`${item.index}-${item.original_name}`}
+                  className="flex items-start justify-between gap-2"
+                >
+                  <span className="font-medium text-slate-800">
+                    {item.final_name ?? (item.original_name || `Item #${item.index + 1}`)}
+                  </span>
+                  <span
+                    className={
+                      item.status === 'error'
+                        ? 'text-rose-700'
+                        : item.status === 'skipped'
+                          ? 'text-amber-800'
+                          : 'text-emerald-700'
+                    }
+                  >
+                    {item.status}
+                    {item.error ? ` — ${item.error}` : ''}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
       </ModalDialog>
     </div>
   );

@@ -4369,7 +4369,10 @@ describe('PolicyEditorScreen', () => {
     await user.click(
       within(grid).getByRole('checkbox', { name: 'Select column dbo.Patients.mrn' }),
     );
-    expect(screen.getByTestId('preserved-tables-guardrail-note')).toHaveTextContent(
+    const preservedNote = screen.getByTestId('preserved-tables-guardrail-note');
+    expect(preservedNote).toHaveAttribute('role', 'status');
+    expect(preservedNote).toHaveAttribute('aria-live', 'polite');
+    expect(preservedNote).toHaveTextContent(
       /1 selected column belongs to preserved tables and will be skipped\./i,
     );
 
@@ -5194,9 +5197,21 @@ describe('PolicyEditorScreen', () => {
     // 1. Pivot focuses the chip clear button; clearing it via keyboard restores focus to the filter input.
     await pivotFromTable();
     const chip = screen.getByTestId('active-similarity-filter-chip');
+    expect(chip).not.toHaveAttribute('title');
     const clearChipBtn = within(chip).getByRole('button', {
       name: 'Clear similar columns filter',
     });
+    expect(clearChipBtn).toHaveFocus();
+    expect(clearChipBtn.className).toMatch(/\bh-6\b/);
+    expect(clearChipBtn.className).toMatch(/\bw-6\b/);
+
+    const tooltip = screen.getByRole('tooltip');
+    expect(tooltip).toBeInTheDocument();
+    expect(clearChipBtn).toHaveAttribute('aria-describedby', tooltip.id);
+
+    // Escape dismisses the tooltip without removing the chip or moving focus.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
     expect(clearChipBtn).toHaveFocus();
 
     await user.keyboard('{Enter}');
@@ -5249,11 +5264,11 @@ describe('PolicyEditorScreen', () => {
       ).toBeDisabled();
     }
     expect(within(bulkActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
-    expect(
-      within(bulkBar).getByText(
-        /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
-      ),
-    ).toBeInTheDocument();
+    const bulkHint = within(bulkBar).getByText(
+      /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
+    );
+    expect(bulkHint).toBeInTheDocument();
+    expect(bulkActionSelect).toHaveAttribute('aria-describedby', bulkHint.id);
 
     // Row-override selector on `mrn` (phi.direct) disables forbidden lower-env actions and shows hint.
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
@@ -5266,10 +5281,163 @@ describe('PolicyEditorScreen', () => {
       ).toBeDisabled();
     }
     expect(within(overrideActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
+    const overrideHint = within(rowRulesSection).getByText(
+      /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
+    );
+    expect(overrideHint).toBeInTheDocument();
+    expect(overrideActionSelect).toHaveAttribute('aria-describedby', overrideHint.id);
+
+    // Submitting a forbidden override action focuses the Override action Select (not Override column) and links the error.
+    await user.selectOptions(
+      within(rowRulesSection).getByLabelText(/override column/i),
+      'patient_id',
+    );
+    await user.selectOptions(overrideActionSelect, 'keep');
+    await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
+    await user.paste('status = 1');
+    const exprInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
+    await user.clear(exprInput);
+    await user.click(exprInput);
+    await user.paste('status = 1');
+    await user.click(within(rowRulesSection).getByRole('button', { name: 'Add Rule' }));
+
+    expect(overrideActionSelect).toHaveFocus();
+    expect(overrideActionSelect).toHaveAttribute('aria-invalid', 'true');
+    const overrideError = within(rowRulesSection).getByRole('alert');
+    expect(overrideError).toHaveTextContent(/blocked in lower-env/i);
+    const describedByIds = (overrideActionSelect.getAttribute('aria-describedby') ?? '').split(
+      /\s+/,
+    );
+    expect(describedByIds).toContain(overrideError.id);
+    expect(describedByIds).toContain(overrideHint.id);
+  });
+
+  it('exposes aria-expanded on both schema header controls, 24px targets, keyboard-accessible similarity tooltip, and polite guardrail status regions', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // Schema header controls both expose aria-expanded and chevron uses 24x24px (h-6 w-6).
+    const tableSidebar = screen.getByRole('region', { name: 'Table allow-list' });
+    const chevronBtn = await within(tableSidebar).findByRole('button', {
+      name: /collapse schema dbo/i,
+    });
+    const schemaNameBtn = within(tableSidebar).getByRole('button', { name: 'dbo' });
+    expect(chevronBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(schemaNameBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(chevronBtn.className).toMatch(/\bh-6\b/);
+    expect(chevronBtn.className).toMatch(/\bw-6\b/);
+
+    await user.click(schemaNameBtn);
     expect(
-      within(rowRulesSection).getByText(
-        /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
+      within(tableSidebar).getByRole('button', { name: /expand schema dbo/i }),
+    ).toHaveAttribute('aria-expanded', 'false');
+    expect(schemaNameBtn).toHaveAttribute('aria-expanded', 'false');
+    await user.click(schemaNameBtn);
+
+    // Selecting an excluded table in the sidebar shows polite status region on bulk-table-excluded-guardrail-note.
+    await user.click(
+      within(tableSidebar).getByRole('checkbox', { name: /select table dbo\.FeatureKeys/i }),
+    );
+    const bulkTableNote = within(tableSidebar).getByTestId('bulk-table-excluded-guardrail-note');
+    expect(bulkTableNote).toHaveAttribute('role', 'status');
+    expect(bulkTableNote).toHaveAttribute('aria-live', 'polite');
+
+    // Switch to All Columns and select all visible rows -> excluded-tables-guardrail-note exposes polite live status.
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    const allGrid = await screen.findByTestId('policy-all-columns-grid');
+    await user.click(within(allGrid).getByRole('checkbox', { name: 'Select all visible columns' }));
+    const excludedNote = screen.getByTestId('excluded-tables-guardrail-note');
+    expect(excludedNote).toHaveAttribute('role', 'status');
+    expect(excludedNote).toHaveAttribute('aria-live', 'polite');
+  });
+
+  it('disables forbidden lower-env presets in BulkColumnActionBar and blocks Apply with an alert when classification invalidates an active preset', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // Select `mrn` (phi.direct) -> ZIP3 Safe Harbor (generalize) is disabled with (Blocked in lower-env).
+    await user.click(await screen.findByRole('checkbox', { name: /select column mrn/i }));
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkPresetSelect = within(bulkBar).getByLabelText(/apply preset to selected columns/i);
+    const bulkClassificationSelect = within(bulkBar).getByLabelText(/bulk classification/i);
+    const applyButton = within(bulkBar).getByRole('button', { name: /^apply$/i });
+
+    expect(
+      within(bulkPresetSelect).getByRole('option', {
+        name: 'ZIP3 Safe Harbor (Blocked in lower-env)',
+      }),
+    ).toBeDisabled();
+    expect(
+      within(bulkPresetSelect).getByRole('option', { name: 'HIPAA Safe Harbor DOB Shift' }),
+    ).toBeEnabled();
+
+    // Switch bulk classification to `public` -> ZIP3 Safe Harbor becomes enabled and selectable.
+    await user.selectOptions(bulkClassificationSelect, 'public');
+    const zip3Option = within(bulkPresetSelect).getByRole('option', { name: 'ZIP3 Safe Harbor' });
+    expect(zip3Option).toBeEnabled();
+    await user.selectOptions(bulkPresetSelect, (zip3Option as HTMLOptionElement).value);
+    expect(applyButton).toBeEnabled();
+    expect(bulkPresetSelect).not.toHaveAttribute('aria-invalid');
+
+    // Change bulk classification back to `phi.direct` -> active preset is now invalid:
+    // preset select is highlighted, inline role="alert" is shown, and Apply is disabled.
+    await user.selectOptions(bulkClassificationSelect, 'phi.direct');
+    expect(bulkPresetSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(applyButton).toBeDisabled();
+    expect(within(bulkBar).getByRole('alert')).toHaveTextContent(
+      /blocked in lower-env: `generalize` is not allowed for phi\.direct/i,
+    );
+  });
+
+  it('preserves existing column key_name when bulk applying a keyless consistent preset', async () => {
+    const user = userEvent.setup();
+    const keylessConsistentPresetId = '00000000-0000-0000-0000-000000000999';
+    server.use(
+      http.get(`${API_BASE}/transform-presets`, () =>
+        HttpResponse.json([
+          {
+            id: keylessConsistentPresetId,
+            name: 'Keyless Consistent Scramble',
+            description: 'Consistent character scramble that inherits column key',
+            action: 'character_scramble',
+            key_name: null,
+            transform_params: { consistent: true, preserve_case: true },
+            built_in: false,
+            created_by: 'alex.steward',
+            created_at: '2026-11-15T10:00:00Z',
+            updated_at: '2026-11-15T10:00:00Z',
+          },
+        ]),
       ),
-    ).toBeInTheDocument();
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // mrn starts with tokenize + patient-token-key
+    expect(
+      await screen.findByRole('button', { name: /configure parameters for mrn/i }),
+    ).toHaveTextContent(/patient-token-key/i);
+
+    await user.click(screen.getByRole('checkbox', { name: /select column mrn/i }));
+    const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
+    const bulkPresetSelect = await within(bulkBar).findByLabelText(
+      /apply preset to selected columns/i,
+    );
+    await waitFor(() => {
+      expect(
+        within(bulkPresetSelect).getByRole('option', { name: /keyless consistent scramble/i }),
+      ).toBeInTheDocument();
+    });
+
+    await user.selectOptions(bulkPresetSelect, keylessConsistentPresetId);
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    expect(screen.getByLabelText('Action for mrn')).toHaveValue('character_scramble');
+    expect(screen.getByRole('button', { name: /configure parameters for mrn/i })).toHaveTextContent(
+      /patient-token-key/i,
+    );
   });
 });

@@ -1,4 +1,4 @@
-import { useState, type SubmitEvent } from 'react';
+import { useRef, useState, type SubmitEvent } from 'react';
 import { errorMessage } from '../api/client';
 import type { PqcKeySummary } from '../api/types';
 import { focusFieldById } from './FormControls';
@@ -15,6 +15,8 @@ export interface UseTokenPasswordSetupOptions {
   passwordFieldId: string;
   confirmPasswordFieldId: string;
   isTokenReady: boolean;
+  hasTransientTokenError?: boolean;
+  onRefetchToken?: () => Promise<unknown>;
   getAadPrefix: () => string | null;
   onSubmitSealedPassword: (pqcEncryptedPassword: PqcChallengedEnvelope) => Promise<void>;
   fallbackErrorMessage: string;
@@ -32,8 +34,10 @@ export interface UseTokenPasswordSetupResult {
   kemKey?: PqcKeySummary;
   isOffline: boolean;
   isRetrying: boolean;
+  isRetryingToken: boolean;
   offlineError: unknown;
   onRetryPqcKeys: () => Promise<void>;
+  onRetryValidation: () => Promise<void>;
   canSubmit: boolean;
   handlePasswordChange: (value: string) => void;
   handleConfirmPasswordChange: (value: string) => void;
@@ -44,6 +48,8 @@ export function useTokenPasswordSetup({
   passwordFieldId,
   confirmPasswordFieldId,
   isTokenReady,
+  hasTransientTokenError = false,
+  onRefetchToken,
   getAadPrefix,
   onSubmitSealedPassword,
   fallbackErrorMessage,
@@ -54,11 +60,40 @@ export function useTokenPasswordSetup({
   const [fieldErrors, setFieldErrors] = useState<TokenPasswordFieldErrors>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
+  const [isRetryingToken, setIsRetryingToken] = useState(false);
+  const isCoordinatedRetryingRef = useRef(false);
 
-  const pqcStatus = usePqcKeyStatus({ onRecovered: () => setSubmitError(null) });
+  const pqcStatus = usePqcKeyStatus({
+    onRecovered: () => {
+      setSubmitError(null);
+      if (hasTransientTokenError && onRefetchToken && !isCoordinatedRetryingRef.current) {
+        void onRefetchToken();
+      }
+    },
+  });
   const hasKemKey = Boolean(pqcStatus.kemKey);
   const canSubmit =
     pqcStatus.webCryptoAvailable && hasKemKey && !pqcStatus.isOffline && isTokenReady && !pending;
+
+  const handleCoordinatedRetry = async () => {
+    isCoordinatedRetryingRef.current = true;
+    const shouldRefetchToken = Boolean(hasTransientTokenError && onRefetchToken);
+    if (shouldRefetchToken) {
+      setIsRetryingToken(true);
+    }
+    try {
+      const tasks: Promise<unknown>[] = [
+        pqcStatus.isOffline || !hasKemKey ? pqcStatus.handleRetry() : pqcStatus.refetchKeys(),
+      ];
+      if (shouldRefetchToken && onRefetchToken) {
+        tasks.push(onRefetchToken());
+      }
+      await Promise.all(tasks);
+    } finally {
+      isCoordinatedRetryingRef.current = false;
+      setIsRetryingToken(false);
+    }
+  };
 
   const handlePasswordChange = (value: string) => {
     setPassword(value);
@@ -130,8 +165,10 @@ export function useTokenPasswordSetup({
     kemKey: pqcStatus.kemKey,
     isOffline: pqcStatus.isOffline,
     isRetrying: pqcStatus.isRetrying,
+    isRetryingToken,
     offlineError: pqcStatus.offlineError,
-    onRetryPqcKeys: pqcStatus.handleRetry,
+    onRetryPqcKeys: handleCoordinatedRetry,
+    onRetryValidation: handleCoordinatedRetry,
     canSubmit,
     handlePasswordChange,
     handleConfirmPasswordChange,

@@ -27,7 +27,6 @@ import { ThemeSwitcher } from '../components/ThemeSwitcher';
 import { useSession } from '../context/SessionContext';
 import { getUserPolicyDraftSummary, subscribePolicyDrafts } from '../lib/policyDraftStorage';
 import { getScreenMeta, type ScreenId } from '../lib/screenMeta';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useDocumentTitle } from '../lib/useDocumentTitle';
 import { MOCK_LOGIN_HINT } from '../mocks/loginHint';
 
@@ -107,17 +106,6 @@ export function LoginScreen({
 
   const canSubmit =
     pqcStatus.webCryptoAvailable && Boolean(pqcStatus.kemKey) && !pqcStatus.isOffline;
-
-  const armOfflineRetryFocusRestore = useDismissFocusRestore({
-    isVisible: pqcStatus.isOffline,
-    returnFocusRef: expiredUsername ? passwordInputRef : usernameInputRef,
-    fallbackRef: mainRef,
-  });
-
-  const handleRetry = async () => {
-    armOfflineRetryFocusRestore();
-    await pqcStatus.handleRetry();
-  };
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -207,12 +195,14 @@ export function LoginScreen({
           isError={pqcStatus.isOffline}
           error={pqcStatus.offlineError}
           isRetrying={pqcStatus.isRetrying}
-          onRetry={() => void handleRetry()}
+          onRetry={() => void pqcStatus.handleRetry()}
           kemKey={pqcStatus.kemKey}
           readyLabel="Encrypted sign-in active"
           loadingLabel="Preparing encrypted sign-in…"
           showSecurityDetails
           detailsId="login-security-details"
+          retryReturnFocusRef={expiredUsername ? passwordInputRef : usernameInputRef}
+          retryFallbackRef={mainRef}
         />
 
         {sessionEndedReason && (

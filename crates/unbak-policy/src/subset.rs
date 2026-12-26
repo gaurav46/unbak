@@ -1,6 +1,6 @@
 //! Multi-table FK-graph subsetting planner and topological wave compiler.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use unbak_core::{Catalog, ForeignKeyMeta, TableId, TableMeta};
 
@@ -117,6 +117,17 @@ pub struct CompiledPolicyPlan {
     pub waves: Vec<ExecutionWave>,
 }
 
+type TableColumnCache<'a> = HashMap<&'a TableId, HashSet<&'a str>>;
+
+fn cached_table_columns<'a, 'c>(
+    cache: &'c mut TableColumnCache<'a>,
+    table: &'a TableMeta,
+) -> &'c HashSet<&'a str> {
+    cache
+        .entry(&table.id)
+        .or_insert_with(|| table.columns.iter().map(|c| c.name.as_str()).collect())
+}
+
 #[derive(Debug, Clone)]
 struct ActiveFkEdge<'a> {
     child: &'a TableId,
@@ -206,7 +217,13 @@ pub(crate) fn compile_policy_inner(
         });
     };
 
-    validate_subsetting_config(subsetting, &policy_tables, &catalog_map)?;
+    let mut table_column_cache: TableColumnCache<'_> = HashMap::new();
+    validate_subsetting_config(
+        subsetting,
+        &policy_tables,
+        &catalog_map,
+        &mut table_column_cache,
+    )?;
 
     // Active (`DeIdentify`) tables participate in the FK dependency graph; `Truncate` and
     // `PreserveDestination` tables are excluded.
@@ -262,7 +279,14 @@ pub(crate) fn compile_policy_inner(
             if break_set.contains(&(table_id, fk.name.as_str())) {
                 continue;
             }
-            validate_fk_columns(meta, catalog_map[&fk.referenced_table], fk)?;
+            validate_fk_columns(
+                meta,
+                catalog_map[&fk.referenced_table],
+                &fk.name,
+                &fk.columns,
+                &fk.referenced_columns,
+                &mut table_column_cache,
+            )?;
             active_edges.push(ActiveFkEdge {
                 child: &meta.id,
                 parent: &fk.referenced_table,
@@ -273,8 +297,6 @@ pub(crate) fn compile_policy_inner(
 
     for (child_id, fk) in &virtual_fk_metas {
         let child_meta = catalog_map[*child_id];
-        let parent_meta = catalog_map[&fk.referenced_table];
-        validate_fk_columns(child_meta, parent_meta, fk)?;
         active_edges.push(ActiveFkEdge {
             child: &child_meta.id,
             parent: &fk.referenced_table,
@@ -500,10 +522,11 @@ pub(crate) fn compile_policy_inner(
     })
 }
 
-fn validate_subsetting_config(
+fn validate_subsetting_config<'c>(
     subsetting: &SubsettingConfig,
     policy_tables: &BTreeMap<TableId, &TablePolicy>,
-    catalog_map: &BTreeMap<TableId, &TableMeta>,
+    catalog_map: &BTreeMap<TableId, &'c TableMeta>,
+    column_cache: &mut TableColumnCache<'c>,
 ) -> Result<()> {
     if subsetting.targets.is_empty() {
         return Err(PolicyError::InvalidSubsetting {
@@ -559,11 +582,7 @@ fn validate_subsetting_config(
         }
         let target_meta = catalog_map[&target.target_table];
         if let Some(ref pred) = target.root_predicate {
-            let target_cols: BTreeSet<&str> = target_meta
-                .columns
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect();
+            let target_cols = cached_table_columns(column_cache, target_meta);
             for col in pred.referenced_columns() {
                 if !target_cols.contains(col.as_str()) {
                     return Err(PolicyError::UnknownColumn {
@@ -579,16 +598,23 @@ fn validate_subsetting_config(
     }
     let mut seen_vfk_names: BTreeSet<&str> = BTreeSet::new();
     for vfk in &subsetting.virtual_foreign_keys {
-        validate_virtual_foreign_key(vfk, &mut seen_vfk_names, policy_tables, catalog_map)?;
+        validate_virtual_foreign_key(
+            vfk,
+            &mut seen_vfk_names,
+            policy_tables,
+            catalog_map,
+            column_cache,
+        )?;
     }
     Ok(())
 }
 
-fn validate_virtual_foreign_key<'a>(
+fn validate_virtual_foreign_key<'a, 'c>(
     vfk: &'a VirtualForeignKey,
     seen_names: &mut BTreeSet<&'a str>,
     policy_tables: &BTreeMap<TableId, &TablePolicy>,
-    catalog_map: &BTreeMap<TableId, &TableMeta>,
+    catalog_map: &BTreeMap<TableId, &'c TableMeta>,
+    column_cache: &mut TableColumnCache<'c>,
 ) -> Result<()> {
     let trimmed_name = vfk.name.trim();
     if trimmed_name.is_empty() {
@@ -640,16 +666,13 @@ fn validate_virtual_foreign_key<'a>(
             ),
         });
     }
-    let fk_meta = ForeignKeyMeta {
-        name: vfk.name.clone(),
-        columns: vfk.child_columns.clone(),
-        referenced_table: vfk.parent_table.clone(),
-        referenced_columns: vfk.parent_columns.clone(),
-    };
     validate_fk_columns(
         catalog_map[&vfk.child_table],
         catalog_map[&vfk.parent_table],
-        &fk_meta,
+        &vfk.name,
+        &vfk.child_columns,
+        &vfk.parent_columns,
+        column_cache,
     )
 }
 
@@ -687,17 +710,24 @@ fn validate_cycle_break_edge(
     Ok(())
 }
 
-fn validate_fk_columns(child: &TableMeta, parent: &TableMeta, fk: &ForeignKeyMeta) -> Result<()> {
-    if fk.columns.is_empty() || fk.columns.len() != fk.referenced_columns.len() {
+fn validate_fk_columns<'a>(
+    child: &'a TableMeta,
+    parent: &'a TableMeta,
+    fk_name: &str,
+    child_columns: &[String],
+    parent_columns: &[String],
+    column_cache: &mut TableColumnCache<'a>,
+) -> Result<()> {
+    if child_columns.is_empty() || child_columns.len() != parent_columns.len() {
         return Err(PolicyError::InvalidSubsetting {
             reason: format!(
-                "foreign key `{}` on `{}` has mismatched or empty column lists",
-                fk.name, child.id
+                "foreign key `{fk_name}` on `{}` has mismatched or empty column lists",
+                child.id
             ),
         });
     }
-    let child_cols: BTreeSet<&str> = child.columns.iter().map(|c| c.name.as_str()).collect();
-    for col in &fk.columns {
+    let child_cols = cached_table_columns(column_cache, child);
+    for col in child_columns {
         if !child_cols.contains(col.as_str()) {
             return Err(PolicyError::UnknownColumn {
                 table: child.id.to_string(),
@@ -705,8 +735,8 @@ fn validate_fk_columns(child: &TableMeta, parent: &TableMeta, fk: &ForeignKeyMet
             });
         }
     }
-    let parent_cols: BTreeSet<&str> = parent.columns.iter().map(|c| c.name.as_str()).collect();
-    for col in &fk.referenced_columns {
+    let parent_cols = cached_table_columns(column_cache, parent);
+    for col in parent_columns {
         if !parent_cols.contains(col.as_str()) {
             return Err(PolicyError::UnknownColumn {
                 table: parent.id.to_string(),

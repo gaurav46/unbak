@@ -105,9 +105,13 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     return () => window.removeEventListener('popstate', onPopState);
   }, []);
 
-  const handleBackToSignIn = () => {
+  const handleBackToSignIn = (options?: { preserveHistory?: boolean }) => {
     if (window.location.pathname !== '/') {
-      window.history.replaceState(null, '', '/');
+      if (options?.preserveHistory) {
+        window.history.pushState(null, '', '/');
+      } else {
+        window.history.replaceState(null, '', '/');
+      }
     }
     setFocusSignInHeading(true);
     setPublicRoute(null);

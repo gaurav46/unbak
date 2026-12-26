@@ -1,7 +1,9 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { http, HttpResponse } from 'msw';
+import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
 import { issueMockSession } from '../mocks/handlers';
@@ -266,5 +268,428 @@ describe('TransformPresetsScreen', () => {
     } finally {
       server.events.removeListener('request:start', onRequestStart);
     }
+  });
+
+  it('uses opaque slotted ModalDialog surfaces, ScrollableRegion bodies, and accessible contrast', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'presets');
+
+    await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+    // Zero-override cells use text-slate-600 instead of low-contrast text-slate-400
+    const zeroCells = screen.getAllByText('0');
+    expect(zeroCells.length).toBeGreaterThan(0);
+    for (const cell of zeroCells) {
+      if (cell.tagName === 'SPAN') {
+        expect(cell).toHaveClass('text-slate-600');
+        expect(cell).not.toHaveClass('text-slate-400');
+      }
+    }
+
+    // Create modal: opaque bg-white surface, ScrollableRegion body, slate-600 close icon
+    await user.click(screen.getByRole('button', { name: /new preset/i }));
+    const createDialog = await screen.findByRole('dialog');
+    expect(createDialog).toHaveClass('bg-white');
+    const createRegion = within(createDialog).getByRole('region');
+    expect(createRegion).toHaveAttribute('tabindex', '0');
+    const closeEditorBtn = within(createDialog).getByRole('button', {
+      name: /close preset editor/i,
+    });
+    expect(closeEditorBtn).toHaveClass('text-slate-600');
+    expect(closeEditorBtn).not.toHaveClass('text-slate-400');
+
+    // Empty submit binds aria-invalid, aria-describedby, and focuses Preset name
+    await user.click(within(createDialog).getByRole('button', { name: /create preset/i }));
+    const nameInput = within(createDialog).getByLabelText(/preset name/i);
+    expect(nameInput).toHaveAttribute('aria-invalid', 'true');
+    const nameDescribedBy = nameInput.getAttribute('aria-describedby');
+    expect(nameDescribedBy).toBeTruthy();
+    expect(document.getElementById(nameDescribedBy!)).toHaveTextContent(/preset name is required/i);
+    expect(nameInput).toHaveFocus();
+
+    await user.click(closeEditorBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // Import modal: opaque bg-white surface, ScrollableRegion body, hidden non-tabbable file input,
+    // FieldError binding, focus on invalid submit, and polite status preview
+    await user.click(screen.getByRole('button', { name: /import json/i }));
+    const importDialog = await screen.findByRole('dialog');
+    expect(importDialog).toHaveClass('bg-white');
+    const importRegion = within(importDialog).getByRole('region');
+    expect(importRegion).toHaveAttribute('tabindex', '0');
+    const closeImportBtn = within(importDialog).getByRole('button', {
+      name: /close import dialog/i,
+    });
+    expect(closeImportBtn).toHaveClass('text-slate-600');
+    expect(closeImportBtn).not.toHaveClass('text-slate-400');
+
+    const fileInput = importDialog.querySelector('input[type="file"]');
+    expect(fileInput).not.toBeNull();
+    expect(fileInput).toHaveAttribute('tabindex', '-1');
+    expect(fileInput).toHaveAttribute('aria-hidden', 'true');
+
+    const textarea = within(importDialog).getByLabelText(/preset bundle json/i);
+    fireEvent.change(textarea, { target: { value: '{not valid json' } });
+    expect(textarea).toHaveAttribute('aria-invalid', 'true');
+    const textareaDescribedBy = textarea.getAttribute('aria-describedby');
+    expect(textareaDescribedBy).toBeTruthy();
+    expect(document.getElementById(textareaDescribedBy!)).toHaveTextContent(/invalid json/i);
+
+    // Programmatic form submit on invalid JSON focuses the textarea
+    const importForm = importDialog.querySelector('form');
+    expect(importForm).not.toBeNull();
+    fireEvent.submit(importForm!);
+    expect(textarea).toHaveFocus();
+
+    // Valid JSON shows preview summary with role="status" and aria-live="polite"
+    fireEvent.change(textarea, {
+      target: {
+        value: JSON.stringify({
+          schema_version: 1,
+          presets: [{ name: 'Preview Test Preset', action: 'redact' }],
+        }),
+      },
+    });
+    expect(textarea).not.toHaveAttribute('aria-invalid', 'true');
+    const previewStatus = within(importDialog)
+      .getByText(/detected/i)
+      .closest('[role="status"]');
+    expect(previewStatus).not.toBeNull();
+    expect(previewStatus).toHaveAttribute('aria-live', 'polite');
+
+    await user.click(closeImportBtn);
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+  });
+
+  it('restores focus on export dismiss, clear filters, and delete, and announces filtered counts', async () => {
+    const user = userEvent.setup();
+    const createObjectUrlSpy = vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    try {
+      renderAppAs('alex.steward', 'presets');
+      await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+      // 1. Export JSON -> dismiss banner restores focus to Export JSON button
+      const exportBtn = screen.getByRole('button', { name: /export json/i });
+      await user.click(exportBtn);
+      const dismissBtn = await screen.findByRole('button', { name: /dismiss export notice/i });
+      dismissBtn.focus();
+      await user.click(dismissBtn);
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('button', { name: /dismiss export notice/i }),
+        ).not.toBeInTheDocument();
+      });
+      expect(exportBtn).toHaveFocus();
+
+      // 2. Search filter -> announces filtered count and Clear filters restores focus to search input
+      const searchInput = screen.getByLabelText(/search presets/i);
+      await user.click(searchInput);
+      await user.paste('zzzz-no-match');
+
+      const clearFiltersBtn = await screen.findByRole('button', { name: /clear filters/i });
+      await waitFor(() => {
+        expect(screen.getByTestId('live-announcer').textContent).toMatch(
+          /showing 0 of \d+ presets\./i,
+        );
+      });
+
+      clearFiltersBtn.focus();
+      await user.click(clearFiltersBtn);
+      await waitFor(() => {
+        expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
+      });
+      expect(searchInput).toHaveFocus();
+
+      // 3. Delete custom preset -> opaque delete dialog & focus restored to search input when Delete unmounts
+      await user.click(screen.getByRole('button', { name: /Clinical Patient Token/i }));
+      const inspector = screen.getByRole('complementary', {
+        name: /preset details and usage audit/i,
+      });
+      const deleteBtn = within(inspector).getByRole('button', { name: /^delete$/i });
+      await user.click(deleteBtn);
+      const deleteDialog = await screen.findByRole('dialog');
+      expect(deleteDialog).toHaveClass('bg-white');
+
+      await user.click(within(deleteDialog).getByRole('button', { name: /delete preset/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(searchInput).toHaveFocus();
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+    }
+  });
+
+  it('preserves key_name on consistent presets and strips it when consistent is disabled', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'presets');
+
+    await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+    // Create a consistent character_scramble preset with a logical key
+    await user.click(screen.getByRole('button', { name: /new preset/i }));
+    const createDialog = await screen.findByRole('dialog');
+    await user.type(within(createDialog).getByLabelText(/preset name/i), 'Account Scramble Keyed');
+    await user.selectOptions(
+      within(createDialog).getByLabelText(/transform action/i),
+      'character_scramble',
+    );
+    expect(within(createDialog).queryByLabelText(/logical key name/i)).not.toBeInTheDocument();
+
+    const consistentCheckbox = within(createDialog).getByRole('checkbox', {
+      name: /consistent/i,
+    });
+    await user.click(consistentCheckbox);
+
+    const keySelect = await within(createDialog).findByLabelText(/logical key name/i);
+    expect(
+      within(createDialog).getByText(/preserved when consistent mode is enabled/i),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        within(keySelect).getByRole('option', { name: /patient-token-key/i }),
+      ).toBeInTheDocument();
+    });
+    await user.selectOptions(keySelect, 'patient-token-key');
+    await user.click(within(createDialog).getByRole('button', { name: /create preset/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    expect(within(inspector).getByText('patient-token-key')).toBeInTheDocument();
+
+    // Re-open Edit modal, change description, and save -> key_name must be preserved
+    await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+    const editDialog = await screen.findByRole('dialog');
+    expect(within(editDialog).getByLabelText(/logical key name/i)).toHaveValue('patient-token-key');
+    await user.type(
+      within(editDialog).getByLabelText(/description/i),
+      'Deterministic account mask',
+    );
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(within(inspector).getByText('patient-token-key')).toBeInTheDocument();
+
+    // Unchecking consistent hides key field and strips key_name on save
+    await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+    const editDialog2 = await screen.findByRole('dialog');
+    await user.click(within(editDialog2).getByRole('checkbox', { name: /consistent/i }));
+    expect(within(editDialog2).queryByLabelText(/logical key name/i)).not.toBeInTheDocument();
+    await user.click(within(editDialog2).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(within(inspector).queryByText('patient-token-key')).not.toBeInTheDocument();
+    expect(within(inspector).getByText('None')).toBeInTheDocument();
+  });
+
+  it('surfaces keysQueryStatus error and recovers on retry inside preset editor modal', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/keys`, () =>
+        HttpResponse.json(
+          { code: 'internal', message: 'Key service unavailable' },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'presets');
+    await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+    await user.click(screen.getByRole('button', { name: /new preset/i }));
+    const dialog = await screen.findByRole('dialog');
+    expect(
+      await within(dialog).findByText(/could not load tokenization keys/i),
+    ).toBeInTheDocument();
+
+    server.resetHandlers();
+    await user.click(within(dialog).getByRole('button', { name: /retry/i }));
+
+    const keySelect = await within(dialog).findByLabelText(/logical key name/i);
+    await waitFor(() => {
+      expect(
+        within(keySelect).getByRole('option', { name: /patient-token-key/i }),
+      ).toBeInTheDocument();
+    });
+  });
+
+  it('seeds required default params for noise, constant, and custom_categorical on action change', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'presets');
+    await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+    const cases: Array<{ name: string; action: string; expectedParamSnippet: RegExp }> = [
+      { name: 'Seeded Noise Preset', action: 'noise', expectedParamSnippet: /scale=1/i },
+      { name: 'Seeded Constant Preset', action: 'constant', expectedParamSnippet: /value=/i },
+      {
+        name: 'Seeded Custom Cat Preset',
+        action: 'custom_categorical',
+        expectedParamSnippet: /values=\[/i,
+      },
+    ];
+
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+
+    for (const testCase of cases) {
+      await user.click(screen.getByRole('button', { name: /new preset/i }));
+      const dialog = await screen.findByRole('dialog');
+      await user.type(within(dialog).getByLabelText(/preset name/i), testCase.name);
+      await user.selectOptions(within(dialog).getByLabelText(/transform action/i), testCase.action);
+      await user.click(within(dialog).getByRole('button', { name: /create preset/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(
+        await screen.findByRole('button', { name: new RegExp(testCase.name, 'i') }),
+      ).toBeInTheDocument();
+      expect(within(inspector).getByText(testCase.expectedParamSnippet)).toBeInTheDocument();
+    }
+  });
+
+  it('hides composite actions in Create modal, keeps them in catalog filter, and preserves composite rules on metadata edit', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'presets');
+    await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+    // Catalog filter retains composite actions
+    const filterActionSelect = screen.getByLabelText(/filter by action/i);
+    for (const composite of ['json_mask', 'xml_mask', 'regex_mask']) {
+      expect(
+        within(filterActionSelect).getByRole('option', { name: composite }),
+      ).toBeInTheDocument();
+    }
+
+    // Create modal hides composite actions and displays guidance
+    await user.click(screen.getByRole('button', { name: /new preset/i }));
+    const createDialog = await screen.findByRole('dialog');
+    const modalActionSelect = within(createDialog).getByLabelText(/transform action/i);
+    for (const composite of ['json_mask', 'xml_mask', 'regex_mask']) {
+      expect(
+        within(modalActionSelect).queryByRole('option', { name: new RegExp(`^${composite}\\b`) }),
+      ).not.toBeInTheDocument();
+    }
+    expect(
+      within(createDialog).getByText(
+        /leaf transform actions only; edit json, xml, and regex rules in policy editor/i,
+      ),
+    ).toBeInTheDocument();
+    await user.click(within(createDialog).getByRole('button', { name: /cancel/i }));
+
+    // Import an existing composite json_mask preset, then edit its metadata
+    await user.click(screen.getByRole('button', { name: /import json/i }));
+    const importDialog = await screen.findByRole('dialog');
+    fireEvent.change(within(importDialog).getByLabelText(/preset bundle json/i), {
+      target: {
+        value: JSON.stringify({
+          schema_version: 1,
+          presets: [
+            {
+              name: 'Imported JSON Mask Preset',
+              description: 'Initial JSON rule',
+              action: 'json_mask',
+              key_name: null,
+              transform_params: {
+                path_rules: [{ path: '$.ssn', action: 'redact' }],
+                on_parse_error: 'null',
+              },
+            },
+          ],
+        }),
+      },
+    });
+    await user.click(within(importDialog).getByRole('button', { name: /import presets/i }));
+    expect(await within(importDialog).findByText(/1 created/i)).toBeInTheDocument();
+    await user.click(within(importDialog).getByRole('button', { name: /^close$/i }));
+
+    await user.click(await screen.findByRole('button', { name: /Imported JSON Mask Preset/i }));
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+
+    const editDialog = await screen.findByRole('dialog');
+    const editActionSelect = within(editDialog).getByLabelText(/transform action/i);
+    expect(editActionSelect).toBeDisabled();
+    expect(editActionSelect).toHaveValue('json_mask');
+    expect(
+      within(editDialog).getByText(/must be edited in the policy editor drawer/i),
+    ).toBeInTheDocument();
+
+    await user.clear(within(editDialog).getByLabelText(/description/i));
+    await user.type(within(editDialog).getByLabelText(/description/i), 'Updated JSON metadata');
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(within(inspector).getByText('Updated JSON metadata')).toBeInTheDocument();
+    expect(within(inspector).getByText(/path_rules=.*"\$\.ssn"/i)).toBeInTheDocument();
+  });
+
+  it('shows unavailable placeholders, inspector error, and unverified delete warning with retry when usageQuery fails', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/transform-presets/usage`, () =>
+        HttpResponse.json(
+          { code: 'internal', message: 'Usage audit backend unavailable' },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    renderAppAs('alex.steward', 'presets');
+
+    const presetBtn = await screen.findByRole('button', { name: /Clinical Patient Token/i });
+    const row = presetBtn.closest('tr');
+    expect(row).not.toBeNull();
+
+    // Catalog table cells render unavailable placeholders instead of 0
+    await waitFor(() => {
+      expect(within(row!).getAllByLabelText(/usage unavailable/i)).toHaveLength(2);
+    });
+
+    // Inspector shows unavailable warning with retry instead of zero-match empty lists
+    await user.click(presetBtn);
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+    expect(await within(inspector).findByText(/usage audit unavailable/i)).toBeInTheDocument();
+    expect(within(inspector).queryByText(/baseline matches \(0\)/i)).not.toBeInTheDocument();
+
+    // Delete modal warns that policy usage is unverified and provides Retry
+    await user.click(within(inspector).getByRole('button', { name: /^delete$/i }));
+    const deleteDialog = await screen.findByRole('dialog');
+    expect(
+      within(deleteDialog).getByText(/policy usage is unverified because the usage audit failed/i),
+    ).toBeInTheDocument();
+    expect(
+      within(deleteDialog).queryByText(/not currently referenced by any active policy/i),
+    ).not.toBeInTheDocument();
+
+    // Retrying usage audit from inside the Delete modal loads real counts
+    server.resetHandlers();
+    await user.click(within(deleteDialog).getByRole('button', { name: /retry/i }));
+    expect(
+      await within(deleteDialog).findByText(/this preset is currently referenced by/i),
+    ).toBeInTheDocument();
   });
 });

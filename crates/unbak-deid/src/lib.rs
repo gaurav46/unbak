@@ -25,6 +25,7 @@ pub mod categorical;
 pub mod character_scramble;
 mod composite_string;
 pub mod constant;
+mod csprng;
 pub mod date_shift;
 pub mod entity;
 pub mod error;

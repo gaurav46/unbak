@@ -1,12 +1,4 @@
-import {
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type FocusEvent,
-  type ReactNode,
-  type RefObject,
-} from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   AlertTriangle,
@@ -16,7 +8,6 @@ import {
   GitBranch,
   HardDrive,
   Layers,
-  Loader2,
   RefreshCw,
   Server,
   Sparkles,
@@ -51,7 +42,7 @@ import {
   useUpdateConnection,
   useUpdateSink,
 } from '../api/hooks';
-import type { Connection, DiscoveryJob, SecretRef } from '../api/types';
+import type { Connection, SecretRef } from '../api/types';
 import { useLiveClock } from '../lib/useLiveClock';
 import type { ScreenId } from '../components/AppShell';
 import type { PickerQueryStatus } from '../components/PickerQueryState';
@@ -78,6 +69,10 @@ import { inferDefaultConnectionCredentialFormat } from '../components/Connection
 import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
+import {
+  DiscoveryStatusStrip,
+  isDiscoveryPendingTimedOut,
+} from '../components/DiscoveryStatusStrip';
 import { RemoveSampleDatasetDialog } from '../components/RemoveSampleDatasetDialog';
 import { EmptyState } from '../components/EmptyState';
 import { PermissionNotice } from '../components/PermissionNotice';
@@ -92,7 +87,7 @@ import { useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { formatShortHash } from '../lib/format';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
-import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   computeOnboardingState,
   dismissOnboarding,
@@ -1646,302 +1641,6 @@ export function ConnectionsSnapshotsScreen({
   );
 }
 
-const WORKER_PENDING_TIMEOUT_MS = 15_000;
-
-function formatRelativeTime(iso: string, nowMs: number = Date.now()): string {
-  const diffMs = nowMs - Date.parse(iso);
-  if (Number.isNaN(diffMs) || diffMs < 1_000) return 'just now';
-  const secs = Math.floor(diffMs / 1_000);
-  if (secs < 60) return `${secs}s ago`;
-  const mins = Math.floor(secs / 60);
-  if (mins < 60) return `${mins}m ago`;
-  const hours = Math.floor(mins / 60);
-  if (hours < 24) return `${hours}h ago`;
-  const days = Math.floor(hours / 24);
-  return `${days}d ago`;
-}
-
-function DiscoveryStatusStrip({
-  job,
-  nowMs,
-  pendingTimedOut,
-  canScan,
-  isTriggering,
-  isCancelling,
-  onRetry,
-  onCancel,
-  scanTriggerRef,
-  headingRef,
-}: {
-  job: DiscoveryJob;
-  nowMs?: number;
-  pendingTimedOut: boolean;
-  canScan: boolean;
-  isTriggering: boolean;
-  isCancelling: boolean;
-  onRetry: () => void;
-  onCancel: () => void;
-  scanTriggerRef: RefObject<HTMLButtonElement | null>;
-  headingRef: RefObject<HTMLHeadingElement | null>;
-}) {
-  const isFailed = job.status === 'failed';
-  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
-  const scanAgainButtonRef = useRef<HTMLButtonElement | null>(null);
-  const retryButtonRef = useRef<HTMLButtonElement | null>(null);
-  const focusInStripRef = useRef(false);
-  const prevStatusRef = useRef<DiscoveryJob['status']>(job.status);
-
-  const armUnmountFocusRestore = useDismissFocusRestore({
-    isVisible: true,
-    returnFocusRef: canScan ? scanTriggerRef : headingRef,
-    restoreOnUnmount: true,
-  });
-
-  const handleStripFocus = () => {
-    focusInStripRef.current = true;
-    armUnmountFocusRestore();
-  };
-
-  const handleStripBlur = (event: FocusEvent<HTMLDivElement>) => {
-    const nextTarget = event.relatedTarget;
-    if (nextTarget instanceof Node && !event.currentTarget.contains(nextTarget)) {
-      focusInStripRef.current = false;
-    }
-  };
-
-  useEffect(() => {
-    const prevStatus = prevStatusRef.current;
-    prevStatusRef.current = job.status;
-    if (prevStatus === job.status) return;
-    if (!focusInStripRef.current) return;
-
-    const active = document.activeElement;
-    if (active !== null && active !== document.body) return;
-
-    focusInStripRef.current = false;
-
-    const targets: readonly RefObject<HTMLElement | null>[] =
-      job.status === 'failed'
-        ? [retryButtonRef, scanTriggerRef, headingRef]
-        : job.status === 'cancelled'
-          ? [scanAgainButtonRef, scanTriggerRef, headingRef]
-          : job.status === 'pending' || job.status === 'leased'
-            ? [cancelButtonRef, headingRef]
-            : [scanTriggerRef, headingRef];
-
-    for (const target of targets) {
-      const element = target.current;
-      if (!element || !element.isConnected) continue;
-      if (element instanceof HTMLButtonElement && element.disabled) continue;
-      restoreFocusOrFallback(target);
-      if (document.activeElement === element) return;
-    }
-    restoreFocusOrFallback(headingRef);
-  }, [job.status, scanTriggerRef, headingRef]);
-
-  let statusClassName: string | undefined;
-  let statusIcon: ReactNode = null;
-  let statusMessage: ReactNode = null;
-  let statusTrailing: ReactNode = null;
-
-  if (job.status === 'pending') {
-    if (pendingTimedOut) {
-      statusClassName =
-        'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900';
-      statusIcon = (
-        <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
-      );
-      statusMessage = (
-        <>
-          No active <code className="font-mono font-semibold">unbak-worker</code> has picked up this
-          scan yet. Start <code className="font-mono font-semibold">unbak-worker</code> against this
-          server to run discovery.
-        </>
-      );
-      statusTrailing = (
-        <span className="inline-flex items-center gap-2.5 shrink-0">
-          <span className="font-mono tabular-nums text-amber-800 whitespace-nowrap">
-            Queued {formatRelativeTime(job.created_at, nowMs)}
-          </span>
-          {canScan && (
-            <ActionButton
-              ref={cancelButtonRef}
-              tone="outlined"
-              pending={isCancelling}
-              pendingLabel="Cancelling…"
-              onClick={onCancel}
-              icon={<X className="h-3 w-3" aria-hidden="true" />}
-              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
-            >
-              Cancel Scan
-            </ActionButton>
-          )}
-        </span>
-      );
-    } else {
-      statusClassName =
-        'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs text-slate-700';
-      statusIcon = (
-        <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
-      );
-      statusMessage = 'Discovery scan queued — waiting for an active unbak-worker…';
-      statusTrailing = (
-        <span className="inline-flex items-center gap-2.5 shrink-0">
-          <span className="font-mono tabular-nums text-slate-500 whitespace-nowrap">
-            {formatRelativeTime(job.created_at, nowMs)}
-          </span>
-          {canScan && (
-            <ActionButton
-              ref={cancelButtonRef}
-              tone="outlined"
-              pending={isCancelling}
-              pendingLabel="Cancelling…"
-              onClick={onCancel}
-              icon={<X className="h-3 w-3" aria-hidden="true" />}
-              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
-            >
-              Cancel Scan
-            </ActionButton>
-          )}
-        </span>
-      );
-    }
-  } else if (job.status === 'leased') {
-    statusClassName =
-      'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50/70 px-3 py-2 text-xs text-indigo-900';
-    statusIcon = (
-      <Loader2 className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0" aria-hidden="true" />
-    );
-    statusMessage = (
-      <>
-        Scanning source via{' '}
-        <span className="font-mono font-semibold">{job.lease_owner ?? 'worker'}</span>…
-      </>
-    );
-    statusTrailing = (
-      <span className="inline-flex items-center gap-2.5 shrink-0">
-        <span className="font-mono tabular-nums text-indigo-700 whitespace-nowrap">
-          {formatRelativeTime(job.started_at ?? job.created_at, nowMs)}
-        </span>
-        {canScan && (
-          <ActionButton
-            ref={cancelButtonRef}
-            tone="outlined"
-            pending={isCancelling}
-            pendingLabel="Cancelling…"
-            onClick={onCancel}
-            icon={<X className="h-3 w-3" aria-hidden="true" />}
-            className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
-          >
-            Cancel Scan
-          </ActionButton>
-        )}
-      </span>
-    );
-  } else if (job.status === 'cancelled') {
-    statusClassName =
-      'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700';
-    statusMessage = 'Discovery scan cancelled.';
-    statusTrailing = (
-      <span className="inline-flex items-center gap-2.5 shrink-0">
-        <span className="text-slate-500 whitespace-nowrap">
-          {formatRelativeTime(job.finished_at ?? job.created_at, nowMs)}
-        </span>
-        {canScan && (
-          <ActionButton
-            ref={scanAgainButtonRef}
-            tone="outlined"
-            pending={isTriggering}
-            pendingLabel="Starting…"
-            onClick={onRetry}
-            icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
-            className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
-          >
-            Scan Again
-          </ActionButton>
-        )}
-      </span>
-    );
-  } else if (!isFailed) {
-    statusClassName =
-      'mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900';
-    statusMessage = (
-      <>
-        Last scan completed by{' '}
-        <span className="font-mono font-medium">{job.lease_owner ?? 'worker'}</span> ·{' '}
-        {job.tables_discovered} {job.tables_discovered === 1 ? 'table' : 'tables'} discovered ·{' '}
-        {job.suggestions_registered} classification{' '}
-        {job.suggestions_registered === 1 ? 'suggestion' : 'suggestions'} ready
-      </>
-    );
-    statusTrailing = (
-      <span className="text-emerald-700 whitespace-nowrap">
-        {formatRelativeTime(job.finished_at ?? job.created_at, nowMs)}
-      </span>
-    );
-  }
-
-  const isSchedulerTriggered = job.trigger_source === 'scheduler';
-  const triggerBadge = (
-    <span
-      data-testid="discovery-trigger-source"
-      className={
-        isSchedulerTriggered
-          ? 'inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-800 whitespace-nowrap shrink-0'
-          : 'inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 whitespace-nowrap shrink-0'
-      }
-    >
-      {isSchedulerTriggered ? 'System scheduler' : 'Manual scan'}
-    </span>
-  );
-
-  return (
-    <div onFocus={handleStripFocus} onBlur={handleStripBlur}>
-      <div className={statusClassName}>
-        <div
-          className={statusMessage ? 'inline-flex flex-wrap items-center gap-2 min-w-0' : undefined}
-        >
-          {statusIcon}
-          {statusMessage && triggerBadge}
-          <div
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-            className={statusMessage ? 'min-w-0' : undefined}
-          >
-            {statusMessage}
-          </div>
-        </div>
-        {statusTrailing}
-      </div>
-      {isFailed && (
-        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800">
-          <div className="inline-flex flex-wrap items-center gap-2 min-w-0">
-            {triggerBadge}
-            <span role="alert" className="min-w-0 wrap-break-word">
-              <strong className="font-semibold">Discovery scan failed:</strong>{' '}
-              {job.error_detail ?? 'Worker reported an error while scanning this source.'}
-            </span>
-          </div>
-          {canScan && (
-            <ActionButton
-              ref={retryButtonRef}
-              tone="outlined-danger"
-              pending={isTriggering}
-              pendingLabel="Retrying…"
-              onClick={onRetry}
-              icon={<RefreshCw className="h-3 w-3" aria-hidden="true" />}
-              className="rounded-full px-2.5 py-1 text-xs font-semibold whitespace-nowrap shrink-0"
-            >
-              Retry Scan
-            </ActionButton>
-          )}
-        </div>
-      )}
-    </div>
-  );
-}
-
 function ConnectionSnapshots({
   connection,
   canScan,
@@ -2002,12 +1701,7 @@ function ConnectionSnapshots({
   const liveNowMs = useLiveClock(isActiveJob);
   const nowMs = liveNowMs ?? undefined;
 
-  const pendingTimedOut =
-    isActiveJob &&
-    latestJob?.status === 'pending' &&
-    !Number.isNaN(Date.parse(latestJob.created_at)) &&
-    liveNowMs !== null &&
-    liveNowMs - Date.parse(latestJob.created_at) >= WORKER_PENDING_TIMEOUT_MS;
+  const pendingTimedOut = isActiveJob && isDiscoveryPendingTimedOut(latestJob, liveNowMs);
 
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const scanTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -2097,8 +1791,11 @@ function ConnectionSnapshots({
             isCancelling={cancelDiscovery.isPending}
             onRetry={() => triggerDiscovery.mutate()}
             onCancel={() => cancelDiscovery.mutate(latestJob.id)}
-            scanTriggerRef={scanTriggerRef}
-            headingRef={headingRef}
+            primaryFocusRef={scanTriggerRef}
+            fallbackFocusRef={headingRef}
+            showTriggerBadge
+            keepEmptyStatusRegion
+            bannerSpacingClassName="mb-3 px-3 py-2"
           />
         )
       )}

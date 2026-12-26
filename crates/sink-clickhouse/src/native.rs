@@ -58,6 +58,7 @@ pub fn write_leb128_u64(mut value: u64, out: &mut Vec<u8>) {
 /// ClickHouse stores `UUID` as two 64-bit little-endian halves: `[u64_hi_le, u64_lo_le]`.
 /// For example, `01234567-89ab-cdef-fedc-ba9876543210` becomes
 /// `[ef, cd, ab, 89, 67, 45, 23, 01, 10, 32, 54, 76, 98, ba, dc, fe]`.
+#[inline]
 pub fn encode_uuid_clickhouse(rfc4122_bytes: &[u8; 16]) -> [u8; 16] {
     let hi = u64::from_be_bytes([
         rfc4122_bytes[0],
@@ -90,7 +91,7 @@ pub fn encode_uuid_clickhouse(rfc4122_bytes: &[u8; 16]) -> [u8; 16] {
 /// Validated per-schema ClickHouse Native column metadata cached across batches sharing the same
 /// Arrow [`SchemaRef`] pointer.
 #[derive(Debug)]
-pub(crate) struct CachedNativeSchema {
+pub struct CachedNativeSchema {
     schema: SchemaRef,
     columns: Vec<CachedColumnSchema>,
 }
@@ -106,20 +107,27 @@ struct CachedColumnSchema {
 /// Result of attempting to encode a [`RecordBatch`] into a caller-owned buffer under a hard byte
 /// limit in a single pass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AppendBoundedOutcome {
+pub enum AppendBoundedOutcome {
     /// The full block was appended within the limit.
-    Appended { bytes_written: usize, rows: u64 },
+    Appended {
+        /// Exact number of encoded bytes appended to the output buffer.
+        bytes_written: usize,
+        /// Number of logical rows encoded in the appended block.
+        rows: u64,
+    },
     /// Appending the block would exceed the caller's byte limit; the output buffer was truncated
     /// back to its starting length.
     LimitExceeded,
 }
 
 impl CachedNativeSchema {
-    pub(crate) fn prepare(
-        schema: &SchemaRef,
-        mode: WriteMode,
-        primary_key: &[String],
-    ) -> Result<Self> {
+    /// Validate `schema` against `mode` and `primary_key` and cache resolved ClickHouse column
+    /// metadata for reuse across batches sharing the same [`SchemaRef`].
+    ///
+    /// # Errors
+    /// Returns [`Error::Type`] for unsupported column types or [`Error::InvalidInput`] for invalid
+    /// column identifiers or incompatible schema metadata.
+    pub fn prepare(schema: &SchemaRef, mode: WriteMode, primary_key: &[String]) -> Result<Self> {
         let fields = schema.fields();
         let pk_set: BTreeSet<&str> = primary_key.iter().map(String::as_str).collect();
         let mapper = ClickHouseTypeMapper;
@@ -141,7 +149,8 @@ impl CachedNativeSchema {
         })
     }
 
-    pub(crate) fn matches(&self, schema: &SchemaRef) -> bool {
+    /// Return `true` if this cached schema was prepared from the same [`SchemaRef`] allocation.
+    pub fn matches(&self, schema: &SchemaRef) -> bool {
         Arc::ptr_eq(&self.schema, schema)
     }
 
@@ -152,7 +161,11 @@ impl CachedNativeSchema {
     /// truncated back to its starting length and [`AppendBoundedOutcome::LimitExceeded`] is
     /// returned. If a validation or data encoding error occurs, `out` is truncated back to its
     /// starting length and the error is returned.
-    pub(crate) fn append_batch_bounded(
+    ///
+    /// # Errors
+    /// Returns [`Error::InvalidInput`] for schema, nullability, or value range mismatches, or
+    /// [`Error::Invariant`] if internal buffer bounds are violated.
+    pub fn append_batch_bounded(
         &self,
         batch: &RecordBatch,
         out: &mut Vec<u8>,
@@ -616,34 +629,38 @@ const fn unpack_byte_to_flags(byte: u8) -> [u8; 8] {
 }
 
 #[inline]
-fn unpack_null_bit_chunks(
-    chunks_iter: impl Iterator<Item = u64>,
-    remainder_bits: u64,
-    dst: &mut [u8],
-) {
+fn unpack_bit_chunks(chunks_iter: impl Iterator<Item = u64>, remainder_bits: u64, dst: &mut [u8]) {
     let (dst_chunks, tail) = dst.as_chunks_mut::<64>();
     for (word, dst_chunk) in chunks_iter.zip(dst_chunks) {
-        let null_bits = !word;
-        if null_bits == 0 {
+        if word == 0 {
             continue;
         }
-        if null_bits == u64::MAX {
+        if word == u64::MAX {
             dst_chunk.fill(1u8);
             continue;
         }
         let (lanes, _) = dst_chunk.as_chunks_mut::<8>();
-        for (byte, out8) in null_bits.to_le_bytes().into_iter().zip(lanes) {
+        for (byte, out8) in word.to_le_bytes().into_iter().zip(lanes) {
             *out8 = unpack_byte_to_flags(byte);
         }
     }
 
     if !tail.is_empty() {
-        let mut rem_null_bits = !remainder_bits;
+        let mut rem_bits = remainder_bits;
         for slot in tail {
-            *slot = u8::from((rem_null_bits & 1) != 0);
-            rem_null_bits >>= 1;
+            *slot = u8::from((rem_bits & 1) != 0);
+            rem_bits >>= 1;
         }
     }
+}
+
+#[inline]
+fn unpack_null_bit_chunks(
+    chunks_iter: impl Iterator<Item = u64>,
+    remainder_bits: u64,
+    dst: &mut [u8],
+) {
+    unpack_bit_chunks(chunks_iter.map(|word| !word), !remainder_bits, dst);
 }
 
 fn write_null_map(
@@ -967,19 +984,29 @@ fn compute_column_payload_len(col: &ColumnPlan<'_>, num_rows: usize) -> Result<u
 }
 
 trait NativeLeBytes: Copy {
+    #[cfg(any(not(target_endian = "little"), test))]
     const ZERO: Self;
+    #[cfg(any(not(target_endian = "little"), test))]
     fn write_le_bytes(self, out: &mut Vec<u8>);
+    fn copy_le_bytes_to(self, dst: &mut [u8]);
 }
 
 macro_rules! impl_native_le_bytes {
     ($($ty:ty => $zero:expr),+ $(,)?) => {
         $(
             impl NativeLeBytes for $ty {
+                #[cfg(any(not(target_endian = "little"), test))]
                 const ZERO: Self = $zero;
 
+                #[cfg(any(not(target_endian = "little"), test))]
                 #[inline]
                 fn write_le_bytes(self, out: &mut Vec<u8>) {
                     out.extend_from_slice(&self.to_le_bytes());
+                }
+
+                #[inline]
+                fn copy_le_bytes_to(self, dst: &mut [u8]) {
+                    dst.copy_from_slice(&self.to_le_bytes());
                 }
             }
         )+
@@ -1134,6 +1161,139 @@ where
     }
 }
 
+fn write_boolean_column_bounded(
+    arr: &BooleanArray,
+    col_name: &str,
+    num_rows: usize,
+    writer: &mut BoundedWriter<'_>,
+) -> std::result::Result<(), EncodeStepError> {
+    if num_rows == 0 {
+        return Ok(());
+    }
+    if num_rows > arr.len() {
+        return Err(Error::data(
+            "encode_record_batch",
+            format!(
+                "column `{col_name}` has fewer rows ({}) than expected ({num_rows})",
+                arr.len()
+            ),
+        )
+        .into());
+    }
+    writer.ensure_additional(num_rows)?;
+
+    let null_count = arr.null_count();
+    if arr.len() == num_rows && null_count == num_rows {
+        let new_len = checked_add_bytes(writer.out.len(), num_rows)?;
+        writer.out.resize(new_len, 0u8);
+        return Ok(());
+    }
+
+    let start = writer.out.len();
+    let end = checked_add_bytes(start, num_rows)?;
+    writer.out.resize(end, 0u8);
+    let dst = writer.out.get_mut(start..end).ok_or_else(|| {
+        Error::bug("Native encoder output buffer shorter than reserved boolean payload")
+    })?;
+
+    let val_buf = if arr.values().len() == num_rows {
+        Cow::Borrowed(arr.values())
+    } else {
+        Cow::Owned(arr.values().slice(0, num_rows))
+    };
+    let val_chunks = val_buf.bit_chunks();
+
+    if null_count > 0
+        && let Some(nulls) = arr.nulls()
+        && nulls.len() >= num_rows
+    {
+        let valid_buf = if nulls.inner().len() == num_rows {
+            Cow::Borrowed(nulls.inner())
+        } else {
+            Cow::Owned(nulls.inner().slice(0, num_rows))
+        };
+        let valid_chunks = valid_buf.bit_chunks();
+        unpack_bit_chunks(
+            val_chunks
+                .iter()
+                .zip(valid_chunks.iter())
+                .map(|(v, m)| v & m),
+            val_chunks.remainder_bits() & valid_chunks.remainder_bits(),
+            dst,
+        );
+    } else {
+        unpack_bit_chunks(val_chunks.iter(), val_chunks.remainder_bits(), dst);
+    }
+
+    Ok(())
+}
+
+fn write_uuid_column_bounded(
+    arr: &FixedSizeBinaryArray,
+    col_name: &str,
+    num_rows: usize,
+    writer: &mut BoundedWriter<'_>,
+) -> std::result::Result<(), EncodeStepError> {
+    if arr.value_length() != 16 {
+        return Err(Error::data(
+            "encode_record_batch",
+            format!(
+                "column `{col_name}` UUID is not 16 bytes (got {})",
+                arr.value_length()
+            ),
+        )
+        .into());
+    }
+    let byte_len = checked_mul_bytes(num_rows, 16)?;
+    if byte_len == 0 {
+        return Ok(());
+    }
+
+    let byte_offset = checked_mul_bytes(arr.offset(), 16)?;
+    let src_end = checked_add_bytes(byte_offset, byte_len)?;
+    let payload_src = arr.value_data().get(byte_offset..src_end).ok_or_else(|| {
+        Error::data(
+            "encode_record_batch",
+            format!(
+                "column `{col_name}` UUID value buffer too short: expected at least {src_end} bytes, got {}",
+                arr.value_data().len()
+            ),
+        )
+    })?;
+
+    writer.ensure_additional(byte_len)?;
+
+    let null_count = arr.null_count();
+    if arr.len() == num_rows && null_count == num_rows {
+        let new_len = checked_add_bytes(writer.out.len(), byte_len)?;
+        writer.out.resize(new_len, 0u8);
+        return Ok(());
+    }
+
+    let start = writer.out.len();
+    let end = checked_add_bytes(start, byte_len)?;
+    writer.out.resize(end, 0u8);
+    let dst = writer.out.get_mut(start..end).ok_or_else(|| {
+        Error::bug("Native encoder output buffer shorter than reserved UUID payload")
+    })?;
+
+    let (src_chunks, _) = payload_src.as_chunks::<16>();
+    let (dst_chunks, _) = dst.as_chunks_mut::<16>();
+    if let Some(nulls) = arr.nulls().filter(|_| null_count > 0) {
+        for (i, (src_uuid, dst_uuid)) in src_chunks.iter().zip(dst_chunks.iter_mut()).enumerate() {
+            if nulls.is_valid(i) {
+                *dst_uuid = encode_uuid_clickhouse(src_uuid);
+            }
+        }
+    } else {
+        for (src_uuid, dst_uuid) in src_chunks.iter().zip(dst_chunks.iter_mut()) {
+            *dst_uuid = encode_uuid_clickhouse(src_uuid);
+        }
+    }
+
+    Ok(())
+}
+
 fn write_narrowed_decimal_column_bounded<T>(
     arr: &Decimal128Array,
     col_name: &str,
@@ -1144,22 +1304,81 @@ fn write_narrowed_decimal_column_bounded<T>(
 where
     T: NativeLeBytes + TryFrom<i128>,
 {
-    writer.ensure_additional(checked_mul_bytes(num_rows, std::mem::size_of::<T>())?)?;
-    for i in 0..num_rows {
-        let v = if arr.is_null(i) {
-            T::ZERO
-        } else {
-            T::try_from(arr.value(i)).map_err(|_| {
-                Error::data(
-                    "encode_record_batch",
-                    format!(
-                        "column `{col_name}` decimal value at row {i} exceeds {range_label} range"
-                    ),
-                )
-            })?
-        };
-        v.write_le_bytes(writer.out);
+    let elem_width = std::mem::size_of::<T>();
+    let byte_len = checked_mul_bytes(num_rows, elem_width)?;
+    if byte_len == 0 {
+        return Ok(());
     }
+
+    let values = arr.values().get(..num_rows).ok_or_else(|| {
+        Error::data(
+            "encode_record_batch",
+            format!(
+                "column `{col_name}` has fewer rows ({}) than expected ({num_rows})",
+                arr.len()
+            ),
+        )
+    })?;
+
+    writer.ensure_additional(byte_len)?;
+
+    let null_count = arr.null_count();
+    if arr.len() == num_rows && null_count == num_rows {
+        let new_len = checked_add_bytes(writer.out.len(), byte_len)?;
+        writer.out.resize(new_len, 0u8);
+        return Ok(());
+    }
+
+    let start = writer.out.len();
+    let end = checked_add_bytes(start, byte_len)?;
+    writer.out.resize(end, 0u8);
+    let dst = writer.out.get_mut(start..end).ok_or_else(|| {
+        Error::bug("Native encoder output buffer shorter than reserved decimal payload")
+    })?;
+
+    let overflow_row = if let Some(nulls) = arr.nulls().filter(|_| null_count > 0) {
+        let mut bad_row = None;
+        for (i, (raw, slot)) in values
+            .iter()
+            .zip(dst.chunks_exact_mut(elem_width))
+            .enumerate()
+        {
+            if nulls.is_valid(i) {
+                if let Ok(narrowed) = T::try_from(*raw) {
+                    narrowed.copy_le_bytes_to(slot);
+                } else {
+                    bad_row = Some(i);
+                    break;
+                }
+            }
+        }
+        bad_row
+    } else {
+        let mut bad_row = None;
+        for (i, (raw, slot)) in values
+            .iter()
+            .zip(dst.chunks_exact_mut(elem_width))
+            .enumerate()
+        {
+            if let Ok(narrowed) = T::try_from(*raw) {
+                narrowed.copy_le_bytes_to(slot);
+            } else {
+                bad_row = Some(i);
+                break;
+            }
+        }
+        bad_row
+    };
+
+    if let Some(i) = overflow_row {
+        writer.out.truncate(start);
+        return Err(Error::data(
+            "encode_record_batch",
+            format!("column `{col_name}` decimal value at row {i} exceeds {range_label} range"),
+        )
+        .into());
+    }
+
     Ok(())
 }
 
@@ -1212,15 +1431,7 @@ fn write_column_payload_bounded(
     match col.logical {
         LogicalType::Boolean => {
             let arr = downcast_array::<BooleanArray>(col, "BooleanArray")?;
-            writer.ensure_additional(num_rows)?;
-            for i in 0..num_rows {
-                let byte = if arr.is_null(i) {
-                    0u8
-                } else {
-                    u8::from(arr.value(i))
-                };
-                writer.out.push(byte);
-            }
+            write_boolean_column_bounded(arr, col.name, num_rows, writer)?;
         }
         LogicalType::Int8 => {
             let arr = downcast_array::<Int8Array>(col, "Int8Array")?;
@@ -1346,21 +1557,7 @@ fn write_column_payload_bounded(
         }
         LogicalType::Uuid => {
             let arr = downcast_array::<FixedSizeBinaryArray>(col, "FixedSizeBinaryArray(16)")?;
-            writer.ensure_additional(checked_mul_bytes(num_rows, 16)?)?;
-            for i in 0..num_rows {
-                if arr.is_null(i) {
-                    writer.out.extend_from_slice(&[0u8; 16]);
-                } else {
-                    let bytes = arr.value(i);
-                    let raw: [u8; 16] = bytes.try_into().map_err(|_| {
-                        Error::data(
-                            "encode_record_batch",
-                            format!("column `{}` UUID at row {i} is not 16 bytes", col.name),
-                        )
-                    })?;
-                    writer.out.extend_from_slice(&encode_uuid_clickhouse(&raw));
-                }
-            }
+            write_uuid_column_bounded(arr, col.name, num_rows, writer)?;
         }
     }
     Ok(())
@@ -2359,6 +2556,17 @@ mod tests {
                 }
             }
             match logical {
+                LogicalType::Boolean => {
+                    let arr = array.as_any().downcast_ref::<BooleanArray>().unwrap();
+                    for i in 0..num_rows {
+                        let byte = if arr.is_null(i) {
+                            0u8
+                        } else {
+                            u8::from(arr.value(i))
+                        };
+                        out.push(byte);
+                    }
+                }
                 LogicalType::Int8 => write_primitive_column_scalar(
                     array.as_any().downcast_ref::<Int8Array>().unwrap(),
                     field.name(),
@@ -2408,13 +2616,35 @@ mod tests {
                     &mut out,
                 )
                 .unwrap(),
-                LogicalType::Decimal { .. } => write_primitive_column_scalar(
-                    array.as_any().downcast_ref::<Decimal128Array>().unwrap(),
-                    field.name(),
-                    num_rows,
-                    &mut out,
-                )
-                .unwrap(),
+                LogicalType::Decimal { precision, .. } => {
+                    let arr = array.as_any().downcast_ref::<Decimal128Array>().unwrap();
+                    match decimal_wire_width(precision).unwrap() {
+                        DecimalWireWidth::Int32 => {
+                            for i in 0..num_rows {
+                                let v = if arr.is_null(i) {
+                                    0i32
+                                } else {
+                                    i32::try_from(arr.value(i)).unwrap()
+                                };
+                                v.write_le_bytes(&mut out);
+                            }
+                        }
+                        DecimalWireWidth::Int64 => {
+                            for i in 0..num_rows {
+                                let v = if arr.is_null(i) {
+                                    0i64
+                                } else {
+                                    i64::try_from(arr.value(i)).unwrap()
+                                };
+                                v.write_le_bytes(&mut out);
+                            }
+                        }
+                        DecimalWireWidth::Int128 => {
+                            write_primitive_column_scalar(arr, field.name(), num_rows, &mut out)
+                                .unwrap();
+                        }
+                    }
+                }
                 LogicalType::FixedSizeBinary(expected_len) => {
                     let width = usize::try_from(expected_len).unwrap();
                     let arr = array
@@ -2466,6 +2696,20 @@ mod tests {
                     &mut out,
                 )
                 .unwrap(),
+                LogicalType::Uuid => {
+                    let arr = array
+                        .as_any()
+                        .downcast_ref::<FixedSizeBinaryArray>()
+                        .unwrap();
+                    for i in 0..num_rows {
+                        if arr.is_null(i) {
+                            out.extend_from_slice(&[0u8; 16]);
+                        } else {
+                            let raw: [u8; 16] = arr.value(i).try_into().unwrap();
+                            out.extend_from_slice(&encode_uuid_clickhouse(&raw));
+                        }
+                    }
+                }
                 other => panic!("unexpected logical type in reference encoder: {other:?}"),
             }
         }
@@ -2853,5 +3097,435 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn build_bool_uuid_narrowed_decimal_batch(
+        len: usize,
+        nullable: bool,
+        is_null_fn: impl Fn(usize) -> bool,
+    ) -> RecordBatch {
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Boolean
+                .to_arrow_field("c_bool", nullable)
+                .unwrap(),
+            LogicalType::Uuid
+                .to_arrow_field("c_uuid", nullable)
+                .unwrap(),
+            LogicalType::decimal(9, 2)
+                .unwrap()
+                .to_arrow_field("c_dec32", nullable)
+                .unwrap(),
+            LogicalType::decimal(18, 4)
+                .unwrap()
+                .to_arrow_field("c_dec64", nullable)
+                .unwrap(),
+        ]));
+
+        let mask = if nullable {
+            BooleanArray::from(
+                (0..len)
+                    .map(|i| (!is_null_fn(i)).then_some(true))
+                    .collect::<Vec<_>>(),
+            )
+            .nulls()
+            .cloned()
+        } else {
+            None
+        };
+
+        // Populate underlying value buffers with dirty non-zero / out-of-range values at null
+        // positions so any failure to mask null slots is caught immediately.
+        let bool_vals: Vec<bool> = (0..len)
+            .map(|i| {
+                if (nullable && is_null_fn(i)) || (64..128).contains(&i) {
+                    true
+                } else if (128..192).contains(&i) {
+                    false
+                } else {
+                    (i.wrapping_mul(13) ^ (i >> 2)) & 1 == 1
+                }
+            })
+            .collect();
+        let c_bool =
+            BooleanArray::new(BooleanArray::from(bool_vals).values().clone(), mask.clone());
+
+        let uuid_rows: Vec<[u8; 16]> = (0..len)
+            .map(|i| {
+                if nullable && is_null_fn(i) {
+                    [0xDEu8; 16]
+                } else {
+                    let v = u64::try_from(i + 1).unwrap();
+                    let mut row = [0u8; 16];
+                    row[..8].copy_from_slice(&v.wrapping_mul(0x0123_4567_89AB_CDEF).to_be_bytes());
+                    row[8..].copy_from_slice(&v.wrapping_mul(0xFEDC_BA98_7654_3210).to_be_bytes());
+                    row
+                }
+            })
+            .collect();
+        let uuid_full = FixedSizeBinaryArray::try_from_sparse_iter_with_size(
+            uuid_rows.iter().map(|b| Some(b.as_slice())),
+            16,
+        )
+        .unwrap();
+        let c_uuid = FixedSizeBinaryArray::new(16, uuid_full.values().clone(), mask.clone());
+
+        let dec32_vals: Vec<i128> = (0..len)
+            .map(|i| {
+                if nullable && is_null_fn(i) {
+                    i128::MAX
+                } else {
+                    i128::from(i32::try_from(i).unwrap() * 1_003 - 50_000)
+                }
+            })
+            .collect();
+        let c_dec32 = Decimal128Array::new(
+            Decimal128Array::from(dec32_vals).values().clone(),
+            mask.clone(),
+        )
+        .with_precision_and_scale(9, 2)
+        .unwrap();
+
+        let dec64_vals: Vec<i128> = (0..len)
+            .map(|i| {
+                if nullable && is_null_fn(i) {
+                    i128::MIN
+                } else {
+                    i128::from(i64::try_from(i).unwrap() * 1_000_000_007 - 9_000_000_000)
+                }
+            })
+            .collect();
+        let c_dec64 =
+            Decimal128Array::new(Decimal128Array::from(dec64_vals).values().clone(), mask)
+                .with_precision_and_scale(18, 4)
+                .unwrap();
+
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(c_bool),
+                Arc::new(c_uuid),
+                Arc::new(c_dec32),
+                Arc::new(c_dec64),
+            ],
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bool_uuid_and_narrowed_decimal_match_scalar_reference_across_patterns_and_dirty_slots() {
+        type Pattern = (&'static str, bool, fn(usize) -> bool);
+        let lengths = [0usize, 1, 7, 8, 9, 63, 64, 65, 130];
+        let patterns: [Pattern; 5] = [
+            ("non_null", false, |_| false),
+            ("nullable_zero_null", true, |_| false),
+            ("nullable_all_null", true, |_| true),
+            ("nullable_sparse", true, |i| i % 11 == 0),
+            ("nullable_word_runs", true, |i| {
+                (64..128).contains(&i) || i % 3 == 0
+            }),
+        ];
+
+        for (name, nullable, is_null_fn) in patterns {
+            for &len in &lengths {
+                let batch = build_bool_uuid_narrowed_decimal_batch(len, nullable, is_null_fn);
+                let expected = encode_block_scalar_reference(&batch);
+
+                let prepared = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[]).unwrap();
+                let mut via_prepared = Vec::new();
+                let written = prepared.append_to(&mut via_prepared).unwrap();
+                assert_eq!(written, prepared.encoded_bytes(), "case `{name}` len={len}");
+                assert_eq!(
+                    via_prepared, expected,
+                    "PreparedNativeBlock diverged for `{name}` len={len}"
+                );
+
+                let cached =
+                    CachedNativeSchema::prepare(batch.schema_ref(), WriteMode::Raw, &[]).unwrap();
+                let mut via_bounded = Vec::new();
+                let outcome = cached
+                    .append_batch_bounded(&batch, &mut via_bounded, expected.len())
+                    .unwrap();
+                assert_eq!(
+                    outcome,
+                    AppendBoundedOutcome::Appended {
+                        bytes_written: expected.len(),
+                        rows: u64::try_from(len).unwrap(),
+                    },
+                    "case `{name}` len={len}"
+                );
+                assert_eq!(
+                    via_bounded, expected,
+                    "CachedNativeSchema::append_batch_bounded diverged for `{name}` len={len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bool_uuid_and_narrowed_decimal_match_scalar_reference_across_sliced_bit_offsets() {
+        let base_non_null = build_bool_uuid_narrowed_decimal_batch(260, false, |_| false);
+        let base_nullable = build_bool_uuid_narrowed_decimal_batch(260, true, |i| {
+            (64..132).contains(&i) || (i % 11 == 0) || (i % 17 == 5)
+        });
+        let base_all_null = build_bool_uuid_narrowed_decimal_batch(260, true, |_| true);
+
+        for (label, base) in [
+            ("non_null", &base_non_null),
+            ("nullable_dirty", &base_nullable),
+            ("all_null_dirty", &base_all_null),
+        ] {
+            let cached =
+                CachedNativeSchema::prepare(base.schema_ref(), WriteMode::Raw, &[]).unwrap();
+            for offset in 1usize..64 {
+                for &slice_len in &[1usize, 7, 8, 9, 63, 64, 65, 130] {
+                    let sliced = base.slice(offset, slice_len);
+                    let expected = encode_block_scalar_reference(&sliced);
+
+                    let prepared =
+                        PreparedNativeBlock::prepare(&sliced, WriteMode::Raw, &[]).unwrap();
+                    let mut via_prepared = Vec::new();
+                    prepared.append_to(&mut via_prepared).unwrap();
+                    assert_eq!(
+                        via_prepared, expected,
+                        "PreparedNativeBlock diverged for `{label}` offset={offset} len={slice_len}"
+                    );
+
+                    let mut via_bounded = Vec::new();
+                    let outcome = cached
+                        .append_batch_bounded(&sliced, &mut via_bounded, expected.len())
+                        .unwrap();
+                    assert_eq!(
+                        outcome,
+                        AppendBoundedOutcome::Appended {
+                            bytes_written: expected.len(),
+                            rows: u64::try_from(slice_len).unwrap(),
+                        }
+                    );
+                    assert_eq!(
+                        via_bounded, expected,
+                        "append_batch_bounded diverged for `{label}` offset={offset} len={slice_len}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bool_uuid_and_narrowed_decimal_partial_len_and_bounded_writer_limits() {
+        // 10 rows with 5 nulls where the first 5 rows are NOT all null (indices 1, 3, 5, 6, 7 are
+        // null). Calling encoders with num_rows = 5 must NOT trigger the all-null fast path even
+        // though arr.null_count() == num_rows.
+        let null_pattern = |i: usize| matches!(i, 1 | 3 | 5 | 6 | 7);
+        let batch = build_bool_uuid_narrowed_decimal_batch(10, true, null_pattern);
+        let prefix_batch = batch.slice(0, 5);
+
+        let bool_arr = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .unwrap();
+        let uuid_arr = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<FixedSizeBinaryArray>()
+            .unwrap();
+        let dec32_arr = batch
+            .column(2)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        let dec64_arr = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert_eq!(bool_arr.null_count(), 5);
+        assert_eq!(uuid_arr.null_count(), 5);
+        assert_eq!(dec32_arr.null_count(), 5);
+        assert_eq!(dec64_arr.null_count(), 5);
+
+        // Compare partial num_rows = 5 against the sliced 5-row prefix.
+        let mut out_bool = Vec::new();
+        let mut w_bool = BoundedWriter::new(&mut out_bool, 64);
+        write_boolean_column_bounded(bool_arr, "c_bool", 5, &mut w_bool).unwrap();
+        let expected_bool: Vec<u8> = (0..5)
+            .map(|i| {
+                if bool_arr.is_null(i) {
+                    0
+                } else {
+                    u8::from(bool_arr.value(i))
+                }
+            })
+            .collect();
+        assert_eq!(out_bool, expected_bool);
+
+        let mut out_uuid = Vec::new();
+        let mut w_uuid = BoundedWriter::new(&mut out_uuid, 256);
+        write_uuid_column_bounded(uuid_arr, "c_uuid", 5, &mut w_uuid).unwrap();
+        let mut expected_uuid = Vec::new();
+        for i in 0..5 {
+            if uuid_arr.is_null(i) {
+                expected_uuid.extend_from_slice(&[0u8; 16]);
+            } else {
+                let raw: [u8; 16] = uuid_arr.value(i).try_into().unwrap();
+                expected_uuid.extend_from_slice(&encode_uuid_clickhouse(&raw));
+            }
+        }
+        assert_eq!(out_uuid, expected_uuid);
+
+        let mut out_d32 = Vec::new();
+        let mut w_d32 = BoundedWriter::new(&mut out_d32, 64);
+        write_narrowed_decimal_column_bounded::<i32>(
+            dec32_arr,
+            "c_dec32",
+            5,
+            "Decimal32",
+            &mut w_d32,
+        )
+        .unwrap();
+        let mut expected_d32 = Vec::new();
+        for i in 0..5 {
+            let v = if dec32_arr.is_null(i) {
+                0i32
+            } else {
+                i32::try_from(dec32_arr.value(i)).unwrap()
+            };
+            expected_d32.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(out_d32, expected_d32);
+
+        let mut out_d64 = Vec::new();
+        let mut w_d64 = BoundedWriter::new(&mut out_d64, 64);
+        write_narrowed_decimal_column_bounded::<i64>(
+            dec64_arr,
+            "c_dec64",
+            5,
+            "Decimal64",
+            &mut w_d64,
+        )
+        .unwrap();
+        let mut expected_d64 = Vec::new();
+        for i in 0..5 {
+            let v = if dec64_arr.is_null(i) {
+                0i64
+            } else {
+                i64::try_from(dec64_arr.value(i)).unwrap()
+            };
+            expected_d64.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(out_d64, expected_d64);
+
+        // Requesting more rows than present returns InvalidInput without mutating `out`.
+        let mut short_out = vec![0xAAu8; 4];
+        let mut w = BoundedWriter::new(&mut short_out, 1024);
+        assert!(matches!(
+            write_boolean_column_bounded(bool_arr, "c_bool", 11, &mut w),
+            Err(EncodeStepError::Fatal(Error::InvalidInput { .. }))
+        ));
+        assert!(matches!(
+            write_uuid_column_bounded(uuid_arr, "c_uuid", 11, &mut w),
+            Err(EncodeStepError::Fatal(Error::InvalidInput { .. }))
+        ));
+        assert!(matches!(
+            write_narrowed_decimal_column_bounded::<i32>(
+                dec32_arr,
+                "c_dec32",
+                11,
+                "Decimal32",
+                &mut w
+            ),
+            Err(EncodeStepError::Fatal(Error::InvalidInput { .. }))
+        ));
+        assert_eq!(short_out, vec![0xAAu8; 4]);
+
+        // BoundedWriter tight limits roll back cleanly and never exceed capacity limit.
+        let cached =
+            CachedNativeSchema::prepare(prefix_batch.schema_ref(), WriteMode::Raw, &[]).unwrap();
+        let all_null_batch = build_bool_uuid_narrowed_decimal_batch(130, true, |_| true);
+        for test_batch in [&prefix_batch, &all_null_batch] {
+            let prepared = PreparedNativeBlock::prepare_with_schema(test_batch, &cached).unwrap();
+            let exact = prepared.encoded_bytes();
+            let prefix = vec![0xCCu8; 10];
+            for tight_limit in [prefix.len() + 16, prefix.len() + exact - 1] {
+                let mut buf = prefix.clone();
+                let outcome = cached
+                    .append_batch_bounded(test_batch, &mut buf, tight_limit)
+                    .unwrap();
+                assert_eq!(outcome, AppendBoundedOutcome::LimitExceeded);
+                assert_eq!(buf, prefix);
+                assert!(buf.capacity() <= tight_limit);
+            }
+        }
+    }
+
+    #[test]
+    fn uuid_width_mismatch_and_narrowed_decimal_direct_overflow_rollback() {
+        // UUID width mismatch is rejected upfront without mutating output buffer.
+        let bad_uuid =
+            FixedSizeBinaryArray::try_from_iter([b"abcd".as_slice()].into_iter()).unwrap();
+        let mut out = vec![0x11u8; 6];
+        let mut writer = BoundedWriter::new(&mut out, 256);
+        let err = write_uuid_column_bounded(&bad_uuid, "uid", 1, &mut writer).unwrap_err();
+        match err {
+            EncodeStepError::Fatal(err @ Error::InvalidInput { .. }) => {
+                let message = err.to_string();
+                assert!(message.contains("UUID"), "unexpected message: {message}");
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        assert_eq!(out, vec![0x11u8; 6]);
+
+        // Direct calls to write_narrowed_decimal_column_bounded truncate back to `start` on
+        // overflow for both non-null and nullable arrays.
+        let dec32_non_null = Decimal128Array::from(vec![100, 200, i128::from(i32::MAX) + 1])
+            .with_precision_and_scale(9, 2)
+            .unwrap();
+        let mut buf = vec![0x22u8; 7];
+        let mut writer = BoundedWriter::new(&mut buf, 256);
+        let err = write_narrowed_decimal_column_bounded::<i32>(
+            &dec32_non_null,
+            "d32",
+            3,
+            "Decimal32",
+            &mut writer,
+        )
+        .unwrap_err();
+        match err {
+            EncodeStepError::Fatal(err @ Error::InvalidInput { .. }) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains("row 2") && message.contains("Decimal32"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        assert_eq!(buf, vec![0x22u8; 7]);
+
+        let dec64_nullable =
+            Decimal128Array::from(vec![Some(10), None, Some(i128::from(i64::MIN) - 1)])
+                .with_precision_and_scale(18, 4)
+                .unwrap();
+        let mut buf64 = vec![0x33u8; 5];
+        let mut writer64 = BoundedWriter::new(&mut buf64, 256);
+        let err = write_narrowed_decimal_column_bounded::<i64>(
+            &dec64_nullable,
+            "d64",
+            3,
+            "Decimal64",
+            &mut writer64,
+        )
+        .unwrap_err();
+        match err {
+            EncodeStepError::Fatal(err @ Error::InvalidInput { .. }) => {
+                let message = err.to_string();
+                assert!(
+                    message.contains("row 2") && message.contains("Decimal64"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("expected InvalidInput, got {other:?}"),
+        }
+        assert_eq!(buf64, vec![0x33u8; 5]);
     }
 }

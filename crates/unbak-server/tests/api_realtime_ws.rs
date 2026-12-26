@@ -677,10 +677,11 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
         .expect("create viewer");
 
     let token = inner
-        .mint_pqc_session_token(
+        .mint_pqc_session_token_with_metadata(
             viewer.id,
             "ws-ping-test",
             Timestamp::now() + SignedDuration::from_hours(1),
+            unbak_server::store::SessionClientMetadata::default(),
         )
         .await
         .expect("mint token");
@@ -779,10 +780,11 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
     // Part B: In-band WsClientFrame::Auth rotation runs full ML-DSA-65 verification and rejects
     // invalid signatures even if their token hash exists in the store.
     let token_2 = inner
-        .mint_pqc_session_token(
+        .mint_pqc_session_token_with_metadata(
             viewer.id,
             "ws-ping-rotated",
             Timestamp::now() + SignedDuration::from_hours(1),
+            unbak_server::store::SessionClientMetadata::default(),
         )
         .await
         .expect("mint token 2");
@@ -815,10 +817,11 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
 
     // Tampered token with a seeded hash fails full ML-DSA-65 verification on initial Auth.
     let token_3 = inner
-        .mint_pqc_session_token(
+        .mint_pqc_session_token_with_metadata(
             viewer.id,
             "ws-tamper-base",
             Timestamp::now() + SignedDuration::from_hours(1),
+            unbak_server::store::SessionClientMetadata::default(),
         )
         .await
         .expect("mint token 3");
@@ -1390,7 +1393,12 @@ async fn benchmark_ws_revalidation_and_role_update_burst_1024_connections() {
 
     let expires = Timestamp::now() + SignedDuration::from_hours(1);
     let token = store
-        .mint_pqc_session_token(user.id, "bench-token", expires)
+        .mint_pqc_session_token_with_metadata(
+            user.id,
+            "bench-token",
+            expires,
+            unbak_server::store::SessionClientMetadata::default(),
+        )
         .await
         .expect("mint token");
     let raw = token.expose_secret().as_str().to_owned();
